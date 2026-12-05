@@ -2071,7 +2071,9 @@ impl MultiManagerView {
         cx.notify();
     }
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_workspace(WorkspaceSave::Manual(window), cx);
+        if self.member_edit.is_none() || self.finish_member_edit(window, cx) {
+            self.save_workspace(WorkspaceSave::Manual(window), cx);
+        }
     }
 
     fn workspace_edited(&mut self, cx: &mut Context<Self>) {
@@ -2346,6 +2348,7 @@ impl MultiManagerView {
                 self.focus.focus(window, cx);
                 cx.notify();
             } else if self.member_edit.take().is_some() {
+                self.message = None;
                 self.adopt_pending_auto_after_edit(cx);
                 self.settle_wait(cx);
                 self.focus.focus(window, cx);
@@ -2705,39 +2708,70 @@ impl MultiManagerView {
         panel
     }
 
+    fn sync_member_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.pending || !self.current(window, cx) { return false; }
+        let Some(draft) = &self.member_edit else { return false; };
+        let row = draft.row;
+        let member = draft.member;
+        if !member_edit::member_current(
+            &self.rows, row, &draft.expected_row, member, &draft.expected_row.windows[member],
+            draft.revision, self.revision,
+        )
+            || draft.inputs.iter().any(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()))
+        {
+            return false;
+        }
+        let updated = match draft.result(cx) {
+            Ok(updated) => updated,
+            Err(error) => {
+                self.message = Some(error.into());
+                cx.notify();
+                return false;
+            }
+        };
+        if self.rows[row].windows[member] != updated {
+            self.retire_auto_reconnect();
+            self.overlays.clear();
+            self.rows[row].windows[member] = updated;
+            self.workspace_edited(cx);
+            if let Some(draft) = &mut self.member_edit {
+                draft.expected_row = self.rows[row].clone();
+                draft.revision = self.revision;
+            }
+        }
+        self.message = None;
+        cx.notify();
+        true
+    }
+
+    fn finish_member_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.sync_member_edit(window, cx) { return false; }
+        self.member_edit = None;
+        self.adopt_pending_auto_after_edit(cx);
+        self.settle_wait(cx);
+        self.focus.focus(window, cx);
+        cx.notify();
+        true
+    }
+
     #[inline(never)]
-    fn render_member_edit_actions(&self, draft: &member_edit::MemberDraft, cx: &mut Context<Self>) -> Div {
-        let receipt = self.mount.clone();
+    fn render_member_edit_actions(&self, cx: &mut Context<Self>) -> Div {
         let epoch = self.member_edit_epoch;
-        let row = draft.row; let member = draft.member; let revision = draft.revision;
-        let expected_row = draft.expected_row.clone(); let expected = draft.expected.clone();
         div().flex().flex_wrap().gap_2()
-                .child(Button::new("mm-member-swap").label("Swap Home / Target").on_click(cx.listener(move |view, _, window, cx| {
-                    if view.member_edit_epoch != epoch || !view.current(window, cx) || view.pending { return; }
-                    if view.member_edit.as_ref().is_some_and(|draft| draft.inputs.iter().any(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()))) { return; }
-                    if let Some(mut draft) = view.member_edit.take() {
-                        if let Err(error) = draft.swap(window, cx) { view.message = Some(error.into()); }
-                        view.member_edit = Some(draft); cx.notify();
+            .child(Button::new("mm-member-swap").label("Swap Home / Target").on_click(cx.listener(move |view, _, window, cx| {
+                if view.member_edit_epoch != epoch || !view.sync_member_edit(window, cx) { return; }
+                if let Some(mut draft) = view.member_edit.take() {
+                    let result = draft.swap(window, cx);
+                    view.member_edit = Some(draft);
+                    match result {
+                        Ok(()) => { view.sync_member_edit(window, cx); }
+                        Err(error) => { view.message = Some(error.into()); cx.notify(); }
                     }
-                })))
-                .child(Button::new("mm-member-apply").label("Apply").on_click(cx.listener(move |view, _, window, cx| {
-                    if view.pending || view.member_edit_epoch != epoch || !receipt.is_current() || !receipt.matches(&view.mount) || !view.current(window, cx)
-                        || !member_edit::member_current(&view.rows, row, &expected_row, member, &expected, revision, view.revision) { return; }
-                    let Some(draft) = view.member_edit.as_ref() else { return; };
-                    if draft.row != row || draft.member != member || draft.revision != revision || draft.expected != expected || draft.expected_row != expected_row { return; }
-                    if draft.inputs.iter().any(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())) { return; }
-                    match draft.result(cx) {
-                        Ok(updated) => {
-                            if updated != expected { view.retire_auto_reconnect(); view.overlays.clear(); view.rows[row].windows[member] = updated; view.workspace_edited(cx); }
-                            view.member_edit = None; view.message = None; view.adopt_pending_auto_after_edit(cx); view.settle_wait(cx); view.focus.focus(window, cx);
-                        }
-                        Err(error) => view.message = Some(error.into()),
-                    }
-                    cx.notify();
-                })))
-                .child(Button::new("mm-member-cancel").label("Cancel").on_click(cx.listener(move |view, _, window, cx| {
-                    if view.member_edit_epoch == epoch && view.current(window, cx) && !view.pending { view.member_edit = None; view.message = None; view.adopt_pending_auto_after_edit(cx); view.settle_wait(cx); view.focus.focus(window, cx); cx.notify(); }
-                })))
+                }
+            })))
+            .child(Button::new("mm-member-done").label("Done").on_click(cx.listener(move |view, _, window, cx| {
+                if view.member_edit_epoch == epoch { view.finish_member_edit(window, cx); }
+            })))
     }
 
     #[inline(never)]
@@ -2783,7 +2817,7 @@ impl MultiManagerView {
         let receipt = self.mount.clone();
         let revision = self.revision;
         let is_member = move |draft: &member_edit::MemberDraft| {
-            draft.row == index && draft.member == member && draft.revision == revision
+            draft.row == index && draft.member == member
         };
         number_drag_area(
             move |event, window, app| {
@@ -2819,7 +2853,7 @@ impl MultiManagerView {
                     if !admitted { draft.drag = None; return; }
                     if let Some(value) = drag.update(event.position, inside, event.modifiers.shift, window.scale_factor()) {
                         draft.inputs[field].update(cx, |input, cx| input.set_value((value as i32).to_string(), window, cx));
-                        cx.notify();
+                        view.sync_member_edit(window, cx);
                     }
                 });
             },
@@ -3005,7 +3039,7 @@ impl MultiManagerView {
                     .label("Save")
                     .small()
                     .h(px(28.0))
-                    .disabled(self.pending || self.editing() || !self.dirty())
+                    .disabled(self.pending || (self.editing() && self.member_edit.is_none()) || !self.dirty())
                     .on_click({
                         let mount = mount.clone();
                         cx.listener(move |view, _, window, cx| {
@@ -3450,10 +3484,8 @@ impl MultiManagerView {
                         .child(Label::new(format!("Executable: {}", entry.executable)))
                         .child(self.render_member_fields(index, &shared_row, window_index, 1..5, cx))
                         .child(self.render_member_fields(index, &shared_row, window_index, 5..9, cx));
-                    if let Some(draft) = self.member_edit.as_ref().filter(|draft| {
-                        draft.row == index && draft.member == window_index
-                    }) {
-                        card = card.child(member.child(self.render_member_edit_actions(draft, cx)));
+                    if self.member_edit.as_ref().is_some_and(|draft| draft.row == index && draft.member == window_index) {
+                        card = card.child(member.child(self.render_member_edit_actions(cx)));
                         continue;
                     }
                     card = card.child(member.child(

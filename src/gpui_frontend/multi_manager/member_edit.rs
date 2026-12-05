@@ -58,8 +58,13 @@ impl MemberDraft {
             input
         })).collect();
         baseline[0] = inputs[0].read(cx).value().to_string();
-        let subscriptions = inputs.iter().map(|input| cx.subscribe(input, |_: &mut MultiManagerView, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) { cx.notify(); }
+        let subscriptions = inputs.iter().map(|input| cx.subscribe_in(input, window, |view: &mut MultiManagerView, input, event: &InputEvent, window, cx| {
+            if !view.member_edit.as_ref().is_some_and(|draft| draft.inputs.contains(&input)) { return; }
+            match event {
+                InputEvent::Change => { view.sync_member_edit(window, cx); }
+                InputEvent::PressEnter { .. } => { view.finish_member_edit(window, cx); }
+                _ => {}
+            }
         })).collect();
         Self { row, expected_row, revision, member, home: expected.home_rect, target: expected.target_rect, expected, inputs, drag: None, baseline, _subscriptions: subscriptions }
     }

@@ -42,6 +42,10 @@ Locked Windows candidate `2AF6BB47CFF098C97FB6D128A8D2053EC4E771DDA35DFD66962C3E
 
 Locked candidate `3413D64CE3D935AAC55778F04CA413D29592F714E5FEA04D5D5BB8382A5F4AB2` reuses the stock-style integer drag behavior for in-card Home and Target coordinates. In the matched Windows fixture, dragging the idle Home width control 35 pixels changed 420 to 455. Clicking Home Y still selected the value for direct entry. Apply and toolbar Save persisted only Window 1's Home width, and the bindings file matched the seed byte for byte. All five focused member and numeric drag tests passed in corrected Nextest run `4fd846a0-bd9d-4a60-ae5a-5491f5736336`. GPUI still requires Apply to merge the member edit into the workspace draft. [GPUI Home width replay](gpui/dec05-home-width-drag.jpg)
 
+### Live member edits before workspace Save
+
+Typing into the checked member editor now updates the workspace draft immediately. Windows replay changed Home Y and used toolbar Save while the editor was still open. The first replay exposed that programmatic drag updates did not emit the text-change event. Locked candidate `3A02AE7EE6079D969BE1400D3E4ADE6F14E2A81E991ACBE12919A49B82C3E099` connects drag to the same checked draft path. A drag alone changed Home width from 420 to 455, marked the workspace dirty and enabled Save while the member editor was open. The workspace file retained its seed hash up to Save. After Save, only Window 1's Home width differed and bindings matched byte for byte. Corrected Nextest run `8ba60d6f-b9a7-4a48-87ea-34ce4c8b7d32` passed all 18 selected cases before the final drag wiring. The final artifact passed the locked build and exact Windows drag and Save replay. GPUI retains Done and defers automatic persistence while a member edit is active. [Dirty workspace before Save](gpui/dec05-live-drag-dirty.jpg)
+
 ## Empty workspaces
 
 Bare `mm` opens **Open MultiManager** in Search. The disposable profile used isolated, initially absent workspace and binding stores, with automatic reconnect, runtime MultiManager, autosave, save on exit, and both Paste Sequence shortcuts disabled. No real workspace data or window identities were used.
