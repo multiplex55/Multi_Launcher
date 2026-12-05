@@ -262,6 +262,8 @@ The locked Windows candidate SHA-256 was `BA51BA89FF08F459A46F193A85DCC0D74ABDCD
 
 ## Saved bindings on Reload
 
-Explicit GPUI Reload now checks saved bindings against the newly loaded workspace before starting optional catalog reconnect. It installs the existing Restore overlay only if the returned plan matches the binding bytes loaded by the editor. Missing binding files stay optional. An admitted explicit Restore still takes priority. A later catalog result with some matches can supersede the restored row, so mixed rows still need reconnect seeded from the restored identities.
+Explicit GPUI Reload now checks saved bindings against the newly loaded workspace before starting optional catalog reconnect. It installs the existing Restore overlay only if the returned plan matches the binding bytes loaded by the editor. Missing binding files stay optional. An admitted explicit Restore still takes priority. Automatic reconnect now re-observes restored identities against the same checked source and reserves their native handles before matching the rest of the catalog. A newly matched member can share a row with a restored member without replacing its verified binding.
 
 Corrected Windows Nextest run 2eadeedd-5713-4860-ad5b-f4a3a611e77d passed all 20 selected workspace and Settings cases, including stale binding-byte rejection. Native comparison of automatic and restore-only Reload remains open with the grouped Windows replay.
+
+Corrected Windows Nextest run 5555bdf3-2378-4c61-80c9-c1a9cf20449c passed all 21 selected catalog and GPUI cases. The new regression verifies that an earlier unbound member cannot consume the later member's restored handle and that changed binding bytes invalidate the combined operation.

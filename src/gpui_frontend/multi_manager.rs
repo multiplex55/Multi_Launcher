@@ -1583,7 +1583,7 @@ impl MultiManagerView {
         };
         self.retire_auto_reconnect();
         if intent.kind == WorkspaceOperationKind::CatalogReconnect {
-            self.start_catalog(Some(intent), window, cx);
+            self.start_catalog(Some(intent), None, window, cx);
             return;
         }
         self.pending = true;
@@ -1638,7 +1638,7 @@ impl MultiManagerView {
                                     "Restored {} window(s), skipped {}.",
                                     plan.bound, plan.skipped
                                 ));
-                                view.install_restore_overlay(plan);
+                                view.install_restore_overlay(Arc::new(plan));
                             }
                             Err(error) => {
                                 view.message =
@@ -1670,7 +1670,7 @@ impl MultiManagerView {
         .detach();
         cx.notify();
     }
-    fn start_catalog(&mut self, mut intent: Option<RestoreIntent>, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_catalog(&mut self, mut intent: Option<RestoreIntent>, restored: Option<Arc<checked::RestorePlan>>, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending || self.dirty() || self.editing() || self.review.is_some() || self.capture_slot.is_some() || !self.current(window, cx) { return; }
         let Some(snapshot) = self.snapshot.clone() else { self.message = Some("Load workspaces before reconnecting.".into()); cx.notify(); return; };
         let Some(native) = self.native else { return; };
@@ -1700,7 +1700,12 @@ impl MultiManagerView {
             && (intent.is_some() || focus.is_focused(window)) && intent.as_ref().is_none_or(|origin| view.restore_origin_current(origin, window, cx));
         if !allowed { view.pending = false; view.operation_lease = None; view.restore_lease = None; view.focus_guard = None; view.activation_guard = None; view.message = Some("Reconnect was superseded; try again.".into()); view.settle_wait(cx); cx.notify(); return; }
         let task = cx.background_executor().spawn(async move {
-            checked::reconnect_catalog_checked(&snapshot, || worker_mount.is_current() && worker_lease.load(Ordering::Acquire) && !admission.is_fenced() && current_foreground_identity() == Some(native.identity) && json_utility::native_host_current(&visibility, visibility_revision, Some(native), false), &checked::NativeReconnect)
+            let current = || worker_mount.is_current() && worker_lease.load(Ordering::Acquire) && !admission.is_fenced() && current_foreground_identity() == Some(native.identity) && json_utility::native_host_current(&visibility, visibility_revision, Some(native), false);
+            if let Some(restored) = restored {
+                checked::reconnect_catalog_after_restore_checked(&snapshot, &restored, current, &checked::NativeReconnect, &checked::NativeRestore)
+            } else {
+                checked::reconnect_catalog_checked(&snapshot, current, &checked::NativeReconnect)
+            }
         });
         cx.spawn(async move |weak, cx| {
             let _permit = permit; let result = task.await;
@@ -1756,8 +1761,7 @@ impl MultiManagerView {
         }
     }
 
-    fn install_restore_overlay(&mut self, plan: checked::RestorePlan) {
-        let plan = Arc::new(plan);
+    fn install_restore_overlay(&mut self, plan: Arc<checked::RestorePlan>) {
         let replacements = plan.rows().iter().filter_map(|row| {
             let index = row.index();
             self.rows.get(index).cloned().map(|expected| PlacementOverlay {
@@ -1842,24 +1846,28 @@ impl MultiManagerView {
                         match reason {
                             WorkspaceLoad::Open => view.adopt_auto_reconnect(cx),
                             WorkspaceLoad::Reload => {
-                                match restored {
+                                let restored = match restored {
                                     Some(Ok(plan)) if view.binding_source.as_ref()
                                         .is_some_and(|source| plan.matches_binding_source(source)) =>
                                     {
-                                        view.install_restore_overlay(plan);
+                                        let plan = Arc::new(plan);
+                                        view.install_restore_overlay(plan.clone());
+                                        Some(plan)
                                     }
                                     Some(Err(error)) => {
                                         view.message = Some(format!("Could not restore bindings on reload: {error:#}").into());
+                                        None
                                     }
                                     Some(Ok(_)) => {
                                         view.message = Some("Bindings changed during reload; reload again.".into());
+                                        None
                                     }
-                                    None => {}
-                                }
+                                    None => None,
+                                };
                                 if view.root.upgrade().is_some_and(|root| {
                                     root.read(cx).search_catalog.multi_manager_settings.auto_reconnect_on_load
                                 }) {
-                                    view.start_catalog(None, window, cx);
+                                    view.start_catalog(None, restored, window, cx);
                                 }
                             }
                         }
@@ -3190,7 +3198,7 @@ impl MultiManagerView {
                         let mount = mount.clone();
                         cx.listener(move |view, _, window, cx| {
                             if mount.is_current() && mount.matches(&view.mount) && view.revision == issued_revision {
-                                view.start_catalog(None, window, cx);
+                                view.start_catalog(None, None, window, cx);
                             }
                         })
                     }),

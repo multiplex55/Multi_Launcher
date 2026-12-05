@@ -521,7 +521,7 @@ pub fn reconnect_catalog_from_path_checked(
 ) -> Result<ReconnectCatalogPlan> {
     let _permit = crate::common::repair_watch::require_path_read(path)?;
     let source = store::load_checked_workspaces(path, &current)?;
-    reconnect_catalog_checked_inner(&source, current, backend)
+    reconnect_catalog_checked_inner(&source, None, current, backend)
 }
 
 impl ReconnectCatalogPlan {
@@ -548,7 +548,26 @@ pub fn reconnect_catalog_checked(
     backend: &impl ReconnectBackend,
 ) -> Result<ReconnectCatalogPlan> {
     let _permit = crate::common::repair_watch::require_path_read(source.path())?;
-    reconnect_catalog_checked_inner(source, current, backend)
+    reconnect_catalog_checked_inner(source, None, current, backend)
+}
+
+/// Reconfirm restored identities and reserve them before matching unbound members.
+pub fn reconnect_catalog_after_restore_checked(
+    source: &CheckedWorkspaceSnapshot,
+    restored: &RestorePlan,
+    current: impl Fn() -> bool,
+    backend: &impl ReconnectBackend,
+    observer: &impl RestoreObserver,
+) -> Result<ReconnectCatalogPlan> {
+    let _workspace_permit = crate::common::repair_watch::require_path_read(source.path())?;
+    let _bindings_permit = crate::common::repair_watch::require_path_read(&restored.bindings_path)?;
+    anyhow::ensure!(
+        source.path() == restored.workspaces.path()
+            && source.source() == restored.workspaces.source()
+            && source.workspaces() == restored.workspaces.workspaces(),
+        "Restore and reconnect workspace sources differ"
+    );
+    reconnect_catalog_checked_inner(source, Some((restored, observer)), current, backend)
 }
 
 fn enumeration_source_current(
@@ -560,10 +579,14 @@ fn enumeration_source_current(
 
 fn reconnect_catalog_checked_inner(
     source: &CheckedWorkspaceSnapshot,
+    restored: Option<(&RestorePlan, &dyn RestoreObserver)>,
     current: impl Fn() -> bool,
     backend: &impl ReconnectBackend,
 ) -> Result<ReconnectCatalogPlan> {
-    let source_current = || current() && store::checked_workspace_source_is_current(source);
+    let source_current = || current() && restored.map_or_else(
+        || store::checked_workspace_source_is_current(source),
+        |(plan, _)| plan.sources_match(),
+    );
     anyhow::ensure!(source_current(), "Reconnect source changed or request superseded");
     let original = source.workspaces();
     let mut id_counts = HashMap::new();
@@ -579,8 +602,25 @@ fn reconnect_catalog_checked_inner(
         shadow.push(row);
     }
     let skipped = original.len() - indices.len();
+    let mut reserved = HashMap::new();
+    if let Some((restored, observer)) = restored {
+        for (&index, row) in indices.iter().zip(&mut shadow) {
+            let Some(saved) = restored.rows.iter().find(|saved| saved.index == index) else { continue; };
+            for (&member, identity) in &saved.overlay.identities {
+                anyhow::ensure!(current(), "Reconnect superseded");
+                let Some((window, observed)) = observer.observe(identity.native.hwnd) else { continue; };
+                let entry = &mut row.windows[member];
+                if &observed == identity && valid_observation(identity.native.hwnd, &window, &observed)
+                    && metadata_matches(entry, &window)
+                {
+                    entry.mark_bound(window.hwnd);
+                    reserved.insert(window.hwnd, observed);
+                }
+            }
+        }
+    }
     let snapshot = reconnect::collect_reconnect_snapshot(&shadow);
-    let observations = if snapshot.windows.iter().any(|window| !window.fingerprint.disabled) {
+    let observations = if snapshot.windows.iter().any(|window| !window.fingerprint.disabled && !window.fingerprint.binding_verified) {
         backend
             .enumerate_if_current(&|| enumeration_source_current(&source_current, &current))
             .context("Could not enumerate windows")?
@@ -590,15 +630,17 @@ fn reconnect_catalog_checked_inner(
     let mut windows = Vec::new();
     for (window, identity) in observations {
         if identity.native.hwnd != window.hwnd { continue; }
+        if reserved.contains_key(&window.hwnd) { continue; }
         anyhow::ensure!(!captured.contains_key(&window.hwnd), "Window enumeration contained duplicate handles");
         captured.insert(window.hwnd, identity);
         windows.push(window);
     }
     let (_, patches) = reconnect::build_reconnect_patches(&snapshot, ReconnectDeps {
-        is_window: &|_| false, query_identity: &|_| None,
+        is_window: &|hwnd| reserved.contains_key(&hwnd), query_identity: &|_| None,
         enumerate_top_level_windows: &|| windows.clone(),
     });
     anyhow::ensure!(source_current(), "Reconnect source changed or request superseded");
+    captured.extend(reserved);
     let mut rows = Vec::with_capacity(shadow.len());
     let summary = reconnect::apply_reconnect_patches(&mut shadow, &patches);
     let mut assigned = HashSet::new();
@@ -1880,6 +1922,36 @@ mod tests {
         assert_eq!(plan.rows().iter().map(|row| row.identities.len()).sum::<usize>(), 1);
         assert!(plan.matches_snapshot(&source));
         assert!(plan.source_is_current());
+    }
+
+    #[test]
+    fn catalog_reconnect_reserves_restored_member_before_matching_earlier_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace_path = dir.path().join("workspaces.json");
+        let bindings_path = dir.path().join("bindings.json");
+        let mut row = workspace();
+        let mut saved_member = row.windows[0].clone();
+        saved_member.alias = "Saved".into();
+        row.windows.push(saved_member);
+        let mut binding = saved_binding("one", 10);
+        binding.windows[0].alias = Some("Saved".into());
+        std::fs::write(&workspace_path, serde_json::to_vec(&[row]).unwrap()).unwrap();
+        std::fs::write(&bindings_path, serde_json::to_vec(&[binding]).unwrap()).unwrap();
+        let source = store::load_checked_workspaces(&workspace_path, || true).unwrap();
+        let pid = std::process::id().wrapping_add(1).max(1);
+        let saved = (candidate(10), identity(10, pid));
+        let observer = FakeRestore { rows: HashMap::from([(10, saved.clone())]), replace: None };
+        let restored = restore_checked(&source, &bindings_path, || true, &observer).unwrap();
+        assert_eq!(restored.rows()[0].member_native_identity(1), Some(saved.1.native));
+
+        let backend = FakeReconnect { fail: false, rows: vec![saved, (candidate(11), identity(11, pid))] };
+        let plan = reconnect_catalog_after_restore_checked(&source, &restored, || true, &backend, &observer).unwrap();
+        assert_eq!(plan.rows()[0].identities[&0].native.hwnd, 11);
+        assert_eq!(plan.rows()[0].identities[&1].native.hwnd, 10);
+        assert_eq!((plan.summary.already_valid, plan.summary.reconnected), (1, 1));
+
+        std::fs::write(&bindings_path, b"[]").unwrap();
+        assert!(reconnect_catalog_after_restore_checked(&source, &restored, || true, &backend, &observer).is_err());
     }
 
     #[test]
