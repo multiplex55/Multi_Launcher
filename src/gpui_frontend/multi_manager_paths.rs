@@ -502,6 +502,7 @@ impl PathsView {
         let Some(baseline) = self.baseline.clone() else {
             return;
         };
+        self.body_scroll.scroll_to_bottom();
         let desired = self.draft(cx);
         let auto_reconnect_on_load = self.auto_reconnect_on_load;
         let ignore_launcher_capture = self.ignore_launcher_capture;
@@ -609,6 +610,7 @@ impl PathsView {
                         Ok(Ok(_)) | Err(_) => { view.uncertain = true; view.status = Some("Save acknowledgement is uncertain. Cancel and relaunch.".into()); }
                     }
                     if view.uncertain && paths_changed { let _ = root.update(cx, |root, _| { root.multi_manager_auto.retire(); root.multi_manager_paths_uncertain = true; }); }
+                    view.body_scroll.scroll_to_bottom();
                     view.clear_wait(cx); cx.notify();
                 });
                 if delivered.is_err() { let _ = entity.update(cx, |view, cx| { if fallback.is_current() && fallback.matches(&view.mount) && view.pending && view.attempt == attempt { view.pending = false; view.uncertain = true; view.lease = None; view.blur = None; view.active = None; view.status = Some("MultiManager settings settled after window delivery failed. Cancel and relaunch to reconcile.".into()); if paths_changed { let _ = view.root.update(cx, |root, _| { root.multi_manager_auto.retire(); root.multi_manager_paths_uncertain = true; }); } view.clear_wait(cx); cx.notify(); } }); }
