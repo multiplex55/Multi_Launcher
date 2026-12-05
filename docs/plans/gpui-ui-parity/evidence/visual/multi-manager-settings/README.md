@@ -84,3 +84,11 @@ Egui rejected the external fixture when its title contained Multi Launcher, and 
 Both frontends now use the stock launcher HWND and title criteria. In the GPUI Windows candidate ADC1C1B93F83DF5EAC80EDD9DD64C3BEF3E15495E41AA6D4FBB749FE2C401D00, the stable fixture hosted two windows in the same process. With exclusion enabled, GPUI rejected Multi Launcher Capture Probe and accepted Parity Capture Probe during the same capture session. After unchecking the preference without Settings Save, GPUI captured the previously rejected title. Saved workspace readback contained exactly the two intended additions, in that order, and Settings and binding bytes matched the seed. Egui self-capture with exclusion off remains unverified.
 
 The locked Windows build succeeded and all 18 selected GPUI MultiManager tests passed in corrected Nextest run 5be78b5f-7598-45e4-aa9f-3fe1511f6be6.
+
+### Paired unsaved Enabled hotkey observation
+
+The stable launcher (SHA-256 `D61E9EF642A190EFBE81AAF5BF2EBF4EE38F06808D8EDE642826FE0360607389`) opened matched disposable Windows profiles with runtime disabled and a valid saved Ctrl+Alt+F10 workspace. Checking Enabled and closing Settings without Save made the ordinary MultiManager route available immediately in both frontends. The saved Enabled value stayed false, and the workspace and binding bytes were preserved. [egui live Enabled](egui/dec05-live-enabled-unsaved.jpg) · [GPUI live Enabled](gpui/dec05-live-enabled-unsaved.jpg)
+
+After closing Settings, 24 short Computer Use chords per frontend left the last-hotkey indicator at none in both. This replay measures host status and does not include a bound movable fixture. Positive native activation before Save stays open pending supported input that can hold the entire chord across a poll. The older held-chord evidence remains applicable to saved runtime enablement. [egui status](egui/dec05-live-hotkey-status.jpg) · [GPUI status](gpui/dec05-live-hotkey-status.jpg)
+
+The shared fixture seeded 1 ms to probe the controller timing. Egui displayed the stock 10 ms minimum, while GPUI displayed the persisted 1 ms even though its poller clamps to the valid runtime range. The stock numeric control also supports drag and places the unit inside the control. These are separate Settings parity gaps.
