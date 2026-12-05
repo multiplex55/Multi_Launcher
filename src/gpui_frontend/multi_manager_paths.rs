@@ -719,7 +719,8 @@ impl Render for PathsView {
         div().flex().flex_col().flex_1().min_h(px(0.0)).min_w(px(0.0))
             .child(div().id("multi-manager-paths-floating-body-scroll")
                 .flex().flex_col().flex_1().min_h(px(0.0)).min_w(px(0.0))
-                .overflow_y_scroll().track_scroll(&self.body_scroll).child(fields))
+                .overflow_y_scroll().track_scroll(&self.body_scroll).child(fields)
+                .vertical_scrollbar(&self.body_scroll))
     }
 }
 

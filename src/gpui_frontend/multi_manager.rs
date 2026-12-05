@@ -4338,6 +4338,7 @@ fn floating_frame(
                     .overflow_y_scroll()
                     .track_scroll(&body_scroll)
                     .child(view.clone())
+                    .vertical_scrollbar(&body_scroll)
             ))
             .children((!collapsed).then_some(resize_handle)),
     )
