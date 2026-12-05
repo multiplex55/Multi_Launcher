@@ -817,7 +817,7 @@ impl NoteEditor {
         let stamp = self.outline_stamp(cx);
         let mount = self.mount.clone();
         Some(
-            Button::new("note-outline-toggle")
+            toolbar_button("note-outline-toggle")
                 .label(if self.outline.open {
                     "Hide Outline"
                 } else {

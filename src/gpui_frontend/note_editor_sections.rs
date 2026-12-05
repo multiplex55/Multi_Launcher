@@ -276,11 +276,12 @@ impl NoteEditor {
     pub(super) fn render_section_controls(&self, mut toolbar: Div, cx: &mut Context<Self>) -> Div {
         if !self.settings.collapsible_sections_enabled || self.sections.entries.is_empty() { return toolbar; }
         let revision = self.sections.revision;
+        toolbar = toolbar.child(toolbar_separator(cx));
         for (id, label, collapsed) in [
             ("note-sections-expand", "Expand all", false),
             ("note-sections-collapse", "Collapse all", true),
         ] {
-            toolbar = toolbar.child(Button::new(id).label(label).on_click(cx.listener(move |view, _, window, cx| {
+            toolbar = toolbar.child(toolbar_button(id).label(label).on_click(cx.listener(move |view, _, window, cx| {
                 if revision == view.sections.revision && view.body.read(cx).value() == view.preview_source
                     && view.section_action_current(window, cx)
                 {

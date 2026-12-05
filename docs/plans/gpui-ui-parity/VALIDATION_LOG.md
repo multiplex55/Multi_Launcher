@@ -2245,3 +2245,7 @@ Locked fast-dev Windows Nextest run `5ac0a5f6-42ee-4c97-99b1-c8239be2c0e6` passe
 The isolated locked Kit `quote_card` selection passed 2/2, including a pointer selection and copy result for the source-backed header. The corrected Windows launcher Nextest selection `test(rich_callout_projection_) | test(callout_find_) | test(rich_preview_todo_) | test(note_client_placement_)` passed 10/10 in run `aae6f894-fe4e-486f-a8d9-ee785b4b1f55`. The locked fast-dev application build passed.
 
 The [paired replay](evidence/visual/note-editor/README.md#selectable-callout-titles-and-compact-attached-resize) covered actual Windows pointer selection, Find, resize, scrolling and GPUI browser activation. Both frontend processes exited 0. The callout Markdown SHA-256 remained `0FB96C8F61A05B4A03C49940FA8A7EAABE96ABE6F9102880DACB240D6D653F01` and Todo JSON remained `901052C15E091AB61DED4E3535E654C79B47376AADF068132F2FED28D8C7F199` in both profiles. The native replay did not change the system clipboard.
+
+## P0.09 Note toolbar geometry
+
+The locked fast-dev application build passed. The [paired native replay](evidence/visual/note-editor/README.md#note-toolbar-wrapping-and-source-context-menu) verified both wrap transitions, the GPUI Outline toggle, right-click and Escape in Split, and the GPUI Markdown popup anchor. Both application processes exited 0. This checkpoint reused the existing attachment, section and editor action tests from the preceding checkpoints.

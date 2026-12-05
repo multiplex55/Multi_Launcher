@@ -229,3 +229,14 @@ The GPUI callout Web click opened the fixture in Chrome and the listener recorde
 | Pointer selection of the literal title | [Capture](egui/callout-egui-title-selected.jpg) | [Capture](gpui/callout-gpui-title-selected.jpg) |
 | Find 1/1 and callout outline | [Capture](egui/callout-egui-find.jpg) | [Capture](gpui/callout-gpui-find.jpg) |
 | 920 × 320 frame after resize and scroll | | [Capture](gpui/callout-gpui-compact-resize.jpg) |
+
+### Note toolbar wrapping and source context menu
+
+Both frontends ran the locked `F1079B724778B04966FAE192976F8C304E4621F45099EC6B992E76DC5FE5D043` Windows candidate with the same dark callout fixture and attached origin (17, 47). Render at 920 × 420 used one toolbar row in both. The controls measured 28 pixels high and the first callout began at y165 in both. Split at 920 pixels wrapped the Outline control in both, and both fit it on the first row at 1040 × 420. GPUI still leaves approximately 15 pixels extra at the end of the toolbar. Pointer activation opened Outline and the Markdown button anchored its menu below the control.
+
+Right-click at the same source position opened the same five ordered commands. The egui menu measured approximately 116 × 180 pixels and GPUI approximately 123 × 156. Escape dismissed the GPUI menu and returned source focus. The background and text metrics also differ in the Split source pane.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Render at 920 × 420 with callout title selected | [Capture](egui/toolbar-egui-callout-render.jpg) | [Capture](gpui/toolbar-gpui-callout-render.jpg) |
+| Split at 1040 × 420 with source context menu | [Capture](egui/toolbar-egui-callout-split-menu.jpg) | [Capture](gpui/toolbar-gpui-callout-split-menu.jpg) |

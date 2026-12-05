@@ -3708,3 +3708,7 @@ The shared Note task-label parser now supplies the stock renderer, stock Find, a
 ## P0.09 Selectable Note callout titles
 
 The Note projection gives the visible callout title a source range and Kit renders it as selectable text. The attached editor now supports the stock nominal resize minimum. The paired Windows candidate verified pointer selection, Find and compact GPUI resize. The exact GPUI browser request passed and stock browser activation remains open. Toolbar wrapping and intrinsic attached sizing still require reconciliation. [Captures](evidence/visual/note-editor/README.md#selectable-callout-titles-and-compact-attached-resize) · [Validation](VALIDATION_LOG.md#p009-selectable-note-callout-titles) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.09 Note toolbar geometry
+
+Note Editor toolbar controls now use 28-pixel height and separate the font, section and Outline groups. Matched Windows replay verified wrapping at representative Render and Split sizes, the Outline action and the Markdown menu anchor. The source context menu row height and Split source appearance remain open. [Paired replay](evidence/visual/note-editor/README.md#note-toolbar-wrapping-and-source-context-menu) · [Windowing](DAILY_DRIVER_WINDOWING.md)

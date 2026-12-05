@@ -55,6 +55,14 @@ pub(super) const FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 8192.0,
 };
 
+fn toolbar_button(id: impl Into<gpui_kit::ElementId>) -> Button {
+    Button::new(id).h(px(28.0)).px(px(7.0)).flex_shrink_0()
+}
+
+fn toolbar_separator(cx: &App) -> Div {
+    div().w(px(1.0)).h(px(20.0)).flex_shrink_0().bg(cx.theme().border)
+}
+
 pub(super) fn transfer_error_feedback(error: TextareaTransferError) -> String {
     match error {
         TextareaTransferError::CompositionActive => "Finish the active text composition before changing Note Editor windows.".to_owned(),
@@ -4053,7 +4061,7 @@ impl NoteEditor {
         let preference = self.external_open;
         let disabled = self.pending || self.transition_pending || self.decision.is_some();
         let mount = self.mount.clone();
-        let button = Button::new(SharedString::from(format!("note-open-external-{epoch}-{}", preference.revision))).label("Open Externally")
+        let button = toolbar_button(SharedString::from(format!("note-open-external-{epoch}-{}", preference.revision))).label("Open Externally")
             .tab_stop(true).track_focus(&self.external_open_focus).disabled(disabled);
         if preference.choice != NoteExternalOpen::Neither {
             return button.on_click(cx.listener(move |view, _, window, cx| {
@@ -4100,7 +4108,7 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let mut toolbar = div().flex().flex_shrink_0().flex_wrap().items_center().gap_2();
+        let mut toolbar = div().flex().flex_shrink_0().flex_wrap().items_center().gap(px(6.0));
         #[cfg(windows)]
         {
             let target = match self.presentation {
@@ -4110,7 +4118,7 @@ impl NoteEditor {
             let label = if target == note_editor_host::Presentation::Popout { "Pop Out" } else { "Dock" };
             let captured_focus = self.capture_focus(window, cx);
             toolbar = toolbar.child(
-                Button::new(SharedString::from(format!("note-editor-presentation-{floating_suffix}-{}", self.presentation_epoch)))
+                toolbar_button(SharedString::from(format!("note-editor-presentation-{floating_suffix}-{}", self.presentation_epoch)))
                     .label(label)
                     .disabled(self.pending || self.transition_pending || self.decision.is_some())
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -4132,7 +4140,7 @@ impl NoteEditor {
         }
         if self.decision.is_none() {
             toolbar = toolbar.child(
-                Button::new("note-save")
+                toolbar_button("note-save")
                     .label("Save")
                     .disabled(self.pending)
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -4144,7 +4152,7 @@ impl NoteEditor {
             let receipt = self.mount.clone();
             let epoch = self.presentation_epoch;
             let disabled = self.pending || self.transition_pending || self.decision.is_some();
-            toolbar = toolbar.child(Button::new(SharedString::from(format!("note-open-find-{epoch}")))
+            toolbar = toolbar.child(toolbar_button(SharedString::from(format!("note-open-find-{epoch}")))
                 .label("Find").disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if receipt.is_current() && receipt.matches(&view.mount) && view.presentation_epoch == epoch {
@@ -4161,7 +4169,7 @@ impl NoteEditor {
             let receipt = self.mount.clone();
             toolbar = toolbar.child(
                 div().relative()
-                    .child(Button::new(("note-markdown-toolbar", epoch))
+                    .child(toolbar_button(("note-markdown-toolbar", epoch))
                         .label("Markdown").disabled(disabled)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if receipt.is_current() && receipt.matches(&view.mount)
@@ -4187,7 +4195,7 @@ impl NoteEditor {
                 continue;
             }
             toolbar = toolbar.child(
-                Button::new(SharedString::from(format!("note-mode-{label}")))
+                toolbar_button(SharedString::from(format!("note-mode-{label}")))
                     .label(label)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.current(window, cx) && !view.pending && view.decision.is_none()
@@ -4205,19 +4213,22 @@ impl NoteEditor {
                     })),
             );
         }
-        toolbar = toolbar.child(self.render_details_toggle(cx));
+        toolbar = toolbar.child(self.render_details_toggle(cx)).child(toolbar_separator(cx));
         for (label, id, description, step) in [
             ("A-", "note-font-decrease", "Decrease note font", FontSizeStep::Decrease),
             ("A+", "note-font-increase", "Increase note font", FontSizeStep::Increase),
         ] {
-            toolbar = toolbar.child(Button::new(id).label(label).accessibility_label(description).on_click(
+            toolbar = toolbar.child(toolbar_button(id).label(label).accessibility_label(description).on_click(
                 cx.listener(move |view, _, window, cx| {
                     view.change_note_font_size(step, window, cx);
                 }),
             ));
         }
-        let toolbar = self.render_section_controls(toolbar, cx);
-        panel = panel.child(toolbar.children(self.outline_toggle(cx)));
+        let mut toolbar = self.render_section_controls(toolbar, cx);
+        if let Some(outline) = self.outline_toggle(cx) {
+            toolbar = toolbar.child(toolbar_separator(cx)).child(outline);
+        }
+        panel = panel.child(toolbar);
         if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
         panel
     }

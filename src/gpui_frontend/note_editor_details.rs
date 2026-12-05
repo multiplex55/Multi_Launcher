@@ -308,7 +308,7 @@ impl NoteEditor {
         } else {
             "Show Details"
         };
-        Button::new("note-details-toggle")
+        toolbar_button("note-details-toggle")
             .label(label)
             .disabled(self.pending || self.transition_pending || self.decision.is_some())
             .on_click(cx.listener(move |view, _, window, cx| {
