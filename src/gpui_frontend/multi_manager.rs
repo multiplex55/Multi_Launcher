@@ -2705,26 +2705,12 @@ impl MultiManagerView {
     }
 
     #[inline(never)]
-    fn render_member_edit(&self, draft: &member_edit::MemberDraft, cx: &mut Context<Self>) -> Div {
+    fn render_member_edit_actions(&self, draft: &member_edit::MemberDraft, cx: &mut Context<Self>) -> Div {
         let receipt = self.mount.clone();
         let epoch = self.member_edit_epoch;
         let row = draft.row; let member = draft.member; let revision = draft.revision;
         let expected_row = draft.expected_row.clone(); let expected = draft.expected.clone();
-        let mut fields = div().flex().flex_wrap().gap_2();
-        for (i, label) in ["Alias", "Home X", "Home Y", "Home width", "Home height", "Target X", "Target Y", "Target width", "Target height"].into_iter().enumerate() {
-            fields = fields.child(
-                div()
-                    .id(("mm-member-field", i))
-                    .flex()
-                    .flex_col()
-                    .w(px(if i == 0 { 200.0 } else { 100.0 }))
-                    .child(Label::new(label))
-                    .child(Input::new(&draft.inputs[i]).aria_label(label)),
-            );
-        }
-        div().flex().flex_col().gap_2()
-            .child(fields)
-            .child(div().flex().flex_wrap().gap_2()
+        div().flex().flex_wrap().gap_2()
                 .child(Button::new("mm-member-swap").label("Swap Home / Target").on_click(cx.listener(move |view, _, window, cx| {
                     if view.member_edit_epoch != epoch || !view.current(window, cx) || view.pending { return; }
                     if view.member_edit.as_ref().is_some_and(|draft| draft.inputs.iter().any(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()))) { return; }
@@ -2750,7 +2736,65 @@ impl MultiManagerView {
                 })))
                 .child(Button::new("mm-member-cancel").label("Cancel").on_click(cx.listener(move |view, _, window, cx| {
                     if view.member_edit_epoch == epoch && view.current(window, cx) && !view.pending { view.member_edit = None; view.message = None; view.adopt_pending_auto_after_edit(cx); view.settle_wait(cx); view.focus.focus(window, cx); cx.notify(); }
-                }))))
+                })))
+    }
+
+    #[inline(never)]
+    fn render_member_fields(
+        &self,
+        index: usize,
+        row: &Arc<MmWorkspace>,
+        member: usize,
+        fields: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        const LABELS: [&str; 9] = [
+            "Alias", "Home X", "Home Y", "Home width", "Home height",
+            "Target X", "Target Y", "Target width", "Target height",
+        ];
+        let entry = &row.windows[member];
+        let values = [entry.alias.clone()].into_iter()
+            .chain(member_edit::displayed(entry.home_rect))
+            .chain(member_edit::displayed(entry.target_rect));
+        let draft = self.member_edit.as_ref().filter(|draft| draft.row == index && draft.member == member);
+        let receipt = self.mount.clone();
+        let revision = self.revision;
+        let mut area = div().flex().flex_wrap().gap_1();
+        for (field, (label, value)) in LABELS.into_iter().zip(values).enumerate().skip(fields.start).take(fields.len()) {
+            let control = if let Some(draft) = draft {
+                Input::new(&draft.inputs[field]).small().aria_label(label).into_any_element()
+            } else {
+                let row = row.clone();
+                let receipt = receipt.clone();
+                Button::new(("mm-member-field-activate", field))
+                    .label(if value.is_empty() { " ".to_owned() } else { value })
+                    .accessibility_label(format!("Edit {label} for window {}", member + 1))
+                    .small()
+                    .w_full()
+                    .disabled(self.pending || self.capture_slot.is_some() || self.editing())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.pending || view.capture_slot.is_some() || view.review.is_some() || view.editing()
+                            || !receipt.is_current() || !receipt.matches(&view.mount) || !view.current(window, cx)
+                            || !row_current(&view.rows, index, &row, revision, view.revision)
+                            || view.root.upgrade().is_none_or(|root| {
+                                let root = root.read(cx);
+                                root.multi_manager_paths_uncertain || root.multi_manager_paths.as_ref().is_some_and(|paths| paths.read(cx).blocks_close(cx))
+                            }) {
+                            return;
+                        }
+                        let draft = member_edit::MemberDraft::new(index, row.as_ref().clone(), revision, member, window, cx);
+                        draft.inputs[field].focus_handle(cx).focus(window, cx);
+                        view.member_edit_epoch = view.member_edit_epoch.wrapping_add(1);
+                        view.member_edit = Some(draft);
+                        view.message = None;
+                        cx.notify();
+                    })).into_any_element()
+            };
+            area = area.child(div().id(("mm-member-field", field))
+                .flex().flex_col().w(px(if field == 0 { 280.0 } else { 76.0 }))
+                .child(Label::new(label)).child(control));
+        }
+        area
     }
 
     #[inline(never)]
@@ -3286,9 +3330,6 @@ impl MultiManagerView {
                 )));
                 let shared_row = Arc::new(row.clone());
                 for (window_index, entry) in row.windows.iter().enumerate() {
-                    let expected_row = shared_row.clone();
-                    let expected_member = entry.clone();
-                    let receipt = mount.clone();
                     let border = cx.theme().border;
                     let title = self.member_title(index, row, window_index, entry);
                     let captured_title = (title != entry.fallback_title() && !entry.fallback_title().is_empty())
@@ -3305,38 +3346,21 @@ impl MultiManagerView {
                         .rounded(px(4.0))
                         .p_1()
                         .child(Label::new(format!("Window {}", window_index + 1)).text_size(px(16.0)))
-                        .child(Label::new(format!("Alias: {}", entry.alias)))
+                        .child(self.render_member_fields(index, &shared_row, window_index, 0..1, cx))
                         .child(Label::new(format!("HWND: {hwnd}")))
                         .child(Label::new("Window metadata").text_size(px(16.0)))
                         .child(Label::new(format!("Title: {title}")))
                         .children(captured_title)
                         .child(Label::new(format!("Class: {}", entry.class_name)))
-                        .child(Label::new(format!("Executable: {}", entry.executable)));
+                        .child(Label::new(format!("Executable: {}", entry.executable)))
+                        .child(self.render_member_fields(index, &shared_row, window_index, 1..5, cx))
+                        .child(self.render_member_fields(index, &shared_row, window_index, 5..9, cx));
                     if let Some(draft) = self.member_edit.as_ref().filter(|draft| {
                         draft.row == index && draft.member == window_index
                     }) {
-                        card = card.child(member.child(self.render_member_edit(draft, cx)));
+                        card = card.child(member.child(self.render_member_edit_actions(draft, cx)));
                         continue;
                     }
-                    let member = member
-                        .child(member_geometry_summary("Home", entry.home_rect))
-                        .child(member_geometry_summary("Target", entry.target_rect))
-                        .child(Button::new(SharedString::from(format!("mm-member-edit-{index}-{window_index}")))
-                        .label(format!("Edit window {}", window_index + 1))
-                        .disabled(self.pending || self.capture_slot.is_some() || self.editing())
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if view.pending || view.capture_slot.is_some() || view.review.is_some() || view.editing()
-                                || !receipt.is_current() || !receipt.matches(&view.mount) || !view.current(window, cx)
-                                || !member_edit::member_current(&view.rows, index, &expected_row, window_index, &expected_member, issued_revision, view.revision)
-                                || view.root.upgrade().is_none_or(|root| {
-                                    let root = root.read(cx);
-                                    root.multi_manager_paths_uncertain || root.multi_manager_paths.as_ref().is_some_and(|paths| paths.read(cx).blocks_close(cx))
-                                }) { return; }
-                            let draft = member_edit::MemberDraft::new(index, expected_row.as_ref().clone(), issued_revision, window_index, window, cx);
-                            draft.inputs[0].focus_handle(cx).focus(window, cx);
-                            view.member_edit_epoch = view.member_edit_epoch.wrapping_add(1);
-                            view.member_edit = Some(draft); view.message = None; cx.notify();
-                        })));
                     card = card.child(member.child(
                         self.render_member_geometry(index, shared_row.clone(), window_index, cx),
                     ).child(
@@ -3741,16 +3765,6 @@ impl RootWindow {
         }
         ready
     }
-}
-
-fn member_geometry_summary(
-    label: &'static str,
-    rect: Option<multi_launcher::multi_manager::model::MmRect>,
-) -> Label {
-    Label::new(match rect {
-        Some(rect) => format!("{label}: x {} · y {} · w {} · h {}", rect.x, rect.y, rect.w, rect.h),
-        None => format!("{label}: unset"),
-    }).id(label)
 }
 
 fn multi_manager_size_key(window: floating_workspace::FloatingWindowKey) -> Option<UtilityToolKey> {

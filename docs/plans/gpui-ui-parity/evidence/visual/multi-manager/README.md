@@ -34,6 +34,10 @@ The locked member-card candidate `237F57C27C63A2AB0A36F04AB8B3D7DC5C11F0259F11CD
 
 Locked Windows candidate `F74233DD4798BF6E25A33ABBA2198AC236F0768BE99A1F431EC9EBEA369BB988` keeps the checked member editor inside its numbered card. On the matched dark 1516 × 937 fixture, opening Window 1 preserved the scroll position and neighboring card. Typing an alias and choosing Cancel discarded the edit. Reopening and selecting Swap Home / Target and Apply updated the workspace draft, with the workspace file hash still matching the seed. Toolbar Save persisted only Window 1's two swapped rectangles. The binding file stayed byte-for-byte unchanged. All 18 selected tests passed in corrected Nextest run `c9d2b0d3-7d06-4a8c-87a7-a159048e0850`. Stock fields are directly editable, while entering GPUI's checked inline editor still requires an explicit action. [GPUI inline draft](gpui/dec05-inline-editor.jpg) · [Stock member card](egui/stock-workspace-scroll.jpg)
 
+### Direct Alias and geometry activation
+
+Locked Windows candidate `2AF6BB47CFF098C97FB6D128A8D2053EC4E771DDA35DFD66962C3E22A8882A0C` removes the separate Edit window button. On the matched dark 1516 × 937 launcher, clicking Home Y put focus in that field in place. Typing, Apply and toolbar Save persisted only Window 1's Home Y change from 450 to 4501. Window 2's Alias entered its own card editor and accepted Cancel. The bindings file was byte-identical. The 18 selected cases passed under corrected Nextest run `72768ab3-d5e4-41fc-ab6a-ec376ba2db69`. Stock applies edits to the workspace draft as the fields change and supports drag values. GPUI still presents Apply and Cancel for the member draft and uses text input for geometry. [Direct Home Y draft](gpui/dec05-direct-home-y.jpg)
+
 ## Empty workspaces
 
 Bare `mm` opens **Open MultiManager** in Search. The disposable profile used isolated, initially absent workspace and binding stores, with automatic reconnect, runtime MultiManager, autosave, save on exit, and both Paste Sequence shortcuts disabled. No real workspace data or window identities were used.

@@ -3,7 +3,7 @@ use gpui_kit::{App, AppContext as _, Context, Entity, Subscription, Window};
 use gpui_kit::component::input::{InputEvent, InputState};
 use multi_launcher::multi_manager::model::{MmRect, MmWindow, MmWorkspace};
 
-fn displayed(rect: Option<MmRect>) -> [String; 4] {
+pub(super) fn displayed(rect: Option<MmRect>) -> [String; 4] {
     let r = rect.unwrap_or(MmRect { x: 0, y: 0, w: 800, h: 600 });
     [r.x.to_string(), r.y.to_string(), r.w.to_string(), r.h.to_string()]
 }
