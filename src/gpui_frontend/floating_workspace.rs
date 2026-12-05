@@ -197,6 +197,7 @@ impl FloatingWorkspace {
             FloatingWindowKey::NoteEditor(_)
                 | FloatingWindowKey::QuickNotes(_)
                 | FloatingWindowKey::MultiManager
+                | FloatingWindowKey::MultiManagerPaths
                 | FloatingWindowKey::TodoView
         )
     }

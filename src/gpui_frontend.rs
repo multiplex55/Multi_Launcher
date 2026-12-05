@@ -7550,6 +7550,9 @@ impl RootWindow {
                 regex_tester::floating::KEY => self.save_regex_attached_size(preferred, cx),
                 child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.save_mkmacro_child_size(child, preferred, cx),
                 file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(preferred, cx),
+                floating_workspace::FloatingWindowKey::MultiManager
+                | floating_workspace::FloatingWindowKey::MultiManagerPaths =>
+                    self.save_multi_manager_attached_size(key, preferred, cx),
                 floating_workspace::FloatingWindowKey::NoteForm(id) => self.save_note_form_attached_size(id, preferred, cx),
                 _ => {}
             }
@@ -7637,6 +7640,9 @@ impl RootWindow {
                         regex_tester::floating::KEY => self.save_regex_attached_size(size, cx),
                         child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.save_mkmacro_child_size(child, size, cx),
                         file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(size, cx),
+                        floating_workspace::FloatingWindowKey::MultiManager
+                        | floating_workspace::FloatingWindowKey::MultiManagerPaths =>
+                            self.save_multi_manager_attached_size(key, size, cx),
                         floating_workspace::FloatingWindowKey::NoteForm(id) => self.save_note_form_attached_size(id, size, cx),
                         _ => {}
                     }

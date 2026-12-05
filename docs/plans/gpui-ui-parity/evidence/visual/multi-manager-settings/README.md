@@ -1,5 +1,9 @@
 # MultiManager Settings
 
+## December 5 attached geometry
+
+Both frontends opened the same disposable profile at (17, 47) in a 340 × 420 attached frame on the 1516 × 937 Windows launcher. GPUI candidate `629F05207C5BDA279EDC52E0E68BBE0239078674D90DDE07A5CD0A6EF4C27463` aligns the title and disclosure. A pointer resize to 391 × 471 wrote only the Settings size preference under its stock key. Cancel returned to Search and workspace and binding hashes matched the fixture. Stock egui opened the copied geometry at 391 × 471. The locked build passed and the corrected Windows runner passed 18 selected cases in run `cc74b73a-b4f5-414c-b8d7-ed4485f8d997`. The control order, live setting effects and footer still differ. [Stock default](egui/dec05-aligned.jpg) · [GPUI default](gpui/dec05-aligned.jpg) · [Stock size readback](egui/dec05-size-readback.jpg)
+
 GUI ID `multi-manager-settings`. Windows captures from November 30, 2026 use the dark theme, 100% scaling and a 1516 × 937 physical-pixel launcher. Select the exact `mm settings` Search result and press Enter. Both Paste Sequence shortcuts and MultiManager runtime, autosave, save on exit and startup reconnect were disabled. The separate disposable profiles pointed to absent workspace and binding files.
 
 - Stock attached form, approximately 340 × 420 physical pixels. [Default](egui/default-form.jpg) · [Scrolled](egui/scrolled-form.jpg)

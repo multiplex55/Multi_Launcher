@@ -3373,6 +3373,35 @@ impl RenderOnce for WorkspaceCards {
 }
 
 impl RootWindow {
+    pub(super) fn seed_multi_manager_attached_size(&mut self, window: floating_workspace::FloatingWindowKey) {
+        let Some(tool) = multi_manager_size_key(window) else { return; };
+        let preference = self.utility_size_store.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .preference(tool);
+        if let multi_launcher::settings::UtilitySizePreference::Preferred(size) = preference {
+            self.floating_workspace.seed_preferred_size(window, size);
+        }
+    }
+
+    pub(super) fn save_multi_manager_attached_size(
+        &mut self,
+        window: floating_workspace::FloatingWindowKey,
+        size: PreferredWindowSize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tool) = multi_manager_size_key(window) else { return; };
+        let result = self.utility_size_store.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_preferred_size(tool, size);
+        match result {
+            Ok(_) => self.start_utility_size_ack_poll(cx),
+            Err(error) => {
+                self.launcher_search_error = Some(format!("Could not save MultiManager attached size: {error}"));
+                cx.notify();
+            }
+        }
+    }
+
     pub(super) fn finish_multi_manager_restart_save_failure(
         &mut self,
         settings: Option<&settings_host::SettingsRestartRequest>,
@@ -3680,6 +3709,7 @@ impl RootWindow {
         let mount = view.read(cx).floating_mount_identity();
         let key = floating_workspace::FloatingWindowKey::MultiManager;
         self.floating_workspace.mount(key, mount);
+        self.seed_multi_manager_attached_size(key);
         self.floating_workspace.raise(key);
         cx.notify();
     }
@@ -3694,6 +3724,15 @@ impl RootWindow {
         }
         ready
     }
+}
+
+fn multi_manager_size_key(window: floating_workspace::FloatingWindowKey) -> Option<UtilityToolKey> {
+    let key = match window {
+        floating_workspace::FloatingWindowKey::MultiManager => "multi-manager",
+        floating_workspace::FloatingWindowKey::MultiManagerPaths => "multi-manager-settings",
+        _ => return None,
+    };
+    UtilityToolKey::parse(key).ok()
 }
 
 pub(super) fn attached_frame(

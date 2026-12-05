@@ -5,15 +5,15 @@ use multi_launcher::settings::{
 };
 
 pub(super) const WAIT: &str = "Save or Cancel MultiManager settings before closing.";
-const TITLE_HEIGHT: f32 = 36.0;
+const TITLE_HEIGHT: f32 = 42.0;
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::MultiManagerPaths;
 pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 360.0,
+    width: 340.0,
     height: 220.0,
 };
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 360.0,
+    width: 340.0,
     height: 420.0,
 };
 
@@ -220,13 +220,16 @@ impl PathsView {
         cx: &mut Context<Self>,
     ) -> Button {
         Button::new("multi-manager-paths-window-collapse")
-            .label(if self.collapsed { "▸" } else { "▾" })
+            .label(if self.collapsed { "▶" } else { "▼" })
             .accessibility_label(if self.collapsed {
                 "Expand MultiManager Settings"
             } else {
                 "Collapse MultiManager Settings"
             })
             .small()
+            .ghost()
+            .w(px(28.0))
+            .px_0()
             .track_focus(&self.collapse_focus)
             .tab_stop(true)
             .disabled(self.pending || self.load_scheduled)
@@ -249,7 +252,14 @@ impl PathsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         Button::new("multi-manager-paths-window-close")
-            .label("Close")
+            .label("×")
+            .accessibility_label("Close MultiManager Settings")
+            .tooltip("Close")
+            .small()
+            .ghost()
+            .w(px(28.0))
+            .px_0()
+            .text_size(px(18.0))
             .disabled(self.pending)
             .track_focus(&self.title_close_focus)
             .tab_index(0)
@@ -876,6 +886,7 @@ impl RootWindow {
                 (view.mount.clone(), load)
             });
             self.floating_workspace.mount(FLOATING_KEY, mount_identity(&mount));
+            self.seed_multi_manager_attached_size(FLOATING_KEY);
             self.raise_floating_workspace_window(FLOATING_KEY, mount_identity(&mount), window, cx);
             if load {
                 window.defer(cx, move |window, cx| {
@@ -898,6 +909,7 @@ impl RootWindow {
         };
         let mount = view.read(cx).mount.clone();
         self.floating_workspace.mount(FLOATING_KEY, mount_identity(&mount));
+        self.seed_multi_manager_attached_size(FLOATING_KEY);
         self.raise_floating_workspace_window(FLOATING_KEY, mount_identity(&mount), window, cx);
         window.defer(cx, move |window, cx| {
             view.update(cx, |view, cx| {
@@ -958,20 +970,11 @@ impl AttachedFrame {
         if !root.floating_workspace_mount_is_current(*key, *mount, cx) {
             return None;
         }
-        let available = root
-            .root_body_viewport
-            .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
-        let fitted = root.floating_workspace.fitted_rect(
+        let fitted = root.floating_workspace.fit_client_window(
             *key,
-            root.floating_workspace
-                .preferred_size(*key, FLOATING_DEFAULT_SIZE),
-            available,
+            FLOATING_DEFAULT_SIZE,
+            view.read(cx).collapsed.then_some(TITLE_HEIGHT),
         )?;
-        let fitted = if view.read(cx).collapsed {
-            fitted.fit_title_only(TITLE_HEIGHT, available)
-        } else {
-            fitted
-        };
         let title_capture = root.floating_workspace.reserve_capture(
             *key,
             *mount,
@@ -987,6 +990,7 @@ impl AttachedFrame {
             *key,
             *mount,
             fitted,
+            root.root_scroll.bounds().origin,
             title_capture,
             resize_capture,
             palette,
@@ -997,11 +1001,12 @@ impl AttachedFrame {
     }
 }
 
-pub(super) fn floating_frame(
+fn floating_frame(
     view: Entity<PathsView>,
     key: floating_workspace::FloatingWindowKey,
     mount: floating_workspace::MountIdentity,
     fitted: floating_workspace::FittedFloatingRect,
+    workspace_origin: gpui::Point<gpui::Pixels>,
     title_capture: floating_workspace::PointerCapturePayload,
     resize_capture: floating_workspace::PointerCapturePayload,
     palette: multi_launcher::gui::theme::SemanticPalette,
@@ -1045,6 +1050,7 @@ pub(super) fn floating_frame(
             }
         });
     };
+    let focused = view.read(cx).owns_floating_focus(window, cx);
     let title_bar = div()
         .id("multi-manager-paths-floating-titlebar")
         .role(Role::Group)
@@ -1055,9 +1061,13 @@ pub(super) fn floating_frame(
         .w_full()
         .h(px(TITLE_HEIGHT))
         .px(px(metrics.panel_padding))
-        .gap_2()
-        .bg(appearance::to_hsla(palette.panel_surface))
+        .bg(appearance::to_hsla(if focused {
+            palette.control_active_fill
+        } else {
+            palette.panel_surface
+        }))
         .text_color(appearance::to_hsla(palette.primary_text))
+        .child(collapse_button)
         .child(
             div()
                 .id("multi-manager-paths-floating-drag-region")
@@ -1067,6 +1077,7 @@ pub(super) fn floating_frame(
                 .flex_1()
                 .h_full()
                 .items_center()
+                .justify_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |root, event: &MouseDownEvent, window, cx| {
@@ -1082,7 +1093,6 @@ pub(super) fn floating_frame(
                 .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
                 .child(Label::new("MultiManager Settings").text_size(px(metrics.heading_text_size))),
         )
-        .child(collapse_button)
         .child(close_button);
     let resize_handle = div()
         .id("multi-manager-paths-floating-resize-handle")
@@ -1125,12 +1135,11 @@ pub(super) fn floating_frame(
             }
         }))
         .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
-    let focused = view.read(cx).owns_floating_focus(window, cx);
     floating_workspace::floating_frame(
         SharedString::from("multi-manager-paths-floating-frame"),
         "MultiManager Settings floating window",
-        fitted,
-        appearance::to_hsla(palette.panel_surface),
+        fitted.relative_to(workspace_origin),
+        appearance::to_hsla(palette.window_surface),
         appearance::to_hsla(if focused {
             palette.focus
         } else {
