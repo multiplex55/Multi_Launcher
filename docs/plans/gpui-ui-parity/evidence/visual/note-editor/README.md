@@ -86,3 +86,22 @@ Backlinks → Linked Todos → Open mounted the exact Todo editor. Native `View 
 - [Native compact Note with Details](egui/stock-note-native-compact-clear.jpg)
 - [Native exact Todo editor](egui/stock-todo-native-exact-clear.jpg)
 - [Native Todo Link note popup](egui/stock-todo-native-link-picker.jpg)
+
+### Same-candidate Notes and Todo reconciliation
+
+Explicit egui and GPUI used the same locked fast-dev Windows executable, SHA-256 `3912B901D56301FA7853CEFB9BDB846D75623534625B00BA7C9AA21370969446`, on separate byte-identical fixture copies. Settings SHA-256 was `CFC0A0300CB779A7008DAE79EC49E5688BE1C254DE4DB3C1B143583C8367E77C`. Both attached captures measured 1518 × 969 at the same screen origin, (77, 70), with the dark theme, the configured 1516 × 937 launcher and 420 × 320 Note defaults, and both Paste Sequence shortcuts unset. Notes retained seed bytes and timestamps before launch. DPI was held by using the same monitor and was not independently measured.
+
+GPUI opened Parity Anchor at its configured compact size and displayed independent Details scrolling. A resize brought the attached Note frame to approximately 1427 × 558, matching the stock frame size for the fixture. Both Split views increased source and preview type after A+. GPUI Ctrl+− reversed the increment. Both right-click source menus showed Markdown, Insert link, Insert image, Link todo and Insert tag in order, and Escape dismissed them. GPUI collapse and expand preserved the expanded size and source keyboard focus. A synthetic dirty marker survived native Pop Out and Dock. The collapsed title-bar Close reopened the editor for the dirty decision, and Discard returned to Search.
+
+Both frontends showed the exact Todo in Mentions. GPUI Related Notes opened the exact Parity Peer editor while retaining Parity Anchor. GPUI opened the exact attached Todo editor and Link note appended the selected Peer to its draft. The initial GPUI scroll position obscured Text and part of Priority. Stock showed Text and Priority first. GPUI Pop Out from the dirty Todo and Open from a native Note both refused the native handoff. The dirty attached Todo remained usable and Cancel returned to the list. Stock opened the 362 × 292 native Todo directly from a native Note, and Dock returned the exact editor to its launcher while leaving the Note native.
+
+At comparable attached frame dimensions, stock began at (17, 47) within its launcher and GPUI at (29, 157). GPUI wrapped the two alias groups, used a muted preview link color, and varied in toolbar spacing, typography, row density, tab states and menu geometry. The stock Note child measured 422 × 352, and the GPUI child measured 1906 × 1052 with the same visible title. The latter preserved the dirty source and retired after Dock. The fixture anchors, peers, decoys and Todo stores retained the exact initial bytes after both processes exited. The visible discrepancies and refused routes remain acceptance work for the correction candidate.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Split, Mentions, after A+ | [Capture](egui/reconcile-egui-note-split-font-plus.jpg) | [Capture](gpui/reconcile-gpui-note-split-font-plus.jpg) |
+| Split source menu | [Capture](egui/reconcile-egui-note-split-menu.jpg) | [Capture](gpui/reconcile-gpui-note-split-menu.jpg) |
+| First native Note size | [422 × 352](egui/reconcile-egui-note-native-compact.jpg) | [1906 × 1052 with dirty source](gpui/reconcile-gpui-note-native-dirty-wrong-size.jpg) |
+| Exact Todo from native Note | [Opened](egui/reconcile-egui-todo-inherited-native.jpg) | [Refused](gpui/reconcile-gpui-note-native-todo-refused.jpg) |
+
+[GPUI compact attached Note](gpui/reconcile-gpui-note-compact.jpg) · [GPUI collapsed dirty Close decision](gpui/reconcile-gpui-note-dirty-title-close.jpg) · [GPUI Todo Pop Out refusal](gpui/reconcile-gpui-todo-popout-refused.jpg)
