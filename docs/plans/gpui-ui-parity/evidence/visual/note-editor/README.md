@@ -119,3 +119,18 @@ On this candidate, GPUI saved the exact Todo with `@note:parity-peer`, one typed
 - [Native Todo Priority drag](gpui/corrected-reconciliation-todo-native-priority.jpg)
 - [Mislabeled dirty Todo transfer refusal](gpui/corrected-reconciliation-todo-filter-refusal.jpg)
 - [egui recognizes the GPUI-saved Todo reference](egui/corrected-reconciliation-egui-todo-save-readback.jpg)
+
+### Compact Details and exact Todo host transfers
+
+Locked candidate `5829A7A2…` showed the preview beneath an independently scrollable Details strip in the 422 × 352 native Note. Scrolling exposed the exact Todo Open action without resizing. The resolved Todo opened a native 362 × 292 editor with Text, Priority and Tags visible. From the attached Note, opening the same Todo showed Text first. Ordinary dirty Pop Out retained the edited Text and Ctrl+Z restored the previous text after activating that field in the native editor. The native Link note popup opened above its anchor and Escape returned to the trigger.
+
+Candidate `4D7323F5…` staged Todo Dock focus before launcher activation. The Todo opened from the compact native Note, accepted a Priority drag to 25, and docked with Priority 25 retained. The native Todo retired while the source Note stayed native. Candidate `A95FCDC5…` also raised an already attached Todo from a native Note, retained its previous dirty Priority 20, and completed clean Dock after Cancel.
+
+Dirty Dock after an ordinary Pop Out exposed a distinct repeated-transfer defect on `A95FCDC5…`. The original Priority input used the transferable configuration, while the reconstructed input acquired the stock Kit numeric mask after its first native render. Kit correctly refused that editor representation on the second transfer. Cancel restored the persisted Priority 1 and clean Dock then succeeded. All three Note files and the Todo store matched their seeds after the three replay processes retired.
+
+- [Compact native Details scrolled to the Todo](gpui/native-transfer-note-compact-scrolled.jpg)
+- [Exact native Todo opened from the Note](gpui/native-transfer-todo-exact-inherited.jpg)
+- [Exact attached Todo initially exposes Text](gpui/native-transfer-todo-attached-text-first.jpg)
+- [Dirty Todo draft after Pop Out](gpui/native-transfer-todo-dirty-popout.jpg)
+- [Dirty inherited Todo after Dock](gpui/native-transfer-todo-dirty-docked.jpg)
+- [Native Note raised the already attached dirty Todo](gpui/native-transfer-todo-existing-attached.jpg)
