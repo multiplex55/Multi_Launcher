@@ -42,3 +42,9 @@ The Windows build succeeded and corrected Nextest run 7d5a950d-f007-4fb6-afee-aa
 The next GPUI Reload reads the live Auto-reconnect windows on load preference after loading the checked workspace. When enabled it runs the existing checked catalog reconnect against the newly loaded snapshot. Startup and ordinary pane opening still use startup authority, and an admitted explicit restore takes priority. Reopening Settings shows the live value, while explicit Save persists it.
 
 Windows Nextest run 5dfe42c6-1378-407f-b907-3baa68a0c163 passed all 20 selected workspace and Settings tests. Native comparison of Reload with both preference values remains open with the grouped Settings replay. Egui also restores the saved binding snapshot during Reload, which still requires reconciliation with the GPUI load path.
+
+## Scrollable Settings footer
+
+The [stock footer](egui/scrolled-form.jpg) and [GPUI footer](gpui/dec05-scroll-footer.jpg) both place Save beneath the final checkbox and a separator inside the scrollable form. The Windows captures use 1516 × 937 dark launchers and 340 × 420 attached Settings frames. The disposable profiles use different relative filenames. GPUI Save and the scrolled content positions are within a few pixels of the stock reference at the bottom. Checkbox typography, the input size and scrollbar visibility still differ.
+
+On the locked candidate SHA-256 `3452CDD553D3E97BCF6BE11152C303B4DB9CC8F59C9B97740E1E947D4093997A`, scrolling revealed Save. A pointer Save added only the force recapture preference to the parsed settings. An additional scroll revealed the acknowledgement and Escape closed the form and restored Search focus. The corrected Windows runner passed all 20 selected cases in run 0c71d535-1e40-450e-8ef3-fdc62cdeb1be.

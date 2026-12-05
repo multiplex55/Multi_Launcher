@@ -706,13 +706,11 @@ pub(super) fn preference_indicator(
 
 impl Render for PathsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let fields = self.render_fields(window, cx);
-        let footer = self.footer(cx);
+        let fields = self.render_fields(window, cx).child(self.footer(cx));
         div().flex().flex_col().flex_1().min_h(px(0.0)).min_w(px(0.0))
             .child(div().id("multi-manager-paths-floating-body-scroll")
                 .flex().flex_col().flex_1().min_h(px(0.0)).min_w(px(0.0))
                 .overflow_y_scroll().track_scroll(&self.body_scroll).child(fields))
-            .child(footer)
     }
 }
 
@@ -789,6 +787,8 @@ impl PathsView {
             .gap_2()
             .w_full()
             .p_3()
+            .child(Label::new("Settings").text_size(px(16.0)))
+            .children(self.status.as_ref().filter(|_| self.baseline.is_none()).cloned().map(Label::new))
             .child(self.runtime_preference(cx))
             .child(Label::new("Workspace file path"))
             .child(
@@ -865,14 +865,15 @@ impl PathsView {
     #[inline(never)]
     fn footer(&self, cx: &mut Context<Self>) -> Div {
         let save = self.mount.clone();
-        let cancel = self.mount.clone();
         let revision = self.revision;
-        let actions = div()
-            .flex()
-            .gap_2()
+        let border = appearance::to_hsla(appearance::current(cx).palette.control_border);
+        div().flex().flex_col().items_start().gap_1().pt_1()
+            .border_t_1().border_color(border)
             .child(
                 Button::new(SharedString::from(format!("mm-paths-save-{:?}-{revision}", cx.entity_id())))
                     .label("Save MultiManager Settings")
+                    .small()
+                    .h(px(28.0))
                     .track_focus(&self.save_focus)
                     .tab_stop(true)
                     .disabled(self.pending || self.uncertain || self.baseline.is_none())
@@ -882,22 +883,7 @@ impl PathsView {
                         }
                     })),
             )
-            .child(
-                Button::new("mm-paths-cancel")
-                    .label("Cancel")
-                    .disabled(self.pending)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if cancel.is_current() && cancel.matches(&view.mount) {
-                            view.cancel(window, cx);
-                        }
-                    })),
-            );
-        div().flex().flex_col().gap_1().flex_shrink_0().px_3().py_2()
-            .children(self.status.clone().map(|status| {
-                div().id("multi-manager-settings-status")
-                    .max_h(px(42.0)).overflow_y_scroll().child(Label::new(status))
-            }))
-            .child(actions)
+            .children(self.status.as_ref().filter(|_| self.baseline.is_some()).cloned().map(Label::new))
     }
 }
 

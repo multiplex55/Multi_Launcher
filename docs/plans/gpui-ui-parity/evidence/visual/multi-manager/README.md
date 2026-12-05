@@ -258,7 +258,10 @@ The first candidate saved a direct Home and Target swap on member 1, and Escape 
 
 The [egui Windows reference](egui/dec05-inline-delete.jpg) shows the warning, Delete and Cancel immediately after the selected member's action rows, with neighboring cards still rendered. GPUI now places the same controls in the selected member and uses its existing review receipt and keyboard cancellation path.
 
-The locked Windows candidate SHA-256 was `BA51BA89FF08F459A46F193A85DCC0D74ABDCDE54F3DDE2DA0DCFF3B2E015C9A`. All 18 selected MultiManager Nextest cases passed. The controller repeatedly reported that the foreground window lacked a process ID, including after restarting the isolated candidate. Windows GPUI screenshots and replay of Cancel, Escape and confirmed deletion remain open. Both disposable GPUI files matched their seeds.
+The locked Windows candidate SHA-256 was `BA51BA89FF08F459A46F193A85DCC0D74ABDCDE54F3DDE2DA0DCFF3B2E015C9A`. All 18 selected MultiManager Nextest cases passed. The controller repeatedly reported that the foreground window lacked a process ID, including after restarting the isolated candidate. Both disposable GPUI files matched their seeds in that attempt. The next grouped replay recovered foreground access and verified the confirmation.
+
+
+After Windows controller reinitialization, the [paired GPUI capture](gpui/dec05-inline-delete.jpg) showed the confirmation within Window 1 above its visible neighbor. Pointer Cancel and Escape each dismissed the prompt and left the original member visible. Confirm and workspace Save subsequently removed only the selected synthetic member. Binding bytes matched the seed. The GPUI confirmation uses a solid danger button and a Cancel focus ring, while the stock warning uses a leading dot and a left accent on Delete. Windows logged one clipboard access error during the grouped replay.
 
 ## Saved bindings on Reload
 
