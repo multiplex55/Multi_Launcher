@@ -9,6 +9,7 @@ use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Ta
 use std::{
     borrow::Cow,
     cell::RefCell,
+    collections::HashSet,
     fmt::Write as _,
     fs::File,
     io,
@@ -19,6 +20,9 @@ use std::{
 const MIN_IMAGE_WIDTH: f32 = 20.0;
 const MAX_IMAGE_WIDTH: f32 = 4096.0;
 const IMAGE_LINK_PREFIX: &str = "note-image://open/";
+const TODO_LINK_PREFIX: &str = "note-todo://preview/";
+static TODO_TOKEN: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"@todo:([A-Za-z0-9_-]+)").unwrap());
 
 #[derive(Default)]
 pub(super) struct PreviewSourceMap {
@@ -28,9 +32,12 @@ pub(super) struct PreviewSourceMap {
     wiki_rewrites: Vec<PreviewRewrite>,
     task_rewrites: Vec<PreviewRewrite>,
     callout_rewrites: Vec<PreviewRewrite>,
+    todo_rewrites: Vec<PreviewRewrite>,
+    todo_occurrences: HashMap<String, PreviewTodoOccurrence>,
     pub(super) callouts: Arc<[PreviewCallout]>,
 }
 
+#[derive(Clone)]
 pub(super) struct PreviewCallout {
     pub(super) quote: Range<usize>,
     pub(super) kind: SharedString,
@@ -40,12 +47,23 @@ pub(super) struct PreviewCallout {
     pub(super) title_source: Range<usize>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreviewTodoOccurrence {
+    pub(super) id: String,
+    pub(super) authored: Range<usize>,
+    projected: Range<usize>,
+}
+
 struct PreviewRewrite {
     source: Range<usize>,
     output: Range<usize>,
 }
 
 impl PreviewSourceMap {
+    pub(super) fn todo_occurrence(&self, href: &str) -> Option<&PreviewTodoOccurrence> {
+        self.todo_occurrences.get(href)
+    }
+
     fn push_copied(copied: &mut Vec<(Range<usize>, usize)>, source: Range<usize>, output: usize) {
         if source.is_empty() { return; }
         if let Some((previous, start)) = copied.last_mut()
@@ -93,7 +111,8 @@ impl PreviewSourceMap {
             let image = project_rewrite_boundary(&self.image_rewrites, position)?;
             let wiki = project_rewrite_boundary(&self.wiki_rewrites, image)?;
             let task = project_rewrite_boundary(&self.task_rewrites, wiki)?;
-            project_rewrite_boundary(&self.callout_rewrites, task)
+            let callout = project_rewrite_boundary(&self.callout_rewrites, task)?;
+            project_rewrite_boundary(&self.todo_rewrites, callout)
         };
         Some(project_boundary(source.start)?..project_boundary(end)?)
     }
@@ -297,7 +316,22 @@ pub(super) fn project_note_preview_with_tasks(
     promote_missed_task_rows(source, text, map, images_as_links)
 }
 
+#[cfg(test)]
 pub(super) fn project_rich_note_preview(
+    source: &str, slug: &str, images_as_links: bool, task_lists: bool, callouts: bool,
+) -> (String, PreviewSourceMap) {
+    project_rich_note_preview_with_todos(source, slug, images_as_links, task_lists, callouts, &HashMap::new())
+}
+
+pub(super) fn project_rich_note_preview_with_todos(
+    source: &str, slug: &str, images_as_links: bool, task_lists: bool, callouts: bool,
+    todo_labels: &HashMap<String, String>,
+) -> (String, PreviewSourceMap) {
+    let (text, map) = project_note_preview_with_callouts(source, slug, images_as_links, task_lists, callouts);
+    project_preview_todos(source, text, map, todo_labels)
+}
+
+fn project_note_preview_with_callouts(
     source: &str, slug: &str, images_as_links: bool, task_lists: bool, callouts: bool,
 ) -> (String, PreviewSourceMap) {
     let (text, mut map) = project_note_preview_with_tasks(source, slug, images_as_links, task_lists);
@@ -385,6 +419,157 @@ pub(super) fn project_rich_note_preview(
     map.callouts = cards.into();
     map.callout_rewrites = projected.rewrites;
     (projected.text, map)
+}
+
+fn project_preview_todos(
+    original: &str, text: String, mut map: PreviewSourceMap, labels: &HashMap<String, String>,
+) -> (String, PreviewSourceMap) {
+    if !text.contains("@todo:") { return (text, map); }
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut blocked = Vec::new();
+    let mut existing = HashSet::new();
+    for (event, span) in Parser::new_ext(&text, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if dest_url.starts_with(TODO_LINK_PREFIX) {
+                    existing.insert(dest_url.to_string());
+                }
+                blocked.push(span);
+            }
+            Event::Start(Tag::Image { .. } | Tag::CodeBlock(_) | Tag::HtmlBlock)
+                | Event::Code(_) | Event::Html(_) | Event::InlineHtml(_) => blocked.push(span),
+            _ => {}
+        }
+    }
+    blocked.sort_by_key(|span| span.start);
+    let mut blocked = blocked.into_iter().peekable();
+    let mut candidates = Vec::new();
+    let mut next_key = 0;
+    for token in TODO_TOKEN.captures_iter(&text) {
+        let (Some(token), Some(id)) = (token.get(0), token.get(1)) else { continue; };
+        let whole = token.range();
+        while blocked.peek().is_some_and(|span| span.end <= whole.start) { blocked.next(); }
+        if blocked.peek().is_some_and(|span| span.start < whole.end) { continue; }
+        let Some(authored) = map.copied_source_range(whole.clone()) else { continue; };
+        if authored.end == map.capped_source_len && original.as_bytes().get(authored.end)
+            .is_some_and(|next| next.is_ascii_alphanumeric() || matches!(*next, b'_' | b'-'))
+        { continue; }
+        let href = loop {
+            let href = format!("{TODO_LINK_PREFIX}{next_key}");
+            next_key += 1;
+            if !existing.contains(&href) { break href; }
+        };
+        candidates.push(PreviewTodoCandidate { token: whole, id: id.range(), authored, href });
+    }
+    if candidates.is_empty() { return (text, map); }
+    let (mut projected, mut occurrences) = emit_preview_todos(&text, &candidates, labels);
+    let valid = checked_preview_todos(&projected.text, &occurrences, options);
+    if valid.len() != candidates.len() {
+        // Emit again in one pass so rejected syntax takes the normal copied
+        // source path. Recheck its neighbors before publishing the revised map.
+        candidates.retain(|candidate| valid.contains(&candidate.href));
+        if candidates.is_empty() { return (text, map); }
+        (projected, occurrences) = emit_preview_todos(&text, &candidates, labels);
+        if checked_preview_todos(&projected.text, &occurrences, options).len() != candidates.len() {
+            return (text, map);
+        }
+    }
+    map.todo_occurrences = occurrences;
+    let earlier = std::mem::take(&mut map.copied);
+    let mut first = 0;
+    for (copied, output) in projected.copied {
+        rebase_copied_range(&earlier, &mut first, copied, output, &mut map.copied);
+    }
+    for card in Arc::make_mut(&mut map.callouts) {
+        if let (Some(start), Some(end)) = (
+            project_rewrite_boundary(&projected.rewrites, card.quote.start),
+            project_rewrite_boundary(&projected.rewrites, card.quote.end),
+        ) {
+            card.quote = start..end;
+        }
+    }
+    map.todo_rewrites = projected.rewrites;
+    (projected.text, map)
+}
+
+struct PreviewTodoCandidate {
+    token: Range<usize>,
+    id: Range<usize>,
+    authored: Range<usize>,
+    href: String,
+}
+
+fn emit_preview_todos<'a>(
+    text: &'a str,
+    candidates: &[PreviewTodoCandidate],
+    labels: &HashMap<String, String>,
+) -> (PreviewProjection<'a>, HashMap<String, PreviewTodoOccurrence>) {
+    let mut projected = PreviewProjection {
+        source: text, text: String::with_capacity(text.len()), copied: Vec::new(), rewrites: Vec::new(),
+    };
+    let mut occurrences = HashMap::with_capacity(candidates.len());
+    let mut cursor = 0;
+    let mut label_budget = 128 * 1024usize;
+    for candidate in candidates {
+        projected.copy(cursor..candidate.token.start);
+        let start = projected.text.len();
+        projected.text.push('[');
+        let id = &text[candidate.id.clone()];
+        let label = labels.get(id).map(String::as_str).filter(|label| {
+            if *label == id { return true; }
+            // An escaped ASCII byte can double in size. Limit the total
+            // expansion caused by watched labels, including repeated IDs.
+            let cost = label.len().saturating_mul(2).saturating_sub(id.len());
+            if cost > label_budget { return false; }
+            label_budget -= cost;
+            true
+        }).unwrap_or(id);
+        if label == id && !id.contains('_') {
+            projected.copy(candidate.id.clone());
+        } else {
+            for character in label.chars() {
+                if character.is_ascii_punctuation() {
+                    projected.text.push('\\');
+                }
+                projected.text.push(if matches!(character, '\n' | '\r' | '\t') { ' ' } else { character });
+            }
+        }
+        let href = &candidate.href;
+        let _ = write!(projected.text, "]({href})");
+        projected.record_rewrite(candidate.token.clone(), start);
+        occurrences.insert(href.clone(), PreviewTodoOccurrence {
+            id: id.to_owned(), authored: candidate.authored.clone(), projected: start..projected.text.len(),
+        });
+        cursor = candidate.token.end;
+    }
+    projected.copy(cursor..text.len());
+    (projected, occurrences)
+}
+
+fn checked_preview_todos(
+    text: &str, occurrences: &HashMap<String, PreviewTodoOccurrence>, options: Options,
+) -> HashSet<String> {
+    let mut valid = HashSet::new();
+    let mut invalid = HashSet::new();
+    for (event, span) in Parser::new_ext(text, options).into_offset_iter() {
+        let dest_url = match event {
+            Event::Start(Tag::Link { dest_url, .. }) => dest_url,
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                if occurrences.contains_key(dest_url.as_ref()) {
+                    invalid.insert(dest_url.to_string());
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some(occurrence) = occurrences.get(dest_url.as_ref())
+            && (span != occurrence.projected || !valid.insert(dest_url.to_string()))
+        {
+            invalid.insert(dest_url.to_string());
+        }
+    }
+    valid.retain(|href| !invalid.contains(href));
+    valid
 }
 
 pub(super) fn project_note_preview_with_source_map(source: &str, slug: &str, images_as_links: bool) -> (String, PreviewSourceMap) {
@@ -660,9 +845,89 @@ mod tests {
     use super::{
         ImageSizeTarget, ImageWidthDrag, edited_image_width, image_preview_link_range,
         preview_image_source, preview_image_width, project_note_preview, project_note_preview_with_tasks,
-        project_note_preview_with_source_map, project_rich_note_preview, wheel_image_width,
+        project_note_preview_with_source_map, project_rich_note_preview,
+        project_rich_note_preview_with_todos, wheel_image_width,
     };
     use gpui_kit::{ImageSource, Resource, point, px};
+
+    #[test]
+    fn rich_preview_todo_occurrences_preserve_literals_punctuation_and_authored_find() {
+        let source = "前 @todo:build, @todo:build! @todo:missing.valid \u{1F331}";
+        let label = "*儲存* [display](https://example.test) & ready";
+        let labels = [("build".to_owned(), label.to_owned())].into_iter().collect();
+        let (preview, map) = project_rich_note_preview_with_todos(source, "note", false, true, true, &labels);
+        let occurrences: Vec<_> = (0..3)
+            .map(|index| map.todo_occurrence(&format!("note-todo://preview/{index}")).unwrap())
+            .collect();
+        assert_eq!(occurrences.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["build", "build", "missing"]);
+        assert_eq!(&source[occurrences[0].authored.clone()], "@todo:build");
+        assert_ne!(occurrences[0].authored, occurrences[1].authored);
+        assert!(preview.contains("), [") && preview.contains(")! [") && preview.contains(").valid"));
+        let plain = pulldown_cmark::Parser::new(&preview).filter_map(|event| match event {
+            pulldown_cmark::Event::Text(text) => Some(text.to_string()),
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Emphasis) => panic!("Todo text became Markdown"),
+            _ => None,
+        }).collect::<String>();
+        assert!(plain.contains(label));
+        assert_eq!(map.project(occurrences[0].authored.clone()), None);
+        let missing = occurrences[2].authored.clone();
+        let part = missing.start + "@todo:".len()..missing.end;
+        assert_eq!(&preview[map.project(part).unwrap()], "missing");
+        assert_eq!(map.project_section_range(source, 0..source.len()), Some(0..preview.len()));
+    }
+
+    #[test]
+    fn rich_preview_todo_routes_never_admit_an_authored_link_or_reuse_an_occurrence() {
+        let source = "[forged](note-todo://preview/0) [old](todo://build) `@todo:code` @todo:build";
+        let (preview, map) = project_rich_note_preview(source, "note", false, true, true);
+        assert!(preview.contains("`@todo:code`"));
+        assert!(map.todo_occurrence("note-todo://preview/0").is_none());
+        assert!(map.todo_occurrence("todo://build").is_none());
+        let live = map.todo_occurrence("note-todo://preview/1").unwrap();
+        let changed = format!("changed {source}");
+        let (_, revised) = project_rich_note_preview(&changed, "note", false, true, true);
+        assert_ne!(revised.todo_occurrence("note-todo://preview/1"), Some(live));
+        assert_eq!(&source[live.authored.clone()], "@todo:build");
+    }
+
+    #[test]
+    fn rich_preview_todo_rebases_callout_and_excludes_a_capped_partial_id() {
+        let source = "> [!NOTE] Header\n> Open @todo:build\n\nAfter";
+        let (preview, map) = project_rich_note_preview(source, "note", false, true, true);
+        assert!(preview[map.callouts[0].quote.clone()].contains("[build](note-todo://preview/0)"));
+        let after = source.find("After").unwrap();
+        assert_eq!(&preview[map.project(after..source.len()).unwrap()], "After");
+
+        let prefix = "x".repeat(128 * 1024 - "@todo:b".len());
+        let capped = format!("{prefix}@todo:build");
+        let (_, map) = project_rich_note_preview(&capped, "note", false, true, true);
+        assert!(map.todo_occurrence("note-todo://preview/0").is_none());
+    }
+
+    #[test]
+    fn rich_preview_todo_keeps_rejected_syntax_and_its_find_mapping() {
+        let source = r"\@todo:build, !@todo:build; @todo:build.";
+        let labels = [("build".to_owned(), "Compile".to_owned())].into_iter().collect();
+        let (preview, map) = project_rich_note_preview_with_todos(source, "note", false, true, true, &labels);
+        assert_eq!(preview, r"\@todo:build, !@todo:build; [Compile](note-todo://preview/2).");
+        let prefix_end = source.rfind('@').unwrap();
+        assert_eq!(&preview[map.project(0..prefix_end).unwrap()], &source[..prefix_end]);
+        assert!(map.todo_occurrence("note-todo://preview/0").is_none());
+        assert!(map.todo_occurrence("note-todo://preview/1").is_none());
+        assert_eq!(map.todo_occurrence("note-todo://preview/2").unwrap().authored.start, prefix_end);
+    }
+
+    #[test]
+    fn rich_preview_todo_bounds_repeated_watched_label_expansion() {
+        let source = "@todo:build ".repeat(30);
+        let label = "*".repeat(32 * 1024);
+        let labels = [("build".to_owned(), label)].into_iter().collect();
+        let (preview, map) = project_rich_note_preview_with_todos(&source, "note", false, true, true, &labels);
+        assert!(preview.len() < 130 * 1024);
+        assert!(preview.contains("[\\*\\*"));
+        assert!(preview.contains("[build](note-todo://preview/29)"));
+        assert_eq!(map.todo_occurrence("note-todo://preview/29").unwrap().id, "build");
+    }
 
     #[test]
     fn rich_callout_projection_isolates_the_card_and_preserves_body_provenance() {

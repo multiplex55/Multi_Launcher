@@ -134,3 +134,20 @@ Dirty Dock after an ordinary Pop Out exposed a distinct repeated-transfer defect
 - [Dirty Todo draft after Pop Out](gpui/native-transfer-todo-dirty-popout.jpg)
 - [Dirty inherited Todo after Dock](gpui/native-transfer-todo-dirty-docked.jpg)
 - [Native Note raised the already attached dirty Todo](gpui/native-transfer-todo-existing-attached.jpg)
+
+### Paired Outline and Find in Split
+
+Both frontends ran the locked `A95FCDC5…` executable sequentially with separate copies of the Notes fixture. The attached launcher captures measured 1518 × 969 at (77, 70). Both Note frames were about 1427 × 558 with Details hidden, Split active and Outline width 180. Selecting Café second, pressing Ctrl+F, typing `sentinel` and pressing Enter reached 2/2 in both. egui showed the entire selected source line and the highlighted preview row. GPUI showed the same active preview row while the source selection remained clipped at the bottom. Stock kept its Find controls in a compact left-aligned row and showed a blue selected Outline row. GPUI used a full-width Find field and denser Outline rows.
+
+Selecting Café first while Find was active kept the exact second preview match. Move down carried the nested subtree after Café second in source, preview and Outline. One Ctrl+Z from the source restored the original order in both frontends. The notes and Todo stores remained byte-identical to the seed files.
+
+- [egui source and preview at Find result 2/2](egui/paired-outline-egui-find-second.jpg)
+- [GPUI source and preview at Find result 2/2](gpui/paired-outline-gpui-find-second.jpg)
+
+### Corrected Find and repeated Todo transfer
+
+The locked `AE2EFEDA…` GPUI candidate used the same seed documents and launcher dimensions. In the resized Split editor, Ctrl+F, `sentinel`, and Enter showed 2/2 with the full source line above the bottom edge, matching the active preview row and retaining query focus. Right-click opened the source menu and Escape dismissed it. The source reveal is limited by the available remaining lines in this fixture. The attached frame still starts below the stock placement.
+
+The rendered task label in the ordinary preview opened the exact Todo editor in the attached host. A pointer drag raised Priority from 1 to 43. Pop Out and then Dock both retained 43 on that draft and retired the native Todo after Dock. Cancel restored Priority 1. The same rendered link in a native Note opened an independent native Todo at 362 × 292, with the exact Text and Priority 1. The isolated launcher exited 0 and all three Markdown files and Todo JSON matched the seed hashes.
+
+- [Corrected GPUI Find at result 2/2](gpui/paired-corrected-gpui-find-second.jpg)

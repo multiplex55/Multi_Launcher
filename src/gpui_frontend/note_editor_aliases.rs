@@ -247,7 +247,7 @@ impl NoteEditor {
                 .flex_wrap()
                 .items_center()
                 .max_w_full()
-                .gap_1()
+                .gap(px(3.0))
                 .border_1()
                 .border_color(appearance::to_hsla(
                     appearance::current(cx).palette.control_border,

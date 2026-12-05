@@ -30,6 +30,32 @@ impl TodoView {
     }
 }
 
+impl TodoView {
+    fn owns_attached_reveal(
+        &self,
+        receipt: &utility_mount::MountReceipt,
+        source: NativeWindow,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if !self.note_destination_current(window.window_handle().window_id(), receipt, cx) {
+            return false;
+        }
+        // Dock owns a staged input transfer. The Note route owns a retained
+        // source row and snapshot while it raises the already attached pane.
+        match (&self.transfer, self.rehosting, self.note_reveal.is_some()) {
+            (Some(transfer), true, false) => {
+                transfer.source_native == Some(source)
+                    && transfer.prepared.as_ref().is_some_and(|prepared| {
+                        prepared.destination.is_current() && prepared.destination.matches(receipt)
+                    })
+            }
+            (None, false, true) => self.owns_note_reveal(source, cx),
+            _ => false,
+        }
+    }
+}
+
 impl RootWindow {
     pub(in crate::gpui_frontend) fn sync_todo_workspace_mount(
         &mut self,
@@ -37,7 +63,7 @@ impl RootWindow {
     ) -> Option<MountIdentity> {
         let mount = self.root_window.and_then(|host| {
             let view = self.todo_view.as_ref()?.read(cx);
-            view.mounted(host.window_id(), false)
+            (view.note_handoff.is_none() && view.mounted(host.window_id(), false))
                 .then(|| identity(&view.mount))
         });
         let Some(mount) = mount else {
@@ -50,6 +76,45 @@ impl RootWindow {
                 .mount_preserving_focus(FLOATING_KEY, mount);
         }
         Some(mount)
+    }
+
+    pub(in crate::gpui_frontend) fn focus_todo_reveal_destination(
+        &mut self,
+        receipt: &utility_mount::MountReceipt,
+        source: NativeWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = self.todo_view.clone() else {
+            return false;
+        };
+        if !view
+            .read(cx)
+            .owns_attached_reveal(receipt, source, window, cx)
+            || self.sync_todo_workspace_mount(cx) != Some(identity(receipt))
+            || !self.floating_workspace.raise(FLOATING_KEY)
+        {
+            return false;
+        }
+        view.update(cx, |tool, cx| tool.focus.focus(window, cx));
+        self.todo_reveal_focus_is_current(receipt, source, window, cx)
+    }
+
+    pub(in crate::gpui_frontend) fn todo_reveal_focus_is_current(
+        &self,
+        receipt: &utility_mount::MountReceipt,
+        source: NativeWindow,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.floating_workspace
+            .is_mounted(FLOATING_KEY, identity(receipt))
+            && self.floating_workspace.focused_window() == Some(FLOATING_KEY)
+            && self.todo_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.owns_attached_reveal(receipt, source, window, cx)
+                    && view.focus.is_focused(window)
+            })
     }
 
     pub(in crate::gpui_frontend) fn raise_todo_workspace(
@@ -132,7 +197,7 @@ fn build_frame(
     let title = div()
         .flex()
         .flex_shrink_0()
-        .h(px(36.0))
+        .h(px(42.0))
         .items_center()
         .px_2()
         .child(floating_workspace::pointer_region(

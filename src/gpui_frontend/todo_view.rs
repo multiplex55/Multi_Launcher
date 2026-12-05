@@ -1,16 +1,48 @@
 //! Retained profile-backed Todo view.
 use super::*;
 use gpui_kit::component::IndexPath;
+use gpui_kit::component::input::{NumberInputEvent, StepAction};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use multi_launcher::plugin::Plugin;
-use multi_launcher::plugins::todo::{CheckedTodoOwner, TodoSortMode, sorted_todo_indices};
+use multi_launcher::plugins::todo::{
+    CheckedTodoEdit, CheckedTodoEditBasis, CheckedTodoOwner, CheckedTodoReceipt,
+    CheckedTodoSnapshot, TodoEntry, TodoSortMode, sorted_todo_indices,
+};
 
 #[path = "todo_view_floating.rs"]
 mod floating;
 
 pub(super) use floating::{FLOATING_KEY, render_current_frame};
 
+#[path = "todo_view_edit.rs"]
+mod edit;
+use edit::{EntryRequest, FINISH_EDIT, PreparedTodoDraft, TodoDraft, entry_request};
+
+#[path = "todo_view_note_origin.rs"]
+mod note_origin;
+use note_origin::{NoteTodoHandoff, NoteTodoReveal};
+
+#[path = "todo_view_controls.rs"]
+mod controls;
+use controls::{TodoNotePicker, TodoPriorityDrag};
+
 pub(super) const WAIT: &str = "Wait for the current Todo operation to finish.";
+
+enum TodoWrite {
+    Toggle(CheckedTodoReceipt),
+    Edit {
+        basis: CheckedTodoEditBasis,
+        desired: CheckedTodoEdit,
+        revision: u64,
+    },
+}
+
+struct PreparedTodoEditors {
+    destination: utility_mount::MountReceipt,
+    filter: Entity<InputState>,
+    receipt: InputTransferReceipt,
+    draft: Option<PreparedTodoDraft>,
+}
 
 pub(super) struct FilterTransfer {
     ticket: u64,
@@ -18,11 +50,7 @@ pub(super) struct FilterTransfer {
     source_window: WindowId,
     source_native: Option<NativeWindow>,
     visibility_revision: u64,
-    prepared: Option<(
-        utility_mount::MountReceipt,
-        Entity<InputState>,
-        InputTransferReceipt,
-    )>,
+    prepared: Option<PreparedTodoEditors>,
 }
 
 fn filter_transfer_error(error: TextareaTransferError) -> String {
@@ -77,6 +105,16 @@ pub(super) struct TodoView {
     sort_input: Entity<SelectState<Vec<String>>>,
     _sort_subscription: Subscription,
     rows_scroll: ScrollHandle,
+    pending_draft_reveal: Option<u64>,
+    draft: Option<TodoDraft>,
+    draft_epoch: u64,
+    draft_priority_subscription: Option<Subscription>,
+    resume_draft_focus: Option<usize>,
+    note_handoff: Option<NoteTodoHandoff>,
+    note_reveal_epoch: u64,
+    note_reveal: Option<NoteTodoReveal>,
+    note_picker: Option<TodoNotePicker>,
+    priority_drag: Option<TodoPriorityDrag>,
     pub(super) busy: bool,
     pub(super) feedback: Option<String>,
     pub(super) geometry_error: Option<String>,
@@ -98,7 +136,7 @@ impl TodoView {
     ) -> Self {
         let mount_owner = utility_mount::MountOwner::default();
         let mount = mount_owner.attach();
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter todos or #tag"));
+        let filter = cx.new(|cx| InputState::new(window, cx));
         let subscription = Self::subscribe_filter(&filter, cx);
         let (sort_input, sort_subscription) =
             Self::make_sort(TodoSortMode::Priority, &mount, window, cx);
@@ -121,6 +159,16 @@ impl TodoView {
             sort_input,
             _sort_subscription: sort_subscription,
             rows_scroll: ScrollHandle::new(),
+            pending_draft_reveal: None,
+            draft: None,
+            draft_epoch: 0,
+            draft_priority_subscription: None,
+            resume_draft_focus: None,
+            note_handoff: None,
+            note_reveal_epoch: 0,
+            note_reveal: None,
+            note_picker: None,
+            priority_drag: None,
             busy: false,
             feedback: None,
             geometry_error: None,
@@ -200,6 +248,8 @@ impl TodoView {
         if self.mounted(window.window_handle().window_id(), self.popout) {
             if self.rehosting && self.transfer.is_some() {
                 self.focus.focus(window, cx);
+            } else if let (Some(draft), Some(field)) = (&self.draft, self.resume_draft_focus) {
+                draft.focus(Some(field), window, cx);
             } else {
                 self.filter.focus_handle(cx).focus(window, cx);
             }
@@ -224,11 +274,7 @@ impl TodoView {
     fn reopen(&mut self, native: NativeWindow, window: &mut Window, cx: &mut Context<Self>) {
         if self.host.window_id() != window.window_handle().window_id() {
             let value = self.filter.read(cx).value();
-            let next = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(value)
-                    .placeholder("Filter todos or #tag")
-            });
+            let next = cx.new(|cx| InputState::new(window, cx).default_value(value));
             let transferred = self
                 .filter
                 .read(cx)
@@ -262,7 +308,7 @@ impl TodoView {
     }
 
     pub(super) fn host_close_blocked(&self) -> bool {
-        self.busy || self.rehosting
+        self.busy || self.rehosting || self.note_reveal.is_some()
     }
 
     pub(super) fn shutdown(&mut self) {
@@ -270,6 +316,14 @@ impl TodoView {
         self.open = false;
         self.rehosting = false;
         self.transfer = None;
+        self.draft = None;
+        self.pending_draft_reveal = None;
+        self.draft_priority_subscription = None;
+        self.resume_draft_focus = None;
+        self.note_handoff = None;
+        self.note_reveal = None;
+        self.note_picker = None;
+        self.priority_drag = None;
         self.focus_guard = None;
         self.activation_guard = None;
     }
@@ -278,8 +332,19 @@ impl TodoView {
         &self,
         root: &RootWindow,
         window: &Window,
+        cx: &App,
         modal: bool,
     ) -> bool {
+        if let Some(current) = self.inherited_source_current(window, cx, modal) {
+            return current
+                && self.transfer.as_ref().is_some_and(|transfer| {
+                    transfer.prepared.as_ref().is_some_and(|prepared| {
+                        prepared.destination.is_current()
+                            && prepared.destination.matches(&self.mount)
+                            && self.popout
+                    })
+                });
+        }
         !modal
             && root.action_sheet.is_none()
             && self.open
@@ -291,8 +356,10 @@ impl TodoView {
                     && root
                         .root_window
                         .is_some_and(|host| host.window_id() == transfer.source_window)
-                    && transfer.prepared.as_ref().is_some_and(|(mount, _, _)| {
-                        mount.is_current() && mount.matches(&self.mount) && self.popout
+                    && transfer.prepared.as_ref().is_some_and(|prepared| {
+                        prepared.destination.is_current()
+                            && prepared.destination.matches(&self.mount)
+                            && self.popout
                     })
                     && window.is_window_active()
                     && transfer.source_native.is_some_and(|native| {
@@ -338,7 +405,8 @@ impl TodoView {
         held: bool,
     ) -> bool {
         // The Sort select moves focus to Kit's List while its popup is open.
-        if context_stack_has_primary(&window.context_stack(), "List")
+        if self.note_picker.is_some()
+            || context_stack_has_primary(&window.context_stack(), "List")
             || !self.owns_focus(window, cx)
             || !self.current(window, cx)
         {
@@ -352,7 +420,7 @@ impl TodoView {
 
     pub(super) fn focus_filter_after_dock(&self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.popout && self.focus.is_focused(window) && self.current(window, cx) {
-            self.filter.focus_handle(cx).focus(window, cx);
+            self.focus_host(window, cx);
         }
     }
 
@@ -387,6 +455,10 @@ impl TodoView {
             || self.filter.update(cx, |input, cx| {
                 input.marked_text_range(window, cx).is_some()
             })
+            || self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.composing(window, cx))
         {
             return;
         }
@@ -398,6 +470,13 @@ impl TodoView {
             foreground_authorized: true,
             visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
         };
+        self.resume_draft_focus = self
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.focused_field(window, cx));
+        self.note_picker = None;
+        self.priority_drag = None;
+        self.feedback = None;
         self.rehosting = true;
         let source = self.mount.clone();
         let root = self.root.clone();
@@ -453,17 +532,23 @@ impl TodoView {
             .filter(|transfer| Some(transfer.ticket) == ticket && transfer.source.matches(source))
             .ok_or_else(|| "The Todo View host changed before filter transfer.".to_owned())?;
         let value = self.filter.read(cx).value();
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(value)
-                .placeholder("Filter todos or #tag")
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
         let preflight = self
             .filter
             .read(cx)
             .preflight_transfer_to(&input.read(cx))
             .map_err(filter_transfer_error)?;
-        transfer.prepared = Some((destination.clone(), input, preflight));
+        let draft = self
+            .draft
+            .as_ref()
+            .map(|draft| draft.prepare_transfer(window, cx))
+            .transpose()?;
+        transfer.prepared = Some(PreparedTodoEditors {
+            destination: destination.clone(),
+            filter: input,
+            receipt: preflight,
+            draft,
+        });
         Ok(())
     }
 
@@ -475,7 +560,12 @@ impl TodoView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let (issued, next, preflight) = self
+        let PreparedTodoEditors {
+            destination: issued,
+            filter: next,
+            receipt: preflight,
+            mut draft,
+        } = self
             .transfer
             .as_mut()
             .filter(|transfer| Some(transfer.ticket) == ticket && transfer.source.matches(source))
@@ -492,6 +582,12 @@ impl TodoView {
             .read(cx)
             .validate_transfer_to(&next.read(cx), preflight)
             .map_err(filter_transfer_error)?;
+        let validated_draft = match (&mut self.draft, &mut draft) {
+            (Some(current), Some(next)) => Some(current.validate_transfer(next, cx)?),
+            (None, None) => None,
+            _ => return Err("The Todo draft changed before the host switch.".into()),
+        };
+        let inherited = self.prepare_inherited_entry(window, cx)?;
         self.filter
             .update(cx, |old, cx| {
                 next.update(cx, |new, cx| {
@@ -501,6 +597,13 @@ impl TodoView {
             .map_err(filter_transfer_error)?;
         self._filter_subscription = Self::subscribe_filter(&next, cx);
         self.filter = next;
+        if let (Some(current), Some(next), Some(validated)) =
+            (&mut self.draft, draft, validated_draft)
+        {
+            current.install_transfer(next, validated, cx)?;
+        }
+        self.install_inherited_entry(inherited, window, cx);
+        self.subscribe_draft_priority(window, cx);
         self.transfer = None;
         Ok(())
     }
@@ -538,6 +641,226 @@ impl TodoView {
         }
     }
 
+    fn subscribe_draft_priority(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft_priority_subscription = self.draft.as_ref().map(|draft| {
+            let revision = draft.revision;
+            cx.subscribe_in(
+                draft.priority_input(),
+                window,
+                move |view: &mut Self, source, event: &NumberInputEvent, window, cx| {
+                    let mount = view.mount.clone();
+                    if !view.draft_action_current(revision, &mount, window, cx) {
+                        return;
+                    }
+                    let Some(draft) = &view.draft else {
+                        return;
+                    };
+                    if draft.priority_input() != source || draft.composing(window, cx) {
+                        return;
+                    }
+                    let NumberInputEvent::Step(action) = event;
+                    let step = match action {
+                        StepAction::Increment => 1,
+                        StepAction::Decrement => -1,
+                    };
+                    draft.step_priority(step, window, cx);
+                },
+            )
+        });
+    }
+
+    fn draft_action_current(
+        &self,
+        revision: u64,
+        mount: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        !self.busy
+            && mount.is_current()
+            && mount.matches(&self.mount)
+            && self.current(window, cx)
+            && self.owns_focus(window, cx)
+            && self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.revision == revision)
+    }
+
+    fn reveal_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = &self.draft {
+            self.pending_draft_reveal = Some(draft.revision);
+            draft.focus(None, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn begin_edit(
+        &mut self,
+        id: &str,
+        snapshot: Arc<CheckedTodoSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.host_close_blocked() || !self.current(window, cx) || !self.owns_focus(window, cx) {
+            return;
+        }
+        let Some(Ok(owner)) = self.owner.lock().ok().and_then(|slot| slot.clone()) else {
+            return;
+        };
+        if !Arc::ptr_eq(&snapshot, &owner.snapshot()) {
+            return;
+        }
+        self.draft_epoch = self.draft_epoch.wrapping_add(1).max(1);
+        let revision = self.draft_epoch;
+        match entry_request(
+            self.draft
+                .as_ref()
+                .map(|draft| (draft.id(), draft.dirty(cx))),
+            id,
+        ) {
+            EntryRequest::Reuse => {
+                self.reveal_draft(window, cx);
+                cx.notify();
+                return;
+            }
+            EntryRequest::RefuseDirty => {
+                self.feedback = Some(FINISH_EDIT.into());
+                cx.notify();
+                return;
+            }
+            EntryRequest::Open => {}
+        }
+        let host = self.host;
+        let mount = self.mount.clone();
+        let filter = self.filter.read(cx).value();
+        let issued_focus = window.focused(cx);
+        let id = id.to_owned();
+        let worker_owner = owner.clone();
+        let worker_snapshot = snapshot.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { worker_owner.edit_basis(&worker_snapshot, &id) });
+        cx.spawn(async move |weak, cx| {
+            let basis = task.await;
+            let _ = host.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.draft_epoch != revision
+                        || !mount.is_current()
+                        || !mount.matches(&view.mount)
+                        || view.host_close_blocked()
+                        || !view.current(window, cx)
+                        || window.focused(cx) != issued_focus
+                        || !view.owns_focus(window, cx)
+                        || view.filter.read(cx).value() != filter
+                        || !Arc::ptr_eq(&snapshot, &owner.snapshot())
+                        || !view
+                            .owner
+                            .lock()
+                            .ok()
+                            .and_then(|slot| slot.clone())
+                            .is_some_and(|current| {
+                                current.is_ok_and(|current| Arc::ptr_eq(&current, &owner))
+                            })
+                    {
+                        return;
+                    }
+                    let Some(basis) = basis else {
+                        view.feedback = Some(
+                            "That todo is no longer available or has a duplicate identity.".into(),
+                        );
+                        cx.notify();
+                        return;
+                    };
+                    if entry_request(
+                        view.draft
+                            .as_ref()
+                            .map(|draft| (draft.id(), draft.dirty(cx))),
+                        &basis.entry().id,
+                    ) == EntryRequest::RefuseDirty
+                    {
+                        view.feedback = Some(FINISH_EDIT.into());
+                        cx.notify();
+                        return;
+                    }
+                    view.note_picker = None;
+                    view.priority_drag = None;
+                    view.draft = Some(TodoDraft::new(basis, revision, window, cx));
+                    view.subscribe_draft_priority(window, cx);
+                    view.feedback = None;
+                    view.reveal_draft(window, cx);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn clear_draft(&mut self) {
+        self.draft_epoch = self.draft_epoch.wrapping_add(1).max(1);
+        self.draft = None;
+        self.pending_draft_reveal = None;
+        self.draft_priority_subscription = None;
+        self.resume_draft_focus = None;
+        self.note_picker = None;
+        self.priority_drag = None;
+    }
+
+    fn save_draft(
+        &mut self,
+        revision: u64,
+        mount: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.draft_action_current(revision, mount, window, cx) {
+            return;
+        }
+        let Some(draft) = &self.draft else {
+            return;
+        };
+        if draft.composing(window, cx) {
+            return;
+        }
+        let desired = match draft.desired(cx) {
+            Ok(desired) => desired,
+            Err(message) => {
+                self.feedback = Some(message.into());
+                cx.notify();
+                return;
+            }
+        };
+        let basis = draft.basis().clone();
+        let Some(Ok(owner)) = self.owner.lock().ok().and_then(|slot| slot.clone()) else {
+            return;
+        };
+        self.start_checked_write(
+            owner,
+            TodoWrite::Edit {
+                basis,
+                desired,
+                revision,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn cancel_draft(
+        &mut self,
+        revision: u64,
+        mount: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.draft_action_current(revision, mount, window, cx) {
+            self.clear_draft();
+            self.feedback = None;
+            self.filter.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
     fn toggle(
         &mut self,
         snapshot: Arc<multi_launcher::plugins::todo::CheckedTodoSnapshot>,
@@ -556,6 +879,20 @@ impl TodoView {
             cx.notify();
             return;
         };
+        self.start_checked_write(owner, TodoWrite::Toggle(receipt), window, cx);
+    }
+
+    fn start_checked_write(
+        &mut self,
+        owner: Arc<CheckedTodoOwner>,
+        write: TodoWrite,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft_revision = match &write {
+            TodoWrite::Edit { revision, .. } => Some(*revision),
+            TodoWrite::Toggle(_) => None,
+        };
         let Some(native) = self.native else {
             return;
         };
@@ -566,6 +903,10 @@ impl TodoView {
         let visibility = self.visibility.clone();
         let revision = visibility.request_revision.load(Ordering::Acquire);
         let popout = self.popout;
+        let draft_focus = self
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.focused_field(window, cx));
         self.focus.focus(window, cx);
         let lease = Arc::new(AtomicBool::new(true));
         let blur = lease.clone();
@@ -583,7 +924,7 @@ impl TodoView {
         let mount = self.mount.clone();
         let worker_mount = mount.clone();
         let task = cx.background_executor().spawn(async move {
-            let outcome = owner.toggle(&receipt, || {
+            let current = || {
                 lease.load(Ordering::Acquire)
                     && worker_mount.is_current()
                     && !admission.is_fenced()
@@ -594,31 +935,128 @@ impl TodoView {
                         popout,
                     )
                     && current_foreground_identity() == Some(native.identity)
-            });
+            };
+            let outcome = match write {
+                TodoWrite::Toggle(receipt) => owner.toggle(&receipt, current),
+                TodoWrite::Edit { basis, desired, .. } => owner.edit(&basis, &desired, current),
+            };
             (permit, outcome)
         });
-        let host = self.host.window_id();
+        let host = self.host;
         cx.spawn(async move |weak, cx| {
             let (_permit, outcome) = task.await;
-            let _ = weak.update(cx, |view, cx| {
-                if view.mounted(host, popout) && mount.matches(&view.mount) {
-                    view.busy = false;
-                    view.focus_guard = None;
-                    view.activation_guard = None;
-                    if let Err(error) = outcome {
-                        view.feedback = Some(error.to_string());
+            let settled = weak
+                .update(cx, |view, cx| {
+                    if view.mounted(host.window_id(), popout) && mount.matches(&view.mount) {
+                        view.busy = false;
+                        view.focus_guard = None;
+                        view.activation_guard = None;
+                        match outcome {
+                            Err(error) => view.feedback = Some(error.to_string()),
+                            Ok(_)
+                                if draft_revision.is_some()
+                                    && view.draft.as_ref().is_some_and(|draft| {
+                                        Some(draft.revision) == draft_revision
+                                    }) =>
+                            {
+                                view.clear_draft();
+                                view.feedback = None;
+                            }
+                            Ok(_) => {}
+                        }
+                        cx.notify();
+                        return true;
                     }
-                    cx.notify();
-                }
-            });
+                    false
+                })
+                .unwrap_or(false);
+            if settled && draft_revision.is_some() {
+                let _ = host.update(cx, |_, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if mount.is_current()
+                            && mount.matches(&view.mount)
+                            && view.focus.is_focused(window)
+                            && view.current(window, cx)
+                        {
+                            if let Some(draft) = &view.draft {
+                                if Some(draft.revision) == draft_revision {
+                                    draft.focus(draft_focus, window, cx);
+                                }
+                            } else {
+                                view.filter.focus_handle(cx).focus(window, cx);
+                            }
+                        }
+                    });
+                });
+            }
         })
         .detach();
         cx.notify();
     }
 }
 
+fn draft_row_position(entries: &[TodoEntry], indices: &[usize], id: &str) -> Option<usize> {
+    let mut matches = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.id == id);
+    let (index, _) = matches.next()?;
+    matches
+        .next()
+        .is_none()
+        .then(|| indices.iter().position(|row| *row == index))
+        .flatten()
+}
+
+impl TodoView {
+    #[inline(never)]
+    fn render_draft_fields(
+        &self,
+        draft: &TodoDraft,
+        blocked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let revision = draft.revision;
+        let save_mount = self.mount.clone();
+        let cancel_mount = self.mount.clone();
+        draft.render_fields(
+            blocked,
+            self.priority_control(draft, blocked, cx),
+            self.note_picker_trigger(draft, blocked, cx),
+            Button::new("todo-entry-save")
+                .label("Save")
+                .small()
+                .primary()
+                .disabled(blocked)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.save_draft(revision, &save_mount, window, cx);
+                })),
+            Button::new("todo-entry-cancel")
+                .label("Cancel")
+                .small()
+                .disabled(blocked)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.cancel_draft(revision, &cancel_mount, window, cx);
+                })),
+        )
+    }
+}
+
 impl Render for TodoView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The prepared editors carry exact transfer receipts. Mounting them before
+        // commit allows prepaint to change their scroll state and invalidate the transfer.
+        if self
+            .transfer
+            .as_ref()
+            .is_some_and(|transfer| transfer.source_window != self.host.window_id())
+        {
+            return div()
+                .id("todo-view")
+                .key_context("TodoViewPane")
+                .track_focus(&self.focus)
+                .size_full();
+        }
         let state = self.owner.lock().ok().and_then(|slot| slot.clone());
         let close = self.mount.clone();
         let rehost = self.mount.clone();
@@ -627,6 +1065,7 @@ impl Render for TodoView {
         let target_popout = !self.popout;
         let footer = div()
             .flex()
+            .flex_shrink_0()
             .gap_1()
             .child(
                 Button::new("todo-close")
@@ -673,47 +1112,27 @@ impl Render for TodoView {
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap_1()
                     .child(
-                        Select::new(&self.sort_input)
-                            .small()
-                            .w(px(100.))
-                            .accessibility_label("Sort")
-                            .disabled(blocked),
+                        div().w(px(100.)).flex_shrink_0().child(
+                            Select::new(&self.sort_input)
+                                .small()
+                                .accessibility_label("Sort")
+                                .disabled(blocked),
+                        ),
                     )
                     .child(Label::new("Sort"))
                     .child(Label::new("Filter")),
             )
             .child(
-                div().flex().items_center().children(
-                    if let Some((_, input, _)) = self
-                        .transfer
-                        .as_ref()
-                        .and_then(|transfer| transfer.prepared.as_ref())
-                    {
-                        Some(
-                            Input::new(input)
-                                .small()
-                                .w(px(180.))
-                                .aria_label("Filter todos")
-                                .readonly(true),
-                        )
-                    } else if self
-                        .transfer
-                        .as_ref()
-                        .is_none_or(|transfer| transfer.source_window == self.host.window_id())
-                    {
-                        Some(
-                            Input::new(&self.filter)
-                                .small()
-                                .w(px(180.))
-                                .aria_label("Filter todos")
-                                .readonly(blocked),
-                        )
-                    } else {
-                        None
-                    },
+                div().flex().items_center().child(
+                    Input::new(&self.filter)
+                        .small()
+                        .w(px(180.))
+                        .aria_label("Filter todos")
+                        .readonly(blocked),
                 ),
             )
             .child(Label::new("Tasks"));
@@ -748,7 +1167,43 @@ impl Render for TodoView {
             .max_h(px(170.))
             .overflow_y_scroll()
             .track_scroll(&self.rows_scroll);
-        for index in indices {
+        let draft = self.draft.as_ref();
+        let draft_position =
+            draft.and_then(|draft| draft_row_position(&snapshot.entries, &indices, draft.id()));
+        if let Some(revision) = self.pending_draft_reveal.take()
+            && draft.is_some_and(|draft| draft.revision == revision)
+        {
+            let position = draft_position.unwrap_or(indices.len());
+            let mount = self.mount.clone();
+            let view = cx.entity().downgrade();
+            // ScrollHandle's item request runs before the viewport is updated in
+            // prepaint. Read the actual row and viewport from the finished frame.
+            window.on_next_frame(move |window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    if !mount.is_current()
+                        || !mount.matches(&view.mount)
+                        || !view.mounted(window.window_handle().window_id(), view.popout)
+                        || !view
+                            .draft
+                            .as_ref()
+                            .is_some_and(|draft| draft.revision == revision)
+                    {
+                        return;
+                    }
+                    if let Some(row) = view.rows_scroll.bounds_for_item(position) {
+                        let mut offset = view.rows_scroll.offset();
+                        offset.y = view.rows_scroll.bounds().top() - row.top();
+                        view.rows_scroll.set_offset(offset);
+                        cx.notify();
+                    }
+                });
+            });
+        }
+        for (position, index) in indices.into_iter().enumerate() {
+            if let Some(draft) = draft.filter(|_| draft_position == Some(position)) {
+                rows = rows.child(self.render_draft_fields(draft, blocked, cx));
+                continue;
+            }
             let entry = &snapshot.entries[index];
             let action = Action {
                 label: format!("{} {}", if entry.done { "[x]" } else { "[ ]" }, entry.text),
@@ -757,6 +1212,9 @@ impl Render for TodoView {
                 args: None,
             };
             let allowed = !blocked && owner.receipt(&snapshot, &action).is_some();
+            let edit_snapshot = snapshot.clone();
+            let edit_id = entry.id.clone();
+            let edit_mount = self.mount.clone();
             let row_snapshot = snapshot.clone();
             let mount = self.mount.clone();
             let weak = cx.entity().downgrade();
@@ -789,22 +1247,63 @@ impl Render for TodoView {
                         })
                         .child(CheckboxIndicator::new().checked(done)),
                     )
-                    .child(Label::new(format!(
-                        "{}  ·  Priority {}  {}",
-                        entry.text,
-                        entry.priority,
-                        entry.tags.join(" ")
-                    ))),
+                    .child(
+                        Label::new(format!(
+                            "{}  ·  Priority {}  {}",
+                            entry.text,
+                            entry.priority,
+                            entry.tags.join(" ")
+                        ))
+                        .flex_1()
+                        .min_w_0(),
+                    )
+                    .child(
+                        Button::new(("todo-entry-edit-button", index))
+                            .label("Edit")
+                            .accessibility_label(format!("Edit {}", entry.text))
+                            .small()
+                            .disabled(!allowed)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if edit_mount.is_current() && edit_mount.matches(&view.mount) {
+                                    view.begin_edit(&edit_id, edit_snapshot.clone(), window, cx);
+                                }
+                            })),
+                    ),
             );
         }
-        panel.child(rows).child(footer)
+        if draft_position.is_none()
+            && let Some(draft) = draft
+        {
+            rows = rows.child(self.render_draft_fields(draft, blocked, cx));
+        }
+        panel
+            .child(rows)
+            .child(footer)
+            .children(self.render_note_picker())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::current_provider;
+    use super::{TodoEntry, current_provider, draft_row_position};
     use std::collections::HashSet;
+
+    #[test]
+    fn todo_entry_inline_position_uses_visible_unique_identity_after_reorder() {
+        let row = |id: &str| TodoEntry {
+            id: id.to_owned(),
+            text: id.to_owned(),
+            done: false,
+            priority: 0,
+            tags: Vec::new(),
+            entity_refs: Vec::new(),
+        };
+        let entries = [row("second"), row("first")];
+        assert_eq!(draft_row_position(&entries, &[1, 0], "second"), Some(1));
+        assert_eq!(draft_row_position(&entries, &[1], "second"), None);
+        let entries = [row("second"), row("second")];
+        assert_eq!(draft_row_position(&entries, &[0], "second"), None);
+    }
 
     #[test]
     fn view_route_requires_exact_stock_action_and_direct_search() {
@@ -830,6 +1329,8 @@ impl RootWindow {
             while wake.wait().await {
                 if root
                     .update(cx, |root, cx| {
+                        root.note_editors.refresh_backlinks(cx);
+                        root.note_editors.refresh_preview_todos(&root.todo_owner, cx);
                         if let Some(view) = &root.todo_view {
                             view.update(cx, |_, cx| cx.notify());
                         }

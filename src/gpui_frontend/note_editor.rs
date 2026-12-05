@@ -7,6 +7,8 @@ mod sections;
 mod outline;
 #[path = "note_editor_details.rs"]
 mod details;
+#[path = "note_editor_backlinks.rs"]
+pub(super) mod backlinks;
 #[path = "note_editor_aliases.rs"]
 mod aliases;
 #[path = "note_editor_tasks.rs"]
@@ -32,7 +34,7 @@ use gpui_kit::base::Selectable;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::EntityInputHandler;
 use note_print::PreviewParent;
-use gpui_kit::base::text::{ImageInteraction, MarkdownExtensions, QuoteCard, TextView, TextViewState};
+use gpui_kit::base::text::{ImageInteraction, MarkdownExtensions, QuoteCard, TextView, TextViewState, TextViewStyle};
 use multi_launcher::plugins::todo::{TODO_FILE, TodoEntry, load_todos_or_last_good};
 use multi_launcher::notes_markdown::tables::{TableEditOperation, prepare_table_edit, table_cell_at_byte};
 use multi_launcher::notes_markdown::{
@@ -98,6 +100,12 @@ enum Identity {
 enum NoteLinkTarget {
     ExactSlug(String),
     DetailsQuery(String),
+}
+
+enum NoteLinkOrigin {
+    Preview,
+    Details(details::DetailsReceipt),
+    Backlink(backlinks::RowReceipt),
 }
 
 enum NoteLinkDestination {
@@ -718,6 +726,61 @@ pub(super) enum EditorFocus {
     Pane,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FontSizeStep {
+    Decrease,
+    Increase,
+}
+
+impl FontSizeStep {
+    fn from_shortcut(key: &str, modifiers: Modifiers) -> Option<Self> {
+        if !modifiers.control {
+            return None;
+        }
+        match key {
+            "=" => Some(Self::Increase),
+            // Windows GPUI reports the shifted glyph. Stock egui falls back
+            // to the physical Minus key when it cannot parse that glyph.
+            "-" | "−" | "_" => Some(Self::Decrease),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct NoteFontSize(f32);
+
+impl Default for NoteFontSize {
+    fn default() -> Self {
+        Self(16.0)
+    }
+}
+
+impl NoteFontSize {
+    fn step(&mut self, step: FontSizeStep) -> bool {
+        let size = match step {
+            FontSizeStep::Decrease => (self.0 - 1.0).max(8.0),
+            FontSizeStep::Increase => self.0 + 1.0,
+        };
+        let changed = size != self.0;
+        self.0 = size;
+        changed
+    }
+
+    fn effective(&self, body_text_size: f32) -> Pixels {
+        px(self.0 * (body_text_size / 14.0))
+    }
+}
+
+fn note_heading_font_size(body: Pixels, level: u8) -> Pixels {
+    let ratio = match level {
+        1 => 1.45,
+        2 => 1.30,
+        3 => 1.15,
+        _ => 1.0,
+    };
+    body * ratio
+}
+
 fn visible_editor_focus(mode: NoteViewMode, requested: Option<EditorFocus>) -> EditorFocus {
     match (mode, requested) {
         (NoteViewMode::Preview, None | Some(EditorFocus::Body)) => EditorFocus::Preview,
@@ -812,11 +875,17 @@ pub(super) struct NoteEditor {
     focus: FocusHandle,
     resize_focus: FocusHandle,
     external_open_focus: FocusHandle,
+    attached_title_focus: FocusHandle,
+    attached_collapsed: bool,
+    collapse_return_focus: Option<EditorFocus>,
+    collapse_press: Option<AttachedCollapsePress>,
     external_open: ExternalOpenPreference,
     save_reservations: SaveReservationRegistry,
     save_attempt: u64,
     body: Entity<TextareaState>,
     markdown_menu: Option<MarkdownMenu>,
+    font_size: Entity<NoteFontSize>,
+    _font_size_observer: Subscription,
     tag_query: Rc<std::cell::RefCell<SharedString>>,
     image_query: Rc<std::cell::RefCell<SharedString>>,
     note_link_query: Rc<std::cell::RefCell<SharedString>>,
@@ -826,6 +895,9 @@ pub(super) struct NoteEditor {
     sections: sections::Sections,
     details: details::Details,
     details_focus: FocusHandle,
+    backlinks: backlinks::Backlinks,
+    backlink_todos: backlinks::TodoFeed,
+    preview_todos: Arc<backlinks::PreviewTodos>,
     aliases: aliases::Aliases,
     outline: outline::Outline,
     preview: Entity<TextViewState>,
@@ -871,6 +943,28 @@ pub(super) struct Owner {
 }
 
 impl Owner {
+    pub(super) fn refresh_preview_todos(&self, feed: &backlinks::TodoFeed, cx: &mut App) {
+        if self.editors.is_empty() { return; }
+        let latest = backlinks::PreviewTodos::capture(feed);
+        for editor in self.editors.values() {
+            editor.update(cx, |view, cx| {
+                if !view.open || view.preview_todos.matches(&latest) { return; }
+                view.preview_todos = latest.clone();
+                if view.preview_source.contains("@todo:") {
+                    view.link_revision.fetch_add(1, Ordering::AcqRel);
+                    view.update_projected_preview(cx);
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub(super) fn refresh_backlinks(&self, cx: &mut App) {
+        for editor in self.editors.values() {
+            editor.update(cx, |view, cx| view.refresh_backlinks(cx));
+        }
+    }
+
     pub(super) fn print_preview_owner(&self, id: gpui::EntityId, cx: &App) -> Option<Entity<NoteEditor>> {
         self.editors.values().find(|editor| {
             editor.read(cx).print_preview.as_ref().is_some_and(|host| host.view.entity_id() == id)
@@ -1473,7 +1567,7 @@ impl NoteEditor {
         else if self.details_focus.is_focused(window) && self.details_pane_is_visible() { Some(EditorFocus::DetailsPane) }
         else if self.preview.read(cx).focus_handle().is_focused(window) { Some(EditorFocus::Preview) }
         else if self.resize_focus.is_focused(window) { Some(EditorFocus::Resize) }
-        else if self.focus.is_focused(window) { Some(EditorFocus::Pane) }
+        else if self.focus.is_focused(window) || self.attached_title_has_focus(window, cx) { Some(EditorFocus::Pane) }
         else { None }
     }
 
@@ -1507,7 +1601,9 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(handle) = focus.and_then(|focus| self.focus_handle_for(focus, cx)) {
+        if self.attached_collapsed {
+            self.attached_title_focus.focus(window, cx);
+        } else if let Some(handle) = focus.and_then(|focus| self.focus_handle_for(focus, cx)) {
             handle.focus(window, cx);
         } else {
             self.focus_content(window, cx);
@@ -1940,6 +2036,8 @@ impl NoteEditor {
         self.presentation = target;
         if target == note_editor_host::Presentation::Popout {
             self.staged_quick_parent_attempt = None;
+            self.attached_collapsed = false;
+            self.collapse_return_focus = None;
         }
         if let Some(mount) = floating_mount { self.floating_mount = mount; }
         self.transition_pending = false;
@@ -1997,7 +2095,7 @@ impl NoteEditor {
     }
 
     pub(super) fn title(&self) -> String {
-        format!("Note: {}", self.note.title)
+        self.note.title.clone()
     }
 
     pub(super) fn is_focused(&self, window: &Window, cx: &App) -> bool {
@@ -2006,6 +2104,12 @@ impl NoteEditor {
 
     fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)
+            || self.attached_title_has_focus(window, cx)
+    }
+
+    fn attached_title_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.presentation == note_editor_host::Presentation::Docked
+            && self.attached_title_focus.contains_focused(window, cx)
     }
 
     pub(super) fn resize_focus_handle(&self) -> FocusHandle {
@@ -2022,12 +2126,18 @@ impl NoteEditor {
 
     pub(super) fn ensure_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.owns_focus(window, cx) {
-            self.focus.focus(window, cx);
+            if self.attached_collapsed {
+                self.attached_title_focus.focus(window, cx);
+            } else {
+                self.focus.focus(window, cx);
+            }
         }
     }
 
     pub(super) fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
+        if self.attached_collapsed {
+            self.attached_title_focus.focus(window, cx);
+        } else if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
             self.body.focus_handle(cx).focus(window, cx);
         } else {
             self.preview
@@ -2055,6 +2165,8 @@ impl NoteEditor {
         save_on_close: bool,
         confirm_discard: bool,
         root: WeakEntity<RootWindow>,
+        font_size: Entity<NoteFontSize>,
+        backlink_todos: backlinks::TodoFeed,
         native: Option<NativeWindow>,
         visibility: RootVisibility,
         admission: Arc<RestartAdmission>,
@@ -2079,8 +2191,10 @@ impl NoteEditor {
             settings.collapsible_sections_enabled && settings.collapsed_sections_persist
                 && matches!(identity, Identity::Existing(_)),
         );
-        let (initial_preview, preview_source_map) = image_upload::project_rich_note_preview(
+        let preview_todos = backlinks::PreviewTodos::capture(&backlink_todos);
+        let (initial_preview, preview_source_map) = image_upload::project_rich_note_preview_with_todos(
             &preview_source, &note.slug, images_as_links, settings.task_lists_enabled, settings.callouts_enabled,
+            &preview_todos.labels,
         );
         let preview_tasks = Arc::new(if settings.task_lists_enabled {
             tasks::TaskMarkers::new(&preview_source, &initial_preview, &preview_source_map)
@@ -2100,6 +2214,7 @@ impl NoteEditor {
             view.sync_preview_sections(cx);
             view.sync_find_preview(cx);
         });
+        let font_size_observer = cx.observe(&font_size, |_, _, cx| cx.notify());
         let link_revision = Arc::new(AtomicU64::new(0));
         let subscription = Self::subscribe_body_changes(&body, window, cx);
         let find = find::FindOwner::new(window, cx);
@@ -2129,14 +2244,23 @@ impl NoteEditor {
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             external_open_focus: cx.focus_handle(),
+            attached_title_focus: cx.focus_handle(),
+            attached_collapsed: false,
+            collapse_return_focus: None,
+            collapse_press: None,
             external_open: ExternalOpenPreference { choice: external_open, revision: 0 },
             save_reservations,
             save_attempt: 0,
             body,
+            font_size,
+            _font_size_observer: font_size_observer,
             find,
             sections,
             details: details::Details::new(show_details, more_limit),
             details_focus: cx.focus_handle(),
+            backlinks: backlinks::Backlinks::default(),
+            backlink_todos,
+            preview_todos,
             aliases: aliases::Aliases::new(&note.aliases, window, cx),
             outline,
             preview,
@@ -2177,6 +2301,7 @@ impl NoteEditor {
             message,
         };
         editor.sync_preview_sections(cx);
+        editor.refresh_backlinks(cx);
         editor
     }
 
@@ -2190,6 +2315,7 @@ impl NoteEditor {
                 view.find.model.content_changed();
                 view.link_revision.fetch_add(1, Ordering::AcqRel);
                 view.update_projected_preview(cx);
+                view.refresh_backlinks_after_edit(cx);
                 view.settle_outline_move(cx);
                 if let Some(host) = &view.print_preview {
                     let content = view.preview_source.clone();
@@ -2221,9 +2347,9 @@ impl NoteEditor {
         if source != self.preview_source { self.details.invalidate_source(); }
         self.sections.update_projection((source != self.preview_source).then_some(source.as_str()));
         self.preview_source = source;
-        let (projected, map) = image_upload::project_rich_note_preview(
+        let (projected, map) = image_upload::project_rich_note_preview_with_todos(
             &self.preview_source, &self.note.slug, self.images_as_links, self.settings.task_lists_enabled,
-            self.settings.callouts_enabled,
+            self.settings.callouts_enabled, &self.preview_todos.labels,
         );
         self.preview_tasks = Arc::new(if self.settings.task_lists_enabled {
             tasks::TaskMarkers::new(&self.preview_source, &projected, &map)
@@ -2243,6 +2369,10 @@ impl NoteEditor {
         let sections_were_enabled = self.settings.collapsible_sections_enabled;
         let task_lists_changed = self.settings.task_lists_enabled != settings.task_lists_enabled;
         let callouts_changed = self.settings.callouts_enabled != settings.callouts_enabled;
+        if self.settings.backlinks_enabled != settings.backlinks_enabled {
+            self.settings.backlinks_enabled = settings.backlinks_enabled;
+            self.refresh_backlinks(cx);
+        }
         self.settings.rich_markdown_enabled = settings.rich_markdown_enabled;
         self.settings.split_view_enabled = settings.split_view_enabled;
         self.settings.task_lists_enabled = settings.task_lists_enabled;
@@ -2392,6 +2522,7 @@ impl NoteEditor {
         let action_context = return_focus.clone();
         let tag_return_focus = return_focus.clone();
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+            let menu = if matches!(origin, MarkdownMenuOrigin::Source) { menu.min_w(px(114.0)) } else { menu };
             let item = move |label: &'static str, insertion: MarkdownInsertion| {
                 let picked = picked.clone();
                 PopupMenuItem::new(label).on_click(move |_, _, _| {
@@ -2669,12 +2800,37 @@ impl NoteEditor {
         true
     }
 
+    fn note_font_size(&self, cx: &App) -> Pixels {
+        self.font_size.read(cx).effective(appearance::current(cx).metrics.body_text_size)
+    }
+
+    fn change_note_font_size(
+        &mut self,
+        step: FontSizeStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending || self.decision.is_some() || self.markdown_menu.is_some()
+            || !self.current(window, cx) || self.find_composing(window, cx)
+            || self.aliases.composing(window, cx) || self.outline.composing(window, cx)
+        {
+            return false;
+        }
+        self.font_size.update(cx, |size, cx| {
+            if size.step(step) {
+                cx.notify();
+            }
+        });
+        true
+    }
+
     #[inline(never)]
     fn markdown_source(&self, cx: &mut Context<Self>) -> AnyElement {
-        let font_size = px(16.0 * appearance::current(cx).metrics.body_text_size / 14.0);
+        let font_size = self.note_font_size(cx);
         div().id("note-editor-markdown-source").flex_1().min_w(px(0.0)).min_h(px(0.0)).overflow_hidden()
             .child(Textarea::new(&self.body).h(relative(1.0)).min_h(px(0.0))
                 .font_family(cx.theme().mono_font_family.clone()).text_size(font_size)
+                .line_height(font_size * 1.25)
                 .readonly(self.pending || self.transition_pending).aria_label("Note Markdown"))
             .on_mouse_down(MouseButton::Right, cx.listener(|view, event: &MouseDownEvent, window, cx| {
                 if view.open_markdown_menu(event.position, MarkdownMenuOrigin::Source, window, cx) {
@@ -2766,6 +2922,10 @@ impl NoteEditor {
             || !preview_receipt_current(revision, self.link_revision.load(Ordering::Acquire), presentation, self.presentation_epoch, source_slug, source_path, &self.note) { return; }
         if !preview_projection_current(self.preview.read(cx).rendered_text().source(), &self.preview_projection)
             || self.body.update(cx, |body, cx| body.marked_text_range(window, cx).is_some()) { return; }
+        if self.preview_source_map.todo_occurrence(href).is_some() {
+            self.open_preview_todo(href, window, cx);
+            return;
+        }
         if self.images_as_links && let Some(span) = image_upload::image_preview_link_range(href) {
             self.open_preview_image_link(span, window, cx);
             return;
@@ -2773,12 +2933,12 @@ impl NoteEditor {
         let Ok(url) = url::Url::parse(href) else { return; };
         let Some(slug) = multi_launcher::notes_markdown::links::note_url_slug(&url).filter(|slug| !slug.is_empty()).map(str::to_owned) else { return; };
         if slug == self.note.slug { return; }
-        self.open_checked_note_link(NoteLinkTarget::ExactSlug(slug), None, presentation, source_slug, source_path, mount, window, cx);
+        self.open_checked_note_link(NoteLinkTarget::ExactSlug(slug), NoteLinkOrigin::Preview, presentation, source_slug, source_path, mount, window, cx);
     }
 
     #[inline(never)]
-    fn open_checked_note_link(&mut self, target: NoteLinkTarget, details_receipt: Option<details::DetailsReceipt>, presentation: u64, source_slug: &str, source_path: &std::path::Path, mount: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) {
-        let details_origin = details_receipt.is_some();
+    fn open_checked_note_link(&mut self, target: NoteLinkTarget, origin: NoteLinkOrigin, presentation: u64, source_slug: &str, source_path: &std::path::Path, mount: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        let details_origin = matches!(&origin, NoteLinkOrigin::Details(_));
         let Some(native) = self.native else { return; };
         let source_presentation = self.presentation;
         let inherited_source = if source_presentation == note_editor_host::Presentation::Popout {
@@ -2848,9 +3008,10 @@ impl NoteEditor {
                         || view.pending || view.decision.is_some()
                         || (source_presentation == note_editor_host::Presentation::Docked
                             && view.visibility.request_revision.load(Ordering::Acquire) != host_revision) { return false; }
-                    let source_current = match details_receipt {
-                        Some(details) => view.details_link_source_current(details, &receipt, window, cx),
-                        None => preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection),
+                    let source_current = match &origin {
+                        NoteLinkOrigin::Details(details) => view.details_link_source_current(*details, &receipt, window, cx),
+                        NoteLinkOrigin::Preview => preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection),
+                        NoteLinkOrigin::Backlink(row) => view.backlink_row_current(row, window, cx),
                     };
                     source_current
                         && !view.body.update(cx, |body, cx| body.marked_text_range(window, cx).is_some())
@@ -2949,11 +3110,49 @@ impl NoteEditor {
                 && !committed_wrap,
         ) {
             ClosePolicy::Close => self.retire(window, cx),
-            ClosePolicy::Save => self.save(AfterSave::Close, window, cx),
+            ClosePolicy::Save => {
+                self.expand_attached_editor(window, cx);
+                self.save(AfterSave::Close, window, cx);
+            }
             ClosePolicy::Decide => {
+                self.expand_attached_editor(window, cx);
                 self.set_decision(Some(Decision::Close));
                 cx.notify();
             }
+        }
+    }
+
+    fn expand_attached_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.attached_collapsed {
+            return;
+        }
+        self.attached_collapsed = false;
+        let focus = self.collapse_return_focus.take();
+        self.focus_existing(focus, window, cx);
+        cx.notify();
+    }
+
+    fn toggle_attached_editor(
+        &mut self,
+        previous_focus: Option<Option<EditorFocus>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending || self.decision.is_some() || self.markdown_menu.is_some()
+            || self.find_composing(window, cx) || self.aliases.composing(window, cx)
+            || self.outline.composing(window, cx)
+        {
+            return;
+        }
+        if self.attached_collapsed {
+            self.expand_attached_editor(window, cx);
+        } else {
+            self.collapse_return_focus = previous_focus
+                .unwrap_or_else(|| self.capture_focus(window, cx))
+                .filter(|focus| *focus != EditorFocus::Pane);
+            self.attached_collapsed = true;
+            self.attached_title_focus.focus(window, cx);
+            cx.notify();
         }
     }
     fn retire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2968,6 +3167,7 @@ impl NoteEditor {
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
         self.open = false;
         self.owner.retire();
+        self.backlinks.clear();
         self.link_revision.fetch_add(1, Ordering::AcqRel);
         self.set_decision(None);
         self.baseline = self.note.content.clone();
@@ -3374,6 +3574,7 @@ impl NoteEditor {
                         if promoted {
                             view.identity = new_identity.clone();
                         }
+                        view.refresh_backlinks(cx);
                         if canonicalized_draft && view.has_folded_sections() { view.persist_section_state(); }
                         if quick_notes_wrap {
                             let Some(receipt) = view.save_attempt_receipt(editor_id) else {
@@ -3540,6 +3741,71 @@ struct AttachedFrame {
     metrics: multi_launcher::gui::theme::ThemeMetrics,
 }
 
+#[derive(Clone)]
+struct AttachedTitleAction {
+    editor: WeakEntity<NoteEditor>,
+    mount: utility_mount::MountReceipt,
+    presentation: u64,
+}
+
+struct AttachedCollapsePress {
+    mount: utility_mount::MountReceipt,
+    presentation: u64,
+    down: MouseDownEvent,
+    focus: Option<EditorFocus>,
+}
+
+impl AttachedTitleAction {
+    fn current(&self, view: &NoteEditor, window: &mut Window, cx: &mut Context<NoteEditor>) -> bool {
+        view.presentation == note_editor_host::Presentation::Docked
+            && view.presentation_epoch == self.presentation
+            && self.mount.matches(&view.mount)
+            && view.current(window, cx)
+    }
+
+    fn capture_collapse(&self, down: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+        if down.button != MouseButton::Left {
+            return;
+        }
+        let _ = self.editor.update(cx, |view, cx| {
+            view.collapse_press = self.current(view, window, cx).then(|| AttachedCollapsePress {
+                mount: self.mount.clone(),
+                presentation: self.presentation,
+                down: down.clone(),
+                focus: view.capture_focus(window, cx),
+            });
+        });
+    }
+
+    fn dispatch(&self, close: bool, down: Option<MouseDownEvent>, window: &mut Window, cx: &mut App) {
+        let action = self.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = action.editor.update(cx, |view, cx| {
+                if !action.current(view, window, cx) {
+                    return;
+                }
+                if close {
+                    view.ensure_focus(window, cx);
+                    view.request_close(window, cx);
+                } else {
+                    let press = view.collapse_press.take();
+                    let focus = down.and_then(|down| {
+                        press.filter(|press| {
+                            press.mount.matches(&action.mount)
+                                && press.presentation == action.presentation
+                                && press.down.button == down.button
+                                && press.down.position == down.position
+                                && press.down.click_count == down.click_count
+                                && press.down.modifiers == down.modifiers
+                        }).map(|press| press.focus)
+                    });
+                    view.toggle_attached_editor(focus, window, cx);
+                }
+            });
+        });
+    }
+}
+
 impl RenderOnce for AttachedFrame {
     fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.root.clone()
@@ -3562,6 +3828,14 @@ impl AttachedFrame {
         let editor = view.read(cx);
         let mount = editor.floating_mount_identity();
         let title = editor.title();
+        let title_focus = editor.attached_title_focus.clone();
+        let collapsed = editor.attached_collapsed;
+        let controls_disabled = editor.pending || editor.transition_pending || editor.decision.is_some();
+        let action = AttachedTitleAction {
+            editor: view.downgrade(),
+            mount: editor.mount.clone(),
+            presentation: editor.presentation_epoch,
+        };
         let note_key = editor.floating_key();
         if note_key != *key || !root.floating_workspace.is_mounted(*key, mount) {
             return None;
@@ -3572,6 +3846,12 @@ impl AttachedFrame {
             note_available_size,
         ) else {
             return None;
+        };
+        let title_height = 40.0;
+        let fitted = if collapsed {
+            fitted.fit_title_only(title_height, note_available_size)
+        } else {
+            fitted
         };
         let floating_workspace::FloatingWindowKey::NoteEditor(window_id) = *key else {
             return None;
@@ -3589,51 +3869,80 @@ impl AttachedFrame {
         let title_payload = FloatingWorkspacePointerPayload {
             capture: title_capture,
             resize: None,
-            geometry: fitted,
+            geometry: if collapsed { fitted.drag_visible_size() } else { fitted },
         };
         let title_mouse_down = title_payload.clone();
         let title_drag = title_payload.clone();
-        let Some(resize_capture) = root.floating_workspace.reserve_capture(
-            *key,
-            mount,
-            floating_workspace::PointerKind::Resize,
-        ) else {
-            return None;
-        };
-        let resize_payload = FloatingWorkspacePointerPayload {
-            capture: resize_capture,
-            resize: None,
-            geometry: fitted,
-        };
-        let resize_mouse_down = resize_payload.clone();
-        let resize_drag = resize_payload.clone();
-        let title_bar = div()
-            .id(SharedString::from(format!("note-editor-titlebar-{suffix}")))
-            .role(Role::Group)
-            .aria_label(title.clone())
+        let title_double_click = action.clone();
+        let title_drag_region = div()
+            .id("note-editor-title-drag")
             .flex()
-            .flex_shrink_0()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
             .items_center()
-            .w_full()
-            .h(px(36.0))
-            .px(px(metrics.panel_padding))
-            .bg(appearance::to_hsla(palette.panel_surface))
-            .text_color(appearance::to_hsla(palette.primary_text))
+            .justify_center()
+            .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |root, event: &MouseDownEvent, window, cx| {
-                    root.begin_floating_workspace_pointer_capture(
-                        &title_mouse_down,
-                        event.position,
-                        window,
-                        cx,
-                    );
+                    if event.click_count == 2 {
+                        title_double_click.dispatch(false, None, window, cx);
+                    } else {
+                        root.begin_floating_workspace_pointer_capture(
+                            &title_mouse_down, event.position, window, cx,
+                        );
+                    }
                     cx.stop_propagation();
                 }),
             )
             .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
-            .child(Label::new(title).text_size(px(metrics.heading_text_size)));
-        let resize_handle = div()
+            .child(Label::new(title.clone()).text_size(px(metrics.heading_text_size)).truncate());
+        let collapse_action = action.clone();
+        let collapse_capture = action.clone();
+        let title_bar = div()
+            .id(SharedString::from(format!("note-editor-titlebar-{suffix}")))
+            .role(Role::Group)
+            .aria_label(title)
+            .key_context("NoteEditorPane")
+            .track_focus(&title_focus)
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .w_full()
+            .h(px(title_height))
+            .px(px(metrics.panel_padding))
+            .bg(appearance::to_hsla(if root.floating_workspace.focused_window() == Some(*key) {
+                palette.control_active_fill
+            } else {
+                palette.panel_surface
+            }))
+            .text_color(appearance::to_hsla(palette.primary_text))
+            .child(Button::new("note-editor-collapse")
+                .label(if collapsed { "▸" } else { "▾" })
+                .accessibility_label(if collapsed { "Expand Note Editor" } else { "Collapse Note Editor" })
+                .small().ghost().w(px(28.0)).tab_stop(true).disabled(controls_disabled)
+                .capture_any_mouse_down(move |event, window, cx| collapse_capture.capture_collapse(event, window, cx))
+                .on_click(move |event, window, cx| {
+                    let down = match event {
+                        ClickEvent::Mouse(click) if click.up.button == MouseButton::Left => Some(click.down.clone()),
+                        ClickEvent::Keyboard(_) | ClickEvent::Touch(_) => None,
+                        _ => return,
+                    };
+                    collapse_action.dispatch(false, down, window, cx);
+                }))
+            .child(title_drag_region)
+            .child(Button::new("note-editor-title-close")
+                .label("×").accessibility_label("Close Note Editor")
+                .small().ghost().w(px(28.0)).tab_stop(true).disabled(controls_disabled)
+                .on_click(move |_, window, cx| action.dispatch(true, None, window, cx)));
+        let resize_handle = (!collapsed).then(|| {
+            let capture = root.floating_workspace.reserve_capture(
+                *key, mount, floating_workspace::PointerKind::Resize,
+            )?;
+            let resize_payload = FloatingWorkspacePointerPayload { capture, resize: None, geometry: fitted };
+            let resize_mouse_down = resize_payload.clone();
+            Some(div()
             .id(SharedString::from(format!("note-editor-resize-handle-{suffix}")))
             .absolute()
             .right_0()
@@ -3659,7 +3968,7 @@ impl AttachedFrame {
                     cx.stop_propagation();
                 }),
             )
-            .on_drag(resize_drag, |_, _, _, cx| cx.new(|_| Empty))
+            .on_drag(resize_payload, |_, _, _, cx| cx.new(|_| Empty))
             .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.modifiers == Modifiers::default()
                     && root.resize_floating_workspace_by_key(window_key, mount, event.keystroke.key.as_str(), window, cx)
@@ -3667,8 +3976,9 @@ impl AttachedFrame {
                     cx.stop_propagation();
                 }
             }))
-            .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
-        let focused = editor.is_focused(window, cx);
+            .child(Label::new("↘").text_size(px(metrics.heading_text_size))))
+        }).flatten();
+        let focused = view.read(cx).is_focused(window, cx);
         Some(floating_workspace::floating_frame(
             SharedString::from(format!("note-editor-floating-frame-{suffix}")),
             SharedString::from("Note Editor floating window"),
@@ -3680,7 +3990,7 @@ impl AttachedFrame {
                 palette.control_border
             }),
             metrics.corner_radius,
-            title_bar,
+            title_bar.into_any_element(),
             div()
                 .id(SharedString::from(format!("note-editor-content-{suffix}")))
                 .relative()
@@ -3688,8 +3998,8 @@ impl AttachedFrame {
                 .flex_1()
                 .min_h(px(0.0))
                 .min_w(px(0.0))
-                .child(view.clone())
-                .child(resize_handle),
+                .when(!collapsed, |body| body.child(view.clone()))
+                .children(resize_handle),
         )
         .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
             root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
@@ -3886,6 +4196,16 @@ impl NoteEditor {
             );
         }
         toolbar = toolbar.child(self.render_details_toggle(cx));
+        for (label, id, description, step) in [
+            ("A-", "note-font-decrease", "Decrease note font", FontSizeStep::Decrease),
+            ("A+", "note-font-increase", "Increase note font", FontSizeStep::Increase),
+        ] {
+            toolbar = toolbar.child(Button::new(id).label(label).accessibility_label(description).on_click(
+                cx.listener(move |view, _, window, cx| {
+                    view.change_note_font_size(step, window, cx);
+                }),
+            ));
+        }
         let toolbar = self.render_section_controls(toolbar, cx);
         panel = panel.child(toolbar.children(self.outline_toggle(cx)));
         if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
@@ -3953,21 +4273,6 @@ impl NoteEditor {
                                 })),
                         ),
                 );
-        } else {
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .child(
-                        Button::new("note-close")
-                            .label("Close")
-                            .disabled(self.pending)
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.request_close(window, cx)),
-                            ),
-                    ),
-            );
         }
         panel
     }
@@ -4039,12 +4344,16 @@ impl Render for NoteEditor {
             .h_full()
             .flex_1()
             .min_h(px(0.0))
-            .p_3()
+            .px_2()
+            .py_3()
             .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Search, window, cx| {
                 if view.open_find(window, cx) { cx.stop_propagation(); }
             }))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if view.find_enter(event, window, cx) || view.preview_source_history(event, window, cx) {
+                let gesture = &event.keystroke;
+                let font_shortcut = FontSizeStep::from_shortcut(&gesture.key, gesture.modifiers)
+                    .is_some_and(|step| view.owns_focus(window, cx) && view.change_note_font_size(step, window, cx));
+                if font_shortcut || view.find_enter(event, window, cx) || view.preview_source_history(event, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
@@ -4093,7 +4402,18 @@ impl Render for NoteEditor {
                 let find_reveal = self.preview_find_reveal_receipt();
                 let image_mount = render_mount.clone();
                 let assets = note::notes_dir().join("assets");
+                let font_size = self.note_font_size(cx);
+                let preview_style = TextViewStyle::from_theme(&gpui_kit::base::Theme::global(cx))
+                    .with_link(appearance::to_hsla(appearance::current(cx).palette.hyperlink))
+                    .with_heading(move |level| {
+                        let mut style = gpui::StyleRefinement::default();
+                        style.text.font_size = Some(note_heading_font_size(font_size, level).into());
+                        style
+                    });
                 let text = TextView::new(&self.preview)
+                    .text_size(font_size)
+                    .line_height(font_size * 1.25)
+                    .style(preview_style)
                     .selectable(true)
                     .markdown_extensions(MarkdownExtensions::default().raw_html(false))
                     .on_locate_reveal(move |line, window, app| {
@@ -5057,11 +5377,9 @@ impl RootWindow {
                     self.cancel_note_rehost_with_quick_parent(&editor, receipt, inherited_source, quick_parent.as_ref(), quick_parent_owner, "The Note Editor source changed before its popout could be prepared.", cx);
                     return;
                 }
-                let note_size = self.floating_workspace.preferred_size(
-                    floating_workspace::FloatingWindowKey::NoteEditor(key),
-                    editor.read(cx).preferred_size(),
-                );
-                let title = editor.read(cx).title();
+                let note_size = editor.read(cx).preferred_size();
+                let minimum_client = (200, 150);
+                let title = format!("Note editor #{}", key.0);
                 cx.notify();
                 cx.spawn(async move |_, cx| {
                     let _operation = operation;
@@ -5070,7 +5388,7 @@ impl RootWindow {
                     let editor_for_build = editor_for_task.clone();
                     let mut options = cx.update(|app| WindowOptions {
                         window_bounds: Some(WindowBounds::centered(size(px(note_size.width), px(note_size.height)), app)),
-                        window_min_size: Some(size(px(200.0), px(150.0))),
+                        window_min_size: Some(size(px(minimum_client.0 as f32), px(minimum_client.1 as f32))),
                         titlebar: Some(TitlebarOptions { title: Some(title.clone().into()), ..Default::default() }),
                         show: false,
                         focus: false,
@@ -5203,7 +5521,25 @@ impl RootWindow {
                             && root.root_window.is_some_and(|window| window.window_id() == receipt.source_window)
                             && inherited_current
                     }).unwrap_or(false);
-                    let activated = source_current
+                    // The checked Win32 reveal bypasses the hidden GPUI window's
+                    // deferred placement. Prepare the exact HWND while still hidden.
+                    let geometry = (|| -> Result<(), String> {
+                        if !source_current {
+                            return Ok(());
+                        }
+                        if native_window_is_visible(candidate_native)? {
+                            return Err("The Note Editor popout became visible before placement.".into());
+                        }
+                        let target = checked_geometry_target(candidate_native)
+                            .ok_or("The Note Editor popout has no checked geometry target.")?;
+                        let metrics = native_window_metrics(target, 1.0)?
+                            .ok_or("The Note Editor popout has no checked window dimensions.")?;
+                        let initial = utility_host::default_popup_geometry(metrics, (note_size.width, note_size.height))
+                            .ok_or("The Note Editor popout has invalid initial dimensions.")?;
+                        restore_native_window_geometry(target, Some(initial), minimum_client, 1.0)?;
+                        Ok(())
+                    })();
+                    let activated = source_current && geometry.is_ok()
                         && set_native_window_visible(candidate_native, true).is_ok()
                         && root.update(cx, |root, cx| {
                             let parent_current = quick_parent.as_ref().is_none_or(|source| {
@@ -5267,7 +5603,10 @@ impl RootWindow {
                                 inherited_source,
                                 quick_parent.as_ref(),
                                 quick_parent_owner,
-                                "The Note Editor popout could not activate from its checked source window.",
+                                geometry.err().map_or_else(
+                                    || "The Note Editor popout could not activate from its checked source window.".to_owned(),
+                                    |error| format!("Could not set the Note Editor popout geometry: {error}"),
+                                ),
                                 cx,
                             );
                             if inherited_source.is_none()
@@ -5854,6 +6193,8 @@ impl RootWindow {
         let admission = self.restart_admission.clone();
         let notes_wake = self.search_catalog.providers.notes_wake.clone();
         let native_initial_size = self.search_catalog.note_panel_default_size;
+        let font_size = self.note_font_size.clone();
+        let backlink_todos = self.todo_owner.clone();
         let note_ui_state_path = multi_launcher::note_ui_state::path_for_settings(std::path::Path::new(&self.settings_path));
         let view = cx.new(|cx| NoteEditor::new(
             destination,
@@ -5866,6 +6207,8 @@ impl RootWindow {
             save,
             confirm,
             owner,
+            font_size,
+            backlink_todos,
             Some(native),
             visibility,
             admission,
@@ -6413,6 +6756,41 @@ mod tests {
 
         let ambiguous = resolve_details_note_link("Duplicate", NoteTarget::Ambiguous(vec!["one".into(), "two".into()]));
         assert!(matches!(ambiguous, Err(error) if error.to_string().ends_with("Candidates: one, two")));
+    }
+
+    #[test]
+    fn note_font_size_matches_stock_steps_floor_and_typography_scaling() {
+        use super::{FontSizeStep, NoteFontSize, note_heading_font_size, px};
+
+        let mut font = NoteFontSize::default();
+        assert_eq!(font.effective(14.0), px(16.0));
+        assert!(font.step(FontSizeStep::Increase));
+        assert_eq!(font.effective(14.0), px(17.0));
+        assert_eq!(font.effective(21.0), px(25.5));
+        for _ in 0..9 {
+            assert!(font.step(FontSizeStep::Decrease));
+        }
+        assert_eq!(font.effective(14.0), px(8.0));
+        assert!(!font.step(FontSizeStep::Decrease));
+        assert!(font.step(FontSizeStep::Increase));
+        assert_eq!(font.effective(14.0), px(9.0));
+        let body = px(20.0);
+        for (level, ratio) in [(1, 1.45), (2, 1.30), (3, 1.15), (4, 1.0), (5, 1.0), (6, 1.0)] {
+            assert_eq!(note_heading_font_size(body, level), body * ratio);
+        }
+    }
+
+    #[test]
+    fn note_font_shortcut_uses_stock_control_equals_and_minus() {
+        use super::{FontSizeStep, Modifiers};
+
+        let control = Modifiers { control: true, ..Modifiers::default() };
+        assert_eq!(FontSizeStep::from_shortcut("=", control), Some(FontSizeStep::Increase));
+        for key in ["-", "−", "_"] {
+            assert_eq!(FontSizeStep::from_shortcut(key, control), Some(FontSizeStep::Decrease));
+        }
+        assert_eq!(FontSizeStep::from_shortcut("+", control), None);
+        assert_eq!(FontSizeStep::from_shortcut("=", Modifiers::default()), None);
     }
 
     #[test]

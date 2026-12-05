@@ -3519,6 +3519,7 @@ impl RootWindow {
                         if let Some(view) = root.quick_notes_view.clone() {
                             view.update(cx, |view, cx| view.refresh(cx));
                         }
+                        root.note_editors.refresh_backlinks(cx);
                         root.refresh_dashboard_recent_notes(true, cx);
                         let query = root.query.read(cx).value().to_string();
                         let omni = super::omni_search::notes_enabled(

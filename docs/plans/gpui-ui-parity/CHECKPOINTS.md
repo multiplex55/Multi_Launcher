@@ -3680,3 +3680,7 @@ The shared Todo owner binds editing to the complete current record behind one un
 ### G12 Backlinks snippet offsets
 
 The shared projection retains the authored match when Unicode lowercasing changes the byte offset, including when a later contraction balances an earlier expansion. The frozen eager comparison and focused Unicode cases passed. The next retained Backlinks checkpoint uses this projection for all three tabs. [Evidence](VALIDATION_LOG.md#g12-backlinks-snippet-offsets)
+
+### G12 Note Details, Backlinks, and exact Todo destination
+
+The retained editor now exposes the stock Details links and editing paths, checked Related Notes, Mentions and Todos pages, rich preview Todo links, and the exact attached or native Todo destination. Paired captures identified source Find clipping and exposed a repeated dirty transfer failure. The corrected Windows candidate showed the complete Find result, handled the source menu, and retained the same Priority 43 through Pop Out and Dock. Cancel and file hash checks confirmed the fixture stayed intact. Attached placement, menu density and preview text styling remain open in the Notes family. Continue with the attached coordinate and placement owner, using the existing paired fixture. [Windows replay](evidence/visual/note-editor/README.md#corrected-find-and-repeated-todo-transfer) · [Verification](VALIDATION_LOG.md#corrected-notes-find-and-exact-todo-transfer) · [Windowing](DAILY_DRIVER_WINDOWING.md)

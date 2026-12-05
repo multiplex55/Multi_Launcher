@@ -1389,14 +1389,16 @@ impl HostedUtility for super::todo_view::TodoView {
     fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
     fn open(&self) -> bool { self.open }
     fn rehosting(&self) -> bool { self.rehosting }
-    fn transfer_source_current(&self, root: &RootWindow, window: &Window, _: &App, modal: bool) -> bool {
-        self.transfer_source_current(root, window, modal)
+    fn popout_activation_source(&self, root: &RootWindow) -> Option<(AnyWindowHandle, bool)> { self.note_popup_source(root) }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.transfer_source_current(root, window, cx, modal)
     }
     fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
         self.native.is_some_and(|native| {
             self.mounted(self.host.window_id(), self.popout) && self.rehosting && !self.busy
                 && !self.admission.is_fenced()
                 && current_foreground_identity() == Some(native.identity)
+                && self.note_opening_current(cx)
                 && Self::workspace(root).is_some_and(|view| view.read(cx).mount.matches(&self.mount))
                 && Self::popup(root).is_some_and(|popup| popup.window.window_id() == self.host.window_id() && popup.native == Some(native))
         })
@@ -1433,8 +1435,9 @@ impl HostedUtility for super::todo_view::TodoView {
     fn mounted(&self, id: WindowId, popout: bool) -> bool { self.mounted(id, popout) }
     fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_host(host, native, window, cx); }
     fn set_popout(&mut self, value: bool) { self.popout = value; }
-    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.rehosting = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) { self.finish_host_rehosting(value, cx); }
     fn set_error(&mut self, value: Option<String>) { self.feedback = value; }
+    fn popout_error(&self) -> Option<String> { self.feedback.clone() }
     fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
     fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_filter_after_dock(window, cx); }
     fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4232,6 +4235,12 @@ impl RootWindow {
                                 {
                                     T::set_error(view, Some(error));
                                 }
+                                if T::KIND == utility_mount::UtilityKind::TodoView
+                                    && T::popout_error(view).is_none()
+                                    && let Some(error) = native_popup_error.clone()
+                                {
+                                    T::set_error(view, Some(error));
+                                }
                                 view.set_rehosting(false, cx);
                                 if inherited.is_none() {
                                     let error = T::popout_error(view).or(native_popup_error)
@@ -4335,6 +4344,9 @@ impl RootWindow {
                     })
                     .unwrap_or(false);
                 if !committed {
+                    let prepare_error = (T::KIND == utility_mount::UtilityKind::TodoView && !transfer_ready)
+                        .then(|| cx.update(|app| T::popout_error(workspace.read(app))))
+                        .flatten();
                     let _ = restore_or_recover_dock_source(
                         &root,
                         &workspace,
@@ -4345,7 +4357,7 @@ impl RootWindow {
                         &source,
                         &mount,
                         transfer_ticket,
-                        Some(format!("Could not attach {} to the launcher.", T::TITLE)),
+                        Some(prepare_error.unwrap_or_else(|| format!("Could not attach {} to the launcher.", T::TITLE))),
                         cx,
                     );
                     return;
@@ -4382,6 +4394,7 @@ impl RootWindow {
                                 false,
                             ) && current_foreground_identity() == Some(native.identity)
                         });
+                    let mut dock_transfer_error = None;
                     let accepted = if accepted && transfer_ticket.is_some() {
                         let committed = update_kit_window_content(root_window, &workspace, cx, |view, window, cx| {
                             T::accept_dock_visibility_revision(view, revision);
@@ -4400,6 +4413,9 @@ impl RootWindow {
                             }
                             result
                         });
+                        if T::KIND == utility_mount::UtilityKind::TodoView {
+                            dock_transfer_error = committed.as_ref().ok().and_then(|result| result.as_ref().err()).cloned();
+                        }
                         matches!(committed, Ok(Ok(())))
                     } else {
                         accepted
@@ -4415,7 +4431,7 @@ impl RootWindow {
                             &source,
                             &mount,
                             transfer_ticket,
-                            Some(format!("Could not focus the launcher to dock {}.", T::TITLE)),
+                            Some(dock_transfer_error.unwrap_or_else(|| format!("Could not focus the launcher to dock {}.", T::TITLE))),
                             cx,
                         );
                         return;

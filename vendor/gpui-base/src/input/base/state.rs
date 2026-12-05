@@ -8447,6 +8447,58 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn textarea_centers_an_offscreen_find_range_without_taking_query_focus(cx: &mut TestAppContext) {
+        struct FindFixture {
+            query: Entity<crate::input::InputState>,
+            body: Entity<crate::input::TextareaState>,
+        }
+        impl Render for FindFixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().flex_col().size_full()
+                    .child(div().h(px(30.)).child(self.query.clone()))
+                    .child(div().h(px(120.)).overflow_hidden().child(self.body.clone()))
+            }
+        }
+
+        let mut fields = None;
+        let mut source = (0..80).map(|i| format!("source line {i}\n")).collect::<String>();
+        source.insert_str(0, "first sentinel\n");
+        let start = source.len();
+        source.push_str("sentinel in the second match\n");
+        let found = start..start + "sentinel".len();
+        source.push_str(&"more text\n".repeat(15));
+        let window = cx.open_window(size(px(500.), px(200.)), |window, cx| {
+            cx.set_global(Theme::default());
+            super::super::init(cx);
+            let query = cx.new(|cx| crate::input::InputState::new(window, cx).default_value("sentinel"));
+            let body = cx.new(|cx| crate::input::TextareaState::new(window, cx).auto_grow(1, 6).default_value(source));
+            fields = Some((query.clone(), body.clone()));
+            FindFixture { query, body }
+        });
+        let (query, body) = fields.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            query.focus_handle(cx).focus(window, cx);
+            body.update(cx, |body, cx| {
+                assert!(body.range_to_bounds(&found).is_none());
+                body.set_selected_range(found.clone(), cx);
+                body.reveal_range_centered(found.clone(), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(query.focus_handle(cx).is_focused(window));
+            let body = body.read(cx);
+            assert_eq!(body.selected_range(), found);
+            let row = body.range_to_bounds(&found).expect("selected source row was laid out");
+            let viewport = body.input_bounds();
+            assert!(row.top() >= viewport.top() && row.bottom() <= viewport.bottom());
+            assert!((row.center().y - viewport.center().y).abs() <= body.line_height().unwrap());
+        });
+    }
+
     /// Regression test: editing at a caret that sits far outside the viewport
     /// must reveal it in one frame. The cursor-follow in `layout_cursors` runs
     /// only on the frame the selection changes, so its old one-line step left
@@ -14534,6 +14586,30 @@ impl InputBaseState<crate::input::TextareaMode> {
     /// default plain-text layout needs no adjustment here.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_in_mode(window, cx)
+    }
+
+    /// Center an exact UTF-8 source range in the laid-out viewport without
+    /// changing focus, selection, or history. A tall range aligns its start.
+    pub fn reveal_range_centered(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let Some(line_height) = self.line_height() else {
+            return;
+        };
+        let height = self.input_bounds.size.height;
+        if height <= px(0.)
+            || range.start > range.end
+            || range.end > self.text.len()
+            || self.text.clip_offset(range.start, Bias::Left) != range.start
+            || self.text.clip_offset(range.end, Bias::Left) != range.end
+        {
+            return;
+        }
+        let start = line_height * self.display_map.offset_to_display_row(range.start, false);
+        let end = line_height * (self.display_map.offset_to_display_row(range.end, true) + 1);
+        let top = start - (height - (end - start)).max(px(0.)) * 0.5;
+        let minimum = (height - self.scroll_size.height).min(px(0.));
+        let mut offset = self.scroll_offset();
+        offset.y = (-top).clamp(minimum, px(0.));
+        self.set_scroll_offset(offset, cx);
     }
 
     pub fn set_auto_grow(&mut self, min_rows: usize, max_rows: usize, cx: &mut Context<Self>) {

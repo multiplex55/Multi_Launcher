@@ -277,9 +277,11 @@ impl Render for NoteEditorNativeWindow {
         let host = div()
             .id(SharedString::from(format!("note-editor-native-host-{}-{}", self.key.0, self.transition)))
             .key_context("NoteEditorWindow")
+            // Kit mounts the view in a block parent. Give the editor a
+            // definite client height so Details can shrink and scroll.
+            .size_full()
             .flex()
             .flex_col()
-            .flex_1()
             .min_h(px(0.0))
             .min_w(px(0.0));
         if let Some(editor) = self.editor.clone() {

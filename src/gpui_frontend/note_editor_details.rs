@@ -190,7 +190,8 @@ fn tag_search_destination_current(
 impl NoteEditor {
     pub(super) fn details_pane_is_visible(&self) -> bool {
         self.details.visible
-            && (self.settings.aliases_enabled
+            && (self.backlinks_visible()
+                || self.settings.aliases_enabled
                 || self.details.tags.as_ref().map_or_else(
                     || !note::extract_editor_tags(&self.preview_source).is_empty(),
                     |tags| !tags.is_empty(),
@@ -217,7 +218,7 @@ impl NoteEditor {
         let tags = self.render_details_tags(cx);
         let aliases = self.render_details_aliases(window, cx);
         let links = self.render_details_links(cx);
-        let sections = [tags, aliases, links];
+        let sections = [tags, aliases, links, self.render_backlinks(cx)];
         if sections.iter().all(Option::is_none) {
             return None;
         }
@@ -532,7 +533,7 @@ impl NoteEditor {
                 let path = self.note.path.clone();
                 self.open_checked_note_link(
                     NoteLinkTarget::DetailsQuery(wiki_query(raw).to_owned()),
-                    Some(receipt),
+                    NoteLinkOrigin::Details(receipt),
                     self.presentation_epoch,
                     &slug,
                     &path,

@@ -12,3 +12,8 @@ entities. Receipts bind the exact source and destination state and revalidate
 text, document revisions, selections, composition, and scroll before history
 moves. Masked or specially configured single-line inputs are refused. The
 existing Textarea API is retained. No registry source was changed.
+
+The local Textarea also exposes a range reveal that centers laid-out source
+text while another control, such as Find, keeps keyboard focus. It uses the
+editor's wrapped rows and scroll bounds and leaves selection and history
+alone. Ordinary caret-follow behavior continues to use the existing path.

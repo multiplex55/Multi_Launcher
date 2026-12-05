@@ -1,6 +1,7 @@
 use super::*;
 use crate::gpui_frontend::outline_moves::{self, ReviewId};
 use gpui_kit::base::input::ValidatedInputTransfer;
+use gpui_kit::component::button::ButtonCustomVariant;
 use multi_launcher::notes_markdown::{
     MarkdownHeading,
     section_move::{AnchorChange, PreparedSectionMove, SectionPlacement},
@@ -354,6 +355,12 @@ impl Outline {
         self.open
     }
 
+    pub(super) fn composing(&self, window: &mut Window, cx: &mut Context<NoteEditor>) -> bool {
+        self.inputs.fields.iter().any(|input| {
+            input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
+        })
+    }
+
     pub(super) fn pane_focus(&self) -> FocusHandle {
         self.pane_focus.clone()
     }
@@ -608,11 +615,7 @@ impl NoteEditor {
     ) -> bool {
         self.outline_move_context_current(stamp, window, cx)
             && !self.find_composing(window, cx)
-            && !self.outline.inputs.fields.iter().any(|input| {
-                input.update(cx, |input, cx| {
-                    input.marked_text_range(window, cx).is_some()
-                })
-            })
+            && !self.outline.composing(window, cx)
     }
 
     fn outline_drag_current(
@@ -1035,6 +1038,10 @@ impl NoteEditor {
         let filter = raw_filter.trim().to_lowercase();
         let palette = super::super::appearance::current(cx).palette;
         let border = super::super::appearance::to_hsla(palette.control_border);
+        let row_style = ButtonCustomVariant::new(cx)
+            .foreground(super::super::appearance::to_hsla(palette.primary_text))
+            .hover(super::super::appearance::to_hsla(palette.control_hover_fill))
+            .active(super::super::appearance::to_hsla(palette.selection_fill));
         let blocked = self.pending || self.transition_pending || self.decision.is_some();
         let moves_enabled = self.outline_move_input_current(&move_stamp, window, cx);
         let review = self
@@ -1092,7 +1099,7 @@ impl NoteEditor {
                 .id(("note-outline-row", start))
                 .relative()
                 .flex()
-                .items_start()
+                .items_center()
                 .gap_1()
                 .pl(px(12. * f32::from(heading.level.saturating_sub(1))))
                 .when(self.settings.collapsible_sections_enabled, |row| {
@@ -1108,8 +1115,7 @@ impl NoteEditor {
                     Button::new(("note-outline-heading", range.start as u64))
                         .label(heading.title.clone())
                         .accessibility_label(format!("Heading {}", heading.title))
-                        .small()
-                        .ghost()
+                        .custom(row_style)
                         .selected(selected == Some(index))
                         .track_focus(&focus)
                         .tab_stop(true)

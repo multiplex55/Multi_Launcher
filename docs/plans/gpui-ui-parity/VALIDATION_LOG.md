@@ -2203,3 +2203,17 @@ Candidate `A516AD21…` verified the 422 × 352 native Note size, both wide Alia
 ### G12 compact Details and exact Todo host delivery
 
 The grouped Windows candidates `5829A7A2…`, `4D7323F5…` and `A95FCDC5…` verified compact native Details scrolling with a visible preview, Text-first initial Todo editing, exact fresh native and previously attached Todo delivery, dirty Pop Out and Undo, dirty Dock from a freshly inherited Todo, and clean Dock. An ordinary dirty Pop Out followed by Dock still failed because a re-created Priority input acquired the numeric mask before its second transfer. Replay that exact two-way round trip after the constructor correction. All replay fixture files matched their seeds after cancellation and shutdown. [Native capture set](evidence/visual/note-editor/README.md#compact-details-and-exact-todo-host-transfers)
+
+Locked fast-dev launcher Nextest run `8c9103e5-643c-446e-8568-f1266cc2ab89` passed all 26 selected cases from the `A95FCDC5…` source before the repeated-transfer input constructor correction. It used the corrected console harness and covered Backlink paging and stale state, Note-only availability during Todo-store failure, font controls, Todo edit admission, Link note selection, and Priority motion. The group also reverified earlier Note Save and native acknowledgements, Quick Notes row receipts and the Details Tags, Alias and Links paths.
+
+### G12 paired Outline and Find
+
+Executable `A95FCDC5…` verified stock and GPUI Outline selection, exact subtree Move down, one-step source Undo, and continued preview Find at the matching source occurrence. Ctrl+F and Enter reached the second of two matches in both modes. GPUI clipped the selected source line at the bottom while the stock source revealed it. The paired captures also show the differences in Find bar width and Outline selection and density. Fixture notes and Todo data matched their initial hashes. [Paired Outline and Find screens](evidence/visual/note-editor/README.md#paired-outline-and-find-in-split)
+
+### Corrected Notes Find and exact Todo transfer
+
+The locked `AE2EFEDAB4E91D8F9358CAF05EDD28B3B7E4D942567EFCFC831E514112B3CF1A` Windows candidate verified the resized Split editor, source and preview match at 2/2, source context menu and Escape, rich preview Todo links from attached and native Notes, and Priority 43 retained through ordinary Pop Out and Dock. Cancel returned Priority 1. The launcher exited 0. The three Markdown files and Todo JSON matched their seed hashes. [Windows replay and capture](evidence/visual/note-editor/README.md#corrected-find-and-repeated-todo-transfer)
+
+Locked Nextest with the `fast-dev` profile, `--bin multi_launcher`, and the corrected Windows console runner passed 37/37 selected tests in run `8d67522f-be41-47c7-9735-833dd97ca0e8`. Selection covered Details, Aliases, Backlinks, text sizing, Outline, Find, rich Todo and callout projection, exact Todo editing and rehost receipts, checked Note Save, and Quick Notes action receipts. Nextest skipped 1021 unrelated tests.
+
+The standalone Kit test passed 1/1 in the existing isolated Kit copy with the exact current input source and `--locked --offline --features test-support --lib -j 1 textarea_centers_an_offscreen_find_range_without_taking_query_focus`. The repository-nested manifest hit Cargo's workspace discovery check. The isolated test requires Kit's existing `test-support` feature.

@@ -112,8 +112,8 @@ pub(super) struct PreparedInputs {
 
 impl FindOwner {
     pub(super) fn new(window: &mut Window, cx: &mut Context<NoteEditor>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
-        let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("Replace"));
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find in this note"));
+        let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with"));
         let query_sub = cx.subscribe_in(&query, window, |view: &mut NoteEditor, input: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<NoteEditor>| {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value().to_string();
@@ -142,8 +142,8 @@ impl FindOwner {
     ) -> Result<PreparedInputs, String> {
         let query_value = self.query.read(cx).value().to_string();
         let replacement_value = self.replacement.read(cx).value().to_string();
-        let query = cx.new(|cx| InputState::new(window, cx).default_value(query_value).placeholder("Find"));
-        let replacement = cx.new(|cx| InputState::new(window, cx).default_value(replacement_value).placeholder("Replace"));
+        let query = cx.new(|cx| InputState::new(window, cx).default_value(query_value).placeholder("Find in this note"));
+        let replacement = cx.new(|cx| InputState::new(window, cx).default_value(replacement_value).placeholder("Replace with"));
         let transfer_receipts = if transfer_state {
             Some((
                 self.query.read(cx)
@@ -333,11 +333,34 @@ impl NoteEditor {
             || self.find.query.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
             || self.find.replacement.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
     }
-    fn select_current_find(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn select_find_source_range(
+        &self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.body.update(cx, |body, cx| body.set_selected_range(range.clone(), cx));
+        let weak = cx.entity().downgrade();
+        let mount = self.mount.clone();
+        let receipt = self.find_receipt(cx);
+        window.on_next_frame(move |window, cx| {
+            let _ = weak.update(cx, |view, cx| {
+                if view.host.window_id() == window.window_handle().window_id()
+                    && mount.is_current() && mount.matches(&view.mount)
+                    && view.mode != NoteViewMode::Preview
+                    && receipt_current(view.find.model.is_open(), &receipt, &view.find_receipt(cx))
+                {
+                    view.body.update(cx, |body, cx| {
+                        if body.selected_range() == range {
+                            body.reveal_range_centered(range, cx);
+                        }
+                    });
+                }
+            });
+        });
+    }
+    fn select_current_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == NoteViewMode::Preview { return; }
         let content = self.body.read(cx).value();
         if let Some(found) = self.find.model.current_match(content.as_str()).cloned() {
-            self.body.update(cx, |body, cx| body.set_selected_range(found.byte_range, cx));
+            self.select_find_source_range(found.byte_range, window, cx);
         }
     }
     pub(super) fn sync_find_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -398,7 +421,7 @@ impl NoteEditor {
         let content = self.body.read(cx).value();
         let matched = if forward { self.find.model.next(content.as_str()) } else { self.find.model.previous(content.as_str()) }.cloned();
         if let Some(matched) = matched && self.mode != NoteViewMode::Preview {
-            self.body.update(cx, |body, cx| body.set_selected_range(matched.byte_range, cx));
+            self.select_find_source_range(matched.byte_range, window, cx);
         }
         self.sync_find_preview(cx);
         self.find.query.focus_handle(cx).focus(window, cx);
@@ -469,17 +492,30 @@ impl NoteEditor {
         let current = self.find.model.current_index(source.as_str()).map_or(0, |index| index + 1);
         let receipt = self.find_receipt(cx);
         let blocked = self.pending || self.transition_pending || self.decision.is_some();
-        let mut first = div().flex().gap_2().items_center().child(Input::new(&self.find.query).readonly(blocked).aria_label("Find note text")).child(Label::new(format!("{current} / {count}")));
-        let mut second = div().flex().gap_2().items_center().child(Input::new(&self.find.replacement).readonly(blocked).aria_label("Replace note text"));
+        let mut first = div().flex().flex_wrap().gap_1().items_center()
+            .child(Label::new("Find"))
+            .child(div().w(px(220.)).flex_shrink_0().child(
+                Input::new(&self.find.query).small().readonly(blocked).aria_label("Find note text"),
+            ))
+            .child(Label::new(format!("{current}/{count}")));
+        let mut second = div().flex().flex_wrap().gap_1().items_center()
+            .child(div().w(px(180.)).flex_shrink_0().child(
+                Input::new(&self.find.replacement).small().readonly(blocked).aria_label("Replace note text"),
+            ));
         let mut notice = None;
         let reveal_notice = self.find.preview_match.as_ref().and_then(PreviewMatch::reveal_in_edit_notice);
-        for (index, action, label) in [(0, FindAction::Previous, "Previous"), (1, FindAction::Next, "Next"), (2, FindAction::ReplaceCurrent, "Replace Current"), (3, FindAction::ReplaceAll, "Replace All"), (4, FindAction::Close, "Close Find"), (5, FindAction::ToggleReplace, "Replace"), (6, FindAction::Reveal, "Reveal in Edit")] {
+        for (index, action, label) in [(0, FindAction::Previous, "Prev"), (1, FindAction::Next, "Next"), (2, FindAction::ReplaceCurrent, "Replace"), (3, FindAction::ReplaceAll, "Replace All"), (4, FindAction::Close, "Close"), (5, FindAction::ToggleReplace, "Replace"), (6, FindAction::Reveal, "Reveal in Edit")] {
             let captured = receipt.clone();
             let reveal = if action == FindAction::Reveal {
                 self.find.preview_match.as_ref().map(|status| status.receipt().clone())
             } else { None };
             let button = Button::new(SharedString::from(format!("note-find-{index}-{}-{}-{}-{}-{}", receipt.epoch, receipt.presentation, receipt.content, receipt.query, receipt.navigation)))
-                .label(label).track_focus(&self.find.controls[index]).tab_stop(true).disabled(blocked
+                .label(if action == FindAction::ToggleReplace {
+                    if self.find.replace_open { "\u{25be} Replace" } else { "\u{25b8} Replace" }
+                } else { label })
+                .small()
+                .when(action == FindAction::ToggleReplace, |button| button.ghost().accessibility_label("Replace"))
+                .track_focus(&self.find.controls[index]).tab_stop(true).disabled(blocked
                     || (matches!(action, FindAction::Previous | FindAction::Next | FindAction::ReplaceAll) && count == 0)
                     || (action == FindAction::ReplaceCurrent && current == 0))
                 .on_click(cx.listener(move |view, _, window, cx| {

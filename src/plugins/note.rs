@@ -555,7 +555,7 @@ fn extract_links(content: &str) -> Vec<String> {
     links
 }
 
-fn extract_entity_refs(content: &str) -> Vec<EntityRef> {
+pub fn extract_entity_refs(content: &str) -> Vec<EntityRef> {
     let searchable = content_without_fenced_code(content);
     let mut refs = Vec::new();
     for token in searchable.split_whitespace() {

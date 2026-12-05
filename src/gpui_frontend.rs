@@ -2815,6 +2815,7 @@ struct RootWindow {
     quick_notes_retiring: Vec<RetiringHashWindow>,
     quick_notes_host_authority: Arc<quick_notes_host::HostAuthority>,
     note_editors: note_editor::Owner,
+    note_font_size: Entity<note_editor::NoteFontSize>,
     note_image_viewers: std::collections::HashMap<std::path::PathBuf, note_image_viewer::Session>,
     note_image_viewer_retiring: Vec<RetiringHashWindow>,
     note_print_retiring: Vec<RetiringHashWindow>,
@@ -18391,8 +18392,7 @@ impl RootWindow {
                 view.read(cx).destination_current(window, receipt)
             }),
             utility_mount::UtilityKind::TodoView => self.todo_view.as_ref().is_some_and(|view| {
-                let view = view.read(cx);
-                view.mounted(window, false) && receipt.matches(&view.mount) && receipt.is_current()
+                view.read(cx).note_destination_current(window, receipt, cx)
             }),
             utility_mount::UtilityKind::FileLock => self.file_lock_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
@@ -19694,6 +19694,7 @@ pub(crate) fn run_foundation_window(
                 quick_notes_retiring: Vec::new(),
                 quick_notes_host_authority: Arc::new(quick_notes_host::HostAuthority::default()),
                 note_editors: note_editor::Owner::default(),
+                note_font_size: cx.new(|_| note_editor::NoteFontSize::default()),
                 note_image_viewers: Default::default(),
                 note_image_viewer_retiring: Vec::new(),
                 note_print_retiring: Vec::new(),
@@ -21210,7 +21211,6 @@ pub(crate) fn run_foundation_window(
                                 let note_form_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteForm).map(|(receipt, _)| receipt);
                                 let note_print_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NotePrint).map(|(receipt, _)| receipt);
                                 let note_image_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteImageViewer).map(|(receipt, _)| receipt);
-                                let todo_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TodoView).and_then(|_| root.todo_view.as_ref()).cloned();
                                 let todo_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TodoView).map(|(receipt, _)| receipt.clone());
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
                                 let unused_assets_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::UnusedNoteAssets).and_then(|_| root.unused_note_assets.as_ref()).cloned();
@@ -21272,7 +21272,7 @@ pub(crate) fn run_foundation_window(
                                 let plugin_editor_view = plugin_editor_receipt.as_ref().and_then(|_| root.plugin_editor.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
                                 let paste_settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::PastePlaybackSettings);
-                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && todo_view.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
+                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && todo_receipt.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
                                 if let Some(receipt) = studio_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_markdown_studio_dock(receipt, window, cx);
@@ -21423,13 +21423,10 @@ pub(crate) fn run_foundation_window(
                                     }
                                 } else if let Some(view) = unused_assets_view {
                                     utility_focus_delivered = unused_note_assets::focus_dock_destination(root, &view, window, cx);
-                                } else if let (Some(view), Some(receipt)) = (todo_view, todo_receipt) {
-                                    if root.utility_destination_current(utility_mount::UtilityKind::TodoView, &receipt, window.window_handle().window_id(), cx) {
-                                        root.raise_todo_workspace(window, cx);
-                                        utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.owns_focus(window, cx) })
-                                            && root.floating_workspace.focused_window() == Some(todo_view::FLOATING_KEY)
-                                            && root.utility_destination_current(utility_mount::UtilityKind::TodoView, &receipt, window.window_handle().window_id(), cx);
-                                    }
+                                } else if let Some(receipt) = todo_receipt {
+                                    utility_focus_delivered = dock_reveal.as_ref().is_some_and(|(gesture, _, _)| {
+                                        root.focus_todo_reveal_destination(&receipt, gesture.source, window, cx)
+                                    });
                                 } else if let Some(view) = file_lock_view {
                                     root.raise_file_lock_workspace(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.choose_focus.is_focused(window) });
@@ -21837,6 +21834,8 @@ pub(crate) fn run_foundation_window(
                                 update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
                                     root.native_window == Some(native_window)
                                         && root.utility_destination_current(*kind, &reveal.mount, window.window_handle().window_id(), app)
+                                        && (*kind != utility_mount::UtilityKind::TodoView
+                                            || root.todo_reveal_focus_is_current(&reveal.mount, reveal.gesture.source, window, app))
                                         && (*kind != utility_mount::UtilityKind::Json
                                             || root.json_view.as_ref().is_some_and(|view| {
                                                 view.read(app).focus.is_focused(window)
