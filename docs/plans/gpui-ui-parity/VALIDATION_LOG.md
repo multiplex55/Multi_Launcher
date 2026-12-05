@@ -2163,3 +2163,7 @@ Locked fast-dev launcher Nextest run `c9513f46-5e2c-438b-8fef-72643202b620` pass
 ### Notes paired candidate Browse and Alias crash
 
 The lock-built `e02a8d069` dual-frontend Windows candidate opened both Quick Notes Browse routes on identical profile seeds. The stock and GPUI compact frames and row menus were captured. GPUI Escape dismissed the menu. Paired observations identified compact preview density and window geometry differences, and a duplicate accessibility node crash in the two-alias Note on Manage aliases, reproduced on direct Open and in Edit. The stock Backlinks Todo destination opened the exact fixture entry. No paired note bytes changed. [Browse comparison](evidence/visual/quick-notes/README.md#paired-browse-and-row-menu-on-the-alias-checkpoint) · [Editor diagnosis](evidence/visual/note-editor/README.md#paired-candidate-details-crash-and-stock-todo-destination)
+
+### P0.09 Shared Note Backlinks projection
+
+Locked fast-dev library Nextest run `8d3255c2-39e5-4b20-93eb-b183fbf31b53` passed all 11 selected tests. The batch covers the stock frozen eager comparison, fenced-code exclusions, page clamping, Unicode snippet boundary repair, four stock Alias operations and the existing wiki, HTTPS and Quick Notes preview extraction cases. Independent review confirmed projection and typed route equivalence and identified an inherited valid-offset case where a lowercasing expansion can shift a snippet away from its match. GPUI Backlinks runtime and paired replay remain open. [Checkpoint](CHECKPOINTS.md#p009-shared-note-backlinks-projection)

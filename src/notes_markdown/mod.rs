@@ -1,5 +1,6 @@
 pub mod alias_metadata;
 pub mod authoring;
+pub mod backlinks;
 pub mod callouts;
 pub mod headings;
 pub mod html;

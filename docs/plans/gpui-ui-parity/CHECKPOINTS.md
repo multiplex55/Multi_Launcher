@@ -3664,3 +3664,7 @@ The Links strip uses the shared stock extraction, wiki-first order and independe
 ### P0.09 Checked Note Details Aliases
 
 The retained Alias fields appear between Tags and Links. The stock Alias metadata transformations are shared. Add, Rename and Remove use checked full-draft Save and retain the draft and field input on conflict or failure. Alias inputs participate in checked rehosting and keep their own keyboard history. The stock Manage aliases route, Unicode Add and full dirty draft save have Windows reference. Current GPUI paired interaction remains open. Continue with Backlinks and its Note and Todo opens. [Evidence](VALIDATION_LOG.md#p009-checked-note-details-aliases) · [Continuation](PROGRESS.md#current-resume-point) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+### P0.09 Shared Note Backlinks projection
+
+The stock Note Editor uses the shared typed Note and Todo backlink projection. It preserves the stock categories, order, reasons, and pagination adapter. Unicode snippet slices that previously fell outside valid UTF-8 boundaries now use authored character boundaries. A valid but shifted snippet after a long Unicode lowercase expansion remains open for the Backlinks integration batch. GPUI Backlinks still requires retained state and exact Note and Todo destinations. The [stock Todo capture](evidence/visual/note-editor/README.md#paired-candidate-details-crash-and-stock-todo-destination) confirms the attached Todo editor dependency. [Evidence](VALIDATION_LOG.md#p009-shared-note-backlinks-projection)

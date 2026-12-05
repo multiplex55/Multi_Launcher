@@ -5,6 +5,13 @@ use super::markdown_outline::{
 };
 use crate::actions::screenshot::{Mode as ScreenshotMode, capture};
 use crate::common::slug::slugify;
+use crate::notes_markdown::backlinks::{BacklinkRow, BacklinkTarget, backlink_rows_for_note};
+#[cfg(test)]
+use crate::notes_markdown::backlinks::{
+    NOTE_REFRESH_OBSERVER, NoteRefreshDurationKind, NoteRefreshObservation,
+    NoteRefreshObservationScope, NoteRefreshObservationTimer, NoteRefreshObserverHandle,
+    content_without_fenced_code, extract_snippet_around, note_reference_needles,
+};
 use crate::notes_markdown::alias_metadata::{add_alias_metadata, remove_alias_metadata, rename_alias_metadata};
 use crate::diagram::{DiagramSourceCopy, DiagramSourceCopyOrigin};
 use crate::file_search::actions::{
@@ -92,198 +99,6 @@ fn effective_note_font_size(ctx: &egui::Context, local_size: f32) -> f32 {
         .map(|theme| theme.metrics.body_text_size / 14.0)
         .unwrap_or(1.0);
     local_size * overall_scale
-}
-
-// C1-B attribution is compiled only into test builds and is active only while
-// a test owns a `NoteRefreshObservationScope`. It intentionally does not feed
-// the existing Track C collector or alter frozen C0/C1-A result artifacts.
-#[cfg(test)]
-#[derive(Clone, Copy)]
-enum NoteRefreshStringClass {
-    Needles = 0,
-    FencedContent = 1,
-    Snippet = 2,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy)]
-enum NoteRefreshDurationKind {
-    Refresh,
-    Snapshot,
-    TodoLoad,
-    LabelMapBuild,
-    FusedTraversal,
-    DerivedInstall,
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct NoteRefreshFusedTraversalObservation {
-    calls: u64,
-    todo_visits: u64,
-    note_visits: u64,
-    elapsed_nanos: u64,
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct NoteRefreshObservation {
-    refresh_calls: u64,
-    successful_recomputes: u64,
-    failed_snapshots: u64,
-    snapshot_calls: u64,
-    snapshot_successes: u64,
-    todo_load_calls: u64,
-    label_map_visits: u64,
-    fused_traversal: NoteRefreshFusedTraversalObservation,
-    fenced_content_calls: u64,
-    fenced_input_bytes: u64,
-    fenced_output_bytes: u64,
-    materialized_string_counts: [u64; 3],
-    materialized_string_len_bytes: [u64; 3],
-    materialized_string_capacity_bytes: [u64; 3],
-    refresh_elapsed_nanos: u64,
-    snapshot_elapsed_nanos: u64,
-    todo_load_elapsed_nanos: u64,
-    label_map_build_elapsed_nanos: u64,
-    derived_install_elapsed_nanos: u64,
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-struct NoteRefreshObserverHandle(std::rc::Rc<std::cell::RefCell<NoteRefreshObservation>>);
-
-#[cfg(test)]
-impl NoteRefreshObserverHandle {
-    fn current() -> Option<Self> {
-        NOTE_REFRESH_OBSERVER.with(|observer| observer.borrow().clone())
-    }
-
-    fn record(&self, update: impl FnOnce(&mut NoteRefreshObservation)) {
-        update(&mut self.0.borrow_mut());
-    }
-
-    fn record_materialized_string(&self, class: NoteRefreshStringClass, value: &String) {
-        self.record(|observation| {
-            let index = class as usize;
-            observation.materialized_string_counts[index] =
-                observation.materialized_string_counts[index].saturating_add(1);
-            observation.materialized_string_len_bytes[index] =
-                observation.materialized_string_len_bytes[index].saturating_add(value.len() as u64);
-            observation.materialized_string_capacity_bytes[index] = observation
-                .materialized_string_capacity_bytes[index]
-                .saturating_add(value.capacity() as u64);
-        });
-    }
-
-    fn add_elapsed(&self, kind: NoteRefreshDurationKind, elapsed_nanos: u64) {
-        self.record(|observation| match kind {
-            NoteRefreshDurationKind::Refresh => {
-                observation.refresh_elapsed_nanos = observation
-                    .refresh_elapsed_nanos
-                    .saturating_add(elapsed_nanos);
-            }
-            NoteRefreshDurationKind::Snapshot => {
-                observation.snapshot_elapsed_nanos = observation
-                    .snapshot_elapsed_nanos
-                    .saturating_add(elapsed_nanos);
-            }
-            NoteRefreshDurationKind::TodoLoad => {
-                observation.todo_load_elapsed_nanos = observation
-                    .todo_load_elapsed_nanos
-                    .saturating_add(elapsed_nanos);
-            }
-            NoteRefreshDurationKind::LabelMapBuild => {
-                observation.label_map_build_elapsed_nanos = observation
-                    .label_map_build_elapsed_nanos
-                    .saturating_add(elapsed_nanos);
-            }
-            NoteRefreshDurationKind::FusedTraversal => {
-                observation.fused_traversal.elapsed_nanos = observation
-                    .fused_traversal
-                    .elapsed_nanos
-                    .saturating_add(elapsed_nanos);
-            }
-            NoteRefreshDurationKind::DerivedInstall => {
-                observation.derived_install_elapsed_nanos = observation
-                    .derived_install_elapsed_nanos
-                    .saturating_add(elapsed_nanos);
-            }
-        });
-    }
-}
-
-#[cfg(test)]
-struct NoteRefreshObservationTimer {
-    observer: Option<NoteRefreshObserverHandle>,
-    kind: NoteRefreshDurationKind,
-    started: Option<Instant>,
-}
-
-#[cfg(test)]
-impl NoteRefreshObservationTimer {
-    fn start(observer: Option<NoteRefreshObserverHandle>, kind: NoteRefreshDurationKind) -> Self {
-        let started = observer.as_ref().map(|_| Instant::now());
-        Self {
-            observer,
-            kind,
-            started,
-        }
-    }
-}
-
-#[cfg(test)]
-impl Drop for NoteRefreshObservationTimer {
-    fn drop(&mut self) {
-        if let (Some(observer), Some(started)) = (&self.observer, self.started) {
-            observer.add_elapsed(
-                self.kind,
-                started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static NOTE_REFRESH_OBSERVER: std::cell::RefCell<Option<NoteRefreshObserverHandle>> = const {
-        std::cell::RefCell::new(None)
-    };
-}
-
-#[cfg(test)]
-struct NoteRefreshObservationScope {
-    handle: NoteRefreshObserverHandle,
-    previous: Option<NoteRefreshObserverHandle>,
-}
-
-#[cfg(test)]
-impl NoteRefreshObservationScope {
-    fn new() -> Self {
-        let handle = NoteRefreshObserverHandle(std::rc::Rc::new(std::cell::RefCell::new(
-            NoteRefreshObservation::default(),
-        )));
-        let previous =
-            NOTE_REFRESH_OBSERVER.with(|observer| observer.borrow_mut().replace(handle.clone()));
-        Self { handle, previous }
-    }
-
-    fn snapshot(&self) -> NoteRefreshObservation {
-        self.handle.0.borrow().clone()
-    }
-
-    fn reset(&self) {
-        *self.handle.0.borrow_mut() = NoteRefreshObservation::default();
-    }
-}
-
-#[cfg(test)]
-impl Drop for NoteRefreshObservationScope {
-    fn drop(&mut self) {
-        NOTE_REFRESH_OBSERVER.with(|observer| {
-            *observer.borrow_mut() = self.previous.take();
-        });
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -472,17 +287,6 @@ impl BacklinkTab {
             BacklinkTab::Mentions => "Mentions",
         }
     }
-}
-
-#[derive(Clone)]
-struct BacklinkRow {
-    title: String,
-    type_badge: String,
-    updated: String,
-    snippet: String,
-    reason: String,
-    note_slug: Option<String>,
-    todo_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2600,7 +2404,7 @@ impl NotePanel {
                 .iter()
                 .skip(page * BACKLINK_PAGE_SIZE)
                 .take(BACKLINK_PAGE_SIZE)
-                .map(|row| (&row.note_slug, &row.todo_id, &row.type_badge))
+                .map(|row| (row.note_slug(), row.todo_id(), &row.type_badge))
                 .collect::<Vec<_>>();
             (self.backlink_tab as u8, page, subjects)
         });
@@ -8129,7 +7933,7 @@ impl NotePanel {
             let page_rows: Vec<BacklinkRow> = rows[page_start..page_end].to_vec();
             for row in &page_rows {
                 let token =
-                    egui::Id::new(("backlink", &row.note_slug, &row.todo_id, &row.type_badge))
+                    egui::Id::new(("backlink", row.note_slug(), row.todo_id(), &row.type_badge))
                         .value();
                 ui.scope_builder(
                     egui::UiBuilder::new().id(egui::Id::new((
@@ -8147,10 +7951,9 @@ impl NotePanel {
                             super::jump_mode::TargetKind::Button,
                         );
                         if resp.clicked() {
-                            if let Some(slug) = &row.note_slug {
-                                self.activate_note_reference(app, slug);
-                            } else if let Some(todo_id) = &row.todo_id {
-                                self.activate_todo_reference(app, todo_id);
+                            match &row.target {
+                                BacklinkTarget::Note(slug) => self.activate_note_reference(app, slug),
+                                BacklinkTarget::Todo(id) => self.activate_todo_reference(app, id),
                             }
                         }
                         ui.horizontal_wrapped(|ui| {
@@ -8168,10 +7971,9 @@ impl NotePanel {
                             super::jump_mode::TargetKind::Button,
                         );
                         if open.clicked() {
-                            if let Some(slug) = &row.note_slug {
-                                self.activate_note_reference(app, slug);
-                            } else if let Some(todo_id) = &row.todo_id {
-                                self.activate_todo_reference(app, todo_id);
+                            match &row.target {
+                                BacklinkTarget::Note(slug) => self.activate_note_reference(app, slug),
+                                BacklinkTarget::Todo(id) => self.activate_todo_reference(app, id),
                             }
                         }
                     },
@@ -11206,62 +11008,6 @@ fn insert_tag_menu(
     inserted
 }
 
-fn extract_snippet_around(content: &str, needle: &str) -> String {
-    const WINDOW: usize = 44;
-    #[cfg(test)]
-    let observer = NoteRefreshObserverHandle::current();
-    let compact = content.replace('\n', " ");
-    #[cfg(test)]
-    if let Some(observer) = &observer {
-        observer.record_materialized_string(NoteRefreshStringClass::Snippet, &compact);
-    }
-    if compact.is_empty() {
-        let output = String::new();
-        #[cfg(test)]
-        if let Some(observer) = &observer {
-            observer.record_materialized_string(NoteRefreshStringClass::Snippet, &output);
-        }
-        return output;
-    }
-    let lower = compact.to_lowercase();
-    #[cfg(test)]
-    if let Some(observer) = &observer {
-        observer.record_materialized_string(NoteRefreshStringClass::Snippet, &lower);
-    }
-    let needle_lower = needle.to_lowercase();
-    #[cfg(test)]
-    if let Some(observer) = &observer {
-        observer.record_materialized_string(NoteRefreshStringClass::Snippet, &needle_lower);
-    }
-    if let Some(pos) = lower.find(&needle_lower) {
-        let start = pos.saturating_sub(WINDOW);
-        let end = (pos + needle_lower.len() + WINDOW).min(compact.len());
-        let mut out = compact[start..end].trim().to_string();
-        #[cfg(test)]
-        if let Some(observer) = &observer {
-            observer.record_materialized_string(NoteRefreshStringClass::Snippet, &out);
-        }
-        if start > 0 {
-            out = format!("…{out}");
-            #[cfg(test)]
-            if let Some(observer) = &observer {
-                observer.record_materialized_string(NoteRefreshStringClass::Snippet, &out);
-            }
-        }
-        if end < compact.len() {
-            out.push('…');
-        }
-        out
-    } else {
-        let output = compact.chars().take(90).collect::<String>();
-        #[cfg(test)]
-        if let Some(observer) = &observer {
-            observer.record_materialized_string(NoteRefreshStringClass::Snippet, &output);
-        }
-        output
-    }
-}
-
 fn format_note_editor_timestamp<Tz>(timestamp: DateTime<Tz>) -> String
 where
     Tz: TimeZone,
@@ -11276,232 +11022,6 @@ where
 
 fn format_note_editor_timestamp_now() -> String {
     format_note_editor_timestamp(Local::now())
-}
-
-fn format_note_updated(note: &Note) -> String {
-    std::fs::metadata(&note.path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(|t| {
-            chrono::DateTime::<chrono::Local>::from(t)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        })
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn content_without_fenced_code(content: &str) -> String {
-    #[cfg(test)]
-    let observer = NoteRefreshObserverHandle::current();
-    let mut out = String::new();
-    let mut in_code = false;
-    for line in content.lines() {
-        if line.trim_start().starts_with("```") {
-            in_code = !in_code;
-            out.push('\n');
-            continue;
-        }
-        if !in_code {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    #[cfg(test)]
-    if let Some(observer) = &observer {
-        observer.record(|observation| {
-            observation.fenced_content_calls = observation.fenced_content_calls.saturating_add(1);
-            observation.fenced_input_bytes = observation
-                .fenced_input_bytes
-                .saturating_add(content.len() as u64);
-            observation.fenced_output_bytes = observation
-                .fenced_output_bytes
-                .saturating_add(out.len() as u64);
-        });
-        observer.record_materialized_string(NoteRefreshStringClass::FencedContent, &out);
-    }
-    out
-}
-
-fn note_reference_needles(current: &Note) -> Vec<(String, String)> {
-    #[cfg(test)]
-    let observer = NoteRefreshObserverHandle::current();
-    let mut needles = vec![
-        (format!("[[{}]]", current.title), "wiki title".to_string()),
-        (format!("[[{}]]", current.slug), "wiki slug".to_string()),
-        (
-            format!("link://note/{}", current.slug),
-            "link id".to_string(),
-        ),
-        (
-            format!("@note:{}", current.slug),
-            "note mention".to_string(),
-        ),
-    ];
-    #[cfg(test)]
-    if let Some(observer) = &observer {
-        for (needle, reason) in &needles {
-            observer.record_materialized_string(NoteRefreshStringClass::Needles, needle);
-            observer.record_materialized_string(NoteRefreshStringClass::Needles, reason);
-        }
-    }
-    if let Some(alias) = current.alias.as_deref().filter(|a| !a.trim().is_empty()) {
-        let alias_needle = format!("[[{}]]", alias.trim());
-        let alias_reason = "wiki alias".to_string();
-        #[cfg(test)]
-        if let Some(observer) = &observer {
-            observer.record_materialized_string(NoteRefreshStringClass::Needles, &alias_needle);
-            observer.record_materialized_string(NoteRefreshStringClass::Needles, &alias_reason);
-        }
-        needles.push((alias_needle, alias_reason));
-    }
-    needles.sort();
-    needles.dedup();
-    needles
-}
-
-struct PreparedBacklinkRows {
-    linked_todos: Vec<BacklinkRow>,
-    related_notes: Vec<BacklinkRow>,
-    mentions: Vec<BacklinkRow>,
-}
-
-fn backlink_rows_for_note(
-    current_note: &Note,
-    todos: &[crate::plugins::todo::TodoEntry],
-    notes: &[Note],
-) -> PreparedBacklinkRows {
-    #[cfg(test)]
-    let observer = NoteRefreshObserverHandle::current();
-    #[cfg(test)]
-    if let Some(observer) = &observer {
-        observer.record(|observation| {
-            observation.fused_traversal.calls = observation.fused_traversal.calls.saturating_add(1);
-        });
-    }
-    #[cfg(test)]
-    let _fused_observation_timer = NoteRefreshObservationTimer::start(
-        observer.clone(),
-        NoteRefreshDurationKind::FusedTraversal,
-    );
-
-    let mut prepared = PreparedBacklinkRows {
-        linked_todos: Vec::new(),
-        related_notes: Vec::new(),
-        mentions: Vec::new(),
-    };
-    let current_slug = current_note.slug.as_str();
-    let needles = note_reference_needles(current_note);
-    let current_searchable = content_without_fenced_code(&current_note.content);
-
-    for todo in todos {
-        #[cfg(test)]
-        if let Some(observer) = &observer {
-            observer.record(|observation| {
-                observation.fused_traversal.todo_visits =
-                    observation.fused_traversal.todo_visits.saturating_add(1);
-            });
-        }
-        let matched = todo
-            .entity_refs
-            .iter()
-            .any(|r| r.kind == crate::common::entity_ref::EntityKind::Note && r.id == current_slug)
-            .then(|| {
-                (
-                    format!("@note:{current_slug}"),
-                    "todo linked to note".to_string(),
-                )
-            })
-            .or_else(|| {
-                needles
-                    .iter()
-                    .find(|(needle, _)| todo.text.contains(needle))
-                    .cloned()
-            });
-        let current_note_mentions_todo = !todo.id.is_empty()
-            && (current_searchable.contains(&format!("@todo:{}", todo.id))
-                || current_note.entity_refs.iter().any(|r| {
-                    r.kind == crate::common::entity_ref::EntityKind::Todo && r.id == todo.id
-                }));
-        let matched = matched.or_else(|| {
-            current_note_mentions_todo.then(|| {
-                (
-                    format!("@todo:{}", todo.id),
-                    "note mentions todo".to_string(),
-                )
-            })
-        });
-        if let Some((needle, reason)) = matched {
-            let row = BacklinkRow {
-                title: todo.text.clone(),
-                type_badge: "Todo".to_string(),
-                updated: "n/a".to_string(),
-                snippet: extract_snippet_around(&todo.text, &needle),
-                reason,
-                note_slug: None,
-                todo_id: Some(todo.id.clone()),
-            };
-            // Todo relationships intentionally appear in both categories.
-            prepared.linked_todos.push(row.clone());
-            prepared.mentions.push(row);
-        }
-    }
-
-    for note in notes {
-        #[cfg(test)]
-        if let Some(observer) = &observer {
-            observer.record(|observation| {
-                observation.fused_traversal.note_visits =
-                    observation.fused_traversal.note_visits.saturating_add(1);
-            });
-        }
-        if note.slug == current_slug {
-            continue;
-        }
-        let searchable = content_without_fenced_code(&note.content);
-        let matched = note
-            .links
-            .iter()
-            .any(|l| l == current_slug)
-            .then(|| (format!("[[{current_slug}"), "wiki link".to_string()))
-            .or_else(|| {
-                note.entity_refs
-                    .iter()
-                    .any(|r| {
-                        r.kind == crate::common::entity_ref::EntityKind::Note
-                            && r.id == current_slug
-                    })
-                    .then(|| {
-                        (
-                            format!("@note:{current_slug}"),
-                            "entity reference".to_string(),
-                        )
-                    })
-            })
-            .or_else(|| {
-                needles
-                    .iter()
-                    .find(|(needle, _)| searchable.contains(needle))
-                    .cloned()
-            });
-        if let Some((needle, reason)) = matched {
-            let is_mention = reason.contains("mention") || reason.contains("entity");
-            let row = BacklinkRow {
-                title: note.title.clone(),
-                type_badge: "Note".to_string(),
-                updated: format_note_updated(note),
-                snippet: extract_snippet_around(&searchable, &needle),
-                reason,
-                note_slug: Some(note.slug.clone()),
-                todo_id: None,
-            };
-            if is_mention {
-                prepared.mentions.push(row);
-            } else {
-                prepared.related_notes.push(row);
-            }
-        }
-    }
-    prepared
 }
 
 #[cfg(test)]
@@ -11589,8 +11109,8 @@ mod tests {
                 signature.bytes(row.updated.as_bytes());
                 signature.bytes(row.snippet.as_bytes());
                 signature.bytes(row.reason.as_bytes());
-                signature.bytes(row.note_slug.as_deref().unwrap_or_default().as_bytes());
-                signature.bytes(row.todo_id.as_deref().unwrap_or_default().as_bytes());
+                signature.bytes(row.note_slug().unwrap_or_default().as_bytes());
+                signature.bytes(row.todo_id().unwrap_or_default().as_bytes());
             }
         }
         let mut todos = panel.derived.todo_label_map.iter().collect::<Vec<_>>();
@@ -11721,8 +11241,7 @@ mod tests {
                     updated: "n/a".into(),
                     snippet: track_c_eager_snippet(&todo.text, &needle),
                     reason,
-                    note_slug: None,
-                    todo_id: Some(todo.id.clone()),
+                    target: BacklinkTarget::Todo(todo.id.clone()),
                 });
             }
         }
@@ -11776,8 +11295,7 @@ mod tests {
                         updated,
                         snippet: track_c_eager_snippet(&searchable, &needle),
                         reason,
-                        note_slug: Some(note.slug.clone()),
-                        todo_id: None,
+                        target: BacklinkTarget::Note(note.slug.clone()),
                     });
                 }
             }
@@ -11975,8 +11493,7 @@ mod tests {
                         updated: "n/a".into(),
                         snippet: extract_snippet_around(&todo.text, &needle),
                         reason,
-                        note_slug: None,
-                        todo_id: Some(todo.id.clone()),
+                        target: BacklinkTarget::Todo(todo.id.clone()),
                     };
                     work.snippet_calls = work.snippet_calls.saturating_add(1);
                     rows[0].push(row.clone());
@@ -12022,8 +11539,7 @@ mod tests {
                         updated: track_c_prepared_updated(&source.path),
                         snippet: extract_snippet_around(&source.fenced_searchable, &needle),
                         reason,
-                        note_slug: Some(source.slug.clone()),
-                        todo_id: None,
+                        target: BacklinkTarget::Note(source.slug.clone()),
                     };
                     work.metadata_reads = work.metadata_reads.saturating_add(1);
                     work.snippet_calls = work.snippet_calls.saturating_add(1);
@@ -13703,7 +13219,7 @@ mod tests {
                 .derived
                 .backlink_rows_linked_todos
                 .iter()
-                .any(|row| row.todo_id.as_deref() == Some("todo-close-save")),
+                .any(|row| row.todo_id() == Some("todo-close-save")),
             "saved outgoing TODO reference appears in the refreshed derived rows"
         );
     }
@@ -14471,7 +13987,7 @@ mod tests {
         assert_eq!(
             first.rows[1]
                 .iter()
-                .filter_map(|row| row.note_slug.as_deref())
+                .filter_map(|row| row.note_slug())
                 .collect::<Vec<_>>(),
             [
                 "fenced-wiki",
@@ -14484,25 +14000,25 @@ mod tests {
         assert!(
             first.rows[1]
                 .iter()
-                .all(|row| row.note_slug.as_deref() != Some("fenced-prose"))
+                .all(|row| row.note_slug() != Some("fenced-prose"))
         );
         assert!(first.rows[2].iter().any(|row| {
-            row.note_slug.as_deref() == Some("suffix-source") && row.reason == "note mention"
+            row.note_slug() == Some("suffix-source") && row.reason == "note mention"
         }));
         assert!(first.rows[2].iter().any(|row| {
-            row.todo_id.as_deref() == Some("draft-outgoing") && row.reason == "note mentions todo"
+            row.todo_id() == Some("draft-outgoing") && row.reason == "note mentions todo"
         }));
         assert_eq!(
             first.rows[0]
                 .iter()
-                .map(|row| row.todo_id.as_deref().unwrap_or_default())
+                .map(|row| row.todo_id().unwrap_or_default())
                 .collect::<Vec<_>>(),
             ["todo-typed", "todo-needle", "draft-outgoing"]
         );
 
         let with_metadata = first.rows[1]
             .iter()
-            .find(|row| row.note_slug.as_deref() == Some("fenced-wiki"))
+            .find(|row| row.note_slug() == Some("fenced-wiki"))
             .expect("canonical wiki row is present")
             .updated
             .clone();
@@ -14512,7 +14028,7 @@ mod tests {
         let after_file_removal = assert_matches_frozen(&projection);
         let without_metadata = after_file_removal.rows[1]
             .iter()
-            .find(|row| row.note_slug.as_deref() == Some("fenced-wiki"))
+            .find(|row| row.note_slug() == Some("fenced-wiki"))
             .expect("canonical wiki row remains after metadata disappears")
             .updated
             .clone();
@@ -16182,8 +15698,8 @@ mod tests {
                     row.updated.clone(),
                     row.snippet.clone(),
                     row.reason.clone(),
-                    row.note_slug.clone(),
-                    row.todo_id.clone(),
+                    row.note_slug().map(str::to_owned),
+                    row.todo_id().map(str::to_owned),
                 )
             })
             .collect()
@@ -16196,7 +15712,7 @@ mod tests {
             .iter()
             .map(|row| {
                 (
-                    row.note_slug.clone().unwrap_or_default(),
+                    row.note_slug().map(str::to_owned).unwrap_or_default(),
                     row.title.clone(),
                     row.reason.clone(),
                 )
@@ -16212,9 +15728,8 @@ mod tests {
             .backlink_rows_mentions
             .iter()
             .filter_map(|row| {
-                row.note_slug
-                    .as_ref()
-                    .map(|slug| (slug.clone(), row.title.clone(), row.reason.clone()))
+                row.note_slug()
+                    .map(|slug| (slug.to_owned(), row.title.clone(), row.reason.clone()))
             })
             .collect::<Vec<_>>();
         rows.sort_unstable();
@@ -21371,7 +20886,7 @@ More text.
         let related = backlink_rows_signature(&prepared.related_notes);
         let ordered_todo_rows = |rows: &[BacklinkRow]| {
             rows.iter()
-                .map(|row| (row.title.clone(), row.todo_id.clone()))
+                .map(|row| (row.title.clone(), row.todo_id().map(str::to_owned)))
                 .collect::<Vec<_>>()
         };
         let expected_todo_order = [
@@ -21408,7 +20923,7 @@ More text.
             prepared
                 .related_notes
                 .iter()
-                .map(|row| row.note_slug.as_deref().unwrap())
+                .map(|row| row.note_slug().unwrap())
                 .collect::<Vec<_>>(),
             vec!["primary-link", "wiki-wins", "fenced-wiki"]
         );
@@ -21416,7 +20931,7 @@ More text.
             prepared
                 .mentions
                 .iter()
-                .filter_map(|row| row.note_slug.as_deref())
+                .filter_map(|row| row.note_slug())
                 .collect::<Vec<_>>(),
             vec!["entity-wins", "text-mention"]
         );
@@ -21424,26 +20939,26 @@ More text.
             prepared
                 .related_notes
                 .iter()
-                .find(|row| row.note_slug.as_deref() == Some("fenced-wiki"))
+                .find(|row| row.note_slug() == Some("fenced-wiki"))
                 .is_some_and(|row| row.reason == "wiki link"),
             "raw canonical wiki links retain precedence even when their source text is fenced"
         );
         assert_eq!(prepared.linked_todos[0].reason, "todo linked to note");
         assert_eq!(prepared.linked_todos[1].reason, "note mention");
         assert_eq!(prepared.linked_todos[2].reason, "note mentions todo");
-        assert_eq!(prepared.linked_todos[4].todo_id.as_deref(), Some(""));
+        assert_eq!(prepared.linked_todos[4].todo_id(), Some(""));
         assert_eq!(prepared.related_notes[1].reason, "wiki link");
         assert_eq!(prepared.mentions[7].reason, "entity reference");
         assert_eq!(prepared.mentions[8].reason, "note mention");
         assert!(prepared.mentions.iter().all(|row| {
-            row.note_slug.as_deref() != Some("fenced-prose")
-                && row.note_slug.as_deref() != Some("ambiguous-source")
+            row.note_slug() != Some("fenced-prose")
+                && row.note_slug() != Some("ambiguous-source")
         }));
         assert!(
             prepared
                 .mentions
                 .iter()
-                .find(|row| row.note_slug.as_deref() == Some("text-mention"))
+                .find(|row| row.note_slug() == Some("text-mention"))
                 .is_some_and(|row| row.snippet.contains("東京"))
         );
         assert_eq!(linked.as_slice(), &mentions[..linked.len()]);
@@ -21859,8 +21374,7 @@ link://note/central-note
             updated: String::new(),
             snippet: "Linked from here".into(),
             reason: "Reference".into(),
-            note_slug: Some("remaining".into()),
-            todo_id: None,
+            target: BacklinkTarget::Note("remaining".into()),
         }];
         ctx.run_ui(egui::RawInput::default(), |ui| {
             panel.render_backlinks(ui, &mut app);
@@ -22101,7 +21615,7 @@ Body with [[Other]]"
 
         let linked = &panel.derived.backlink_rows_linked_todos;
         assert_eq!(linked.len(), 1);
-        assert_eq!(linked[0].todo_id.as_deref(), Some(todo_id));
+        assert_eq!(linked[0].todo_id(), Some(todo_id));
         assert_eq!(linked[0].title, "Readable linked todo label");
         assert_eq!(linked[0].type_badge, "Todo");
         assert_eq!(linked[0].reason, "todo linked to note");
