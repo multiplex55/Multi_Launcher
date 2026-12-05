@@ -2937,11 +2937,19 @@ impl NoteEditor {
             self.open_preview_todo(href, window, cx);
             return;
         }
+        if let Some(target) = self.preview_source_map.task_wiki_target(href).map(str::to_owned) {
+            self.open_checked_note_link(NoteLinkTarget::DetailsQuery(target), NoteLinkOrigin::Preview, presentation, source_slug, source_path, mount, window, cx);
+            return;
+        }
         if self.images_as_links && let Some(span) = image_upload::image_preview_link_range(href) {
             self.open_preview_image_link(span, window, cx);
             return;
         }
         let Ok(url) = url::Url::parse(href) else { return; };
+        if matches!(url.scheme(), "http" | "https") {
+            self.open_checked_web_link(href, None, mount, window, cx);
+            return;
+        }
         let Some(slug) = multi_launcher::notes_markdown::links::note_url_slug(&url).filter(|slug| !slug.is_empty()).map(str::to_owned) else { return; };
         if slug == self.note.slug { return; }
         self.open_checked_note_link(NoteLinkTarget::ExactSlug(slug), NoteLinkOrigin::Preview, presentation, source_slug, source_path, mount, window, cx);

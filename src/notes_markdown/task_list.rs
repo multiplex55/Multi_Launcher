@@ -8,6 +8,101 @@ use super::{
 pub const TASK_LIST_LINE_RE: &str =
     r"^(\s*[-*]\s+\[( |x|X)\]\s*)(.*?)(\s*<!--\s*ml:todo:([A-Za-z0-9:_-]+)\s*-->\s*)?$";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskLabelKind<'a> {
+    Text,
+    Wiki(&'a str),
+    Web(&'a str),
+    Todo(&'a str),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct TaskLabelPart<'a> {
+    pub source: Range<usize>,
+    pub visible: Range<usize>,
+    pub kind: TaskLabelKind<'a>,
+}
+
+/// The inline dialect used by the Note preview for a task label.
+pub fn inline_task_label(text: &str) -> impl Iterator<Item = TaskLabelPart<'_>> {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let remaining = text.get(offset..)?;
+        if remaining.is_empty() { return None; }
+        let start = offset;
+        let next_markup = [
+            remaining.find("[["),
+            remaining.find('[').filter(|relative| {
+                let start = offset + relative;
+                start == 0 || text.as_bytes()[start - 1] != b'!'
+            }),
+            remaining.find("@todo:"),
+        ].into_iter().flatten().min();
+        let part = match next_markup {
+            Some(0) => task_label_markup(remaining, start).unwrap_or_else(|| {
+                let end = start + remaining.chars().next().expect("nonempty task label").len_utf8();
+                task_label_plain(start..end)
+            }),
+            Some(next) => task_label_plain(start..start + next),
+            None => task_label_plain(start..text.len()),
+        };
+        offset = part.source.end;
+        Some(part)
+    })
+}
+
+fn task_label_plain(source: Range<usize>) -> TaskLabelPart<'static> {
+    TaskLabelPart { visible: source.clone(), source, kind: TaskLabelKind::Text }
+}
+
+fn task_label_markup(remaining: &str, offset: usize) -> Option<TaskLabelPart<'_>> {
+    if let Some(rest) = remaining.strip_prefix("[[")
+        && let Some(end) = rest.find("]]")
+    {
+        let inner = &rest[..end];
+        let (target, label, label_start) = match inner.split_once('|') {
+            Some((target, label)) => (target, label, offset + 3 + target.len()),
+            None => (inner, inner, offset + 2),
+        };
+        let start = label_start + label.len() - label.trim_start().len();
+        return Some(TaskLabelPart {
+            source: offset..offset + end + 4,
+            visible: start..start + label.trim().len(),
+            kind: TaskLabelKind::Wiki(target.trim()),
+        });
+    }
+    if let Some(rest) = remaining.strip_prefix('[')
+        && let Some((label, url)) = rest.split_once("](")
+        && let Some((url, _)) = url.split_once(')')
+        && (url.starts_with("http://") || url.starts_with("https://"))
+    {
+        return Some(TaskLabelPart {
+            source: offset..offset + label.len() + url.len() + 4,
+            visible: offset + 1..offset + 1 + label.len(),
+            kind: TaskLabelKind::Web(url),
+        });
+    }
+    let id = remaining.strip_prefix("@todo:")?;
+    let len = id.bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        .count();
+    (len > 0).then(|| {
+        let span = offset..offset + "@todo:".len() + len;
+        TaskLabelPart {
+            source: span.clone(),
+            visible: span,
+            kind: TaskLabelKind::Todo(&id[..len]),
+        }
+    })
+}
+
+pub fn task_label_source_range(content: &str, task: &MarkdownTaskItem) -> Option<Range<usize>> {
+    let tail = content.get(task.marker_byte_range.end..task.line_byte_range.end)?;
+    let start = task.marker_byte_range.end + tail.len() - tail.trim_start().len();
+    let end = start + task.text.len();
+    (content.get(start..end)? == task.text).then_some(start..end)
+}
+
 pub fn parse_task_items(content: &str) -> Vec<MarkdownTaskItem> {
     let lines = line_spans(content);
     let code_lines = fenced_code_line_mask(&lines);
@@ -127,6 +222,28 @@ fn fence_info(trimmed: &str) -> Option<(u8, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_label_parts_share_exact_visible_ranges_and_link_targets() {
+        let source = "  - [x] x **bold** [[ peer | Café ]] [web](https://example.invalid) @todo:item_1";
+        let task = parse_task_items(source).pop().unwrap();
+        let span = task_label_source_range(source, &task).unwrap();
+        assert_eq!(span.start, task.marker_byte_range.end + 1);
+        let label = &source[span];
+        let parts: Vec<_> = inline_task_label(label).collect();
+        let visible: Vec<_> = parts.iter().map(|part| (&label[part.visible.clone()], part.kind)).collect();
+        assert_eq!(
+            visible,
+            [
+                ("x **bold** ", TaskLabelKind::Text),
+                ("Café", TaskLabelKind::Wiki("peer")),
+                (" ", TaskLabelKind::Text),
+                ("web", TaskLabelKind::Web("https://example.invalid")),
+                (" ", TaskLabelKind::Text),
+                ("@todo:item_1", TaskLabelKind::Todo("item_1")),
+            ],
+        );
+    }
 
     #[test]
     fn parses_dash_and_star_checked_and_unchecked_markers() {

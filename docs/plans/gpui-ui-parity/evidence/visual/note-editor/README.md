@@ -204,3 +204,16 @@ Both previews showed the literal emphasis, wiki syntax and Todo token in the ATX
 | --- | --- | --- |
 | Literal ATX and Setext headings in Split | [Capture](egui/literal-heading-egui-split.jpg) | [Capture](gpui/literal-heading-gpui-split.jpg) |
 | Folded first section and Find 2/2 | [Capture](egui/literal-heading-egui-find-second.jpg) | [Capture](gpui/literal-heading-gpui-find-second.jpg) |
+
+### Literal task labels and checked destinations
+
+Explicit egui and GPUI on the same locked `50D35CE92B6791841FBA156838183A067653018D5162DE3C7208D0039647FF8F` Windows candidate used byte-identical dark fixtures and matching 1040 × 420 Note frames at (17, 47). Both rendered the literal `**Tâche**`, the wiki alias, the raw Todo token and the authored web label. The ordinary preview line displayed the resolved task title. The stock reference and GPUI both opened exact Parity Peer from the wiki label. On the linked candidate both opened the exact Todo at Priority 1 below the source Note. Split Find `Peer label` showed 1/1 and highlighted the authored alias and task row in both frontends. Both processes exited 0, and the four notes and Todo JSON matched the seed hashes.
+
+GPUI task controls still use closer horizontal spacing and a different checkbox appearance. The Web label was observed and the checked URL policy was tested, with external browser activation still open.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Literal task and ordinary preview in Render | [Capture](egui/literal-task-egui-render.jpg) | [Capture](gpui/literal-task-gpui-render.jpg) |
+| Alias Find in Split | [Capture](egui/literal-task-egui-find.jpg) | [Capture](gpui/literal-task-gpui-find.jpg) |
+
+[Exact GPUI task destination](gpui/literal-task-gpui-todo.jpg)

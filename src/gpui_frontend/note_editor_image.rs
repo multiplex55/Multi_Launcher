@@ -5,7 +5,9 @@ use multi_launcher::notes_markdown::MarkdownSection;
 use multi_launcher::notes_markdown::callouts::parse_callouts;
 use multi_launcher::notes_markdown::links::project_wiki_links_with_rewrites;
 use multi_launcher::notes_markdown::publication::{parse_note_image_target, split_note_image_target};
-use multi_launcher::notes_markdown::task_list::parse_task_items;
+use multi_launcher::notes_markdown::task_list::{
+    TaskLabelKind, inline_task_label, parse_task_items, task_label_source_range,
+};
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::{
     borrow::Cow,
@@ -22,6 +24,7 @@ const MIN_IMAGE_WIDTH: f32 = 20.0;
 const MAX_IMAGE_WIDTH: f32 = 4096.0;
 const IMAGE_LINK_PREFIX: &str = "note-image://open/";
 const TODO_LINK_PREFIX: &str = "note-todo://preview/";
+const TASK_WIKI_PREFIX: &str = "note-task-wiki://preview/";
 static TODO_TOKEN: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"@todo:([A-Za-z0-9_-]+)").unwrap());
 
@@ -32,10 +35,13 @@ pub(super) struct PreviewSourceMap {
     image_rewrites: Vec<PreviewRewrite>,
     wiki_rewrites: Vec<PreviewRewrite>,
     task_rewrites: Vec<PreviewRewrite>,
+    task_label_rewrites: Vec<PreviewRewrite>,
     heading_rewrites: Vec<PreviewRewrite>,
     callout_rewrites: Vec<PreviewRewrite>,
     todo_rewrites: Vec<PreviewRewrite>,
     todo_occurrences: HashMap<String, PreviewTodoOccurrence>,
+    literal_todo_labels: HashSet<Range<usize>>,
+    task_wiki_targets: HashMap<String, String>,
     pub(super) callouts: Arc<[PreviewCallout]>,
 }
 
@@ -64,6 +70,10 @@ struct PreviewRewrite {
 impl PreviewSourceMap {
     pub(super) fn todo_occurrence(&self, href: &str) -> Option<&PreviewTodoOccurrence> {
         self.todo_occurrences.get(href)
+    }
+
+    pub(super) fn task_wiki_target(&self, href: &str) -> Option<&str> {
+        self.task_wiki_targets.get(href).map(String::as_str)
     }
 
     fn push_copied(copied: &mut Vec<(Range<usize>, usize)>, source: Range<usize>, output: usize) {
@@ -113,7 +123,8 @@ impl PreviewSourceMap {
             let image = project_rewrite_boundary(&self.image_rewrites, position)?;
             let wiki = project_rewrite_boundary(&self.wiki_rewrites, image)?;
             let task = project_rewrite_boundary(&self.task_rewrites, wiki)?;
-            let heading = project_rewrite_boundary(&self.heading_rewrites, task)?;
+            let task_label = project_rewrite_boundary(&self.task_label_rewrites, task)?;
+            let heading = project_rewrite_boundary(&self.heading_rewrites, task_label)?;
             let callout = project_rewrite_boundary(&self.callout_rewrites, heading)?;
             project_rewrite_boundary(&self.todo_rewrites, callout)
         };
@@ -154,6 +165,34 @@ impl PreviewProjection<'_> {
     fn record_rewrite(&mut self, source: Range<usize>, output_start: usize) {
         self.rewrites.push(PreviewRewrite { source, output: output_start..self.text.len() });
     }
+}
+
+fn emit_literal_label(
+    source: &str,
+    range: Range<usize>,
+    output: &mut String,
+    copied: &mut Vec<(Range<usize>, usize)>,
+) {
+    for (offset, character) in source[range.clone()].char_indices() {
+        if character.is_ascii_punctuation() { output.push('\\'); }
+        let offset = range.start + offset;
+        PreviewSourceMap::push_copied(copied, offset..offset + character.len_utf8(), output.len());
+        output.push(character);
+    }
+}
+
+fn rebase_with_literal_labels(
+    map: &mut PreviewSourceMap,
+    copied: Vec<(Range<usize>, usize)>,
+    literal_copies: Vec<(Range<usize>, usize)>,
+) {
+    let earlier = std::mem::take(&mut map.copied);
+    let mut first = 0;
+    for (copied, output) in copied {
+        rebase_copied_range(&earlier, &mut first, copied, output, &mut map.copied);
+    }
+    map.copied.extend(literal_copies);
+    map.copied.sort_unstable_by_key(|(source, _)| source.start);
 }
 
 // Compose an emitted copied range with the prior projection's copied bytes.
@@ -332,6 +371,11 @@ pub(super) fn project_rich_note_preview_with_todos(
     literal_headings: &[MarkdownSection],
 ) -> (String, PreviewSourceMap) {
     let (text, map) = project_note_preview_with_tasks(source, slug, images_as_links, task_lists);
+    let (text, map) = if task_lists {
+        project_literal_task_labels(source, text, map)
+    } else {
+        (text, map)
+    };
     let (text, map) = project_literal_section_headings(source, text, map, literal_headings);
     let (text, map) = if callouts {
         project_note_preview_with_callouts(source, text, map)
@@ -371,6 +415,92 @@ fn heading_title_spans(source: &str, section: &MarkdownSection) -> Option<Vec<Ra
     Some(rows.into_iter().map(|(_, span)| span).collect())
 }
 
+fn project_literal_task_labels(
+    source: &str, text: String, mut map: PreviewSourceMap,
+) -> (String, PreviewSourceMap) {
+    let capped = &source[..map.capped_source_len];
+    let tasks = parse_task_items(capped);
+    if !tasks.iter().any(|task| task.text.bytes().any(|byte| byte.is_ascii_punctuation())) {
+        return (text, map);
+    }
+    let mut markers = HashSet::new();
+    let mut reserved_links = HashSet::new();
+    for (event, span) in Parser::new_ext(&text, Options::ENABLE_TASKLISTS).into_offset_iter() {
+        match event {
+            Event::TaskListMarker(_) => { markers.insert(span); }
+            Event::Start(Tag::Link { dest_url, .. }) if dest_url.starts_with(TASK_WIKI_PREFIX) => {
+                reserved_links.insert(dest_url.into_string());
+            }
+            _ => {}
+        }
+    }
+    let mut projected = PreviewProjection {
+        source: &text, text: String::new(), copied: Vec::new(), rewrites: Vec::new(),
+    };
+    let mut literal_copies = Vec::new();
+    let mut cursor = 0;
+    let mut next_wiki = 0;
+    let mut expansion_budget = 128 * 1024;
+    for task in tasks {
+        if (task.line_byte_range.end == capped.len() && capped.len() < source.len())
+            || !task.text.bytes().any(|byte| byte.is_ascii_punctuation())
+        { continue; }
+        let Some(marker) = map.project(task.marker_byte_range.clone()) else { continue; };
+        if !markers.contains(&marker) { continue; }
+        let Some(label) = task_label_source_range(source, &task) else { continue; };
+        let Some(whole) = map.project_section_range(source, label.clone()) else { continue; };
+        if whole.start < cursor || label.len() > expansion_budget { continue; }
+
+        projected.copy(cursor..whole.start);
+        let output = projected.text.len();
+        for part in inline_task_label(&source[label.clone()]) {
+            let source_span = label.start + part.source.start..label.start + part.source.end;
+            let visible = label.start + part.visible.start..label.start + part.visible.end;
+            match part.kind {
+                TaskLabelKind::Text => {
+                    emit_literal_label(source, visible, &mut projected.text, &mut literal_copies);
+                }
+                TaskLabelKind::Todo(_) => {
+                    PreviewSourceMap::push_copied(&mut literal_copies, visible.clone(), projected.text.len());
+                    projected.text.push_str(&source[visible.clone()]);
+                    map.literal_todo_labels.insert(visible);
+                }
+                TaskLabelKind::Wiki(target) if !target.is_empty() && !visible.is_empty() => {
+                    let href = loop {
+                        let href = format!("{TASK_WIKI_PREFIX}{next_wiki}");
+                        next_wiki += 1;
+                        if !reserved_links.contains(&href) { break href; }
+                    };
+                    projected.text.push('[');
+                    emit_literal_label(source, visible, &mut projected.text, &mut literal_copies);
+                    let _ = write!(projected.text, "]({href})");
+                    map.task_wiki_targets.insert(href, target.to_owned());
+                }
+                TaskLabelKind::Web(target) => {
+                    if let Ok(url) = url::Url::parse(target) {
+                        projected.text.push('[');
+                        emit_literal_label(source, visible, &mut projected.text, &mut literal_copies);
+                        let _ = write!(projected.text, "](<{url}>)");
+                    } else {
+                        emit_literal_label(source, source_span, &mut projected.text, &mut literal_copies);
+                    }
+                }
+                TaskLabelKind::Wiki(_) => {}
+            }
+        }
+        expansion_budget = expansion_budget.saturating_sub(
+            (projected.text.len() - output).saturating_sub(whole.len()),
+        );
+        cursor = whole.end;
+        projected.record_rewrite(whole, output);
+    }
+    if projected.rewrites.is_empty() { return (text, map); }
+    projected.copy(cursor..text.len());
+    rebase_with_literal_labels(&mut map, projected.copied, literal_copies);
+    map.task_label_rewrites = projected.rewrites;
+    (projected.text, map)
+}
+
 fn project_literal_section_headings(
     source: &str,
     text: String,
@@ -399,14 +529,7 @@ fn project_literal_section_headings(
         projected.text.push(' ');
         for (index, title) in title_spans.into_iter().enumerate() {
             if index > 0 { projected.text.push(' '); }
-            for (offset, character) in source[title.clone()].char_indices() {
-                if character.is_ascii_punctuation() { projected.text.push('\\'); }
-                let offset = title.start + offset;
-                PreviewSourceMap::push_copied(
-                    &mut title_copies, offset..offset + character.len_utf8(), projected.text.len(),
-                );
-                projected.text.push(character);
-            }
+            emit_literal_label(source, title, &mut projected.text, &mut title_copies);
         }
         let written = &source[heading.byte_range.clone()];
         projected.text.push_str(if written.ends_with("\r\n") { "\r\n" }
@@ -416,13 +539,7 @@ fn project_literal_section_headings(
     }
     if projected.rewrites.is_empty() { return (text, map); }
     projected.copy(cursor..text.len());
-    let earlier = std::mem::take(&mut map.copied);
-    let mut first = 0;
-    for (copied, output) in projected.copied {
-        rebase_copied_range(&earlier, &mut first, copied, output, &mut map.copied);
-    }
-    map.copied.extend(title_copies);
-    map.copied.sort_unstable_by_key(|(source, _)| source.start);
+    rebase_with_literal_labels(&mut map, projected.copied, title_copies);
     map.heading_rewrites = projected.rewrites;
     (projected.text, map)
 }
@@ -553,7 +670,8 @@ fn project_preview_todos(
             next_key += 1;
             if !existing.contains(&href) { break href; }
         };
-        candidates.push(PreviewTodoCandidate { token: whole, id: id.range(), authored, href });
+        let literal = map.literal_todo_labels.contains(&authored);
+        candidates.push(PreviewTodoCandidate { token: whole, id: id.range(), authored, href, literal });
     }
     if candidates.is_empty() { return (text, map); }
     let (mut projected, mut occurrences) = emit_preview_todos(&text, &candidates, labels);
@@ -591,6 +709,7 @@ struct PreviewTodoCandidate {
     id: Range<usize>,
     authored: Range<usize>,
     href: String,
+    literal: bool,
 }
 
 fn emit_preview_todos<'a>(
@@ -618,7 +737,13 @@ fn emit_preview_todos<'a>(
             label_budget -= cost;
             true
         }).unwrap_or(id);
-        if label == id && !id.contains('_') {
+        if candidate.literal {
+            for (offset, character) in text[candidate.token.clone()].char_indices() {
+                if character.is_ascii_punctuation() { projected.text.push('\\'); }
+                let offset = candidate.token.start + offset;
+                projected.copy(offset..offset + character.len_utf8());
+            }
+        } else if label == id && !id.contains('_') {
             projected.copy(candidate.id.clone());
         } else {
             for character in label.chars() {
@@ -943,6 +1068,31 @@ mod tests {
         project_rich_note_preview_with_todos, wheel_image_width,
     };
     use gpui_kit::{ImageSource, Resource, point, px};
+
+    #[test]
+    fn rich_task_label_keeps_literal_markup_and_exact_link_actions() {
+        let source = concat!(
+            "- [ ] **plain** [[peer|Café]] [example](https://example.invalid) @todo:item_1\n\n",
+            "[authored](note-task-wiki://preview/0) and ordinary @todo:item_1\n",
+        );
+        let labels = std::collections::HashMap::from([("item_1".into(), "Task title".into())]);
+        let (preview, map) = project_rich_note_preview_with_todos(
+            source, "note", false, true, true, &labels, &[],
+        );
+        let plain: String = pulldown_cmark::Parser::new_ext(
+            &preview, pulldown_cmark::Options::ENABLE_TASKLISTS,
+        ).filter_map(|event| match event {
+            pulldown_cmark::Event::Text(text) => Some(text.to_string()),
+            _ => None,
+        }).collect();
+        assert!(plain.contains("**plain** Café example @todo:item_1"), "{preview}");
+        assert!(plain.contains("ordinary Task title"));
+        assert_eq!(map.task_wiki_target("note-task-wiki://preview/0"), None);
+        assert_eq!(map.task_wiki_target("note-task-wiki://preview/1"), Some("peer"));
+        assert_eq!(map.todo_occurrences.len(), 2);
+        let token = source.find("@todo:item_1").unwrap();
+        assert!(map.project(token..token + "@todo:item_1".len()).is_some());
+    }
 
     #[test]
     fn literal_fold_headings_keep_authored_find_ranges_and_leave_body_links_live() {

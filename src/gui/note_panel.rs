@@ -329,10 +329,7 @@ fn task_text_source_range(
     content: &str,
     task_item: &MarkdownTaskItem,
 ) -> Option<std::ops::Range<usize>> {
-    let line = content.get(task_item.line_byte_range.clone())?;
-    let start = line.find(task_display_text(task_item))?;
-    let absolute_start = task_item.line_byte_range.start + start;
-    Some(absolute_start..absolute_start + task_display_text(task_item).len())
+    crate::notes_markdown::task_list::task_label_source_range(content, task_item)
 }
 
 fn clamp_char_index(s: &str, char_index: usize) -> usize {
@@ -3817,15 +3814,11 @@ impl NotePanel {
                     task.line_byte_range.start <= found.byte_range.start
                         && found.byte_range.end <= task.line_byte_range.end
                 })
-                .map(|task| (task.line_byte_range.clone(), task.text.clone()))
+                .cloned()
         } else {
             None
         };
-        if let Some((line_range, task_text)) = task
-            && let Some(line) = self.note.content.get(line_range.clone())
-            && let Some(start) = line.find(&task_text)
-        {
-            let text_range = line_range.start + start..line_range.start + start + task_text.len();
+        if let Some(text_range) = task.as_ref().and_then(|task| task_text_source_range(&self.note.content, task)) {
             let visible = inline_note_visible_ranges(&self.note.content, text_range);
             return Some(
                 if visible.iter().any(|range| {
@@ -9770,166 +9763,82 @@ impl NotePanel {
         text: &str,
         source_start: usize,
     ) {
+        use crate::notes_markdown::task_list::{TaskLabelKind, inline_task_label};
+
         let font = FontId::proportional(effective_note_font_size(ui.ctx(), app.note_font_size));
         #[cfg(test)]
         {
             self.last_inline_note_font_size = Some(font.size);
         }
-        let mut cursor = 0;
-
-        while cursor < text.len() {
-            let remaining = &text[cursor..];
-            let next_wiki = remaining.find("[[");
-            let next_markdown = remaining.find('[').filter(|idx| {
-                let byte_idx = cursor + idx;
-                byte_idx == 0 || text.as_bytes().get(byte_idx - 1) != Some(&b'!')
-            });
-            let next_todo = remaining.find("@todo:");
-
-            let Some(next) = [next_wiki, next_markdown, next_todo]
-                .into_iter()
-                .flatten()
-                .min()
-            else {
-                ui.label(RichText::new(remaining).font(font.clone()));
-                break;
-            };
-
-            if next > 0 {
-                ui.label(RichText::new(&remaining[..next]).font(font.clone()));
-                cursor += next;
-                continue;
-            }
-
-            if let Some(rest) = text[cursor..].strip_prefix("[[")
-                && let Some(end) = rest.find("]]")
-            {
-                let link_text = &rest[..end];
-                let (target, label) = link_text
-                    .split_once('|')
-                    .map(|(target, alias)| (target.trim(), alias.trim()))
-                    .unwrap_or_else(|| (link_text.trim(), link_text.trim()));
-                let offset = source_start + cursor;
-                let resp = ui
-                    .scope_builder(
+        for part in inline_task_label(text) {
+            let offset = source_start + part.source.start;
+            let label = &text[part.visible];
+            match part.kind {
+                TaskLabelKind::Text => {
+                    ui.label(RichText::new(label).font(font.clone()));
+                }
+                TaskLabelKind::Wiki(target) => {
+                    let response = ui.scope_builder(
                         egui::UiBuilder::new().id(egui::Id::new((
-                            "preview-wiki",
-                            self.prompt_identity,
-                            offset,
+                            "preview-wiki", self.prompt_identity, offset,
                         ))),
                         |ui| ui.link(RichText::new(label).font(font.clone())),
-                    )
-                    .inner;
-                self.jump_target(
-                    ui,
-                    &resp,
-                    format!("preview/wiki/{offset}"),
-                    "Open note link",
-                    super::jump_mode::TargetKind::Button,
-                );
-                if resp.clicked() {
-                    match resolve_note_query(target) {
+                    ).inner;
+                    self.jump_target(
+                        ui, &response, format!("preview/wiki/{offset}"), "Open note link",
+                        super::jump_mode::TargetKind::Button,
+                    );
+                    if response.clicked() {
+                        match resolve_note_query(target) {
                             NoteTarget::Resolved(slug) => self.activate_note_reference(app, &slug),
                             NoteTarget::Ambiguous(slugs) => app.report_error("ui operation", format!(
                                 "Ambiguous link [[{target}]]; use [[slug:<slug>]] or [[path:<file.md>]]. Candidates: {}",
                                 slugs.join(", ")
                             )),
                             NoteTarget::Broken => {
-                                app.report_error(
-                                    "ui operation",
-                                    format!("Broken note link: [[{target}]]"),
-                                );
+                                app.report_error("ui operation", format!("Broken note link: [[{target}]]"));
                                 self.activate_note_reference(app, &slugify(target));
                             }
                         }
-                }
-                cursor += 2 + end + 2;
-                continue;
-            }
-
-            if text[cursor..].starts_with('[')
-                && let Some(label_end) = text[cursor + 1..].find("](")
-            {
-                let label_end = cursor + 1 + label_end;
-                let url_start = label_end + 2;
-                if let Some(url_end_offset) = text[url_start..].find(')') {
-                    let url_end = url_start + url_end_offset;
-                    let label = &text[cursor + 1..label_end];
-                    let url = &text[url_start..url_end];
-                    if url.starts_with("http://") || url.starts_with("https://") {
-                        let offset = source_start + cursor;
-                        let response = ui
-                            .scope_builder(
-                                egui::UiBuilder::new().id(egui::Id::new((
-                                    "preview-http",
-                                    self.prompt_identity,
-                                    offset,
-                                ))),
-                                |ui| {
-                                    ui.style_mut().override_font_id = Some(font.clone());
-                                    let response = ui.hyperlink_to(label, url);
-                                    self.retain_hyperlink(ui, &response);
-                                    response
-                                },
-                            )
-                            .inner;
-                        self.jump_target(
-                            ui,
-                            &response,
-                            format!("preview/http/{offset}"),
-                            "Open web link",
-                            super::jump_mode::TargetKind::Button,
-                        );
-                        cursor = url_end + 1;
-                        continue;
                     }
                 }
-            }
-
-            if let Some(rest) = text[cursor..].strip_prefix("@todo:") {
-                let id_len = rest
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-                    .count();
-                if id_len > 0 {
-                    let todo_id = &rest[..id_len];
-                    let offset = source_start + cursor;
-                    let resp = ui
-                        .scope_builder(
-                            egui::UiBuilder::new().id(egui::Id::new((
-                                "preview-todo",
-                                self.prompt_identity,
-                                offset,
-                            ))),
-                            |ui| {
-                                ui.link(
-                                    RichText::new(format!("@todo:{todo_id}")).font(font.clone()),
-                                )
-                            },
-                        )
-                        .inner;
+                TaskLabelKind::Web(url) => {
+                    let response = ui.scope_builder(
+                        egui::UiBuilder::new().id(egui::Id::new((
+                            "preview-http", self.prompt_identity, offset,
+                        ))),
+                        |ui| {
+                            ui.style_mut().override_font_id = Some(font.clone());
+                            let response = ui.hyperlink_to(label, url);
+                            self.retain_hyperlink(ui, &response);
+                            response
+                        },
+                    ).inner;
                     self.jump_target(
-                        ui,
-                        &resp,
-                        format!("preview/todo/{offset}"),
-                        "Open linked todo",
+                        ui, &response, format!("preview/http/{offset}"), "Open web link",
+                        super::jump_mode::TargetKind::Button,
+                    );
+                }
+                TaskLabelKind::Todo(todo_id) => {
+                    let response = ui.scope_builder(
+                        egui::UiBuilder::new().id(egui::Id::new((
+                            "preview-todo", self.prompt_identity, offset,
+                        ))),
+                        |ui| ui.link(RichText::new(label).font(font.clone())),
+                    ).inner;
+                    self.jump_target(
+                        ui, &response, format!("preview/todo/{offset}"), "Open linked todo",
                         super::jump_mode::TargetKind::Button,
                     );
                     #[cfg(test)]
                     {
-                        self.test_todo_link = Some((resp.rect, ui.clip_rect(), resp.enabled()));
+                        self.test_todo_link = Some((response.rect, ui.clip_rect(), response.enabled()));
                     }
-                    if resp.clicked() {
+                    if response.clicked() {
                         self.activate_todo_reference(app, todo_id);
                     }
-                    cursor += "@todo:".len() + id_len;
-                    continue;
                 }
             }
-
-            let ch = text[cursor..].chars().next().unwrap();
-            ui.label(RichText::new(ch.to_string()).font(font.clone()));
-            cursor += ch.len_utf8();
         }
     }
 

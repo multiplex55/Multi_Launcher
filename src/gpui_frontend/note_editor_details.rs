@@ -92,13 +92,16 @@ fn wiki_query(raw: &str) -> &str {
     raw.split('|').next().unwrap_or(raw).trim()
 }
 
-fn dispatch_detail_https(
+fn dispatch_note_web_link(
     target: &str,
+    allow_http: bool,
     launch: impl FnOnce(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        url::Url::parse(target).is_ok_and(|url| url.scheme() == "https"),
-        "Invalid HTTPS note link"
+        url::Url::parse(target).is_ok_and(|url| {
+            url.scheme() == "https" || (allow_http && url.scheme() == "http")
+        }),
+        "Invalid web note link"
     );
     launch(target)
 }
@@ -543,73 +546,74 @@ impl NoteEditor {
                 );
             }
             DetailLink::Web { url, .. } => {
-                let Some(native) = self.native else {
-                    return;
-                };
-                let Some(focus) = window.focused(cx) else {
-                    return;
-                };
-                let Some(permit) = self.admission.admit() else {
-                    return;
-                };
-                let lease = Arc::new(AtomicBool::new(true));
-                let revoked = lease.clone();
-                let guard = cx.on_blur(&focus, window, move |_, _, _| {
-                    revoked.store(false, Ordering::Release);
-                });
-                let revision = self
-                    .link_revision
-                    .fetch_add(1, Ordering::AcqRel)
-                    .wrapping_add(1);
-                cx.notify();
-                let epoch = self.link_revision.clone();
-                let visibility = self.visibility.clone();
-                let admission = self.admission.clone();
-                let host_revision = visibility.request_revision.load(Ordering::Acquire);
-                let floating = self.presentation == note_editor_host::Presentation::Popout;
-                let worker_mount = mount.clone();
-                let url = url.clone();
-                let task = cx.background_executor().spawn(async move {
-                    dispatch_detail_https(&url, |target| {
-                        multi_launcher::actions::exec::launch_association_if_current(target, || {
-                            lease.load(Ordering::Acquire)
-                                && epoch.load(Ordering::Acquire) == revision
-                                && !admission.is_fenced()
-                                && worker_mount.is_current()
-                                && current_foreground_identity() == Some(native.identity)
-                                && json_utility::native_host_current(
-                                    &visibility,
-                                    host_revision,
-                                    Some(native),
-                                    floating,
-                                )
-                        })
-                    })
-                });
-                let host = self.host;
-                let mount = mount.clone();
-                cx.spawn(async move |editor, cx| {
-                    let result = task.await;
-                    let _permit = permit;
-                    let _guard = guard;
-                    if let Err(error) = result {
-                        let _ = host.update(cx, |_, window, cx| {
-                            let _ = editor.update(cx, |view, cx| {
-                                if view.details_link_source_current(receipt, &mount, window, cx)
-                                    && focus.is_focused(window)
-                                    && view.link_revision.load(Ordering::Acquire) == revision
-                                {
-                                    view.message =
-                                        Some(format!("Failed to open note link: {error}"));
-                                    cx.notify();
-                                }
-                            });
-                        });
-                    }
-                })
-                .detach();
+                self.open_checked_web_link(url, Some(receipt), mount, window, cx);
             }
         }
+    }
+
+    pub(super) fn open_checked_web_link(
+        &mut self,
+        url: &str,
+        details: Option<DetailsReceipt>,
+        mount: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(native) = self.native else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        let Some(permit) = self.admission.admit() else { return; };
+        let lease = Arc::new(AtomicBool::new(true));
+        let revoked = lease.clone();
+        let guard = cx.on_blur(&focus, window, move |_, _, _| {
+            revoked.store(false, Ordering::Release);
+        });
+        let revision = self.link_revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        cx.notify();
+        let epoch = self.link_revision.clone();
+        let visibility = self.visibility.clone();
+        let admission = self.admission.clone();
+        let host_revision = visibility.request_revision.load(Ordering::Acquire);
+        let floating = self.presentation == note_editor_host::Presentation::Popout;
+        let worker_mount = mount.clone();
+        let url = url.to_owned();
+        let task = cx.background_executor().spawn(async move {
+            dispatch_note_web_link(&url, details.is_none(), |target| {
+                multi_launcher::actions::exec::launch_association_if_current(target, || {
+                    lease.load(Ordering::Acquire)
+                        && epoch.load(Ordering::Acquire) == revision
+                        && !admission.is_fenced()
+                        && worker_mount.is_current()
+                        && current_foreground_identity() == Some(native.identity)
+                        && json_utility::native_host_current(
+                            &visibility, host_revision, Some(native), floating,
+                        )
+                })
+            })
+        });
+        let host = self.host;
+        let mount = mount.clone();
+        cx.spawn(async move |editor, cx| {
+            let result = task.await;
+            let _permit = permit;
+            let _guard = guard;
+            if let Err(error) = result {
+                let _ = host.update(cx, |_, window, cx| {
+                    let _ = editor.update(cx, |view, cx| {
+                        if mount.is_current() && mount.matches(&view.mount)
+                            && view.current(window, cx)
+                            && view.link_revision.load(Ordering::Acquire) == revision
+                            && focus.is_focused(window)
+                            && details.is_none_or(|receipt| {
+                                view.details_link_source_current(receipt, &mount, window, cx)
+                            })
+                        {
+                            view.message = Some(format!("Failed to open note link: {error}"));
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        }).detach();
     }
 
     pub(super) fn report_broken_details_link(
@@ -653,7 +657,7 @@ impl NoteEditor {
 #[cfg(test)]
 mod tests {
     use super::{
-        DetailLink, Details, WriteQueue, dispatch_detail_https, extract_detail_links,
+        DetailLink, Details, WriteQueue, dispatch_note_web_link, extract_detail_links,
         note_tag_query, tag_search_destination_current, wiki_query,
     };
     use crate::gpui_restart::{HashWork, RestartAdmission, RestartBlocker};
@@ -732,7 +736,7 @@ mod tests {
     fn note_details_https_dispatch_rejects_non_https_before_shell() {
         let mut launched = Vec::new();
         let valid = "https://example.net/a?tag=na%C3%AFve&mode=read";
-        dispatch_detail_https(valid, |target| {
+        dispatch_note_web_link(valid, false, |target| {
             launched.push(target.to_owned());
             Ok(())
         })
@@ -745,7 +749,7 @@ mod tests {
             "www.example.net",
         ] {
             assert!(
-                dispatch_detail_https(target, |_| panic!("rejected target reached shell")).is_err()
+                dispatch_note_web_link(target, false, |_| panic!("rejected target reached shell")).is_err()
             );
         }
         assert_eq!(launched, [valid]);

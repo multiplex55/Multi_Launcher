@@ -3700,3 +3700,7 @@ The exact Todo reached from the wide Split Note opens below its source at the st
 ### G12 Literal foldable heading labels
 
 Foldable headings display the stock literal title through the retained source projection. The paired Windows Split replay verified ATX and multiline Setext syntax, fold interaction, exact Find navigation and a still-actionable body Todo link. Stock initial width also grows to fit a long literal heading with Details hidden. Continue the same family with attached sizing, literal task labels, callout selection and remaining interaction differences. [Windows replay](evidence/visual/note-editor/README.md#literal-foldable-headings-and-find) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+### G12 Literal task labels and checked preview links
+
+The shared Note task-label parser now supplies the stock renderer, stock Find, and the GPUI source projection. Paired Windows evidence covers literal text, exact Todo and wiki activation, and alias Find in Split. GPUI uses the shared checked web association route for explicitly rendered HTTP and HTTPS links. Browser activation, callout header selection, and intrinsic attached sizing remain open. [Paired task replay](evidence/visual/note-editor/README.md#literal-task-labels-and-checked-destinations) · [Windowing](DAILY_DRIVER_WINDOWING.md)

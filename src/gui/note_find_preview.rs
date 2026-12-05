@@ -387,92 +387,12 @@ pub(super) fn inline_note_visible_ranges(
     let Some(text) = source.get(source_range.clone()) else {
         return Vec::new();
     };
-    let mut visible = Vec::new();
-    let mut cursor = 0usize;
-    while cursor < text.len() {
-        let remaining = &text[cursor..];
-        let next_wiki = remaining.find("[[");
-        let next_markdown = remaining.find('[').filter(|relative| {
-            let byte = cursor + relative;
-            byte == 0 || text.as_bytes().get(byte - 1) != Some(&b'!')
-        });
-        let next_todo = remaining.find("@todo:");
-        let Some(next) = [next_wiki, next_markdown, next_todo]
-            .into_iter()
-            .flatten()
-            .min()
-        else {
-            visible.push((source_range.start + cursor)..source_range.end);
-            break;
-        };
-        if next > 0 {
-            visible.push((source_range.start + cursor)..(source_range.start + cursor + next));
-            cursor += next;
-            continue;
-        }
-
-        if let Some(rest) = text[cursor..].strip_prefix("[[")
-            && let Some(end) = rest.find("]]")
-        {
-            let inner = &rest[..end];
-            let (label, offset) = if let Some((_, alias)) = inner.split_once('|') {
-                let alias_offset = inner.find('|').unwrap_or(inner.len()) + 1;
-                (alias, alias_offset)
-            } else {
-                (inner, 0)
-            };
-            let left_trim = label.len() - label.trim_start().len();
-            let trimmed_len = label.trim().len();
-            if trimmed_len > 0 {
-                let start = source_range.start + cursor + 2 + offset + left_trim;
-                visible.push(start..start + trimmed_len);
-            }
-            cursor += 2 + end + 2;
-            continue;
-        }
-
-        if text[cursor..].starts_with('[')
-            && let Some(label_end) = text[cursor + 1..].find("](")
-        {
-            let label_end = cursor + 1 + label_end;
-            let url_start = label_end + 2;
-            if let Some(url_end_offset) = text[url_start..].find(')') {
-                let url_end = url_start + url_end_offset;
-                let url = &text[url_start..url_end];
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    if label_end > cursor + 1 {
-                        visible.push(
-                            (source_range.start + cursor + 1)..(source_range.start + label_end),
-                        );
-                    }
-                    cursor = url_end + 1;
-                    continue;
-                }
-            }
-        }
-
-        if let Some(rest) = text[cursor..].strip_prefix("@todo:") {
-            let id_len = rest
-                .bytes()
-                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
-                .count();
-            if id_len > 0 {
-                let end = cursor + "@todo:".len() + id_len;
-                visible.push((source_range.start + cursor)..(source_range.start + end));
-                cursor = end;
-                continue;
-            }
-        }
-
-        let ch_len = text[cursor..]
-            .chars()
-            .next()
-            .map(char::len_utf8)
-            .unwrap_or(1);
-        visible.push((source_range.start + cursor)..(source_range.start + cursor + ch_len));
-        cursor += ch_len;
-    }
-    visible
+    crate::notes_markdown::task_list::inline_task_label(text)
+        .filter(|part| !part.visible.is_empty())
+        .map(|part| {
+            source_range.start + part.visible.start..source_range.start + part.visible.end
+        })
+        .collect()
 }
 
 fn coalesce_footnote_blocks(

@@ -1,6 +1,6 @@
 use super::*;
 use gpui_kit::base::text::{TaskRowStyle, TaskToggleEvent};
-use multi_launcher::notes_markdown::task_list::parse_task_items;
+use multi_launcher::notes_markdown::task_list::{parse_task_items, task_label_source_range};
 use std::{collections::BTreeMap, ops::Range};
 
 struct TaskMarker {
@@ -18,14 +18,11 @@ pub(super) struct TaskMarkers(BTreeMap<usize, TaskMarker>);
 impl TaskMarkers {
     pub(super) fn new(source: &str, projected: &str, map: &image_upload::PreviewSourceMap) -> Self {
         Self(parse_task_items(source).into_iter().filter_map(|task| {
+            let text = task_label_source_range(source, &task)?;
             let original = task.marker_byte_range;
             let marker = map.project(original.clone())?;
             let source_marker = source.get(original.clone())?;
             if marker.len() != 3 || projected.get(marker.clone())? != source_marker { return None; }
-            let tail = source.get(original.end..task.line_byte_range.end)?;
-            let text_start = original.end + tail.len() - tail.trim_start().len();
-            let text = text_start..text_start + task.text.len();
-            if source.get(text.clone())? != task.text { return None; }
             Some((marker.start, TaskMarker {
                 original, projected: marker, checked: task.checked, line: task.line_index,
                 text, indent: task.indent,
