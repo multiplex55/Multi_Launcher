@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 #![allow(clippy::type_complexity)]
 
 use multi_launcher as startup_runtime;

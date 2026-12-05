@@ -118,6 +118,7 @@ The current [.config/nextest.toml](https://github.com/multiplex55/Multi_Launcher
 Preserve these contracts:
 
 - Test child `RUST_MIN_STACK` has a 4 MiB floor; larger valid values survive and parsed values are normalized.
+- On Windows the launcher test binary uses the console subsystem so the PowerShell wrapper waits for it and propagates its exit status. The ordinary launcher uses the GUI subsystem.
 - Configured Cargo target runners remain in the execution chain.
 - Production app behavior is unchanged by this test-only configuration.
 - New workspace packages do not inherit a broken relative script path. Validate wrapper resolution/scope if package structure changes.
