@@ -301,3 +301,7 @@ GPUI now follows the stock authoring order and removes the internal workspace ID
 ### Expanded workspace geometry
 
 The next GPUI build (`AD73567EBEAFF474F5F23B6935E04027E145882A5E200C69B876E00B0FF4FA82`) indents the expanded body and sizes the workspace buttons to the stock row height. With the same fixture and matched expanded 368 × 420 panel, Delete wraps to the second row. Windows wheel input reached the indented member cards without changing workspace or binding bytes. The stock reference remains applicable. [egui reference](egui/dec05-workspace-authoring.jpg) · [GPUI replay](gpui/dec05-workspace-geometry.jpg)
+
+### Desktop picker before refresh
+
+Paired Windows replay used the stable launcher (SHA-256 `A530A2AB726CB1D85E89A43F153B5F38016275316C54FEFE1F82CE32AAE28436`), matched disposable settings and workspace files, and a dark 1516 × 937 launcher with an expanded 368 × 420 panel. Both frontends show **Virtual desktop**, the unbound status, and **Bind / rebind…** in one row. Before refresh, opening the picker reveals the refresh instruction. GPUI Escape dismisses it. After **Refresh Desktops**, GPUI lists all three live desktops. Both runs preserved the workspace and binding files byte-for-byte. The GPUI trigger still lacks the stock dropdown arrow, and menu dimensions and scroll distance differ. [egui before refresh](egui/dec05-desktop-before-refresh.jpg) · [GPUI before refresh](gpui/dec05-desktop-before-refresh.jpg) · [GPUI after refresh](gpui/dec05-desktop-after-refresh.jpg)

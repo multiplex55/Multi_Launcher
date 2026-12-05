@@ -64,7 +64,7 @@ impl MultiManagerView {
         cx: &mut Context<Self>,
     ) -> Div {
         let status = match (&row.virtual_desktop, &self.desktops) {
-            (None, _) => "Unbound".into(),
+            (None, _) => "unbound".into(),
             (Some(binding), catalog) => {
                 let cached = binding
                     .cached_name
@@ -73,12 +73,12 @@ impl MultiManagerView {
                 match catalog {
                     Catalog::Unverified => format!("{cached} (not refreshed)"),
                     Catalog::Loading => format!("{cached} (refreshing)"),
-                    Catalog::Failed(_) => format!("{cached} (refresh failed)"),
+                    Catalog::Failed(_) => format!("{cached} (refresh failed; status unknown)"),
                     Catalog::Ready(desktops) => desktops
                         .iter()
                         .find(|desktop| desktop.id == binding.id)
                         .map(VirtualDesktopInfo::display_name)
-                        .unwrap_or_else(|| format!("{cached} (stale)")),
+                        .unwrap_or_else(|| format!("{cached} (stale: {})", binding.id)),
                 }
             }
         };
@@ -91,7 +91,8 @@ impl MultiManagerView {
             .flex_wrap()
             .items_center()
             .gap_1()
-            .child(Label::new(format!("Desktop: {status}")));
+            .child(Label::new("Virtual desktop").text_size(px(16.0)))
+            .child(Label::new(format!("● {status}")).text_size(px(13.0)));
         if row.virtual_desktop.is_some() {
             let mount = mount.clone();
             let expected = expected.clone();
@@ -107,60 +108,61 @@ impl MultiManagerView {
                     })),
             );
         }
-        match &self.desktops {
-            Catalog::Ready(desktops) => {
-                let catalog = desktops.clone();
-                let view = cx.entity().downgrade();
-                section = section.child(
-                    Button::new(SharedString::from(format!("mm-desktop-bind-{index}")))
-                        .label("Bind / rebind…")
-                        .small()
-                        .disabled(disabled || catalog.is_empty())
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for desktop in catalog.iter() {
-                                let binding = VirtualDesktopBinding {
-                                    id: desktop.id.clone(),
-                                    cached_name: desktop.name.clone(),
-                                };
-                                let selected = expected.virtual_desktop.as_ref() == Some(&binding);
-                                let catalog = catalog.clone();
-                                let expected = expected.clone();
-                                let mount = mount.clone();
-                                let view = view.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(format!("{} — Desktop {}", desktop.display_name(), desktop.index))
-                                        .checked(selected)
-                                        .disabled(selected)
-                                        .on_click(move |_, window, _| {
-                                            let view = view.clone();
-                                            let mount = mount.clone();
-                                            let catalog = catalog.clone();
-                                            let expected = expected.clone();
-                                            let binding = binding.clone();
-                                            // Recheck authority after the menu retires from the dispatch tree.
-                                            window.on_next_frame(move |window, app| {
-                                                let _ = view.update(app, |view, cx| {
-                                                    if mount.is_current() && mount.matches(&view.mount)
-                                                        && matches!(&view.desktops, Catalog::Ready(current) if Arc::ptr_eq(current, &catalog))
-                                                    {
-                                                        view.set_desktop_binding(index, &expected, revision, Some(binding), window, cx);
-                                                    }
-                                                });
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
-                );
-            }
-            Catalog::Failed(error) => section = section.child(Label::new(error.clone())),
-            Catalog::Unverified => {
-                section = section.child(Label::new("Refresh desktops to load choices"))
-            }
-            Catalog::Loading => {}
-        }
-        section
+        let catalog = match &self.desktops {
+            Catalog::Ready(desktops) => Ok(desktops.clone()),
+            Catalog::Failed(error) => Err(format!("Refresh desktops to load choices ({error})")),
+            Catalog::Loading => Err("Refreshing desktops…".to_owned()),
+            Catalog::Unverified => Err("Refresh desktops to load choices".to_owned()),
+        };
+        let view = cx.entity().downgrade();
+        section.child(
+            Button::new(SharedString::from(format!("mm-desktop-bind-{index}")))
+                .label("Bind / rebind…")
+                .small()
+                .h(px(28.0))
+                .disabled(disabled)
+                .dropdown_menu(move |mut menu, _, _| {
+                    let catalog = match &catalog {
+                        Ok(desktops) if !desktops.is_empty() => desktops,
+                        Ok(_) => return menu.item(PopupMenuItem::new("No desktops found").disabled(true)),
+                        Err(message) => return menu.item(PopupMenuItem::new(message.clone()).disabled(true)),
+                    };
+                    for desktop in catalog.iter() {
+                        let binding = VirtualDesktopBinding {
+                            id: desktop.id.clone(),
+                            cached_name: desktop.name.clone(),
+                        };
+                        let selected = expected.virtual_desktop.as_ref() == Some(&binding);
+                        let catalog = catalog.clone();
+                        let expected = expected.clone();
+                        let mount = mount.clone();
+                        let view = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{} — Desktop {}", desktop.display_name(), desktop.index))
+                                .checked(selected)
+                                .disabled(selected)
+                                .on_click(move |_, window, _| {
+                                    let view = view.clone();
+                                    let mount = mount.clone();
+                                    let catalog = catalog.clone();
+                                    let expected = expected.clone();
+                                    let binding = binding.clone();
+                                    // Recheck authority after the menu retires from the dispatch tree.
+                                    window.on_next_frame(move |window, app| {
+                                        let _ = view.update(app, |view, cx| {
+                                            if mount.is_current() && mount.matches(&view.mount)
+                                                && matches!(&view.desktops, Catalog::Ready(current) if Arc::ptr_eq(current, &catalog))
+                                            {
+                                                view.set_desktop_binding(index, &expected, revision, Some(binding), window, cx);
+                                            }
+                                        });
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                }),
+        )
     }
 
     fn set_desktop_binding(
