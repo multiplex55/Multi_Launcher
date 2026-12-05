@@ -2269,3 +2269,7 @@ The locked fast-dev application build passed. Native Windows Split and Unicode F
 ## P0.09 Checked Note file links
 
 The corrected Windows Nextest runner passed 3/3 on the final change in run `913eaad9-d14b-4c17-bf2c-90180b81109e`, including exact file versus directory planning, rejection of missing targets and revoked activation, strict Details HTTPS, and stale preview receipt checks. The locked production candidate built. [Actual Windows verification](evidence/visual/note-editor/README.md#file-links-and-browser-handoff) confirmed exact Explorer file selection in both frontends and stock and GPUI missing-target feedback. GPUI, stock preflight, and the final egui candidate processes exited 0. The paired Markdown and Todo seed hashes and fixture file bytes matched after replay.
+
+## P0.09 Note window surface and vertical alignment
+
+The locked fast-dev application build passed. The [native GPUI replay](evidence/visual/note-editor/README.md#note-window-surface-and-vertical-alignment) reused the valid stock capture and verified title collapse and expand, drag resize, Split, source right-click and Escape. The process exited 0 and the callout and Todo hashes matched their seeds.

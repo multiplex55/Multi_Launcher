@@ -3732,3 +3732,7 @@ GPUI registers the existing bundled Hack face for Note source and retains the th
 ## P0.09 Checked Note file links
 
 Both frontends now use shared file URL resolution and checked Explorer selection for ordinary files. Native Windows verified the directory, exact selected file and missing-target feedback. A fresh loopback fixture confirmed stock browser handoff. [Paired evidence](evidence/visual/note-editor/README.md#file-links-and-browser-handoff) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.09 Note window surface and vertical alignment
+
+The locked fast-dev build and [matched native replay](evidence/visual/note-editor/README.md#note-window-surface-and-vertical-alignment) verified the window fill, toolbar and Split source placement, title collapse and expand, manual resize, right-click and Escape. GPUI exited 0 and the callout and Todo fixtures retained their seed hashes. [Windowing](DAILY_DRIVER_WINDOWING.md)

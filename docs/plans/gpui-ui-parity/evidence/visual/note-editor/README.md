@@ -281,3 +281,11 @@ Both frontends ran locked candidate `21B1E925D269BBF6A8EED4AC6E04E25727BFBE8ECCC
 A separate stock click on a fresh loopback URL opened a Chrome tab at the loopback address. The first listener stopped on a connection that did not send a request within its read timeout. After restarting the listener with an idle-connection retry, refreshing that same tab produced the exact expected request and unique page title. The fixture tab was closed. This confirms stock browser handoff after the earlier callout attempts yielded no receipt. GPUI's exact browser handoff was verified in the earlier callout replay.
 
 [Stock Note preview](egui/file-link-egui-note.jpg) · [GPUI Note preview](gpui/file-link-gpui-note.jpg)
+
+### Note window surface and vertical alignment
+
+The locked GPUI candidate `3D72480C26CA40BFCC5316E6B7EE9F2D913AEC310B3345FC46D45FDA2D13C572` reused the fixed-theme and DPI callout reference. The Note uses the stock window surface color and the callouts retain their contrasting fill. At 920 × 420 Render the toolbar top matches stock at y98 and the larger title arrow remains actionable. At 1040 × 420 Split, the source border, first line and bottom edge match the stock vertical position, with the same right-click origin. The first callout starts approximately six pixels higher in GPUI. Preview spacing, context menu row height and source wrapping remain open.
+
+Clicking the attached title arrow collapsed the Note to its title. A second click restored the exact frame. Dragging the resize handle widened it by 120 pixels and Split and right-click remained reachable.
+
+[GPUI Render](gpui/chrome-gpui-render.jpg) · [Stock Split](egui/toolbar-egui-callout-split-menu.jpg) · [GPUI Split](gpui/chrome-gpui-split-menu.jpg)

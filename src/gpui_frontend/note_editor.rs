@@ -69,6 +69,9 @@ pub(super) fn register_source_font(cx: &mut App) {
     }
 }
 
+const ATTACHED_TITLE_HEIGHT: f32 = 42.0;
+const NOTE_PANEL_SPACING: f32 = 4.0;
+
 fn toolbar_button(id: impl Into<gpui_kit::ElementId>) -> Button {
     Button::new(id).h(px(28.0)).px(px(7.0)).flex_shrink_0()
 }
@@ -3899,11 +3902,11 @@ impl AttachedFrame {
         let Some(fitted) = root.floating_workspace.fit_content_sized_client_window(
             *key,
             content_size,
-            collapsed.then_some(40.0),
+            collapsed.then_some(ATTACHED_TITLE_HEIGHT),
         ) else {
             return None;
         };
-        let title_height = 40.0;
+        let title_height = ATTACHED_TITLE_HEIGHT;
         let floating_workspace::FloatingWindowKey::NoteEditor(window_id) = *key else {
             return None;
         };
@@ -3970,9 +3973,9 @@ impl AttachedFrame {
             }))
             .text_color(appearance::to_hsla(palette.primary_text))
             .child(Button::new("note-editor-collapse")
-                .label(if collapsed { "▸" } else { "▾" })
+                .label(if collapsed { "▶" } else { "▼" })
                 .accessibility_label(if collapsed { "Expand Note Editor" } else { "Collapse Note Editor" })
-                .small().ghost().w(px(28.0)).tab_stop(true).disabled(controls_disabled)
+                .small().ghost().text_size(px(metrics.body_text_size)).w(px(28.0)).tab_stop(true).disabled(controls_disabled)
                 .capture_any_mouse_down(move |event, window, cx| collapse_capture.capture_collapse(event, window, cx))
                 .on_click(move |event, window, cx| {
                     let down = match event {
@@ -3985,7 +3988,7 @@ impl AttachedFrame {
             .child(title_drag_region)
             .child(Button::new("note-editor-title-close")
                 .label("×").accessibility_label("Close Note Editor")
-                .small().ghost().w(px(28.0)).tab_stop(true).disabled(controls_disabled)
+                .small().ghost().text_size(px(metrics.body_text_size)).w(px(28.0)).tab_stop(true).disabled(controls_disabled)
                 .on_click(move |_, window, cx| action.dispatch(true, None, window, cx)));
         let resize_handle = (!collapsed).then(|| {
             let capture = root.floating_workspace.reserve_capture(
@@ -4005,7 +4008,7 @@ impl AttachedFrame {
             .key_context("NoteEditorWindow")
             .track_focus(&resize_focus)
             .tab_index(0)
-            .bg(appearance::to_hsla(palette.panel_surface))
+            .bg(appearance::to_hsla(palette.window_surface))
             .text_color(appearance::to_hsla(palette.accent))
             .on_mouse_down(
                 MouseButton::Left,
@@ -4034,7 +4037,7 @@ impl AttachedFrame {
             SharedString::from(format!("note-editor-floating-frame-{suffix}")),
             SharedString::from("Note Editor floating window"),
             fitted.relative_to(root.root_scroll.bounds().origin),
-            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(palette.window_surface),
             appearance::to_hsla(if focused {
                 palette.focus
             } else {
@@ -4393,13 +4396,14 @@ impl Render for NoteEditor {
             .track_focus(&self.focus)
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(NOTE_PANEL_SPACING))
             .w_full()
             .h_full()
             .flex_1()
             .min_h(px(0.0))
             .px_2()
-            .py_3()
+            .py_2()
+            .bg(cx.theme().background)
             .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Search, window, cx| {
                 if view.open_find(window, cx) { cx.stop_propagation(); }
             }))
