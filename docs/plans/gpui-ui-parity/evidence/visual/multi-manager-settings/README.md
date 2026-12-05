@@ -30,3 +30,9 @@ Windows Nextest run 84687972-2f25-4fec-938d-c772a390d7c8 compiled the changed la
 Auto-save now changes both the launcher preference and the mounted workspace owner. A delayed workspace write checks that Auto-save is still enabled before starting. Save on launcher exit now updates the preference consulted by the existing checked shutdown path. Reopening Settings shows both live values. The explicit Settings Save remains the disk commit for the preferences.
 
 The corrected Windows Nextest run dcd3c852-886d-4ac5-8e71-fcaae0a879b1 passed all 20 selected MultiManager workspace and Settings tests. These cover admission, mount and revision ownership, and selected member behavior. They do not exercise the new checkbox transitions or a real exit. Collect native evidence for both live transitions with the grouped MultiManager replay when foreground control is available.
+
+## Live launcher capture preference
+
+The next GPUI capture now reads the current Ignore launcher window on capture value from the launcher-owned settings at admission. The Settings form shows the live value on reopen. The existing checked Save persists it and the admitted capture retains its original preference for the duration of that operation.
+
+The Windows build succeeded and corrected Nextest run 7d5a950d-f007-4fb6-afee-aa6eef1b0681 passed all 20 selected cases. Native verification of the checked and unchecked capture paths remains open. The Windows controller found the candidate window but still reported no foreground process ID for the locked candidate SHA-256 `D7A1BAF9E743BBF9AD30378DF74C9BB12FB24D0E4BEE15BEEF81862024DE9049`.

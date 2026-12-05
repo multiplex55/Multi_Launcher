@@ -346,15 +346,16 @@ impl PathsView {
                             input.set_value(snapshot.paths.bindings.clone(), window, cx)
                         });
                         view.auto_reconnect_on_load = snapshot.auto_reconnect_on_load;
-                        view.ignore_launcher_capture = snapshot.ignore_launcher_capture;
                         // Closing the form preserves live preferences. The snapshot still guards Save.
                         if let Some(root) = view.root.upgrade() {
                             let settings = &root.read(cx).search_catalog.multi_manager_settings;
                             view.runtime_enabled = settings.enabled;
+                            view.ignore_launcher_capture = settings.ignore_launcher_window_on_capture;
                             view.auto_save = settings.auto_save;
                             view.save_on_exit = settings.save_on_exit;
                         } else {
                             view.runtime_enabled = snapshot.runtime_enabled;
+                            view.ignore_launcher_capture = snapshot.ignore_launcher_capture;
                             view.auto_save = snapshot.auto_save;
                             view.save_on_exit = snapshot.save_on_exit;
                         }
@@ -590,9 +591,6 @@ impl PathsView {
                                 }
                                 root.search_catalog.multi_manager_settings.auto_reconnect_on_load = auto_reconnect_on_load;
                                 root.search_catalog.multi_manager_settings.ignore_launcher_window_on_capture = ignore_launcher_capture;
-                                if let Some(workspace) = &root.multi_manager_view {
-                                    workspace.update(cx, |view, _| view.ignore_launcher_capture = ignore_launcher_capture);
-                                }
                                 root.search_catalog.multi_manager_settings.enabled = runtime_enabled;
                                 root.search_catalog.multi_manager_settings.auto_save = auto_save;
                                 root.search_catalog.multi_manager_settings.save_on_exit = save_on_exit;
@@ -639,7 +637,13 @@ impl PathsView {
                     {
                         return;
                     }
-                    view.ignore_launcher_capture = state == CheckboxState::Checked;
+                    let checked = state == CheckboxState::Checked;
+                    let Some(root) = view.root.upgrade() else { return; };
+                    root.update(cx, |root, cx| {
+                        root.search_catalog.multi_manager_settings.ignore_launcher_window_on_capture = checked;
+                        cx.notify();
+                    });
+                    view.ignore_launcher_capture = checked;
                     view.revision = view.revision.wrapping_add(1);
                     cx.notify();
                 });

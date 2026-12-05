@@ -393,7 +393,6 @@ pub(super) struct MultiManagerView {
     capture_slot: Option<multi_launcher::multi_manager::capture::CaptureCancel>,
     recapture_queue: Option<capture_queue::RecaptureQueue>,
     capture_identities: Vec<multi_launcher::window_catalog::WindowNativeIdentity>,
-    pub(super) ignore_launcher_capture: bool,
     overlays: Vec<PlacementOverlay>,
     overlay_revision: u64,
     auto: Arc<super::multi_manager_auto::Owner>,
@@ -486,6 +485,11 @@ impl MultiManagerView {
         let Some(native) = self.native else {
             return;
         };
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let ignore_launcher = root.read(cx).search_catalog.multi_manager_settings
+            .ignore_launcher_window_on_capture;
         let Some(permit) = self.admission.admit() else {
             return;
         };
@@ -534,7 +538,6 @@ impl MultiManagerView {
         let host_revision = self.visibility.request_revision.load(Ordering::Acquire);
         let visibility = self.visibility.clone();
         let admission = self.admission.clone();
-        let ignore_launcher = self.ignore_launcher_capture;
         let expected = expected.clone();
         let issued_lease = lease.clone();
         self.message = Some(match &queue_label {
@@ -1168,7 +1171,6 @@ impl MultiManagerView {
             capture_slot: None,
             recapture_queue: None,
             capture_identities: Vec::new(),
-            ignore_launcher_capture: settings.ignore_launcher_window_on_capture,
             overlays: Vec::new(),
             overlay_revision: 0,
             auto,
