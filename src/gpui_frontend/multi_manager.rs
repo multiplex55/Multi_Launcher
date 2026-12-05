@@ -160,7 +160,7 @@ fn focus_out_revokes(started: bool, launcher_foreground: bool) -> bool {
     !started || launcher_foreground
 }
 
-const TITLE_HEIGHT: f32 = 36.0;
+const TITLE_HEIGHT: f32 = 42.0;
 
 pub(super) const WAIT: &str = "Save or discard the MultiManager workspace or paths draft before closing.";
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -1261,9 +1261,12 @@ impl MultiManagerView {
     }
     fn collapse_button(&self, mount: floating_workspace::MountIdentity, cx: &mut Context<Self>) -> Button {
         Button::new("multi-manager-window-collapse")
-            .label(if self.collapsed { "▸" } else { "▾" })
+            .label(if self.collapsed { "▶" } else { "▼" })
             .accessibility_label(if self.collapsed { "Expand MultiManager window" } else { "Collapse MultiManager window" })
             .small()
+            .ghost()
+            .w(px(28.0))
+            .px_0()
             .track_focus(&self.collapse_focus)
             .tab_stop(true)
             .disabled(self.pending || self.editing() || self.review.is_some())
@@ -1285,7 +1288,14 @@ impl MultiManagerView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         Button::new("multi-manager-window-close")
-            .label("Close")
+            .label("×")
+            .accessibility_label("Close MultiManager")
+            .tooltip("Close")
+            .small()
+            .ghost()
+            .w(px(28.0))
+            .px_0()
+            .text_size(px(18.0))
             .disabled(self.pending || self.editing() || self.review.is_some())
             .track_focus(&self.title_close_focus)
             .tab_index(0)
@@ -2760,7 +2770,14 @@ impl MultiManagerView {
                     })),
             );
         }
-        panel = panel.child(Label::new("Workspaces"));
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(Label::new("Workspaces").text_size(px(18.0)))
+                .child(Label::new("Capture windows, review bindings, and manage positions.").text_size(px(12.0))),
+        );
         if self.rows.is_empty() && !self.pending {
             panel = panel.child(Label::new("No workspaces."));
         }
@@ -3743,6 +3760,7 @@ pub(super) fn floating_frame(
     let (collapse_button, close_button) = view.update(cx, |view, cx| {
         (view.collapse_button(mount, cx), view.floating_close_button(key, mount, cx))
     });
+    let focused = view.read(cx).owns_floating_focus(window, cx);
     let title_bar = div()
         .id("multi-manager-floating-titlebar")
         .role(Role::Group)
@@ -3753,9 +3771,13 @@ pub(super) fn floating_frame(
         .w_full()
         .h(px(TITLE_HEIGHT))
         .px(px(metrics.panel_padding))
-        .gap_2()
-        .bg(appearance::to_hsla(palette.panel_surface))
+        .bg(appearance::to_hsla(if focused {
+            palette.control_active_fill
+        } else {
+            palette.panel_surface
+        }))
         .text_color(appearance::to_hsla(palette.primary_text))
+        .child(collapse_button)
         .child(
             div()
                 .id("multi-manager-floating-drag-region")
@@ -3765,6 +3787,7 @@ pub(super) fn floating_frame(
                 .flex_1()
                 .h_full()
                 .items_center()
+                .justify_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |root, event: &MouseDownEvent, window, cx| {
@@ -3780,7 +3803,6 @@ pub(super) fn floating_frame(
                 .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
                 .child(Label::new("MultiManager").text_size(px(metrics.heading_text_size))),
         )
-        .child(collapse_button)
         .child(close_button);
     let resize_handle = div()
         .id("multi-manager-floating-resize-handle")
@@ -3823,12 +3845,11 @@ pub(super) fn floating_frame(
             }
         }))
         .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
-    let focused = view.read(cx).owns_floating_focus(window, cx);
     floating_workspace::floating_frame(
         SharedString::from("multi-manager-floating-frame"),
         "MultiManager workspace floating window",
         fitted,
-        appearance::to_hsla(palette.panel_surface),
+        appearance::to_hsla(palette.window_surface),
         appearance::to_hsla(if focused {
             palette.focus
         } else {

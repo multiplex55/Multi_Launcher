@@ -2,6 +2,14 @@
 
 GUI ID `multi-manager`. Captured November 29, 2026 local time on Windows, with the dark theme and the matched 1516 × 937 physical-pixel launcher baseline. The captures use the same display scaling and the same attached presentation.
 
+## December 5 paired workspace chrome
+
+Both frontends ran locked artifact `37D939CB193EA95A5FD6DAA5F48BE0151278E0A1C08DC76088806ADBEAF0813C` on the same display, with dark 1516 × 937 launcher windows and copies of the same three-member workspace and empty binding array. Runtime MultiManager, automatic reconnect, Auto-save, Save on launcher exit, and both Paste Sequence shortcuts were disabled. Search opened the same workspace in each frontend. Pointer activation expanded the workspace. Workspace and binding bytes matched across the two profiles after the replay.
+
+The stock toolbar entered at (17, 47) in a 352 × 420 frame. The GPUI frame entered at (29, 157) at 430 × 420. Stock centered the title between disclosure and Close, included a workspace section description, displayed the workspace as a compact disclosure with a tone, and exposed the expanded authoring group under a Workspace heading. The stock bare query exposed nine MultiManager commands. The current GPUI bare query exposed Open and Restore, with the other commands still requiring more specific queries. [Stock toolbar](egui/dec05-toolbar.jpg) · [Stock expanded](egui/dec05-expanded.jpg) · [GPUI baseline toolbar](gpui/dec05-before-toolbar.jpg) · [GPUI baseline expanded](gpui/dec05-before-expanded.jpg)
+
+Locked candidate `84A307C2F9B1C898AE9958E84601DAF9C237A0B7B206ABA2815F1C68EBC95812` centered the title in a 42-pixel active strip, moved the disclosure to the left, used a Close glyph, and restored the stock workspace guidance. A pointer click collapsed the frame, Enter expanded the same frame, the workspace disclosure opened the same row, and Close restored Search focus. Both fixture hashes matched the baseline. Frame placement and sizing, toolbar wraps and enablement styling, status and workspace-row presentation, and bare-query results remain open. [Corrected toolbar](gpui/gpui-corrected-toolbar.jpg) · [Corrected expanded](gpui/gpui-corrected-expanded.jpg)
+
 ## Empty workspaces
 
 Bare `mm` opens **Open MultiManager** in Search. The disposable profile used isolated, initially absent workspace and binding stores, with automatic reconnect, runtime MultiManager, autosave, save on exit, and both Paste Sequence shortcuts disabled. No real workspace data or window identities were used.
