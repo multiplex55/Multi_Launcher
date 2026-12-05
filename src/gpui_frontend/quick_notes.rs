@@ -2796,14 +2796,10 @@ impl AttachedFrame {
         if !root.floating_workspace_mount_is_current(*key, *mount, cx) {
             return None;
         }
-        let available = root
-            .root_body_viewport
-            .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
-        let fitted = root.floating_workspace.fitted_rect(
+        let fitted = root.floating_workspace.fit_client_window(
             *key,
-            root.floating_workspace
-                .preferred_size(*key, FLOATING_DEFAULT_SIZE),
-            available,
+            FLOATING_DEFAULT_SIZE,
+            None,
         )?;
         let title_capture = root.floating_workspace.reserve_capture(
             *key,
@@ -2820,6 +2816,7 @@ impl AttachedFrame {
             *key,
             *mount,
             fitted,
+            root.root_scroll.bounds().origin,
             title_capture,
             resize_capture,
             palette,
@@ -2835,6 +2832,7 @@ pub(super) fn floating_frame(
     key: floating_workspace::FloatingWindowKey,
     mount: floating_workspace::MountIdentity,
     fitted: floating_workspace::FittedFloatingRect,
+    workspace_origin: gpui::Point<gpui::Pixels>,
     title_capture: floating_workspace::PointerCapturePayload,
     resize_capture: floating_workspace::PointerCapturePayload,
     palette: multi_launcher::gui::theme::SemanticPalette,
@@ -2941,7 +2939,7 @@ pub(super) fn floating_frame(
     floating_workspace::floating_frame(
         SharedString::from("quick-notes-floating-frame"),
         "Quick Notes floating window",
-        fitted,
+        fitted.relative_to(workspace_origin),
         appearance::to_hsla(palette.panel_surface),
         appearance::to_hsla(if focused {
             palette.focus

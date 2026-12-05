@@ -151,3 +151,16 @@ The locked `AE2EFEDA…` GPUI candidate used the same seed documents and launche
 The rendered task label in the ordinary preview opened the exact Todo editor in the attached host. A pointer drag raised Priority from 1 to 43. Pop Out and then Dock both retained 43 on that draft and retired the native Todo after Dock. Cancel restored Priority 1. The same rendered link in a native Note opened an independent native Todo at 362 × 292, with the exact Text and Priority 1. The isolated launcher exited 0 and all three Markdown files and Todo JSON matched the seed hashes.
 
 - [Corrected GPUI Find at result 2/2](gpui/paired-corrected-gpui-find-second.jpg)
+
+### Attached client placement
+
+The same locked candidate `507D2E342E1BEC494BDFBFB4238E796ED135DF98E7EE9BF312A933DFDF786639` ran explicitly in both frontends, with byte-identical starting fixtures, matching dark settings and 1518 × 969 launcher captures on the same display. Both first Note frames began at (17, 47). The stock editor grew to approximately 1427 × 558 with Details visible. GPUI retained its configured compact 420 × 320 frame. That sizing difference remains open.
+
+In GPUI, pointer drag moved the Note to (117, 97) and the resize handle expanded it to about 581 × 365. Clicking the same Search result raised the existing frame while retaining that position and size. Pop Out exposed the native 422 × 352 child. Dock retired the native child and restored the moved and resized attached rectangle. Opening Quick Notes then left 16 pixels below the resized editor. Opening Quick Notes under the larger stock editor left 17 pixels. Both launchers retired with exit 0 and the Note and Todo fixtures kept their original hashes.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| First attached Note | [Capture](egui/placement-egui-first-note.jpg) | [Capture](gpui/placement-gpui-first-note.jpg) |
+| Quick Notes opens below the editor | [Capture](egui/placement-egui-stacked.jpg) | [Capture](gpui/placement-gpui-stacked.jpg) |
+
+[GPUI moved and resized after Dock](gpui/placement-gpui-docked.jpg) · [Stock rendered typography, folds, task, callout and bare www text](egui/placement-egui-render-reference.jpg)

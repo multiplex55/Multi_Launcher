@@ -1,12 +1,12 @@
 //! Geometry, stacking and pointer ownership for attached GPUI utility windows.
 //!
 //! Window content remains owned by its retained feature view. This module owns
-//! only the window's body-relative presentation state and guards input against
+//! only the window's presentation state and guards input against
 //! stale mounts.
 
 use super::{AppliedWindowSize, FloatingWorkspacePointerPayload, PreferredWindowSize, RootWindow};
 use super::gpui::{
-    Context, DispatchPhase, Div, Empty, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, Role, SharedString, Stateful,
+    Context, DispatchPhase, Div, Empty, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Role, SharedString, Stateful,
     WeakEntity, canvas, div, px,
 };
 use gpui_kit::{AppContext, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled};
@@ -125,6 +125,14 @@ pub(super) struct FittedFloatingRect {
 }
 
 impl FittedFloatingRect {
+    /// Painting is relative to the workspace element. Capture geometry stays
+    /// in the window's placement coordinates.
+    pub fn relative_to(mut self, origin: Point<Pixels>) -> Self {
+        self.fitted.x -= origin.x.as_f32();
+        self.fitted.y -= origin.y.as_f32();
+        self
+    }
+
     pub fn fit_title_only(mut self, title_height: f32, viewport: AppliedWindowSize) -> Self {
         self.fitted = fit_rect(FloatingRect { height: title_height, ..self.requested }, viewport);
         self
@@ -162,6 +170,7 @@ struct FloatingWindowState {
     x: f32,
     y: f32,
     preferred_size: Option<PreferredWindowSize>,
+    client_rect: Option<FloatingRect>,
     stack_order: u64,
 }
 
@@ -173,9 +182,48 @@ pub(super) struct FloatingWorkspace {
     reserved_captures: Vec<PointerCapturePayload>,
     next_stack_order: u64,
     next_capture_sequence: u64,
+    client_viewport: Option<AppliedWindowSize>,
 }
 
 impl FloatingWorkspace {
+    pub fn set_client_viewport(&mut self, viewport: AppliedWindowSize) {
+        self.client_viewport = Some(viewport);
+    }
+
+    pub fn uses_client_coordinates(key: FloatingWindowKey) -> bool {
+        matches!(key, FloatingWindowKey::NoteEditor(_) | FloatingWindowKey::QuickNotes(_))
+    }
+
+    pub fn client_viewport_for(&self, key: FloatingWindowKey) -> Option<AppliedWindowSize> {
+        Self::uses_client_coordinates(key).then_some(self.client_viewport).flatten()
+    }
+
+    pub fn fit_client_window(
+        &mut self,
+        key: FloatingWindowKey,
+        preferred: PreferredWindowSize,
+        collapsed_title_height: Option<f32>,
+    ) -> Option<FittedFloatingRect> {
+        let available = self.client_viewport_for(key)?;
+        let index = self.window_index(key)?;
+        self.windows[index].mount?;
+        if self.windows[index].client_rect.is_none() {
+            let visible = self.windows.iter().filter_map(|window| {
+                window.mount?;
+                window.client_rect
+            });
+            let (x, y) = automatic_client_position(available, visible);
+            self.windows[index].x = x;
+            self.windows[index].y = y;
+        }
+        let mut geometry = self.fitted_rect(key, preferred, available)?;
+        if let Some(height) = collapsed_title_height {
+            geometry = geometry.fit_title_only(height, available);
+        }
+        self.windows[index].client_rect = Some(geometry.fitted);
+        Some(geometry)
+    }
+
     fn is_passive_window(key: FloatingWindowKey) -> bool {
         matches!(key, FloatingWindowKey::TimerFinished)
     }
@@ -224,6 +272,7 @@ impl FloatingWorkspace {
                 x,
                 y,
                 preferred_size: None,
+                client_rect: None,
                 stack_order: 0,
             });
             self.windows.len() - 1
@@ -735,6 +784,51 @@ pub(super) fn adjacent_right_position(
     })
 }
 
+// Match the egui area placement policy for Notes family frames. Rectangles
+// are from the last painted attached frame, including a collapsed title.
+fn automatic_client_position(
+    available: AppliedWindowSize,
+    visible: impl Iterator<Item = FloatingRect>,
+) -> (f32, f32) {
+    const SPACING: f32 = 16.0;
+    let mut visible: Vec<_> = visible.collect();
+    visible.sort_by(|a, b| a.x.round().total_cmp(&b.x.round()));
+    let mut columns: Vec<(f32, f32, f32)> = Vec::new();
+    for rect in visible {
+        let right = rect.x + rect.width;
+        let bottom = rect.y + rect.height;
+        if let Some(column) = columns.last_mut().filter(|column| rect.x < column.1) {
+            column.1 = column.1.max(right);
+            column.2 = column.2.max(bottom);
+        } else {
+            columns.push((rect.x, right, bottom));
+        }
+    }
+    if columns.is_empty() {
+        return (SPACING, SPACING);
+    }
+    let mut x = SPACING;
+    for &(left, right, _) in &columns {
+        if left - x >= 300.0 {
+            return (x, SPACING);
+        }
+        x = right + SPACING;
+    }
+    if let Some(&(left, _, bottom)) = columns.iter().find(|column| column.2 < available.height * 0.5) {
+        return (left, bottom + SPACING);
+    }
+    if x - SPACING + 200.0 < available.width {
+        return (x, SPACING);
+    }
+    columns.iter().fold((SPACING, columns[0].2 + SPACING), |best, column| {
+        if column.2 + SPACING < best.1 {
+            (column.0, column.2 + SPACING)
+        } else {
+            best
+        }
+    })
+}
+
 pub(super) fn fit_rect(requested: FloatingRect, available: AppliedWindowSize) -> FloatingRect {
     let width = requested.width.max(1.0).min(available.width.max(1.0));
     let height = requested.height.max(1.0).min(available.height.max(1.0));
@@ -772,6 +866,39 @@ mod tests {
             generation,
             session_epoch: 12,
         }
+    }
+
+    #[test]
+    fn note_client_placement_stacks_then_keeps_coordinates_across_dock() {
+        let viewport = AppliedWindowSize { width: 1516.0, height: 937.0 };
+        let preferred = PreferredWindowSize { width: 420.0, height: 320.0 };
+        let note = FloatingWindowKey::NoteEditor(NoteEditorWindowId(1));
+        let browse = FloatingWindowKey::QuickNotes(QuickNotesWindowId(1));
+        let mut workspace = FloatingWorkspace::default();
+        workspace.set_client_viewport(viewport);
+        workspace.mount(note, mount(1));
+        let first = workspace.fit_client_window(note, preferred, None).unwrap();
+        assert_eq!((first.fitted.x, first.fitted.y), (16.0, 16.0));
+
+        workspace.mount(browse, mount(2));
+        let second = workspace.fit_client_window(browse, preferred, None).unwrap();
+        assert_eq!((second.fitted.x, second.fitted.y), (16.0, 352.0));
+        assert_eq!(workspace.mounted_order(), vec![note, browse]);
+        assert!(workspace.client_viewport_for(HASH_GENERATOR_WINDOW).is_none());
+
+        let drag = workspace.reserve_capture(note, mount(1), PointerKind::Move).unwrap();
+        assert!(workspace.begin_capture(drag, 20.0, 24.0, first));
+        assert!(workspace.update_move(drag, 100.0, 144.0, viewport));
+        workspace.unmount(note);
+        workspace.mount(note, mount(3));
+        let docked = workspace.fit_client_window(note, preferred, None).unwrap();
+        assert_eq!((docked.requested.x, docked.requested.y), (96.0, 136.0));
+        assert!(!workspace.capture_is_current(drag));
+
+        let origin = gpui_kit::point(super::px(0.0), super::px(160.0));
+        let paint = docked.relative_to(origin);
+        assert_eq!(paint.fitted.y, -24.0);
+        assert_eq!(paint.requested, docked.requested);
     }
 
     #[test]
@@ -1328,14 +1455,20 @@ mod tests {
             .reserve_capture(HASH_GENERATOR_WINDOW, mount(1), PointerKind::Move)
             .unwrap();
         assert!(workspace.begin_capture(payload, 300.0, 300.0, fitted));
+        assert!(workspace.update_move(payload, 290.0, 290.0, smaller_viewport));
+        let inward = workspace
+            .fitted_rect(HASH_GENERATOR_WINDOW, preferred, smaller_viewport)
+            .unwrap();
+        assert_eq!((inward.requested.x, inward.requested.y), (70.0, 50.0));
+
         assert!(workspace.update_move(payload, 310.0, 310.0, smaller_viewport));
         assert!(workspace.finish_capture(payload));
 
         let rect = workspace
             .fitted_rect(HASH_GENERATOR_WINDOW, preferred, smaller_viewport)
             .unwrap();
-        assert_eq!((rect.requested.x, rect.requested.y), (90.0, 70.0));
-        assert_eq!((rect.fitted.x, rect.fitted.y), (90.0, 70.0));
+        assert_eq!((rect.requested.x, rect.requested.y), (80.0, 60.0));
+        assert_eq!((rect.fitted.x, rect.fitted.y), (80.0, 60.0));
     }
 
     #[test]

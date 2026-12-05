@@ -7098,9 +7098,7 @@ impl RootWindow {
         }
         let changed = match payload.capture.kind {
             floating_workspace::PointerKind::Move => {
-                let available = self
-                    .root_body_viewport
-                    .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+                let available = self.floating_move_viewport(target);
                 self.floating_workspace.update_move(
                     payload.capture,
                     position.x.as_f32(),
@@ -7126,6 +7124,16 @@ impl RootWindow {
         if changed {
             cx.notify();
         }
+    }
+
+    fn floating_move_viewport(
+        &self,
+        key: floating_workspace::FloatingWindowKey,
+    ) -> AppliedWindowSize {
+        self.floating_workspace
+            .client_viewport_for(key)
+            .or(self.root_body_viewport)
+            .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()))
     }
 
     fn floating_workspace_size_policy(
@@ -7576,9 +7584,7 @@ impl RootWindow {
         {
             match capture.payload.kind {
                 floating_workspace::PointerKind::Move => {
-                    let available = self
-                        .root_body_viewport
-                        .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+                    let available = self.floating_move_viewport(capture.payload.window);
                     self.floating_workspace.update_move(
                         capture.payload,
                         pointer_x,
@@ -15426,6 +15432,11 @@ impl RootWindow {
 
 impl Render for RootWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        self.floating_workspace.set_client_viewport(AppliedWindowSize {
+            width: viewport.width.as_f32(),
+            height: viewport.height.as_f32(),
+        });
         self.sync_settings_dashboard_handoff(window, cx);
         self.apply_pending_help_filter_sync(window, cx);
         self.retire_stale_action_sheet(window, cx);

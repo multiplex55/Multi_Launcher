@@ -3823,8 +3823,6 @@ impl AttachedFrame {
         cx: &mut Context<RootWindow>,
     ) -> Option<AnyElement> {
         let Self { ref view, ref key, palette, metrics, .. } = self;
-        let note_available_size = root.root_body_viewport
-            .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
         let editor = view.read(cx);
         let mount = editor.floating_mount_identity();
         let title = editor.title();
@@ -3840,19 +3838,14 @@ impl AttachedFrame {
         if note_key != *key || !root.floating_workspace.is_mounted(*key, mount) {
             return None;
         }
-        let Some(fitted) = root.floating_workspace.fitted_rect(
+        let Some(fitted) = root.floating_workspace.fit_client_window(
             *key,
-            root.floating_workspace.preferred_size(*key, editor.preferred_size()),
-            note_available_size,
+            editor.preferred_size(),
+            collapsed.then_some(40.0),
         ) else {
             return None;
         };
         let title_height = 40.0;
-        let fitted = if collapsed {
-            fitted.fit_title_only(title_height, note_available_size)
-        } else {
-            fitted
-        };
         let floating_workspace::FloatingWindowKey::NoteEditor(window_id) = *key else {
             return None;
         };
@@ -3982,7 +3975,7 @@ impl AttachedFrame {
         Some(floating_workspace::floating_frame(
             SharedString::from(format!("note-editor-floating-frame-{suffix}")),
             SharedString::from("Note Editor floating window"),
-            fitted,
+            fitted.relative_to(root.root_scroll.bounds().origin),
             appearance::to_hsla(palette.panel_surface),
             appearance::to_hsla(if focused {
                 palette.focus

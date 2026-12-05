@@ -2217,3 +2217,9 @@ The locked `AE2EFEDAB4E91D8F9358CAF05EDD28B3B7E4D942567EFCFC831E514112B3CF1A` Wi
 Locked Nextest with the `fast-dev` profile, `--bin multi_launcher`, and the corrected Windows console runner passed 37/37 selected tests in run `8d67522f-be41-47c7-9735-833dd97ca0e8`. Selection covered Details, Aliases, Backlinks, text sizing, Outline, Find, rich Todo and callout projection, exact Todo editing and rehost receipts, checked Note Save, and Quick Notes action receipts. Nextest skipped 1021 unrelated tests.
 
 The standalone Kit test passed 1/1 in the existing isolated Kit copy with the exact current input source and `--locked --offline --features test-support --lib -j 1 textarea_centers_an_offscreen_find_range_without_taking_query_focus`. The repository-nested manifest hit Cargo's workspace discovery check. The isolated test requires Kit's existing `test-support` feature.
+
+### Attached Note and Quick Notes placement
+
+The locked fast-dev app build completed in 1m 49s. Both launchers from `507D2E34…` used their own byte-identical fixture copies, began at (17, 47) in matched captures, then placed Quick Notes 16 pixels below the GPUI frame and 17 pixels below the stock frame. GPUI reactivation, resize and native Dock retained the moved frame. Both app processes exited 0 and fixture hashes matched. [Matched launcher captures](evidence/visual/note-editor/README.md#attached-client-placement)
+
+Locked fast-dev Windows Nextest run `a668adb4-557f-4c54-83f7-3bf9bea6c406` passed 24/24 with the floating workspace and Quick Notes receipt filter. The corrected exit-status runner first exposed a pre-existing clamped-origin assertion that expected the frame to move outside the legal edge. The revised test proves the inward delta from the visible origin and the outward clamp. The shared movement implementation is unchanged.
