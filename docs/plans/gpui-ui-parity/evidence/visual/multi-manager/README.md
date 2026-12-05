@@ -297,3 +297,7 @@ On December 5, both frontends ran the stable launcher with the same disposable f
 Both modes saved byte-identical workspace JSON and preserved the binding bytes. GPUI preserved the settings bytes. Egui reformatted the existing window size on exit and preserved its values. The corrected Windows Nextest run passed all 18 selected MultiManager tests.
 
 GPUI now follows the stock authoring order and removes the internal workspace ID and geometry summary. The comparison leaves expanded-row indentation, button dimensions, wrapping of Delete, desktop binding presentation, and Save acknowledgement placement open.
+
+### Expanded workspace geometry
+
+The next GPUI build (`AD73567EBEAFF474F5F23B6935E04027E145882A5E200C69B876E00B0FF4FA82`) indents the expanded body and sizes the workspace buttons to the stock row height. With the same fixture and matched expanded 368 × 420 panel, Delete wraps to the second row. Windows wheel input reached the indented member cards without changing workspace or binding bytes. The stock reference remains applicable. [egui reference](egui/dec05-workspace-authoring.jpg) · [GPUI replay](gpui/dec05-workspace-geometry.jpg)

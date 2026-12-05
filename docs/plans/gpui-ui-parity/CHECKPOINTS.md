@@ -6,7 +6,7 @@ Read and follow [EXECUTION_STRATEGY.md](EXECUTION_STRATEGY.md) before continuing
 
 ## P0.10 MultiManager workspace authoring
 
-GPUI workspace authoring now follows the stock control order. Paired Windows replay verified Disabled, Rotate, and byte-identical Save. Continue with expanded-row indentation, control wrapping, and desktop binding presentation alongside the remaining G24 native checks. [Workspace authoring replay](evidence/visual/multi-manager/README.md#workspace-authoring-controls)
+GPUI workspace authoring now follows the stock control order. Paired Windows replay verified Disabled, Rotate, and byte-identical Save. Expanded-row indentation, Delete wrapping, and member scrolling have Windows evidence. Continue with desktop binding presentation alongside the remaining G24 native checks. [Workspace authoring replay](evidence/visual/multi-manager/README.md#workspace-authoring-controls)
 
 ## P0.10 Paired MultiManager workspace chrome
 
