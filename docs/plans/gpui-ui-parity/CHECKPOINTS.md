@@ -3648,3 +3648,7 @@ Note Editor uses checked sibling moves and exact row drag Before/After. A move t
 ### P0.09 Live Note Outline settings
 
 Notes Settings saves the stock sidebar enable switch, future default-open switch and maximum depth. Checked acknowledgement updates retained editors for enablement and depth, and future editors for the default. Settings Search routes a disabled default-open control to its enable switch. Untouched legacy depth survives checked saves. A depth change or sidebar disable repairs local focus when the current control disappears, while preserving the draft and Find. Continue with the typed external editor preference in Legacy note options. Matched Windows replay remains open. [Evidence](VALIDATION_LOG.md#p009-live-note-outline-settings) · [Continuation](PROGRESS.md#current-resume-point) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+### P0.09 Live Note external editor preference
+
+Notes Settings exposes the stock Legacy note options combo. The checked typed write preserves adjacent raw JSON and changes the singular Note option only. An absent setting displays the default and malformed data disables the target with the stock reason. A matching save acknowledgement updates current and future editors and fences stale toolbar actions. Already accepted launch intent keeps its editor choice. Native Settings and launch replay remain open. [Evidence](VALIDATION_LOG.md#p009-live-note-external-editor-preference) · [Continuation](PROGRESS.md#current-resume-point) · [Windowing](DAILY_DRIVER_WINDOWING.md)

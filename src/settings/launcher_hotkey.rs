@@ -77,16 +77,25 @@ fn patch_playback_members(mut members: RawSettingsObject, snapshot: &PlaybackCho
 }
 
 impl Settings {
-    pub fn read_current_with_playback_chords(path: impl AsRef<Path>)
-        -> anyhow::Result<(Settings, Result<PlaybackChordSnapshot, String>)>
+    pub fn read_current_with_actions_options(path: impl AsRef<Path>)
+        -> anyhow::Result<(Settings, Result<PlaybackChordSnapshot, String>, Option<crate::plugins::note::NoteExternalOpen>)>
     {
         let path = path.as_ref();
         let _transaction = transaction_guard();
         let bytes = source(path)?;
-        let settings = parse_effective_settings(path, bytes.as_deref().unwrap_or_default())?;
+        let raw = bytes.as_deref().unwrap_or_default();
+        let settings = parse_effective_settings(path, raw)?;
         let chords = playback_document(bytes.as_deref())
             .and_then(|document| playback_snapshot(&settings, &document))
             .map_err(|error| error.to_string());
+        let external_open = super::scoped_preferences::note_external_open_from_raw(&settings, raw);
+        Ok((settings, chords, external_open))
+    }
+
+    pub fn read_current_with_playback_chords(path: impl AsRef<Path>)
+        -> anyhow::Result<(Settings, Result<PlaybackChordSnapshot, String>)>
+    {
+        let (settings, chords, _) = Self::read_current_with_actions_options(path)?;
         Ok((settings, chords))
     }
 

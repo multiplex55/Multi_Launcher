@@ -120,6 +120,21 @@ enum AfterSave {
     OpenExternal(NoteExternalOpen),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ExternalOpenPreference {
+    choice: NoteExternalOpen,
+    revision: u64,
+}
+
+impl ExternalOpenPreference {
+    fn update(&mut self, choice: NoteExternalOpen) -> bool {
+        if self.choice == choice { return false; }
+        self.choice = choice;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QuickParentEditorOwnership {
     FreshStaged,
@@ -741,7 +756,7 @@ pub(super) struct NoteEditor {
     focus: FocusHandle,
     resize_focus: FocusHandle,
     external_open_focus: FocusHandle,
-    external_open: NoteExternalOpen,
+    external_open: ExternalOpenPreference,
     save_reservations: SaveReservationRegistry,
     save_attempt: u64,
     body: Entity<TextareaState>,
@@ -837,6 +852,14 @@ impl Owner {
     pub(super) fn apply_view_settings(&self, settings: &NoteSettings, cx: &mut App) {
         for editor in self.editors.values() {
             editor.update(cx, |view, cx| view.apply_view_settings(settings, cx));
+        }
+    }
+
+    pub(super) fn set_external_open(&self, choice: NoteExternalOpen, cx: &mut App) {
+        for editor in self.editors.values() {
+            editor.update(cx, |view, cx| {
+                if view.external_open.update(choice) { cx.notify(); }
+            });
         }
     }
 
@@ -2025,7 +2048,7 @@ impl NoteEditor {
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             external_open_focus: cx.focus_handle(),
-            external_open,
+            external_open: ExternalOpenPreference { choice: external_open, revision: 0 },
             save_reservations,
             save_attempt: 0,
             body,
@@ -3569,15 +3592,16 @@ impl NoteEditor {
     #[inline(never)]
     fn render_open_external(&self, cx: &Context<Self>) -> AnyElement {
         let epoch = self.presentation_epoch;
+        let preference = self.external_open;
         let disabled = self.pending || self.transition_pending || self.decision.is_some();
         let mount = self.mount.clone();
-        let button = Button::new(("note-open-external", epoch)).label("Open Externally")
+        let button = Button::new(SharedString::from(format!("note-open-external-{epoch}-{}", preference.revision))).label("Open Externally")
             .tab_stop(true).track_focus(&self.external_open_focus).disabled(disabled);
-        if self.external_open != NoteExternalOpen::Neither {
-            let choice = self.external_open;
+        if preference.choice != NoteExternalOpen::Neither {
             return button.on_click(cx.listener(move |view, _, window, cx| {
-                if mount.is_current() && mount.matches(&view.mount) && epoch == view.presentation_epoch {
-                    view.request_external_open(choice, window, cx);
+                if mount.is_current() && mount.matches(&view.mount) && epoch == view.presentation_epoch
+                    && preference == view.external_open {
+                    view.request_external_open(preference.choice, window, cx);
                 }
             })).into_any_element();
         }
@@ -3598,7 +3622,8 @@ impl NoteEditor {
                     let mount = mount.clone();
                     window.defer(app, move |window, app| {
                         let _ = owner.update(app, |view, cx| {
-                            if mount.is_current() && mount.matches(&view.mount) && epoch == view.presentation_epoch {
+                            if mount.is_current() && mount.matches(&view.mount) && epoch == view.presentation_epoch
+                                && preference == view.external_open {
                                 view.request_external_open(choice, window, cx);
                             }
                         });
@@ -6287,6 +6312,21 @@ mod tests {
             aliases: vec![],
             entity_refs: vec![],
         }
+    }
+
+    #[test]
+    fn note_external_open_ack_revokes_old_menu_even_when_choice_returns_to_neither() {
+        use super::{AfterSave, ExternalOpenPreference, NoteExternalOpen};
+        let mut preference = ExternalOpenPreference { choice: NoteExternalOpen::Neither, revision: 0 };
+        let issued_menu = preference;
+        let accepted = AfterSave::OpenExternal(NoteExternalOpen::Notepad);
+        assert!(!preference.update(NoteExternalOpen::Neither));
+        assert!(preference == issued_menu);
+        assert!(preference.update(NoteExternalOpen::Powershell));
+        assert!(preference != issued_menu);
+        assert!(preference.update(NoteExternalOpen::Neither));
+        assert!(preference != issued_menu);
+        assert!(matches!(accepted, AfterSave::OpenExternal(NoteExternalOpen::Notepad)));
     }
 
     #[test]

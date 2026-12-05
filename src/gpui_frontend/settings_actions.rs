@@ -4,7 +4,7 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{NumberInput, NumberInputEvent, StepAction};
 use super::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
-use multi_launcher::settings::NoteViewMode;
+use multi_launcher::{plugins::note::NoteExternalOpen, settings::NoteViewMode};
 use multi_launcher::settings::{
     ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
     PlaybackChordSnapshot, ScopedSettingsAcknowledgement, ScopedSettingsError, Settings, SettingsBooleanSaveToken,
@@ -33,6 +33,7 @@ struct Values {
     note_remember_collapsed_sections: bool,
     note_callouts: bool,
     note_default_view_mode: NoteViewMode,
+    note_external_open: Option<NoteExternalOpen>,
     note_outline_enabled: bool,
     note_outline_default_open: bool,
     note_outline_depth: String,
@@ -79,6 +80,27 @@ struct NoteViewModeControl {
     _subscription: Subscription,
 }
 
+#[derive(Clone)]
+struct ExternalOpenChoice(NoteExternalOpen, &'static str);
+
+impl SelectItem for ExternalOpenChoice {
+    type Value = NoteExternalOpen;
+    fn value(&self) -> &NoteExternalOpen { &self.0 }
+    fn title(&self) -> SharedString { self.1.into() }
+}
+
+fn note_external_open_choices() -> Vec<ExternalOpenChoice> {
+    use NoteExternalOpen::*;
+    vec![ExternalOpenChoice(Neither, "Neither"), ExternalOpenChoice(Powershell, "Powershell"),
+        ExternalOpenChoice(Notepad, "Notepad"), ExternalOpenChoice(Wezterm, "WezTerm")]
+}
+
+struct NoteExternalOpenControl {
+    window: WindowId,
+    select: Entity<SelectState<Vec<ExternalOpenChoice>>>,
+    _subscription: Subscription,
+}
+
 struct OutlineDepthControl {
     window: WindowId,
     input: Entity<InputState>,
@@ -97,6 +119,7 @@ impl Values {
         self.note_remember_collapsed_sections = source.note_remember_collapsed_sections;
         self.note_callouts = source.note_callouts;
         self.note_default_view_mode = source.note_default_view_mode;
+        self.note_external_open = source.note_external_open;
         self.note_outline_enabled = source.note_outline_enabled;
         self.note_outline_default_open = source.note_outline_default_open;
         self.note_outline_depth.clone_from(&source.note_outline_depth);
@@ -119,6 +142,7 @@ impl Values {
             note_remember_collapsed_sections: settings.note.collapsed_sections_persist,
             note_callouts: settings.note.callouts_enabled,
             note_default_view_mode: settings.note.default_view_mode,
+            note_external_open: None,
             note_outline_enabled: settings.note.outline_sidebar_enabled,
             note_outline_default_open: settings.note.outline_sidebar_default_open,
             note_outline_depth: settings.note.max_outline_depth.to_string(),
@@ -207,6 +231,9 @@ impl Values {
         {
             changes.push(Change { field: Field::NoteMaxOutlineDepth, baseline: Value::Count(before), desired: Value::Count(after) });
         }
+        if let (Some(before), Some(after)) = (self.note_external_open, desired.note_external_open) && before != after {
+            changes.push(Change { field: Field::NoteExternalOpen, baseline: Value::NoteExternalOpen(before), desired: Value::NoteExternalOpen(after) });
+        }
         changes
     }
 }
@@ -261,6 +288,7 @@ pub(super) struct ActionsSettings {
     pending_duration_sync: Option<(settings_editor::SettingsOperationReceipt, String)>,
     checkbox_focus: HashMap<Field, FocusHandle>,
     note_view_mode_control: Option<NoteViewModeControl>,
+    note_external_open_control: Option<NoteExternalOpenControl>,
     outline_depth_control: Option<OutlineDepthControl>,
     scroll: ScrollHandle,
     baseline: Option<Values>,
@@ -326,6 +354,7 @@ impl ActionsSettings {
             pending_duration_sync: None,
             checkbox_focus,
             note_view_mode_control: None,
+            note_external_open_control: None,
             outline_depth_control: None,
             scroll: ScrollHandle::new(),
             baseline: None,
@@ -390,6 +419,39 @@ impl ActionsSettings {
         });
         self.note_view_mode_control = Some(NoteViewModeControl { window: window_id, select: select.clone(),
             split_enabled, _subscription: subscription });
+        select
+    }
+
+    #[inline(never)]
+    fn note_external_open_select(
+        &mut self, choice: Option<NoteExternalOpen>, window: &mut Window, cx: &mut Context<Self>,
+    ) -> Entity<SelectState<Vec<ExternalOpenChoice>>> {
+        let window_id = window.window_handle().window_id();
+        let selected = choice.unwrap_or(NoteExternalOpen::Wezterm);
+        if let Some(control) = self.note_external_open_control.as_ref().filter(|control| control.window == window_id) {
+            let select = control.select.clone();
+            if select.read(cx).selected_value() != Some(&selected) {
+                select.update(cx, |state, cx| state.set_selected_value(&selected, window, cx));
+            }
+            return select;
+        }
+        let choices = note_external_open_choices();
+        let index = choices.iter().position(|choice| choice.0 == selected).map(IndexPath::new);
+        let select = cx.new(|cx| SelectState::new(choices, index, window, cx));
+        let mount = self.mount.clone();
+        let subscription = cx.subscribe_in(&select, window, move |view: &mut Self, source, event: &SelectEvent<Vec<ExternalOpenChoice>>, window, cx| {
+            let SelectEvent::Confirm(Some(selected)) = event else { return; };
+            if !view.control_current(&mount, window, cx) || !view.note_external_open_control.as_ref().is_some_and(|control| {
+                control.window == window.window_handle().window_id() && control.select == *source
+            }) { return; }
+            let Some(draft) = &mut view.draft else { return; };
+            if draft.note_external_open.is_some() {
+                draft.note_external_open = Some(*selected);
+                view.status = None;
+                cx.notify();
+            }
+        });
+        self.note_external_open_control = Some(NoteExternalOpenControl { window: window_id, select: select.clone(), _subscription: subscription });
         select
     }
 
@@ -545,9 +607,14 @@ impl ActionsSettings {
         match target {
             PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections | NoteCallouts => true,
             NoteDefaultViewMode | NoteOutlineSidebar | NoteOutlineDefaultOpen | NoteMaxOutlineDepth => true,
+            NoteExternalOpen => draft.note_external_open.is_some(),
             Duration => draft.toasts,
             _ => false,
         }
+    }
+
+    pub(super) fn note_external_open_is_malformed(&self) -> bool {
+        self.draft.as_ref().is_some_and(|draft| draft.note_external_open.is_none())
     }
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.checkbox_focus.values().any(|focus| focus.is_focused(window))
@@ -555,6 +622,8 @@ impl ActionsSettings {
                 && control.select.focus_handle(cx).contains_focused(window, cx))
             || self.outline_depth_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
                 && control.input.focus_handle(cx).is_focused(window))
+            || self.note_external_open_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
+                && control.select.focus_handle(cx).contains_focused(window, cx))
             || self.duration.focus_handle(cx).is_focused(window)
             || self.playback_enable_focus.iter().any(|focus| focus.is_focused(window))
             || self.playback_chord_controls.as_ref().is_some_and(|(_, inputs, _)| inputs.iter().any(|input| input.focus_handle(cx).is_focused(window)))
@@ -600,6 +669,9 @@ impl ActionsSettings {
                 .filter(|control| control.window == window.window_handle().window_id())
                 .map(|control| control.input.focus_handle(cx))),
             NoteDefaultViewMode => (0, self.note_view_mode_control.as_ref()
+                .filter(|control| control.window == window.window_handle().window_id())
+                .map(|control| control.select.focus_handle(cx))),
+            NoteExternalOpen => (0, self.note_external_open_control.as_ref()
                 .filter(|control| control.window == window.window_handle().window_id())
                 .map(|control| control.select.focus_handle(cx))),
             Duration => (9, Some(self.duration.focus_handle(cx))),
@@ -752,8 +824,9 @@ impl ActionsSettings {
                 }
                 view.reading = false;
                 match result {
-                    Ok((settings, chords)) => {
-                        let values = Values::from_settings(&settings);
+                    Ok((settings, chords, external_open)) => {
+                        let mut values = Values::from_settings(&settings);
+                        values.note_external_open = external_open;
                         view.pending_duration_sync = Some((
                             receipt.clone(),
                             values.duration.to_string(),
@@ -762,6 +835,7 @@ impl ActionsSettings {
                         view.draft = Some(values);
                         view.playback_chord_controls = None;
                         view.outline_depth_control = None;
+                        view.note_external_open_control = None;
                         view.playback_chord_baseline = Some(chords);
                         view.status = None;
                     }
@@ -1217,6 +1291,10 @@ impl ActionsSettings {
                         if let Some(open) = acknowledged_note_outline_default_open(&ack) {
                             root.search_catalog.note_settings.outline_sidebar_default_open = open;
                         }
+                        if let Some(choice) = acknowledged_note_external_open(&ack) {
+                            root.search_catalog.note_external_open = choice;
+                            root.note_editors.set_external_open(choice, cx);
+                        }
                         if apply_acknowledged_note_preview(&mut root.search_catalog.note_settings, &ack) {
                             root.note_editors.apply_view_settings(&root.search_catalog.note_settings, cx);
                         }
@@ -1359,12 +1437,19 @@ fn is_note_field(field: Field) -> bool {
     matches!(field, Field::NoteImagesAsLinks | Field::NoteRichMarkdownEnabled | Field::NoteSplitViewEnabled
         | Field::NoteTaskListsEnabled | Field::NoteInteractiveCheckboxesEnabled
         | Field::NoteCollapsibleSectionsEnabled | Field::NoteCollapsedSectionsPersist | Field::NoteCalloutsEnabled | Field::NoteDefaultViewMode
-        | Field::NoteOutlineSidebarEnabled | Field::NoteOutlineSidebarDefaultOpen | Field::NoteMaxOutlineDepth)
+        | Field::NoteOutlineSidebarEnabled | Field::NoteOutlineSidebarDefaultOpen | Field::NoteMaxOutlineDepth | Field::NoteExternalOpen)
 }
 
 fn acknowledged_note_default_view_mode(ack: &ScopedSettingsAcknowledgement) -> Option<NoteViewMode> {
     ack.values.iter().find_map(|(field, value)| match (field, value) {
         (Field::NoteDefaultViewMode, Value::NoteViewMode(mode)) => Some(*mode),
+        _ => None,
+    })
+}
+
+fn acknowledged_note_external_open(ack: &ScopedSettingsAcknowledgement) -> Option<NoteExternalOpen> {
+    ack.values.iter().find_map(|(field, value)| match (field, value) {
+        (Field::NoteExternalOpen, Value::NoteExternalOpen(choice)) => Some(*choice),
         _ => None,
     })
 }
@@ -1820,11 +1905,13 @@ impl RenderOnce for NotesSettings {
             let outline_enabled = draft.note_outline_enabled;
             let outline_default = draft.note_outline_default_open;
             let outline_depth = draft.note_outline_depth.clone();
+            let external_open = draft.note_external_open;
             let dirty = view.baseline.as_ref().is_some_and(|base| resolve_outline_depth(&base.note_outline_depth, &outline_depth).is_err()
                 || base.changes(draft).iter().any(|change| is_note_field(change.field)));
             let selected = draft.note_default_view_mode;
             let default_view_mode = view.note_view_mode_select(selected, split_view, window, cx);
             let outline_depth = view.outline_depth_input(outline_depth, window, cx);
+            let external_selection = view.note_external_open_select(external_open, window, cx);
             div().p_2().flex().flex_col().gap_2()
                 .child(div().child("Notes / Markdown"))
                 .child(section_checkbox(view, Field::NoteRichMarkdownEnabled, "notes-markdown",
@@ -1853,6 +1940,13 @@ impl RenderOnce for NotesSettings {
                 .child(div().child("Legacy note options"))
                 .child(section_checkbox(view, Field::NoteImagesAsLinks, "notes-images-as-links",
                     "Display images as links", enabled, cx))
+                .when(external_open.is_none(), |panel| panel.child(Label::new(
+                    "Stored Notes options are malformed; the original value is preserved.")
+                    .text_color(rgb(0xcd9146))))
+                .child(div().flex().items_center().gap_2()
+                    .child(Select::new(&external_selection).id("plugin.notes.external_open")
+                        .accessibility_label("Open externally").w(px(120.)).disabled(view.busy() || external_open.is_none()))
+                    .child(Label::new("Open externally")))
                 .child(Button::new("settings-notes-save").label("Save Notes Settings").small()
                     .disabled(view.busy() || !dirty)
                     .on_click(cx.listener(|view, _, window, cx| view.save(SaveSection::Notes, window, cx))))
@@ -2130,7 +2224,81 @@ mod tests {
 mod notes_preference_tests {
     use super::{Change, Field, NoteViewMode, Settings, Value, Values, ack_matches,
         acknowledged_note_default_view_mode, acknowledged_note_outline_default_open, apply_acknowledged_note_preview,
-        is_note_field, note_view_mode_choices, outline_settings_focus, resolve_outline_depth};
+        acknowledged_note_external_open, is_note_field, note_external_open_choices, note_view_mode_choices,
+        outline_settings_focus, resolve_outline_depth, NoteExternalOpen};
+
+    #[test]
+    fn note_external_open_options_write_only_the_singular_leaf_and_ack_typed_choice() {
+        use NoteExternalOpen::*;
+        let choices = note_external_open_choices();
+        assert_eq!(choices.iter().map(|choice| (choice.0, choice.1)).collect::<Vec<_>>(),
+            [(Neither, "Neither"), (Powershell, "Powershell"), (Notepad, "Notepad"), (Wezterm, "WezTerm")]);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"plugin_settings":{"note":{"external_open":"Notepad","future":{"wide":123456789012345678901}},"notes":{"external_open":"separate"}},"opaque":{"keep":7}}"#).unwrap();
+        let (loaded, _, opened) = Settings::read_current_with_actions_options(&path).unwrap();
+        assert_eq!(opened, Some(Notepad));
+        let mut baseline = Values::from_settings(&loaded);
+        baseline.note_external_open = opened;
+        let mut desired = baseline.clone();
+        desired.note_external_open = Some(Wezterm);
+        desired.preserve = !baseline.preserve;
+        let changes: Vec<_> = baseline.changes(&desired).into_iter().filter(|change| is_note_field(change.field)).collect();
+        assert_eq!(changes, [Change { field: Field::NoteExternalOpen, baseline: Value::NoteExternalOpen(Notepad), desired: Value::NoteExternalOpen(Wezterm) }]);
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack_matches(&changes, &ack));
+        assert_eq!(acknowledged_note_external_open(&ack), Some(Wezterm));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""external_open":"Wezterm""#));
+        assert!(raw.contains(r#""future":{"wide":123456789012345678901}"#));
+        assert!(raw.contains(r#""notes":{"external_open":"separate"}"#));
+        assert!(!raw.contains("preserve_command"));
+
+        let conflict = Change { field: Field::NoteExternalOpen, baseline: Value::NoteExternalOpen(Notepad), desired: Value::NoteExternalOpen(Powershell) };
+        assert!(matches!(Settings::save_scoped_preferences_checked(&path, &[conflict]),
+            Err(super::ScopedSettingsError::Conflict(Field::NoteExternalOpen))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn note_external_open_missing_or_malformed_owners_remain_untouched_by_other_notes_saves() {
+        use NoteExternalOpen::*;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        for (plugin_options, expected) in [
+            (r#"{"notes":{"separate":true}}"#, Some(Wezterm)),
+            (r#"{"note":{"future":3},"notes":{"separate":true}}"#, None),
+            (r#"{"note":{"external_open":"Wrong"},"notes":{"separate":true}}"#, None),
+            (r#"{"note":{"external_open":"Notepad","external_open":"Wezterm"}}"#, None),
+            (r#"{"note":{"external_open":"Neither","backlinks_enabled":"bad"}}"#, None),
+        ] {
+            let original = format!(r#"{{"plugin_settings":{plugin_options},"note":{{"callouts_enabled":true}}}}"#);
+            std::fs::write(&path, &original).unwrap();
+            let (settings, _, opened) = Settings::read_current_with_actions_options(&path).unwrap();
+            assert_eq!(opened, expected);
+            let mut baseline = Values::from_settings(&settings);
+            baseline.note_external_open = opened;
+            let mut desired = baseline.clone();
+            desired.note_callouts = false;
+            let changes = baseline.changes(&desired);
+            let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+            assert_eq!(acknowledged_note_external_open(&ack), None);
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains(&format!(r#""plugin_settings":{plugin_options}"#)));
+            if expected.is_none() {
+                let external = Change { field: Field::NoteExternalOpen, baseline: Value::NoteExternalOpen(Wezterm), desired: Value::NoteExternalOpen(Notepad) };
+                assert!(Settings::save_scoped_preferences_checked(&path, &[external]).is_err());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+            } else {
+                let external = Change { field: Field::NoteExternalOpen, baseline: Value::NoteExternalOpen(Wezterm), desired: Value::NoteExternalOpen(Notepad) };
+                let ack = Settings::save_scoped_preferences_checked(&path, &[external]).unwrap();
+                assert_eq!(acknowledged_note_external_open(&ack), Some(Notepad));
+                let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(saved["plugin_settings"]["note"], serde_json::json!({"external_open":"Notepad"}));
+                assert_eq!(saved["plugin_settings"]["notes"], serde_json::json!({"separate":true}));
+            }
+        }
+    }
 
     #[test]
     fn outline_settings_save_preserves_legacy_depth_and_applies_only_acknowledged_live_fields() {

@@ -1437,7 +1437,7 @@ const SEEDS: &[Seed] = &[
         S::Notes,
         "Default note view",
         "Choose Edit, Preview, or Split as the default note view.",
-        &["editor", "preview"]
+        &["editor", "preview", "default view mode"]
     ),
     seed!(
         "notes.callouts",

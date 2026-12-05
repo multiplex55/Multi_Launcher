@@ -4,6 +4,7 @@ use crate::plugin::Plugin as _;
 use crate::plugins::color_picker::ColorPickerPlugin;
 use crate::mouse_gestures::service::{CancelBehavior, NoMatchBehavior, WheelCycleGate};
 use crate::plugins::mouse_gestures::{MouseGestureSettings, normalize_ignore_window_titles};
+use crate::plugins::note::{NoteExternalOpen, NotePluginSettings};
 use crate::plugins::screenshot::ScreenshotPluginSettings;
 use crate::settings::{ClipboardModifyPluginSettings, NoteViewMode};
 use std::collections::HashSet;
@@ -122,6 +123,7 @@ pub enum ScopedSetting {
     NoteCollapsedSectionsPersist,
     NoteCalloutsEnabled,
     NoteDefaultViewMode,
+    NoteExternalOpen,
     NoteOutlineSidebarEnabled,
     NoteOutlineSidebarDefaultOpen,
     NoteMaxOutlineDepth,
@@ -143,6 +145,7 @@ pub enum ScopedSettingValue {
     NoMatchBehavior(NoMatchBehavior),
     WheelCycleGate(WheelCycleGate),
     NoteViewMode(NoteViewMode),
+    NoteExternalOpen(NoteExternalOpen),
 }
 
 // Keep the durable and live setting field lists in sync.
@@ -265,6 +268,7 @@ impl ScopedSetting {
             Self::NoteCollapsedSectionsPersist => ("note", Some("collapsed_sections_persist")),
             Self::NoteCalloutsEnabled => ("note", Some("callouts_enabled")),
             Self::NoteDefaultViewMode => ("note", Some("default_view_mode")),
+            Self::NoteExternalOpen => ("plugin_settings", Some("note")),
             Self::NoteOutlineSidebarEnabled => ("note", Some("outline_sidebar_enabled")),
             Self::NoteOutlineSidebarDefaultOpen => ("note", Some("outline_sidebar_default_open")),
             Self::NoteMaxOutlineDepth => ("note", Some("max_outline_depth")),
@@ -314,6 +318,8 @@ impl ScopedSetting {
             Self::NoteCollapsedSectionsPersist => Bool(settings.note.collapsed_sections_persist),
             Self::NoteCalloutsEnabled => Bool(settings.note.callouts_enabled),
             Self::NoteDefaultViewMode => NoteViewMode(settings.note.default_view_mode),
+            Self::NoteExternalOpen => NoteExternalOpen(settings.plugin_settings.get("note")
+                .and_then(|value| serde_json::from_value::<NotePluginSettings>(value.clone()).ok()).unwrap_or_default().external_open),
             Self::NoteOutlineSidebarEnabled => Bool(settings.note.outline_sidebar_enabled),
             Self::NoteOutlineSidebarDefaultOpen => Bool(settings.note.outline_sidebar_default_open),
             Self::NoteMaxOutlineDepth => Count(settings.note.max_outline_depth),
@@ -366,6 +372,7 @@ impl ScopedSetting {
             ) => true,
             (Self::ColorPickerColor, Color(_)) => true,
             (Self::NoteDefaultViewMode, NoteViewMode(_)) => true,
+            (Self::NoteExternalOpen, NoteExternalOpen(_)) => true,
             (Self::NoteMaxOutlineDepth, Count(depth)) => (1..=6).contains(depth),
             (Self::MouseGesturesTrailColor, Color(_))
             | (Self::MouseGesturesCancelBehavior, CancelBehavior(_))
@@ -401,6 +408,7 @@ impl ScopedSettingValue {
             Self::NoMatchBehavior(value) => serde_json::to_string(value),
             Self::WheelCycleGate(value) => serde_json::to_string(value),
             Self::NoteViewMode(value) => serde_json::to_string(value),
+            Self::NoteExternalOpen(value) => serde_json::to_string(value),
         }
         .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
         serde_json::value::RawValue::from_string(text)
@@ -532,6 +540,33 @@ fn calculator_objects(
             .map_err(|error| ScopedSettingsError::Store(format!("Invalid Calculator save_on_enter: {error}")))?;
     }
     Ok((plugins, calculator))
+}
+
+fn note_external_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject, NoteExternalOpen), ScopedSettingsError> {
+    let plugins = root.get("plugin_settings").map(|raw| super::omni_preferences::unique_object(raw.get()))
+        .transpose().map_err(|error| ScopedSettingsError::Store(format!("Invalid plugin_settings: {error}")))?
+        .unwrap_or_default();
+    let (note, external_open) = if let Some(raw) = plugins.get("note") {
+        let note = super::omni_preferences::unique_object(raw.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Notes options: {error}")))?;
+        let typed = serde_json::from_str::<NotePluginSettings>(raw.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Notes options: {error}")))?;
+        (note, typed.external_open)
+    } else { (RawSettingsObject::new(), NotePluginSettings::default().external_open) };
+    Ok((plugins, note, external_open))
+}
+
+pub(super) fn note_external_open_from_raw(settings: &Settings, bytes: &[u8]) -> Option<NoteExternalOpen> {
+    let root = if bytes.iter().all(u8::is_ascii_whitespace) {
+        RawSettingsObject::new()
+    } else if is_positional_settings(bytes) {
+        let slots = serde_json::from_slice::<Vec<Box<serde_json::value::RawValue>>>(bytes).ok()?;
+        let fields = super::omni_preferences::ordered_fields(settings).ok()?;
+        positional_settings_object(&slots, &fields)
+    } else {
+        super::omni_preferences::unique_object(std::str::from_utf8(bytes).ok()?).ok()?
+    };
+    note_external_objects(&root).ok().map(|(_, _, choice)| choice)
 }
 
 fn clipboard_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
@@ -1152,8 +1187,10 @@ impl Settings {
             ScopedSetting::NoteCalloutsEnabled, ScopedSetting::NoteDefaultViewMode,
             ScopedSetting::NoteOutlineSidebarEnabled, ScopedSetting::NoteOutlineSidebarDefaultOpen, ScopedSetting::NoteMaxOutlineDepth]
             .into_iter().find(|field| seen.contains(field));
+        let note_external = seen.contains(&ScopedSetting::NoteExternalOpen);
         let note_field = seen.contains(&ScopedSetting::NoteImagesAsLinks)
-            .then_some(ScopedSetting::NoteImagesAsLinks).or(note_preview_field);
+            .then_some(ScopedSetting::NoteImagesAsLinks).or(note_preview_field)
+            .or(note_external.then_some(ScopedSetting::NoteExternalOpen));
         let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
             .into_iter().find(|field| seen.contains(field));
         let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || note_field.is_some() || paste_field.is_some()
@@ -1213,6 +1250,7 @@ impl Settings {
                 super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))?
             };
+            if note_external { note_external_objects(&root)?; }
             if note_preview_field.is_some() && let Some(note) = root.get("note") {
                 super::omni_preferences::unique_object(note.get())
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
@@ -1304,6 +1342,13 @@ impl Settings {
                 let (mut plugins, mut color_picker) = color_picker_objects(&root)?;
                 color_picker.insert("color".into(), change.desired.raw()?);
                 plugins.insert("color_picker".into(), raw_value(&color_picker).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if change.field == ScopedSetting::NoteExternalOpen {
+                let (mut plugins, mut note, _) = note_external_objects(&root)?;
+                note.insert("external_open".into(), change.desired.raw()?);
+                plugins.insert("note".into(), raw_value(&note).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 continue;
             }

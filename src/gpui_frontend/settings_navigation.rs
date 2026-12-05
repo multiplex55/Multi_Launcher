@@ -50,6 +50,7 @@ pub(super) enum Target {
     NoteOutlineSidebar,
     NoteOutlineDefaultOpen,
     NoteMaxOutlineDepth,
+    NoteExternalOpen,
 }
 
 impl Target {
@@ -100,6 +101,7 @@ impl Target {
             "notes.outline_sidebar" => Self::NoteOutlineSidebar,
             "notes.outline_default_open" => Self::NoteOutlineDefaultOpen,
             "notes.max_outline_depth" => Self::NoteMaxOutlineDepth,
+            "plugin.notes.external_open" => Self::NoteExternalOpen,
             _ => return None,
         })
     }
@@ -126,7 +128,7 @@ impl Target {
             Self::NoteImagesAsLinks | Self::NoteRichMarkdown | Self::NoteSplitView
             | Self::NoteTaskLists | Self::NoteInteractiveCheckboxes | Self::NoteCollapsibleSections
             | Self::NoteRememberCollapsedSections | Self::NoteCallouts | Self::NoteDefaultViewMode
-            | Self::NoteOutlineSidebar | Self::NoteOutlineDefaultOpen | Self::NoteMaxOutlineDepth => Some(MainSection::Notes),
+            | Self::NoteOutlineSidebar | Self::NoteOutlineDefaultOpen | Self::NoteMaxOutlineDepth | Self::NoteExternalOpen => Some(MainSection::Notes),
             Self::LauncherHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
@@ -189,6 +191,27 @@ impl DeliverySerial {
     fn is_current(&self, serial: u64) -> bool {
         serial != 0 && self.0 == serial
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SearchAvailability {
+    Enabled,
+    MalformedNoteOptions,
+}
+
+impl SearchAvailability {
+    fn disabled_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Enabled => None,
+            Self::MalformedNoteOptions => Some("Stored Notes options are malformed; edit the stored value before changing this option. The original value is preserved."),
+        }
+    }
+}
+
+fn search_result_availability(target: Target, enabled: bool, note_options_malformed: bool) -> Option<SearchAvailability> {
+    if enabled { Some(SearchAvailability::Enabled) }
+    else if target == Target::NoteExternalOpen && note_options_malformed { Some(SearchAvailability::MalformedNoteOptions) }
+    else { None }
 }
 
 pub(super) struct SettingsNavigation {
@@ -367,7 +390,7 @@ impl SettingsNavigation {
         let _ = self
             .root
             .update(cx, |root, _| root.pane_enter_latched = true);
-        let Some((target, _)) = self.matches(cx).into_iter().next() else {
+        let Some((target, _, SearchAvailability::Enabled)) = self.matches(cx).into_iter().next() else {
             return true;
         };
         let root = self.root.clone();
@@ -405,7 +428,7 @@ impl SettingsNavigation {
         true
     }
 
-    fn matches(&self, cx: &App) -> Vec<(Target, String)> {
+    fn matches(&self, cx: &App) -> Vec<(Target, String, SearchAvailability)> {
         let Some(root) = self.root.upgrade() else {
             return Vec::new();
         };
@@ -418,13 +441,17 @@ impl SettingsNavigation {
             return Vec::new();
         }
         let query = self.input.read(cx).value();
+        let note_options_malformed = root.settings_actions.as_ref().is_some_and(|view| {
+            view.read(cx).note_external_open_is_malformed()
+        });
         let mut seen = HashSet::new();
         self.catalog
             .search(query.as_str())
             .into_iter()
             .filter_map(|entry| {
                 let target = Target::from_id(entry.id.as_str())?;
-                (target_available(root, target, cx) && seen.insert(target)).then(|| (target, entry.label.clone()))
+                let availability = search_result_availability(target, target_available(root, target, cx), note_options_malformed)?;
+                seen.insert(target).then(|| (target, entry.label.clone(), availability))
             })
             .collect()
     }
@@ -632,7 +659,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
 impl Render for SettingsNavigation {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.matches(cx);
-        for (target, _) in &matches {
+        for (target, _, _) in &matches {
             self.results_focus
                 .entry(*target)
                 .or_insert_with(|| cx.focus_handle());
@@ -669,7 +696,14 @@ impl Render for SettingsNavigation {
         if !query.trim().is_empty() && matches.is_empty() {
             panel = panel.child(Label::new("No available settings match."));
         }
-        for (target, label) in matches.into_iter().take(16) {
+        for (target, label, availability) in matches.into_iter().take(16) {
+            if let Some(reason) = availability.disabled_reason() {
+                panel = panel.child(div().flex().flex_col().gap_1()
+                    .child(Button::new(SharedString::from(format!("settings-result-{target:?}")))
+                        .label(label).disabled(true).tab_stop(false))
+                    .child(Label::new(reason)));
+                continue;
+            }
             let Some(focus) = self.results_focus.get(&target).cloned() else {
                 continue;
             };
@@ -730,7 +764,19 @@ impl Render for SettingsNavigation {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeliverySerial, MainSection, Target, current_provider, navigation_receipt_current};
+    use super::{DeliverySerial, MainSection, SearchAvailability, Target, current_provider,
+        navigation_receipt_current, search_result_availability};
+
+    #[test]
+    fn settings_search_keeps_malformed_external_open_as_a_disabled_result() {
+        let target = Target::NoteExternalOpen;
+        assert_eq!(search_result_availability(target, true, false), Some(SearchAvailability::Enabled));
+        assert_eq!(search_result_availability(target, false, false), None);
+        let malformed = search_result_availability(target, false, true).unwrap();
+        assert_eq!(malformed, SearchAvailability::MalformedNoteOptions);
+        assert_eq!(malformed.disabled_reason(), Some("Stored Notes options are malformed; edit the stored value before changing this option. The original value is preserved."));
+        assert_eq!(search_result_availability(Target::NoteDefaultViewMode, false, true), None);
+    }
 
     #[test]
     fn notes_preview_preferences_route_to_notes_settings() {
@@ -747,11 +793,12 @@ mod tests {
             ("note outline sidebar", "notes.outline_sidebar", Target::NoteOutlineSidebar),
             ("open note outline by default", "notes.outline_default_open", Target::NoteOutlineDefaultOpen),
             ("maximum note outline depth", "notes.max_outline_depth", Target::NoteMaxOutlineDepth),
+            ("open externally", "plugin.notes.external_open", Target::NoteExternalOpen),
             ("remember collapsed sections", "notes.collapsed_sections_persist", Target::NoteRememberCollapsedSections),
         ] {
             let entry = catalog.search(query).into_iter()
                 .find(|entry| entry.id.as_str() == id)
-                .expect("the stock Notes Settings search entry is registered");
+                .unwrap_or_else(|| panic!("stock Notes Settings query {query:?} did not find {id:?}"));
             let target = Target::from_id(entry.id.as_str());
             assert_eq!(target, Some(expected));
             assert_eq!(target.and_then(Target::main_section), Some(MainSection::Notes));

@@ -1035,11 +1035,11 @@ impl SettingsSaveWorkerRegistry {
     }
 
     pub fn begin_actions_preferences_read(&self, settings_path: String)
-        -> Result<Receiver<Result<(Settings, Result<crate::settings::PlaybackChordSnapshot, String>), String>>, String>
+        -> Result<Receiver<Result<(Settings, Result<crate::settings::PlaybackChordSnapshot, String>, Option<crate::plugins::note::NoteExternalOpen>), String>>, String>
     {
         let (sender, receiver) = mpsc::channel();
         self.spawn(move || {
-            let _ = sender.send(Settings::read_current_with_playback_chords(&settings_path).map_err(|error| error.to_string()));
+            let _ = sender.send(Settings::read_current_with_actions_options(&settings_path).map_err(|error| error.to_string()));
         }).map_err(|error| format!("could not start the Settings baseline reader: {error}"))?;
         Ok(receiver)
     }
