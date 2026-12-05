@@ -2249,3 +2249,7 @@ The [paired replay](evidence/visual/note-editor/README.md#selectable-callout-tit
 ## P0.09 Note toolbar geometry
 
 The locked fast-dev application build passed. The [paired native replay](evidence/visual/note-editor/README.md#note-toolbar-wrapping-and-source-context-menu) verified both wrap transitions, the GPUI Outline toggle, right-click and Escape in Split, and the GPUI Markdown popup anchor. Both application processes exited 0. This checkpoint reused the existing attachment, section and editor action tests from the preceding checkpoints.
+
+## P0.09 Split Note source appearance
+
+The corrected Windows Nextest runner passed 16/16 checks for Details, alias edits, links, Outline focus, callout projection, font sizing and attached placement in run `13f2c4a4-c010-4c5a-9586-72b4b8f1db66`. The locked fast-dev application build passed. The [native replay](evidence/visual/note-editor/README.md#split-source-pane-reconciliation) reused the paired reference and verified mouse and keyboard menu entry, keyboard submenu navigation, editing, undo and dismissal. The GPUI process exited 0 and Note and Todo seed hashes matched.

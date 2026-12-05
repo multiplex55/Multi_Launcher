@@ -240,3 +240,9 @@ Right-click at the same source position opened the same five ordered commands. T
 | --- | --- | --- |
 | Render at 920 × 420 with callout title selected | [Capture](egui/toolbar-egui-callout-render.jpg) | [Capture](gpui/toolbar-gpui-callout-render.jpg) |
 | Split at 1040 × 420 with source context menu | [Capture](egui/toolbar-egui-callout-split-menu.jpg) | [Capture](gpui/toolbar-gpui-callout-split-menu.jpg) |
+
+### Split source pane reconciliation
+
+On the locked GPUI candidate `05664A0AD74017954B6DF22708FFFC8547AD61B9EB447A14AB1C616981328BFC`, the 1040 × 420 Split replay reused the same egui reference immediately above. The source now uses the common window surface color, its right edge matches stock at x528, and the divider and preview start within one pixel of stock. The new source line spacing matches the fixture at roughly 23 pixels per line. Remaining differences include glyph shapes, line wrapping, an approximately eight-pixel first-line offset and the menu height. The source context menu now measures approximately 116 pixels wide in both. Right-click, Down, Right and Enter invoked Add Checkbox. Ctrl+Z restored the exact source. Shift+F10 reopened the menu and Escape dismissed it.
+
+[Stock reference](egui/toolbar-egui-callout-split-menu.jpg) · [Updated GPUI source and menu](gpui/split-source-gpui-callout-menu.jpg)

@@ -2539,7 +2539,7 @@ impl NoteEditor {
         let action_context = return_focus.clone();
         let tag_return_focus = return_focus.clone();
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
-            let menu = if matches!(origin, MarkdownMenuOrigin::Source) { menu.min_w(px(114.0)) } else { menu };
+            let menu = if matches!(origin, MarkdownMenuOrigin::Source) { menu.min_w(px(108.0)).max_w(px(114.0)) } else { menu };
             let item = move |label: &'static str, insertion: MarkdownInsertion| {
                 let picked = picked.clone();
                 PopupMenuItem::new(label).on_click(move |_, _, _| {
@@ -2845,9 +2845,10 @@ impl NoteEditor {
     fn markdown_source(&self, cx: &mut Context<Self>) -> AnyElement {
         let font_size = self.note_font_size(cx);
         div().id("note-editor-markdown-source").flex_1().min_w(px(0.0)).min_h(px(0.0)).overflow_hidden()
-            .child(Textarea::new(&self.body).h(relative(1.0)).min_h(px(0.0))
+            .child(Textarea::new(&self.body).xsmall().h(relative(1.0)).min_h(px(0.0))
+                .bg(cx.theme().background)
                 .font_family(cx.theme().mono_font_family.clone()).text_size(font_size)
-                .line_height(font_size * 1.25)
+                .line_height(font_size * 1.45)
                 .readonly(self.pending || self.transition_pending).aria_label("Note Markdown"))
             .on_mouse_down(MouseButton::Right, cx.listener(|view, event: &MouseDownEvent, window, cx| {
                 if view.open_markdown_menu(event.position, MarkdownMenuOrigin::Source, window, cx) {
@@ -4408,6 +4409,9 @@ impl Render for NoteEditor {
             .overflow_hidden();
         if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
             content = content.child(self.markdown_source(cx));
+        }
+        if self.mode == NoteViewMode::Split {
+            content = content.child(div().w(px(1.0)).flex_shrink_0().bg(cx.theme().border));
         }
         if matches!(self.mode, NoteViewMode::Preview | NoteViewMode::Split) {
             if self.settings.rich_preview_enabled() {

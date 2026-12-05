@@ -3712,3 +3712,7 @@ The Note projection gives the visible callout title a source range and Kit rende
 ## P0.09 Note toolbar geometry
 
 Note Editor toolbar controls now use 28-pixel height and separate the font, section and Outline groups. Matched Windows replay verified wrapping at representative Render and Split sizes, the Outline action and the Markdown menu anchor. The source context menu row height and Split source appearance remain open. [Paired replay](evidence/visual/note-editor/README.md#note-toolbar-wrapping-and-source-context-menu) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.09 Split Note source appearance
+
+The source pane now uses the stock window-surface color and closer insets and line spacing. Split uses the stock divider composition, and the source context menu width now matches the reference. Glyphs, source wrapping and menu row height remain open. [Paired reference and native replay](evidence/visual/note-editor/README.md#split-source-pane-reconciliation) · [Windowing](DAILY_DRIVER_WINDOWING.md)
