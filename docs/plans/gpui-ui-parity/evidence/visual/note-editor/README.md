@@ -48,3 +48,9 @@ From the [Browse menu](../quick-notes/README.md#stock-browse-menu-with-details-f
 - [Stock Details and Related Notes](egui/details-fixture-related-notes.jpg)
 
 In Edit, typing a synthetic body marker and adding the Unicode alias Élan Added saved both to the exact Parity Anchor file. Quick Notes reflected the new alias. The other two note hashes matched seed bytes. The owned process retired and the untouched fixture seed is available for the grouped dual-frontend replay. This preflight is stock-only evidence.
+
+## Paired candidate Details crash and stock Todo destination
+
+The `e02a8d069` candidate at SHA-256 `70ADFF130FEA88ADB1EAD88B2703E0429B784AA3E04A6309B6805C355224E107` used the [paired Browse settings and fixture](../quick-notes/README.md#paired-browse-and-row-menu-on-the-alias-checkpoint). In egui, Backlinks → Linked Todos → Open displayed the exact synthetic task as an inline editor in a separate attached **View Todos** window. The source Note and Quick Notes remained open. [Stock Todo destination](egui/details-fixture-todo-editor-open.jpg)
+
+The same GPUI executable terminated with the duplicate accessibility node diagnostic when Manage aliases opened Parity Anchor. A subsequent launch opened notes with zero and one aliases. Opening Parity Anchor directly reproduced the same class of failure. An isolated run with the default view set to Edit also reproduced it with rich preview out of the render path. All paired anchor and diagnostic note files retained their initial SHA-256 `EFFE9AA2AF364C49F295FFD032BC644671DB6E48B804CB1169C311244837A715`. The paired Details images, successful two-alias replay and final grouped Notes acceptance remain open.

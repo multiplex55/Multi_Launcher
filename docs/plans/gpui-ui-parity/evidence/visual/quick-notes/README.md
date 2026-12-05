@@ -20,3 +20,14 @@ Windows GPUI executable SHA-256 `38C09DB23A042CB35CF72B156FF4FDB82422162A05019C9
 ## Stock Browse menu with Details fixture
 
 The December 4, 2026 stock candidate `6ACED752…` used the dark, fixed-position Details comparison profile and the synthetic Cedar Alias row for `parity-anchor`. The launcher capture measured 1518 × 969 including its outer frame. Both Paste Sequence shortcuts were disabled. From Search `note` → **edit notes**, right-click on the Cedar Alias heading exposed the complete row menu, including Manage aliases, Create note from template, Meta, and the synthetic Todo row. Manage aliases opened the exact Parity Anchor editor while Quick Notes remained visible. [Stock row menu](egui/details-fixture-row-menu.jpg) · [Stock editor Details](../note-editor/README.md#stock-details-with-aliases-and-backlinks)
+
+## Paired Browse and row menu on the alias checkpoint
+
+The locked dual-frontend candidate from `e02a8d069` has SHA-256 `70ADFF130FEA88ADB1EAD88B2703E0429B784AA3E04A6309B6805C355224E107`. Sequential explicit egui and GPUI launches used byte-identical disposable Notes profiles and the same dark theme, physical display, fixed origin and requested 1516 × 937 launcher. Screenshot capture included the outer window at 1518 × 969 for both launches. Independent DPI measurement remains pending. Both Quick Notes frames measured about 360 × 240. Both Paste Sequence shortcuts were disabled.
+
+Search `note` → **edit notes** opened Browse. Right-click on Cedar Alias opened each menu with the same action order and applicable Alias, template, Meta, Remove and Todo items. GPUI Escape dismissed its menu and returned focus to Search. Stock showed the first preview line below wrapped metadata at the same compact size where GPUI showed only title and metadata. Stock centered the window title and positioned Browse near the top left, while GPUI placed it lower and left-aligned the title. Menu row height and separators differ. These presentation criteria remain open.
+
+- [Paired egui Browse](egui/paired-details-fixture-browse.jpg) and [row menu](egui/paired-details-fixture-row-menu.jpg)
+- [Paired GPUI Browse](gpui/paired-details-fixture-browse.jpg) and [row menu](gpui/paired-details-fixture-row-menu.jpg)
+
+On this candidate, GPUI Manage aliases terminated during first paint of the two-alias editor because two sibling Alias labels shared an accessibility ID. See the [Note Editor diagnosis](../note-editor/README.md#paired-candidate-details-crash-and-stock-todo-destination).
