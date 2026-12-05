@@ -38,6 +38,10 @@ Locked Windows candidate `F74233DD4798BF6E25A33ABBA2198AC236F0768BE99A1F431EC9EB
 
 Locked Windows candidate `2AF6BB47CFF098C97FB6D128A8D2053EC4E771DDA35DFD66962C3E22A8882A0C` removes the separate Edit window button. On the matched dark 1516 × 937 launcher, clicking Home Y put focus in that field in place. Typing, Apply and toolbar Save persisted only Window 1's Home Y change from 450 to 4501. Window 2's Alias entered its own card editor and accepted Cancel. The bindings file was byte-identical. The 18 selected cases passed under corrected Nextest run `72768ab3-d5e4-41fc-ab6a-ec376ba2db69`. Stock applies edits to the workspace draft as the fields change and supports drag values. GPUI still presents Apply and Cancel for the member draft and uses text input for geometry. [Direct Home Y draft](gpui/dec05-direct-home-y.jpg)
 
+### Member geometry drag
+
+Locked candidate `3413D64CE3D935AAC55778F04CA413D29592F714E5FEA04D5D5BB8382A5F4AB2` reuses the stock-style integer drag behavior for in-card Home and Target coordinates. In the matched Windows fixture, dragging the idle Home width control 35 pixels changed 420 to 455. Clicking Home Y still selected the value for direct entry. Apply and toolbar Save persisted only Window 1's Home width, and the bindings file matched the seed byte for byte. All five focused member and numeric drag tests passed in corrected Nextest run `4fd846a0-bd9d-4a60-ae5a-5491f5736336`. GPUI still requires Apply to merge the member edit into the workspace draft. [GPUI Home width replay](gpui/dec05-home-width-drag.jpg)
+
 ## Empty workspaces
 
 Bare `mm` opens **Open MultiManager** in Search. The disposable profile used isolated, initially absent workspace and binding stores, with automatic reconnect, runtime MultiManager, autosave, save on exit, and both Paste Sequence shortcuts disabled. No real workspace data or window identities were used.

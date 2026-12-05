@@ -1,6 +1,7 @@
 //! Retained, inactive MultiManager workspace authoring.
 use super::*;
 use gpui_kit::component::ActiveTheme as _;
+use super::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 mod capture_queue;
 mod desktops;
 mod hotkey_edit;
@@ -2740,6 +2741,107 @@ impl MultiManagerView {
     }
 
     #[inline(never)]
+    fn begin_member_edit(
+        &mut self,
+        index: usize,
+        row: &MmWorkspace,
+        member: usize,
+        revision: u64,
+        receipt: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending || self.capture_slot.is_some() || self.review.is_some() || self.editing()
+            || !receipt.is_current() || !receipt.matches(&self.mount) || !self.current(window, cx)
+            || !row_current(&self.rows, index, row, revision, self.revision)
+            || self.root.upgrade().is_none_or(|root| {
+                let root = root.read(cx);
+                root.multi_manager_paths_uncertain || root.multi_manager_paths.as_ref().is_some_and(|paths| paths.read(cx).blocks_close(cx))
+            })
+        {
+            return false;
+        }
+        self.member_edit = Some(member_edit::MemberDraft::new(index, row.clone(), revision, member, window, cx));
+        self.member_edit_epoch = self.member_edit_epoch.wrapping_add(1);
+        self.message = None;
+        cx.notify();
+        true
+    }
+
+    #[inline(never)]
+    fn member_number_drag(
+        &self,
+        index: usize,
+        row: Arc<MmWorkspace>,
+        member: usize,
+        field: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let press = cx.weak_entity();
+        let motion = press.clone();
+        let release = press.clone();
+        let receipt = self.mount.clone();
+        let revision = self.revision;
+        let is_member = move |draft: &member_edit::MemberDraft| {
+            draft.row == index && draft.member == member && draft.revision == revision
+        };
+        number_drag_area(
+            move |event, window, app| {
+                let _ = press.update(app, |view, cx| {
+                    if view.member_edit.is_none()
+                        && !view.begin_member_edit(index, &row, member, revision, &receipt, window, cx)
+                    {
+                        return;
+                    }
+                    if !view.current(window, cx) || !receipt.is_current() || !receipt.matches(&view.mount) {
+                        return;
+                    }
+                    let Some(draft) = view.member_edit.as_mut().filter(|draft| is_member(draft)) else { return; };
+                    let input = &draft.inputs[field];
+                    if input.focus_handle(cx).is_focused(window) { return; }
+                    let Ok(value) = input.read(cx).value().trim().parse::<i32>() else { return; };
+                    let limits = if matches!(field, 3 | 4 | 7 | 8) {
+                        1.0..=10000.0
+                    } else {
+                        f64::from(i32::MIN)..=f64::from(i32::MAX)
+                    };
+                    draft.drag = Some((field, NumberDrag::new(event.position, f64::from(value), 1.0, Precision::Whole, limits)));
+                    window.prevent_default();
+                    cx.stop_propagation();
+                });
+            },
+            move |event, inside, window, app| {
+                let _ = motion.update(app, |view, cx| {
+                    let admitted = event.pressed_button == Some(MouseButton::Left) && view.current(window, cx);
+                    let Some(draft) = view.member_edit.as_mut().filter(|draft| is_member(draft)) else { return; };
+                    let Some((active, drag)) = draft.drag.as_mut() else { return; };
+                    if *active != field { return; }
+                    if !admitted { draft.drag = None; return; }
+                    if let Some(value) = drag.update(event.position, inside, event.modifiers.shift, window.scale_factor()) {
+                        draft.inputs[field].update(cx, |input, cx| input.set_value((value as i32).to_string(), window, cx));
+                        cx.notify();
+                    }
+                });
+            },
+            move |event, inside, window, app| {
+                let _ = release.update(app, |view, cx| {
+                    let current = view.current(window, cx);
+                    let Some(draft) = view.member_edit.as_mut().filter(|draft| is_member(draft)) else { return; };
+                    if draft.drag.as_ref().is_none_or(|(active, _)| *active != field) { return; }
+                    let Some((_, drag)) = draft.drag.take() else { return; };
+                    if current && drag.is_click(event.position, inside) {
+                        let input = &draft.inputs[field];
+                        input.focus_handle(cx).focus(window, cx);
+                        input.update(cx, |input, cx| input.select_all(window, cx));
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                });
+            },
+        )
+    }
+
+    #[inline(never)]
     fn render_member_fields(
         &self,
         index: usize,
@@ -2773,26 +2875,19 @@ impl MultiManagerView {
                     .w_full()
                     .disabled(self.pending || self.capture_slot.is_some() || self.editing())
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if view.pending || view.capture_slot.is_some() || view.review.is_some() || view.editing()
-                            || !receipt.is_current() || !receipt.matches(&view.mount) || !view.current(window, cx)
-                            || !row_current(&view.rows, index, &row, revision, view.revision)
-                            || view.root.upgrade().is_none_or(|root| {
-                                let root = root.read(cx);
-                                root.multi_manager_paths_uncertain || root.multi_manager_paths.as_ref().is_some_and(|paths| paths.read(cx).blocks_close(cx))
-                            }) {
-                            return;
+                        if view.begin_member_edit(index, &row, member, revision, &receipt, window, cx)
+                            && let Some(draft) = &view.member_edit
+                        {
+                            draft.inputs[field].focus_handle(cx).focus(window, cx);
                         }
-                        let draft = member_edit::MemberDraft::new(index, row.as_ref().clone(), revision, member, window, cx);
-                        draft.inputs[field].focus_handle(cx).focus(window, cx);
-                        view.member_edit_epoch = view.member_edit_epoch.wrapping_add(1);
-                        view.member_edit = Some(draft);
-                        view.message = None;
-                        cx.notify();
                     })).into_any_element()
             };
+            let drag = (field != 0 && (draft.is_some() || !self.editing()))
+                .then(|| self.member_number_drag(index, row.clone(), member, field, cx));
             area = area.child(div().id(("mm-member-field", field))
                 .flex().flex_col().w(px(if field == 0 { 280.0 } else { 76.0 }))
-                .child(Label::new(label)).child(control));
+                .child(Label::new(label))
+                .child(div().relative().child(control).children(drag)));
         }
         area
     }

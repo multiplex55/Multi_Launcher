@@ -40,6 +40,7 @@ pub(super) struct MemberDraft {
     pub member: usize,
     pub expected: MmWindow,
     pub inputs: Vec<Entity<InputState>>,
+    pub drag: Option<(usize, super::super::note_editor::number_drag::NumberDrag)>,
     baseline: Vec<String>,
     home: Option<MmRect>,
     target: Option<MmRect>,
@@ -60,7 +61,7 @@ impl MemberDraft {
         let subscriptions = inputs.iter().map(|input| cx.subscribe(input, |_: &mut MultiManagerView, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) { cx.notify(); }
         })).collect();
-        Self { row, expected_row, revision, member, home: expected.home_rect, target: expected.target_rect, expected, inputs, baseline, _subscriptions: subscriptions }
+        Self { row, expected_row, revision, member, home: expected.home_rect, target: expected.target_rect, expected, inputs, drag: None, baseline, _subscriptions: subscriptions }
     }
     fn values(&self, cx: &App) -> Vec<String> { self.inputs.iter().map(|input| input.read(cx).value().to_string()).collect() }
     pub fn result(&self, cx: &App) -> Result<MmWindow, &'static str> {
