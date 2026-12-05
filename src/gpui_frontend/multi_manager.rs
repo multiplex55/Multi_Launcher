@@ -357,7 +357,7 @@ pub(super) struct MultiManagerView {
     bindings_path: PathBuf,
     settings_path: PathBuf,
     settings_paths: multi_launcher::settings::MultiManagerPaths,
-    auto_save: bool,
+    pub(super) auto_save: bool,
     snapshot: Option<CheckedWorkspaceSnapshot>,
     workspace_ready: bool,
     rows: Vec<MmWorkspace>,
@@ -2101,7 +2101,7 @@ impl MultiManagerView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
                 let retry = weak.update(cx, |view, cx| {
-                    if !view.open || !mount.is_current() || !mount.matches(&view.mount)
+                    if !view.auto_save || !view.open || !mount.is_current() || !mount.matches(&view.mount)
                         || view.revision != revision || view.admission.is_fenced()
                     {
                         return false;

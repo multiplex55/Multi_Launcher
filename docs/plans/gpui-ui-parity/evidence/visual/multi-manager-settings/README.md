@@ -24,3 +24,9 @@ At approximately 360 × 292, Windows replay scrolled the settings body and saved
 GPUI now reconfigures the launcher-lifetime MultiManager hotkey owner when Enabled changes. Closing and reopening Settings within the same session reads the live value. The checked settings snapshot remains the basis for the explicit Save, which persists the value against the current file. Stock egui likewise updates runtime enablement on form change and writes settings on Save.
 
 Windows Nextest run 84687972-2f25-4fec-938d-c772a390d7c8 compiled the changed launcher and passed both selected Settings admission and reopen-geometry tests. Native verification still needs to demonstrate hotkey behavior before Save, across form closure, and after relaunch. The controller could enumerate the disposable GPUI window but continued to report a missing foreground process ID on the December 5 retry, so inline Delete replay also stays open.
+
+## Live Auto-save and Save on launcher exit
+
+Auto-save now changes both the launcher preference and the mounted workspace owner. A delayed workspace write checks that Auto-save is still enabled before starting. Save on launcher exit now updates the preference consulted by the existing checked shutdown path. Reopening Settings shows both live values. The explicit Settings Save remains the disk commit for the preferences.
+
+The corrected Windows Nextest run dcd3c852-886d-4ac5-8e71-fcaae0a879b1 passed all 20 selected MultiManager workspace and Settings tests. These cover admission, mount and revision ownership, and selected member behavior. They do not exercise the new checkbox transitions or a real exit. Collect native evidence for both live transitions with the grouped MultiManager replay when foreground control is available.

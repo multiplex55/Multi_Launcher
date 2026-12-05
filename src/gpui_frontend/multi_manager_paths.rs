@@ -347,13 +347,17 @@ impl PathsView {
                         });
                         view.auto_reconnect_on_load = snapshot.auto_reconnect_on_load;
                         view.ignore_launcher_capture = snapshot.ignore_launcher_capture;
-                        // Closing the form preserves live enablement. The snapshot still guards Save.
-                        view.runtime_enabled = view.root.upgrade().map_or(
-                            snapshot.runtime_enabled,
-                            |root| root.read(cx).search_catalog.multi_manager_settings.enabled,
-                        );
-                        view.auto_save = snapshot.auto_save;
-                        view.save_on_exit = snapshot.save_on_exit;
+                        // Closing the form preserves live preferences. The snapshot still guards Save.
+                        if let Some(root) = view.root.upgrade() {
+                            let settings = &root.read(cx).search_catalog.multi_manager_settings;
+                            view.runtime_enabled = settings.enabled;
+                            view.auto_save = settings.auto_save;
+                            view.save_on_exit = settings.save_on_exit;
+                        } else {
+                            view.runtime_enabled = snapshot.runtime_enabled;
+                            view.auto_save = snapshot.auto_save;
+                            view.save_on_exit = snapshot.save_on_exit;
+                        }
                         view.hide_launcher_before_toggle = snapshot.hide_launcher_before_toggle;
                         view.diagnostics = snapshot.diagnostics;
                         view.hotkey_poll.update(cx, |input, cx| {
@@ -708,12 +712,35 @@ impl Render for PathsView {
 }
 
 impl PathsView {
+    fn set_auto_save(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.auto_save = checked;
+        if let Some(root) = self.root.upgrade() {
+            root.update(cx, |root, cx| {
+                root.search_catalog.multi_manager_settings.auto_save = checked;
+                if let Some(workspace) = &root.multi_manager_view {
+                    workspace.update(cx, |view, _| view.auto_save = checked);
+                }
+                cx.notify();
+            });
+        }
+    }
+
+    fn set_save_on_exit(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.save_on_exit = checked;
+        if let Some(root) = self.root.upgrade() {
+            root.update(cx, |root, cx| {
+                root.search_catalog.multi_manager_settings.save_on_exit = checked;
+                cx.notify();
+            });
+        }
+    }
+
     fn save_preference(
         &self,
         id: &'static str,
         label: &'static str,
         checked: bool,
-        set: fn(&mut Self, bool),
+        set: fn(&mut Self, bool, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> Checkbox {
         let mount = self.mount.clone();
@@ -731,7 +758,7 @@ impl PathsView {
                     {
                         return;
                     }
-                    set(view, state == CheckboxState::Checked);
+                    set(view, state == CheckboxState::Checked, cx);
                     view.revision = view.revision.wrapping_add(1);
                     cx.notify();
                 });
@@ -771,15 +798,15 @@ impl PathsView {
                     .readonly(self.pending || self.uncertain || self.baseline.is_none()),
             )
             .child(self.save_preference("mm-auto-save", "Auto-save", self.auto_save,
-                |view, checked| view.auto_save = checked, cx))
+                Self::set_auto_save, cx))
             .child(self.save_preference("mm-save-on-exit", "Save on launcher exit", self.save_on_exit,
-                |view, checked| view.save_on_exit = checked, cx))
+                Self::set_save_on_exit, cx))
             .child(self.save_preference("mm-force-recapture", "Show force recapture prompt",
                 self.diagnostics.show_force_recapture_prompt,
-                |view, checked| view.diagnostics.show_force_recapture_prompt = checked, cx))
+                |view, checked, _| view.diagnostics.show_force_recapture_prompt = checked, cx))
             .child(self.save_preference("mm-developer-debugging", "Developer debugging",
                 self.diagnostics.developer_debugging,
-                |view, checked| view.diagnostics.developer_debugging = checked, cx))
+                |view, checked, _| view.diagnostics.developer_debugging = checked, cx))
             .child(
                 div()
                     .flex()
@@ -819,7 +846,7 @@ impl PathsView {
                 "mm-hide-before-toggle",
                 "Hide launcher before toggle",
                 self.hide_launcher_before_toggle,
-                |view, checked| view.hide_launcher_before_toggle = checked,
+                |view, checked, _| view.hide_launcher_before_toggle = checked,
                 cx,
             ))
     }
