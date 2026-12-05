@@ -2265,3 +2265,7 @@ The corrected Windows runner passed 5/5 in run `1601b16d-ca7d-4773-9e35-dc071f43
 ## P0.09 Note source uses the stock face
 
 The locked fast-dev application build passed. Native Windows Split and Unicode Find re-used the [literal heading reference](evidence/visual/note-editor/README.md#note-source-typeface). Find revealed the source and preview highlights. The launcher exited 0 and all Notes and Todo files matched the stock fixture.
+
+## P0.09 Checked Note file links
+
+The corrected Windows Nextest runner passed 3/3 on the final change in run `913eaad9-d14b-4c17-bf2c-90180b81109e`, including exact file versus directory planning, rejection of missing targets and revoked activation, strict Details HTTPS, and stale preview receipt checks. The locked production candidate built. [Actual Windows verification](evidence/visual/note-editor/README.md#file-links-and-browser-handoff) confirmed exact Explorer file selection in both frontends and stock and GPUI missing-target feedback. GPUI, stock preflight, and the final egui candidate processes exited 0. The paired Markdown and Todo seed hashes and fixture file bytes matched after replay.

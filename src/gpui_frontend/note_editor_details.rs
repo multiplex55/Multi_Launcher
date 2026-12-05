@@ -94,6 +94,19 @@ fn wiki_query(raw: &str) -> &str {
     raw.split('|').next().unwrap_or(raw).trim()
 }
 
+pub(super) enum ExternalNoteLink {
+    Web(String),
+    File(url::Url),
+}
+
+fn dispatch_note_file_link(url: &url::Url, current: impl Fn() -> bool) -> anyhow::Result<()> {
+    use multi_launcher::notes_markdown::links::{
+        execute_markdown_file_link_if_current, resolve_markdown_file_link,
+    };
+
+    execute_markdown_file_link_if_current(resolve_markdown_file_link(url)?, current)
+}
+
 fn dispatch_note_web_link(
     target: &str,
     allow_http: bool,
@@ -576,14 +589,14 @@ impl NoteEditor {
                 );
             }
             DetailLink::Web { url, .. } => {
-                self.open_checked_web_link(url, Some(receipt), mount, window, cx);
+                self.open_checked_external_link(ExternalNoteLink::Web(url.clone()), Some(receipt), mount, window, cx);
             }
         }
     }
 
-    pub(super) fn open_checked_web_link(
+    pub(super) fn open_checked_external_link(
         &mut self,
-        url: &str,
+        target: ExternalNoteLink,
         details: Option<DetailsReceipt>,
         mount: &utility_mount::MountReceipt,
         window: &mut Window,
@@ -605,20 +618,23 @@ impl NoteEditor {
         let host_revision = visibility.request_revision.load(Ordering::Acquire);
         let floating = self.presentation == note_editor_host::Presentation::Popout;
         let worker_mount = mount.clone();
-        let url = url.to_owned();
         let task = cx.background_executor().spawn(async move {
-            dispatch_note_web_link(&url, details.is_none(), |target| {
-                multi_launcher::actions::exec::launch_association_if_current(target, || {
-                    lease.load(Ordering::Acquire)
-                        && epoch.load(Ordering::Acquire) == revision
-                        && !admission.is_fenced()
-                        && worker_mount.is_current()
-                        && current_foreground_identity() == Some(native.identity)
-                        && json_utility::native_host_current(
-                            &visibility, host_revision, Some(native), floating,
-                        )
-                })
-            })
+            let current = || {
+                lease.load(Ordering::Acquire)
+                    && epoch.load(Ordering::Acquire) == revision
+                    && !admission.is_fenced()
+                    && worker_mount.is_current()
+                    && current_foreground_identity() == Some(native.identity)
+                    && json_utility::native_host_current(
+                        &visibility, host_revision, Some(native), floating,
+                    )
+            };
+            match target {
+                ExternalNoteLink::Web(url) => dispatch_note_web_link(&url, details.is_none(), |target| {
+                    multi_launcher::actions::exec::launch_association_if_current(target, current)
+                }),
+                ExternalNoteLink::File(url) => dispatch_note_file_link(&url, current),
+            }
         });
         let host = self.host;
         let mount = mount.clone();
@@ -760,6 +776,36 @@ mod tests {
             details.item_visibility(visible.len(), details.links_expanded),
             (4, Some("collapse"))
         );
+    }
+
+    #[test]
+    fn note_preview_file_dispatch_checks_kind_and_rejects_a_retired_activation() {
+        use multi_launcher::file_search::actions::ExplorerAction;
+        use multi_launcher::notes_markdown::links::resolve_markdown_file_link;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("fixture note.txt");
+        std::fs::write(&file, "disposable").unwrap();
+        let file_url = url::Url::from_file_path(&file).unwrap();
+        let directory_url = url::Url::from_directory_path(scratch.path()).unwrap();
+        assert_eq!(resolve_markdown_file_link(&file_url).unwrap(), ExplorerAction::RevealFile(file));
+        assert_eq!(
+            resolve_markdown_file_link(&directory_url).unwrap(),
+            ExplorerAction::OpenDirectory(scratch.path().to_owned()),
+        );
+        let checks = std::cell::Cell::new(0);
+        for target in [file_url, directory_url] {
+            assert!(super::dispatch_note_file_link(&target, || {
+                checks.set(checks.get() + 1);
+                false
+            }).is_err());
+        }
+        assert_eq!(checks.get(), 2);
+
+        let missing = url::Url::from_file_path(scratch.path().join("missing.txt")).unwrap();
+        let error = super::dispatch_note_file_link(&missing, || panic!("missing path reached the shell guard"))
+            .unwrap_err();
+        assert!(error.to_string().contains("missing or inaccessible"));
     }
 
     #[test]

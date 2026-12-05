@@ -2973,7 +2973,11 @@ impl NoteEditor {
         }
         let Ok(url) = url::Url::parse(href) else { return; };
         if matches!(url.scheme(), "http" | "https") {
-            self.open_checked_web_link(href, None, mount, window, cx);
+            self.open_checked_external_link(details::ExternalNoteLink::Web(href.to_owned()), None, mount, window, cx);
+            return;
+        }
+        if url.scheme() == "file" {
+            self.open_checked_external_link(details::ExternalNoteLink::File(url), None, mount, window, cx);
             return;
         }
         let Some(slug) = multi_launcher::notes_markdown::links::note_url_slug(&url).filter(|slug| !slug.is_empty()).map(str::to_owned) else { return; };

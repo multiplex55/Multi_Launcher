@@ -14,9 +14,9 @@ use crate::notes_markdown::backlinks::{
 };
 use crate::notes_markdown::alias_metadata::{add_alias_metadata, remove_alias_metadata, rename_alias_metadata};
 use crate::diagram::{DiagramSourceCopy, DiagramSourceCopyOrigin};
-use crate::file_search::actions::{
-    ExplorerAction, execute_explorer_action, resolve_explorer_action,
-};
+use crate::file_search::actions::ExplorerAction;
+#[cfg(test)]
+use crate::file_search::actions::resolve_explorer_action;
 use crate::gui::LauncherApp;
 use crate::notes_markdown::publication::{ensure_extension, export_note_html, parse_note_image_target};
 use crate::gui::markdown_preview::{MermaidCardsCache, draw_mermaid_card_contents};
@@ -519,28 +519,10 @@ fn classify_markdown_link(target: &str) -> MarkdownLinkAction {
                 || MarkdownLinkAction::InvalidNoteLink("missing todo id".to_string()),
                 |id| MarkdownLinkAction::TodoReference(id.to_string()),
             ),
-            "file" => {
-                let path = match url.to_file_path() {
-                    Ok(path) => path,
-                    Err(()) => {
-                        return MarkdownLinkAction::InvalidFilesystemUrl(format!(
-                            "cannot convert file URL to a local path: {target}"
-                        ));
-                    }
-                };
-                match resolve_explorer_action(&path) {
-                    Ok(
-                        action @ (ExplorerAction::OpenDirectory(_) | ExplorerAction::RevealFile(_)),
-                    ) => MarkdownLinkAction::Filesystem(action),
-                    Ok(ExplorerAction::Unsupported { reason, .. }) => {
-                        MarkdownLinkAction::InvalidFilesystemUrl(format!(
-                            "cannot open {}: {reason}",
-                            path.display()
-                        ))
-                    }
-                    Err(err) => MarkdownLinkAction::InvalidFilesystemUrl(err.to_string()),
-                }
-            }
+            "file" => match crate::notes_markdown::links::resolve_markdown_file_link(&url) {
+                Ok(action) => MarkdownLinkAction::Filesystem(action),
+                Err(error) => MarkdownLinkAction::InvalidFilesystemUrl(error.to_string()),
+            },
             _ => MarkdownLinkAction::ExternalUrl(target.to_string()),
         },
         Err(err) if target.starts_with("file:") => {
@@ -599,7 +581,7 @@ pub(super) fn dispatch_note_link_from_origin<S>(
             return app.open_todo_view_from_origin(Some(&todo_id), origin);
         }
         MarkdownLinkAction::Filesystem(action) => {
-            if let Err(err) = execute_explorer_action(action) {
+            if let Err(err) = crate::notes_markdown::links::execute_markdown_file_link_if_current(action, || true) {
                 app.report_error("filesystem link", err);
             }
         }

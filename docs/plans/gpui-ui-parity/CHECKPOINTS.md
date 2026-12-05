@@ -3728,3 +3728,7 @@ Visible foldable headings now contribute a measured content width for attached R
 ## P0.09 Note source uses the stock face
 
 GPUI registers the existing bundled Hack face for Note source and retains the theme monospace fallback if registration fails. Paired captures verify the matching face and expose remaining punctuation wrapping and vertical placement differences. [Windows evidence](evidence/visual/note-editor/README.md#note-source-typeface) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.09 Checked Note file links
+
+Both frontends now use shared file URL resolution and checked Explorer selection for ordinary files. Native Windows verified the directory, exact selected file and missing-target feedback. A fresh loopback fixture confirmed stock browser handoff. [Paired evidence](evidence/visual/note-editor/README.md#file-links-and-browser-handoff) · [Windowing](DAILY_DRIVER_WINDOWING.md)

@@ -273,3 +273,11 @@ The locked GPUI candidate `012D4087A7345ABE968538CB035B25D1F5E183E16663E0BD549A1
 The locked GPUI candidate `36FC7F815E8B3152DF9AC036145D4FBAD81DE02687827DB9E87575180DA65070` uses the same bundled Hack font as the stock Note source. The same fixture and roughly 1246 × 320 GPUI Split frame reproduced the stock glyph shape and horizontal advance for the first source line. Wrapping still differs around punctuation. Stock moves the entire Todo token to the second line and GPUI breaks after its final hyphen. The GPUI source also starts lower. Native Ctrl+F found the exact Unicode `Café needle` at 1/1 with source and preview highlights.
 
 [Stock Split reference](egui/literal-heading-egui-split.jpg) · [GPUI Split](gpui/source-hack-gpui-split.jpg) · [GPUI Unicode Find](gpui/source-hack-gpui-find.jpg)
+
+### File links and browser handoff
+
+Both frontends ran locked candidate `21B1E925D269BBF6A8EED4AC6E04E25727BFBE8ECCC8A9B07E34B5B26C0E017F` with byte-identical disposable notes at (17, 47), 920 × 420. The stock preflight folder click and the final GPUI folder click opened the exact fixture directory. The stock preflight reveal opened Documents. On the shared corrected route both frontends selected the exact `Selected note path.txt` in Explorer, including the spaces in the path. Missing-target feedback appeared in the stock error toast and the GPUI Note footer. The launcher snapshots show the layout and show the disposable fixture labels.
+
+A separate stock click on a fresh loopback URL opened a Chrome tab at the loopback address. The first listener stopped on a connection that did not send a request within its read timeout. After restarting the listener with an idle-connection retry, refreshing that same tab produced the exact expected request and unique page title. The fixture tab was closed. This confirms stock browser handoff after the earlier callout attempts yielded no receipt. GPUI's exact browser handoff was verified in the earlier callout replay.
+
+[Stock Note preview](egui/file-link-egui-note.jpg) · [GPUI Note preview](gpui/file-link-gpui-note.jpg)

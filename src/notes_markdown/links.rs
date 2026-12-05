@@ -91,6 +91,43 @@ pub fn note_url_slug(url: &Url) -> Option<&str> {
     (url.scheme() == "note").then(|| url.host_str()).flatten()
 }
 
+/// Convert a file link to the same directory-open or file-reveal action in
+/// either frontend. Resolve the filesystem kind at activation time.
+pub fn resolve_markdown_file_link(
+    url: &Url,
+) -> anyhow::Result<crate::file_search::actions::ExplorerAction> {
+    use crate::file_search::actions::{ExplorerAction, resolve_explorer_action};
+
+    let path = url
+        .to_file_path()
+        .map_err(|()| anyhow::anyhow!("cannot convert file URL to a local path: {url}"))?;
+    match resolve_explorer_action(&path)? {
+        ExplorerAction::Unsupported { reason, .. } => {
+            anyhow::bail!("cannot open {}: {reason}", path.display())
+        }
+        action => Ok(action),
+    }
+}
+
+/// Open a directory or reveal an existing file. Use checked Shell selection
+/// for ordinary files so paths with spaces reach the exact Explorer item.
+pub fn execute_markdown_file_link_if_current(
+    action: crate::file_search::actions::ExplorerAction,
+    is_current: impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    use crate::file_search::actions::{ExplorerAction, reveal_file_search_path_if_current};
+
+    match action {
+        ExplorerAction::OpenDirectory(path) => {
+            crate::actions::exec::launch_association_if_current(path, is_current)
+        }
+        ExplorerAction::RevealFile(path) => reveal_file_search_path_if_current(&path, is_current),
+        ExplorerAction::Unsupported { path, reason } => {
+            anyhow::bail!("cannot open {}: {reason}", path.display())
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrapLinksReport {
     pub content: String,
