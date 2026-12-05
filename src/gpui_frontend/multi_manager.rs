@@ -364,6 +364,7 @@ pub(super) struct MultiManagerView {
     hotkey_edit_epoch: u64,
     member_edit: Option<member_edit::MemberDraft>,
     member_edit_epoch: u64,
+    member_autosave_pending: bool,
     name: Entity<InputState>,
     _name_sub: Subscription,
     review: Option<Review>,
@@ -1138,6 +1139,7 @@ impl MultiManagerView {
             hotkey_edit_epoch: 0,
             member_edit: None,
             member_edit_epoch: 0,
+            member_autosave_pending: false,
             name,
             _name_sub: name_sub,
             review: None,
@@ -2078,7 +2080,7 @@ impl MultiManagerView {
 
     fn workspace_edited(&mut self, cx: &mut Context<Self>) {
         self.revision = self.revision.wrapping_add(1);
-        if !self.auto_save || !self.dirty() {
+        if !self.auto_save || (!self.dirty() && !self.member_autosave_pending) {
             return;
         }
         let revision = self.revision;
@@ -2088,14 +2090,16 @@ impl MultiManagerView {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
                 let retry = weak.update(cx, |view, cx| {
                     if !view.open || !mount.is_current() || !mount.matches(&view.mount)
-                        || view.revision != revision || !view.dirty() || view.admission.is_fenced()
+                        || view.revision != revision || view.admission.is_fenced()
                     {
                         return false;
                     }
-                    if view.pending || view.editing() || view.review.is_some() {
+                    if view.pending || view.rename.is_some() || view.hotkey_edit.is_some() || view.review.is_some() {
                         return true;
                     }
-                    view.save_workspace(WorkspaceSave::Automatic, cx);
+                    if view.dirty() {
+                        view.save_workspace(WorkspaceSave::Automatic, cx);
+                    }
                     false
                 }).unwrap_or(false);
                 if !retry {
@@ -2106,8 +2110,10 @@ impl MultiManagerView {
     }
 
     fn save_workspace(&mut self, reason: WorkspaceSave<'_>, cx: &mut Context<Self>) -> bool {
+        let member_autosave = matches!(&reason, WorkspaceSave::Automatic)
+            && self.member_edit.is_some() && self.rename.is_none() && self.hotkey_edit.is_none();
         if self.pending
-            || self.editing()
+            || (self.editing() && !member_autosave)
             || self.review.is_some()
             || !self.dirty()
             || !self.open
@@ -2137,6 +2143,7 @@ impl MultiManagerView {
         };
         self.overlays.clear();
         self.pending = true;
+        self.member_autosave_pending = member_autosave;
         self.attempt = self.attempt.wrapping_add(1);
         let attempt = self.attempt;
         let lease = Arc::new(AtomicBool::new(true));
@@ -2180,11 +2187,12 @@ impl MultiManagerView {
             let (permit, result) = task.await;
             let outcome = weak.update(cx, |view, cx| {
                 if !attempt_current(&receipt, &view.mount, attempt, view.attempt)
-                    || view.revision != revision
+                    || (!member_autosave && view.revision != revision)
                 {
                     return None;
                 }
                 view.pending = false;
+                view.member_autosave_pending = false;
                 view.operation_lease = None;
                 view.focus_guard = None;
                 view.activation_guard = None;
@@ -2194,9 +2202,17 @@ impl MultiManagerView {
                             .into_values()
                             .filter_map(|binding| binding.rebase_reconnect(&snapshot))
                             .collect();
-                        view.rows = snapshot.workspaces().to_vec();
+                        if view.revision == revision {
+                            view.rows = snapshot.workspaces().to_vec();
+                            if let Some(draft) = &mut view.member_edit {
+                                draft.expected_row = view.rows[draft.row].clone();
+                            }
+                        }
+                        // A newer live member edit keeps its rows and saves against this snapshot.
                         view.snapshot = Some(snapshot);
-                        view.message = Some("Workspaces saved.".into());
+                        if view.revision == revision {
+                            view.message = Some("Workspaces saved.".into());
+                        }
                         Ok(())
                     }
                     Err(error) => {
@@ -2259,6 +2275,7 @@ impl MultiManagerView {
         self.owner.retire();
         self.attempt = self.attempt.wrapping_add(1);
         self.pending = false;
+        self.member_autosave_pending = false;
         discard_draft(&mut self.rows, self.snapshot.as_ref());
         self.revision = self.revision.wrapping_add(1);
         self.expansion_overrides.clear();
@@ -2266,6 +2283,7 @@ impl MultiManagerView {
             .update(cx, |name, cx| name.set_value(String::new(), window, cx));
         self.rename = None;
         self.hotkey_edit = None;
+        self.member_edit = None;
         self.review = None;
         self.review_epoch = self.review_epoch.wrapping_add(1);
         self.rename_epoch = self.rename_epoch.wrapping_add(1);
@@ -2709,7 +2727,7 @@ impl MultiManagerView {
     }
 
     fn sync_member_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.pending || !self.current(window, cx) { return false; }
+        if (self.pending && !self.member_autosave_pending) || !self.current(window, cx) { return false; }
         let Some(draft) = &self.member_edit else { return false; };
         let row = draft.row;
         let member = draft.member;
