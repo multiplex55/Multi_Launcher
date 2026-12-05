@@ -1666,6 +1666,9 @@ fn switch_receipt_foreground_current(
 
 struct ExternalNotification;
 struct NoteRemovalNotification;
+struct MultiManagerSaveNotification;
+
+static NEXT_MULTI_MANAGER_SAVE_NOTIFICATION_ID: AtomicU64 = AtomicU64::new(1);
 
 impl RootWindow {
     pub(super) fn start_gesture_external(&mut self, guard: super::gesture_query::Request, cx: &mut Context<Self>) {
@@ -3007,6 +3010,29 @@ impl RootWindow {
     ) {
         self.present_notification::<NoteRemovalNotification>(
             ticket, 0, message, false, duration, window, cx,
+        );
+    }
+
+    pub(super) fn multi_manager_save_notification(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.external_launch_preferences.enable_toasts {
+            return;
+        }
+
+        let message = "Saved MultiManager workspaces";
+        multi_launcher::toast_log::append_toast_log(message);
+        let ticket = NEXT_MULTI_MANAGER_SAVE_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
+        self.present_notification::<MultiManagerSaveNotification>(
+            ticket,
+            0,
+            message.to_owned(),
+            false,
+            self.external_launch_preferences.toast_duration,
+            window,
+            cx,
         );
     }
 

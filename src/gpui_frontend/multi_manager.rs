@@ -2200,6 +2200,7 @@ impl MultiManagerView {
             }
         };
         let manual = window.is_some();
+        let notification_window = window.as_ref().map(|window| window.window_handle());
         let Some(snapshot) = self.snapshot.clone() else {
             return false;
         };
@@ -2276,7 +2277,7 @@ impl MultiManagerView {
                         // A newer live member edit keeps its rows and saves against this snapshot.
                         view.snapshot = Some(snapshot);
                         if view.revision == revision {
-                            view.message = Some("Workspaces saved.".into());
+                            view.message = (!manual).then(|| "Workspaces saved.".into());
                         }
                         Ok(())
                     }
@@ -2291,6 +2292,16 @@ impl MultiManagerView {
                 Some(outcome)
             });
             drop(permit);
+            if manual
+                && matches!(&outcome, Ok(Some(Ok(()))))
+                && let Some(notification_window) = notification_window
+            {
+                let _ = notification_window.update(cx, |_, window, app| {
+                    let _ = root.update(app, |root, cx| {
+                        root.multi_manager_save_notification(window, cx);
+                    });
+                });
+            }
             if !matches!(&outcome, Ok(Some(_)))
                 && let MultiManagerSaveContinuation::Restart { settings: Some(settings), .. } = &continuation
             {
