@@ -48,6 +48,11 @@ enum WorkspaceLoad {
     Open,
     Reload,
 }
+
+enum ReloadOrigin {
+    Search,
+    Toolbar,
+}
 impl PlacementOverlay {
     fn member_binding_status(&self, member: usize) -> Option<MmBindingStatus> {
         match &self.source {
@@ -1557,7 +1562,7 @@ impl MultiManagerView {
                     self.start_recapture_queue(window, cx);
                 }
                 WorkspaceOperationKind::Save => self.save(window, cx),
-                WorkspaceOperationKind::Reload => self.request_reload(window, cx),
+                WorkspaceOperationKind::Reload => self.request_reload(ReloadOrigin::Search, window, cx),
                 WorkspaceOperationKind::SaveBindings | WorkspaceOperationKind::SendAllHome => {
                     if self.overlays.is_empty() {
                         self.adopt_auto_reconnect(cx);
@@ -1746,11 +1751,13 @@ impl MultiManagerView {
         }); }); cx.notify();
     }
 
-    fn request_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending || self.review.is_some() || self.editing() || !self.current(window, cx) {
+    fn request_reload(&mut self, origin: ReloadOrigin, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending || self.capture_slot.is_some() || self.review.is_some()
+            || self.editing() || !self.current(window, cx)
+        {
             return;
         }
-        if self.dirty() {
+        if matches!(origin, ReloadOrigin::Toolbar) || self.dirty() {
             self.review_epoch = self.review_epoch.wrapping_add(1);
             self.review = Some(Review::Reload);
             self.review_cancel.focus(window, cx);
@@ -2599,7 +2606,7 @@ impl Render for MultiManagerView {
             panel = panel.child(Label::new("Working…"));
         }
         if let Some(review) = &self.review
-            && !matches!(review, Review::DeleteMember { .. })
+            && !matches!(review, Review::DeleteMember { .. } | Review::Reload)
         {
             return self.render_review(panel, review.clone(), cx);
         }
@@ -2618,9 +2625,8 @@ impl MultiManagerView {
     fn render_review(&self, mut panel: Stateful<Div>, review: Review, cx: &mut Context<Self>) -> Stateful<Div> {
         let (label, confirm_label) = match &review {
             Review::Delete { expected, .. } => (format!("Delete workspace ‘{}’?", expected.name), "Delete"),
-            Review::Reload => ("Discard the draft and reload?".into(), "Discard"),
             Review::Close => ("Discard the draft and close?".into(), "Discard"),
-            Review::DeleteMember { .. } => return panel,
+            Review::DeleteMember { .. } | Review::Reload => return panel,
         };
         let (cancel, confirm) = self.review_buttons(review, confirm_label, cx);
         panel = panel.child(Label::new(label)).child(
@@ -3022,6 +3028,16 @@ impl MultiManagerView {
                 .children(self.workspace_save_status(cx))
                 .child(self.last_hotkey_status(cx)),
         );
+        if matches!(self.review, Some(Review::Reload)) {
+            let (cancel, confirm) = self.review_buttons(Review::Reload, "Confirm", cx);
+            panel = panel.child(
+                div().flex().flex_wrap().items_center().gap_1()
+                    .child(Label::new("● Reload and discard unsaved changes?")
+                        .text_size(px(13.0)).text_color(cx.theme().warning))
+                    .child(confirm.small().danger())
+                    .child(cancel.small()),
+            );
+        }
         if self.capture_slot.is_some() {
             let capture_mount = self.mount.clone();
             let capture_attempt = self.attempt;
@@ -3149,7 +3165,7 @@ impl MultiManagerView {
                             if mount.is_current() && mount.matches(&view.mount)
                                 && view.revision == issued_revision
                             {
-                                view.request_reload(window, cx);
+                                view.request_reload(ReloadOrigin::Toolbar, window, cx);
                             }
                         })
                     }),
