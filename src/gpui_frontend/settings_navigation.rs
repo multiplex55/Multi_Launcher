@@ -47,6 +47,9 @@ pub(super) enum Target {
     NoteRememberCollapsedSections,
     NoteCallouts,
     NoteDefaultViewMode,
+    NoteOutlineSidebar,
+    NoteOutlineDefaultOpen,
+    NoteMaxOutlineDepth,
 }
 
 impl Target {
@@ -94,6 +97,9 @@ impl Target {
             "notes.collapsed_sections_persist" => Self::NoteRememberCollapsedSections,
             "notes.callouts" => Self::NoteCallouts,
             "notes.default_view_mode" => Self::NoteDefaultViewMode,
+            "notes.outline_sidebar" => Self::NoteOutlineSidebar,
+            "notes.outline_default_open" => Self::NoteOutlineDefaultOpen,
+            "notes.max_outline_depth" => Self::NoteMaxOutlineDepth,
             _ => return None,
         })
     }
@@ -119,7 +125,8 @@ impl Target {
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
             Self::NoteImagesAsLinks | Self::NoteRichMarkdown | Self::NoteSplitView
             | Self::NoteTaskLists | Self::NoteInteractiveCheckboxes | Self::NoteCollapsibleSections
-            | Self::NoteRememberCollapsedSections | Self::NoteCallouts | Self::NoteDefaultViewMode => Some(MainSection::Notes),
+            | Self::NoteRememberCollapsedSections | Self::NoteCallouts | Self::NoteDefaultViewMode
+            | Self::NoteOutlineSidebar | Self::NoteOutlineDefaultOpen | Self::NoteMaxOutlineDepth => Some(MainSection::Notes),
             Self::LauncherHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
@@ -737,6 +744,9 @@ mod tests {
             ("collapsible sections", "notes.collapsible_sections", Target::NoteCollapsibleSections),
             ("callouts", "notes.callouts", Target::NoteCallouts),
             ("default view mode", "notes.default_view_mode", Target::NoteDefaultViewMode),
+            ("note outline sidebar", "notes.outline_sidebar", Target::NoteOutlineSidebar),
+            ("open note outline by default", "notes.outline_default_open", Target::NoteOutlineDefaultOpen),
+            ("maximum note outline depth", "notes.max_outline_depth", Target::NoteMaxOutlineDepth),
             ("remember collapsed sections", "notes.collapsed_sections_persist", Target::NoteRememberCollapsedSections),
         ] {
             let entry = catalog.search(query).into_iter()

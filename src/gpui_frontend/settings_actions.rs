@@ -2,6 +2,8 @@
 use super::*;
 use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::IndexPath;
+use gpui_kit::component::input::{NumberInput, NumberInputEvent, StepAction};
+use super::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use multi_launcher::settings::NoteViewMode;
 use multi_launcher::settings::{
     ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
@@ -31,6 +33,9 @@ struct Values {
     note_remember_collapsed_sections: bool,
     note_callouts: bool,
     note_default_view_mode: NoteViewMode,
+    note_outline_enabled: bool,
+    note_outline_default_open: bool,
+    note_outline_depth: String,
     preserve: bool,
     clear: bool,
     hide: bool,
@@ -73,6 +78,14 @@ struct NoteViewModeControl {
     split_enabled: bool,
     _subscription: Subscription,
 }
+
+struct OutlineDepthControl {
+    window: WindowId,
+    input: Entity<InputState>,
+    drag: Option<NumberDrag>,
+    _input: Subscription,
+    _steps: Subscription,
+}
 impl Values {
     fn copy_notes_from(&mut self, source: &Self) {
         self.note_images_as_links = source.note_images_as_links;
@@ -84,6 +97,9 @@ impl Values {
         self.note_remember_collapsed_sections = source.note_remember_collapsed_sections;
         self.note_callouts = source.note_callouts;
         self.note_default_view_mode = source.note_default_view_mode;
+        self.note_outline_enabled = source.note_outline_enabled;
+        self.note_outline_default_open = source.note_outline_default_open;
+        self.note_outline_depth.clone_from(&source.note_outline_depth);
     }
     fn playback_chords(&self) -> [Option<String>; 2] {
         [self.paste_next_chord.clone(), self.paste_cancel_chord.clone()]
@@ -103,6 +119,9 @@ impl Values {
             note_remember_collapsed_sections: settings.note.collapsed_sections_persist,
             note_callouts: settings.note.callouts_enabled,
             note_default_view_mode: settings.note.default_view_mode,
+            note_outline_enabled: settings.note.outline_sidebar_enabled,
+            note_outline_default_open: settings.note.outline_sidebar_default_open,
+            note_outline_depth: settings.note.max_outline_depth.to_string(),
             preserve: settings.preserve_command,
             clear: settings.clear_query_after_run,
             hide: settings.hide_after_run,
@@ -119,7 +138,7 @@ impl Values {
         }
     }
     fn changes(&self, desired: &Self) -> Vec<Change> {
-        [
+        let mut changes: Vec<_> = [
             (Field::NoteImagesAsLinks, Value::Bool(self.note_images_as_links), Value::Bool(desired.note_images_as_links)),
             (Field::NoteRichMarkdownEnabled, Value::Bool(self.note_rich_markdown), Value::Bool(desired.note_rich_markdown)),
             (Field::NoteSplitViewEnabled, Value::Bool(self.note_split_view), Value::Bool(desired.note_split_view)),
@@ -129,6 +148,8 @@ impl Values {
             (Field::NoteCollapsedSectionsPersist, Value::Bool(self.note_remember_collapsed_sections), Value::Bool(desired.note_remember_collapsed_sections)),
             (Field::NoteCalloutsEnabled, Value::Bool(self.note_callouts), Value::Bool(desired.note_callouts)),
             (Field::NoteDefaultViewMode, Value::NoteViewMode(self.note_default_view_mode), Value::NoteViewMode(desired.note_default_view_mode)),
+            (Field::NoteOutlineSidebarEnabled, Value::Bool(self.note_outline_enabled), Value::Bool(desired.note_outline_enabled)),
+            (Field::NoteOutlineSidebarDefaultOpen, Value::Bool(self.note_outline_default_open), Value::Bool(desired.note_outline_default_open)),
             (Field::PreserveCommand, Value::Bool(self.preserve), Value::Bool(desired.preserve)),
             (Field::PasteSequencesKeepDialogVisible, Value::Bool(self.paste_keep_visible), Value::Bool(desired.paste_keep_visible)),
             (Field::PasteSequencesEscapeCancelEnabled, Value::Bool(self.paste_escape), Value::Bool(desired.paste_escape)),
@@ -180,7 +201,13 @@ impl Values {
             baseline,
             desired,
         })
-        .collect()
+        .collect();
+        if let (Ok(before), Ok(after)) = (self.note_outline_depth.trim().parse::<usize>(), resolve_outline_depth(&self.note_outline_depth, &desired.note_outline_depth))
+            && before != after
+        {
+            changes.push(Change { field: Field::NoteMaxOutlineDepth, baseline: Value::Count(before), desired: Value::Count(after) });
+        }
+        changes
     }
 }
 
@@ -193,6 +220,18 @@ fn resolve_duration(text: &str, baseline: f32, toasts: bool) -> Result<f32, &'st
         _ if !toasts => Ok(baseline),
         _ => Err("Toast duration must be a number from 0.1 to 5.0 seconds."),
     }
+}
+
+fn resolve_outline_depth(baseline: &str, text: &str) -> Result<usize, &'static str> {
+    match text.trim().parse::<usize>() {
+        Ok(value) if text == baseline || (1..=6).contains(&value) => Ok(value),
+        _ => Err("Max outline depth must be a whole number from 1 to 6."),
+    }
+}
+
+fn outline_settings_focus(target: settings_navigation::Target, enabled: bool) -> settings_navigation::Target {
+    use settings_navigation::Target::*;
+    if target == NoteOutlineDefaultOpen && !enabled { NoteOutlineSidebar } else { target }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -222,6 +261,7 @@ pub(super) struct ActionsSettings {
     pending_duration_sync: Option<(settings_editor::SettingsOperationReceipt, String)>,
     checkbox_focus: HashMap<Field, FocusHandle>,
     note_view_mode_control: Option<NoteViewModeControl>,
+    outline_depth_control: Option<OutlineDepthControl>,
     scroll: ScrollHandle,
     baseline: Option<Values>,
     draft: Option<Values>,
@@ -260,6 +300,8 @@ impl ActionsSettings {
             Field::NoteCollapsibleSectionsEnabled,
             Field::NoteCollapsedSectionsPersist,
             Field::NoteCalloutsEnabled,
+            Field::NoteOutlineSidebarEnabled,
+            Field::NoteOutlineSidebarDefaultOpen,
             Field::PreserveCommand,
             Field::ClearQueryAfterRun,
             Field::HideAfterRun,
@@ -284,6 +326,7 @@ impl ActionsSettings {
             pending_duration_sync: None,
             checkbox_focus,
             note_view_mode_control: None,
+            outline_depth_control: None,
             scroll: ScrollHandle::new(),
             baseline: None,
             draft: None,
@@ -350,6 +393,115 @@ impl ActionsSettings {
         select
     }
 
+    fn depth_control_current(&self, input: &Entity<InputState>, window: &Window) -> bool {
+        self.outline_depth_control.as_ref().is_some_and(|control| {
+            control.window == window.window_handle().window_id() && control.input == *input
+        })
+    }
+
+    #[inline(never)]
+    fn outline_depth_input(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let window_id = window.window_handle().window_id();
+        if let Some(control) = self.outline_depth_control.as_ref().filter(|control| control.window == window_id) {
+            return control.input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+        let mount = self.mount.clone();
+        let input_events = cx.subscribe_in(&input, window, move |view: &mut Self, source, event: &InputEvent, window, cx| {
+            if !matches!(event, InputEvent::Change) || !view.depth_control_current(source, window)
+                || !view.control_current(&mount, window, cx) { return; }
+            let Some(draft) = &mut view.draft else { return; };
+            let text = source.read(cx).value().to_string();
+            if draft.note_outline_depth != text {
+                draft.note_outline_depth = text;
+                view.status = None;
+                cx.notify();
+            }
+        });
+        let mount = self.mount.clone();
+        let steps = cx.subscribe_in(&input, window, move |view: &mut Self, source, event: &NumberInputEvent, window, cx| {
+            if !view.depth_control_current(source, window) || !view.control_current(&mount, window, cx) { return; }
+            let NumberInputEvent::Step(step) = event;
+            let baseline = view.baseline.as_ref().and_then(|values| values.note_outline_depth.parse::<usize>().ok()).unwrap_or(1);
+            let current = source.read(cx).value().trim().parse::<usize>().unwrap_or(baseline);
+            let next = match step {
+                StepAction::Increment => current.saturating_add(1),
+                StepAction::Decrement => current.saturating_sub(1),
+            }.clamp(1, 6);
+            view.set_outline_depth(source, next, window, cx);
+        });
+        self.outline_depth_control = Some(OutlineDepthControl { window: window_id, input: input.clone(), drag: None,
+            _input: input_events, _steps: steps });
+        input
+    }
+
+    fn set_outline_depth(&mut self, input: &Entity<InputState>, depth: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.draft else { return; };
+        let next = depth.to_string();
+        if draft.note_outline_depth != next {
+            draft.note_outline_depth.clone_from(&next);
+            self.status = None;
+            input.update(cx, |input, cx| input.set_value(next, window, cx));
+            cx.notify();
+        }
+    }
+
+    #[inline(never)]
+    fn render_outline_depth(&self, input: &Entity<InputState>, cx: &mut Context<Self>) -> AnyElement {
+        let owner = cx.weak_entity();
+        let press_owner = owner.clone();
+        let motion_owner = owner.clone();
+        let press_input = input.clone();
+        let motion_input = input.clone();
+        let release_input = input.clone();
+        let mount = self.mount.clone();
+        let motion_mount = mount.clone();
+        let release_mount = mount.clone();
+        let capture = number_drag_area(
+            move |event, window, app| {
+                let _ = press_owner.update(app, |view, cx| {
+                    if !view.depth_control_current(&press_input, window) || !view.control_current(&mount, window, cx)
+                        || press_input.focus_handle(cx).is_focused(window) { return; }
+                    let value = press_input.read(cx).value().trim().parse::<usize>().ok()
+                        .or_else(|| view.baseline.as_ref()?.note_outline_depth.trim().parse().ok()).unwrap_or(1);
+                    if let Some(control) = &mut view.outline_depth_control {
+                        control.drag = Some(NumberDrag::new(event.position, value as f64, 1., Precision::Whole, 1. ..=6.));
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                });
+            },
+            move |event, inside, window, app| {
+                let _ = motion_owner.update(app, |view, cx| {
+                    if !view.depth_control_current(&motion_input, window) { return; }
+                    let admitted = event.pressed_button == Some(MouseButton::Left) && view.control_current(&motion_mount, window, cx);
+                    let Some(control) = &mut view.outline_depth_control else { return; };
+                    if !admitted { control.drag = None; return; }
+                    if let Some(value) = control.drag.as_mut().and_then(|drag| {
+                        drag.update(event.position, inside, event.modifiers.shift, window.scale_factor())
+                    }) { view.set_outline_depth(&motion_input, value as usize, window, cx); }
+                });
+            },
+            move |event, inside, window, app| {
+                let _ = owner.update(app, |view, cx| {
+                    if !view.depth_control_current(&release_input, window) { return; }
+                    let Some(drag) = view.outline_depth_control.as_mut().and_then(|control| control.drag.take()) else { return; };
+                    if !view.control_current(&release_mount, window, cx) { return; }
+                    if drag.is_click(event.position, inside) {
+                        release_input.focus_handle(cx).focus(window, cx);
+                        release_input.update(cx, |input, cx| input.select_all(window, cx));
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                });
+            },
+        );
+        div().flex().items_center().gap_2().child(Label::new("Max outline depth"))
+            .child(div().relative().w(px(52.)).child(NumberInput::new(input).small().stepper(false)
+                .disabled(self.busy()).accessibility_label("Max outline depth"))
+                .child(capture)).into_any_element()
+    }
+
     pub(super) fn stage_native_transfer_control(
         &self,
         window: &mut Window,
@@ -392,7 +544,7 @@ impl ActionsSettings {
         };
         match target {
             PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections | NoteCallouts => true,
-            NoteDefaultViewMode => true,
+            NoteDefaultViewMode | NoteOutlineSidebar | NoteOutlineDefaultOpen | NoteMaxOutlineDepth => true,
             Duration => draft.toasts,
             _ => false,
         }
@@ -401,6 +553,8 @@ impl ActionsSettings {
         self.checkbox_focus.values().any(|focus| focus.is_focused(window))
             || self.note_view_mode_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
                 && control.select.focus_handle(cx).contains_focused(window, cx))
+            || self.outline_depth_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
+                && control.input.focus_handle(cx).is_focused(window))
             || self.duration.focus_handle(cx).is_focused(window)
             || self.playback_enable_focus.iter().any(|focus| focus.is_focused(window))
             || self.playback_chord_controls.as_ref().is_some_and(|(_, inputs, _)| inputs.iter().any(|input| input.focus_handle(cx).is_focused(window)))
@@ -415,6 +569,7 @@ impl ActionsSettings {
         if !self.can_focus(target) {
             return false;
         }
+        let target = outline_settings_focus(target, self.draft.as_ref().is_some_and(|draft| draft.note_outline_enabled));
         let (index, focus) = match target {
             PreserveCommand => (0, self.checkbox_focus.get(&Field::PreserveCommand).cloned()),
             ClearQuery => (
@@ -439,6 +594,11 @@ impl ActionsSettings {
             NoteCollapsibleSections => (0, self.checkbox_focus.get(&Field::NoteCollapsibleSectionsEnabled).cloned()),
             NoteRememberCollapsedSections => (0, self.checkbox_focus.get(&Field::NoteCollapsedSectionsPersist).cloned()),
             NoteCallouts => (0, self.checkbox_focus.get(&Field::NoteCalloutsEnabled).cloned()),
+            NoteOutlineSidebar => (0, self.checkbox_focus.get(&Field::NoteOutlineSidebarEnabled).cloned()),
+            NoteOutlineDefaultOpen => (0, self.checkbox_focus.get(&Field::NoteOutlineSidebarDefaultOpen).cloned()),
+            NoteMaxOutlineDepth => (0, self.outline_depth_control.as_ref()
+                .filter(|control| control.window == window.window_handle().window_id())
+                .map(|control| control.input.focus_handle(cx))),
             NoteDefaultViewMode => (0, self.note_view_mode_control.as_ref()
                 .filter(|control| control.window == window.window_handle().window_id())
                 .map(|control| control.select.focus_handle(cx))),
@@ -601,6 +761,7 @@ impl ActionsSettings {
                         view.baseline = Some(values.clone());
                         view.draft = Some(values);
                         view.playback_chord_controls = None;
+                        view.outline_depth_control = None;
                         view.playback_chord_baseline = Some(chords);
                         view.status = None;
                     }
@@ -831,6 +992,16 @@ impl ActionsSettings {
                 }
             };
         }
+        if section == SaveSection::Notes {
+            if let Some(control) = self.outline_depth_control.as_ref().filter(|control| control.window == window.window_handle().window_id()) {
+                desired.note_outline_depth = control.input.read(cx).value().to_string();
+            }
+            if let Err(error) = resolve_outline_depth(&baseline.note_outline_depth, &desired.note_outline_depth) {
+                self.status = Some(error.into());
+                cx.notify();
+                return;
+            }
+        }
         let changes: Vec<_> = baseline.changes(&desired).into_iter()
             .filter(|change| match section {
                 SaveSection::Actions => !is_playback_field(change.field) && !is_note_field(change.field),
@@ -980,6 +1151,7 @@ impl ActionsSettings {
                             if let Some(baseline) = &mut view.baseline {
                                 baseline.copy_notes_from(&desired);
                             }
+                            if let Some(draft) = &mut view.draft { draft.copy_notes_from(&desired); }
                             view.status = Some("Notes Settings saved.".into());
                         } else {
                             desired.paste_keep_visible = baseline.paste_keep_visible;
@@ -1041,6 +1213,9 @@ impl ActionsSettings {
                         }
                         if let Some(mode) = acknowledged_note_default_view_mode(&ack) {
                             root.search_catalog.note_settings.default_view_mode = mode;
+                        }
+                        if let Some(open) = acknowledged_note_outline_default_open(&ack) {
+                            root.search_catalog.note_settings.outline_sidebar_default_open = open;
                         }
                         if apply_acknowledged_note_preview(&mut root.search_catalog.note_settings, &ack) {
                             root.note_editors.apply_view_settings(&root.search_catalog.note_settings, cx);
@@ -1183,12 +1358,20 @@ pub(super) fn ack_matches(changes: &[Change], ack: &ScopedSettingsAcknowledgemen
 fn is_note_field(field: Field) -> bool {
     matches!(field, Field::NoteImagesAsLinks | Field::NoteRichMarkdownEnabled | Field::NoteSplitViewEnabled
         | Field::NoteTaskListsEnabled | Field::NoteInteractiveCheckboxesEnabled
-        | Field::NoteCollapsibleSectionsEnabled | Field::NoteCollapsedSectionsPersist | Field::NoteCalloutsEnabled | Field::NoteDefaultViewMode)
+        | Field::NoteCollapsibleSectionsEnabled | Field::NoteCollapsedSectionsPersist | Field::NoteCalloutsEnabled | Field::NoteDefaultViewMode
+        | Field::NoteOutlineSidebarEnabled | Field::NoteOutlineSidebarDefaultOpen | Field::NoteMaxOutlineDepth)
 }
 
 fn acknowledged_note_default_view_mode(ack: &ScopedSettingsAcknowledgement) -> Option<NoteViewMode> {
     ack.values.iter().find_map(|(field, value)| match (field, value) {
         (Field::NoteDefaultViewMode, Value::NoteViewMode(mode)) => Some(*mode),
+        _ => None,
+    })
+}
+
+fn acknowledged_note_outline_default_open(ack: &ScopedSettingsAcknowledgement) -> Option<bool> {
+    ack.values.iter().find_map(|(field, value)| match (field, value) {
+        (Field::NoteOutlineSidebarDefaultOpen, Value::Bool(open)) => Some(*open),
         _ => None,
     })
 }
@@ -1207,6 +1390,8 @@ fn apply_acknowledged_note_preview(
             (Field::NoteCollapsibleSectionsEnabled, Value::Bool(value)) => settings.collapsible_sections_enabled = *value,
             (Field::NoteCollapsedSectionsPersist, Value::Bool(value)) => settings.collapsed_sections_persist = *value,
             (Field::NoteCalloutsEnabled, Value::Bool(value)) => settings.callouts_enabled = *value,
+            (Field::NoteOutlineSidebarEnabled, Value::Bool(value)) => settings.outline_sidebar_enabled = *value,
+            (Field::NoteMaxOutlineDepth, Value::Count(value)) => settings.max_outline_depth = *value,
             _ => {}
         }
     }
@@ -1499,10 +1684,12 @@ fn section_checkbox(
     let palette = appearance::current(cx).palette;
     let owner = cx.entity().downgrade();
     let mount = view.mount.clone();
+    let prerequisite_disabled = field == Field::NoteOutlineSidebarDefaultOpen
+        && view.draft.as_ref().is_none_or(|draft| !draft.note_outline_enabled);
     Checkbox::new(id)
         .checked(checked)
         .track_focus(&focus)
-        .disabled(view.busy())
+        .disabled(view.busy() || prerequisite_disabled)
         .accessibility_label(label)
         .on_change(move |state, _, window, app| {
             let _ = owner.update(app, |view, cx| {
@@ -1521,6 +1708,8 @@ fn section_checkbox(
                         Field::NoteCollapsibleSectionsEnabled => draft.note_collapsible_sections = value,
                         Field::NoteCollapsedSectionsPersist => draft.note_remember_collapsed_sections = value,
                         Field::NoteCalloutsEnabled => draft.note_callouts = value,
+                        Field::NoteOutlineSidebarEnabled => draft.note_outline_enabled = value,
+                        Field::NoteOutlineSidebarDefaultOpen if draft.note_outline_enabled => draft.note_outline_default_open = value,
                         _ => return,
                     }
                     view.status = None;
@@ -1628,9 +1817,14 @@ impl RenderOnce for NotesSettings {
             let collapsible_sections = draft.note_collapsible_sections;
             let remember_collapsed_sections = draft.note_remember_collapsed_sections;
             let callouts = draft.note_callouts;
-            let dirty = view.baseline.as_ref().is_some_and(|base| base.changes(draft).iter().any(|change| is_note_field(change.field)));
+            let outline_enabled = draft.note_outline_enabled;
+            let outline_default = draft.note_outline_default_open;
+            let outline_depth = draft.note_outline_depth.clone();
+            let dirty = view.baseline.as_ref().is_some_and(|base| resolve_outline_depth(&base.note_outline_depth, &outline_depth).is_err()
+                || base.changes(draft).iter().any(|change| is_note_field(change.field)));
             let selected = draft.note_default_view_mode;
             let default_view_mode = view.note_view_mode_select(selected, split_view, window, cx);
+            let outline_depth = view.outline_depth_input(outline_depth, window, cx);
             div().p_2().flex().flex_col().gap_2()
                 .child(div().child("Notes / Markdown"))
                 .child(section_checkbox(view, Field::NoteRichMarkdownEnabled, "notes-markdown",
@@ -1641,6 +1835,10 @@ impl RenderOnce for NotesSettings {
                     "Enable interactive checkboxes", interactive_checkboxes, cx))
                 .child(section_checkbox(view, Field::NoteCollapsibleSectionsEnabled, "notes-collapsible-sections",
                     "Enable collapsible sections", collapsible_sections, cx))
+                .child(section_checkbox(view, Field::NoteOutlineSidebarEnabled, "notes-outline-sidebar",
+                    "Enable outline sidebar", outline_enabled, cx))
+                .child(div().pl_4().child(section_checkbox(view, Field::NoteOutlineSidebarDefaultOpen, "notes-outline-default-open",
+                    "Open outline sidebar by default", outline_default, cx)))
                 .child(section_checkbox(view, Field::NoteSplitViewEnabled, "notes-split-view",
                     "Enable split view", split_view, cx))
                 .child(div().flex().items_center().gap_2()
@@ -1651,6 +1849,7 @@ impl RenderOnce for NotesSettings {
                     "Enable callouts", callouts, cx))
                 .child(section_checkbox(view, Field::NoteCollapsedSectionsPersist, "notes-remember-collapsed-sections",
                     "Remember collapsed sections", remember_collapsed_sections, cx))
+                .child(view.render_outline_depth(&outline_depth, cx))
                 .child(div().child("Legacy note options"))
                 .child(section_checkbox(view, Field::NoteImagesAsLinks, "notes-images-as-links",
                     "Display images as links", enabled, cx))
@@ -1930,8 +2129,57 @@ mod tests {
 #[cfg(test)]
 mod notes_preference_tests {
     use super::{Change, Field, NoteViewMode, Settings, Value, Values, ack_matches,
-        acknowledged_note_default_view_mode, apply_acknowledged_note_preview, is_note_field,
-        note_view_mode_choices};
+        acknowledged_note_default_view_mode, acknowledged_note_outline_default_open, apply_acknowledged_note_preview,
+        is_note_field, note_view_mode_choices, outline_settings_focus, resolve_outline_depth};
+
+    #[test]
+    fn outline_settings_save_preserves_legacy_depth_and_applies_only_acknowledged_live_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"note":{"outline_sidebar_enabled":true,"outline_sidebar_default_open":false,"max_outline_depth":9,"opaque":{"keep":7}}}"#).unwrap();
+        let loaded = Settings::read_current(&path).unwrap();
+        let baseline = Values::from_settings(&loaded);
+        let mut desired = baseline.clone();
+        desired.note_outline_enabled = false;
+        desired.note_outline_default_open = true;
+        desired.preserve = !baseline.preserve;
+        let changes: Vec<_> = baseline.changes(&desired).into_iter().filter(|change| is_note_field(change.field)).collect();
+        assert_eq!(changes.iter().map(|change| change.field).collect::<Vec<_>>(),
+            [Field::NoteOutlineSidebarEnabled, Field::NoteOutlineSidebarDefaultOpen]);
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack_matches(&changes, &ack));
+        let mut current = loaded.note;
+        assert!(apply_acknowledged_note_preview(&mut current, &ack));
+        assert!(!current.outline_sidebar_enabled);
+        assert!(!current.outline_sidebar_default_open);
+        assert_eq!(current.max_outline_depth, 9);
+        assert_eq!(acknowledged_note_outline_default_open(&ack), Some(true));
+
+        let invalid = Change { field: Field::NoteMaxOutlineDepth, baseline: Value::Count(9), desired: Value::Count(7) };
+        assert!(Settings::save_scoped_preferences_checked(&path, &[invalid]).is_err());
+        let depth = Change { field: Field::NoteMaxOutlineDepth, baseline: Value::Count(9), desired: Value::Count(4) };
+        let ack = Settings::save_scoped_preferences_checked(&path, &[depth]).unwrap();
+        assert!(apply_acknowledged_note_preview(&mut current, &ack));
+        assert_eq!(current.max_outline_depth, 4);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["note"]["outline_sidebar_default_open"], true);
+        assert_eq!(saved["note"]["max_outline_depth"], 4);
+        assert_eq!(saved["note"]["opaque"]["keep"], 7);
+        assert!(saved.get("preserve_command").is_none());
+    }
+
+    #[test]
+    fn outline_depth_validation_and_search_prerequisite_follow_the_draft() {
+        use crate::gpui_frontend::settings_navigation::Target::*;
+        assert_eq!(resolve_outline_depth("9", "9"), Ok(9));
+        assert_eq!(resolve_outline_depth("9", " 3 "), Ok(3));
+        for malformed in ["", "0", "7", "3.5", "NaN", "09"] {
+            assert!(resolve_outline_depth("9", malformed).is_err());
+        }
+        assert_eq!(outline_settings_focus(NoteOutlineDefaultOpen, false), NoteOutlineSidebar);
+        assert_eq!(outline_settings_focus(NoteOutlineDefaultOpen, true), NoteOutlineDefaultOpen);
+        assert_eq!(outline_settings_focus(NoteMaxOutlineDepth, false), NoteMaxOutlineDepth);
+    }
 
     #[test]
     fn note_default_view_choices_keep_saved_split_visible_when_disabled() {

@@ -122,6 +122,9 @@ pub enum ScopedSetting {
     NoteCollapsedSectionsPersist,
     NoteCalloutsEnabled,
     NoteDefaultViewMode,
+    NoteOutlineSidebarEnabled,
+    NoteOutlineSidebarDefaultOpen,
+    NoteMaxOutlineDepth,
     PasteSequencesKeepDialogVisible,
     PasteSequencesEscapeCancelEnabled,
 }
@@ -262,6 +265,9 @@ impl ScopedSetting {
             Self::NoteCollapsedSectionsPersist => ("note", Some("collapsed_sections_persist")),
             Self::NoteCalloutsEnabled => ("note", Some("callouts_enabled")),
             Self::NoteDefaultViewMode => ("note", Some("default_view_mode")),
+            Self::NoteOutlineSidebarEnabled => ("note", Some("outline_sidebar_enabled")),
+            Self::NoteOutlineSidebarDefaultOpen => ("note", Some("outline_sidebar_default_open")),
+            Self::NoteMaxOutlineDepth => ("note", Some("max_outline_depth")),
             Self::PasteSequencesKeepDialogVisible => ("paste_sequence", Some("keep_dialog_visible_during_playback")),
             Self::PasteSequencesEscapeCancelEnabled => ("paste_sequence", Some("escape_cancel_enabled")),
             mouse => ("plugin_settings", mouse.mouse_key()),
@@ -308,6 +314,9 @@ impl ScopedSetting {
             Self::NoteCollapsedSectionsPersist => Bool(settings.note.collapsed_sections_persist),
             Self::NoteCalloutsEnabled => Bool(settings.note.callouts_enabled),
             Self::NoteDefaultViewMode => NoteViewMode(settings.note.default_view_mode),
+            Self::NoteOutlineSidebarEnabled => Bool(settings.note.outline_sidebar_enabled),
+            Self::NoteOutlineSidebarDefaultOpen => Bool(settings.note.outline_sidebar_default_open),
+            Self::NoteMaxOutlineDepth => Count(settings.note.max_outline_depth),
             Self::PasteSequencesKeepDialogVisible => Bool(settings.paste_sequence.keep_dialog_visible_during_playback),
             Self::PasteSequencesEscapeCancelEnabled => Bool(settings.paste_sequence.escape_cancel_enabled),
             mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
@@ -347,7 +356,9 @@ impl ScopedSetting {
                 | Self::NoteInteractiveCheckboxesEnabled
                 | Self::NoteCollapsibleSectionsEnabled
                 | Self::NoteCollapsedSectionsPersist
-                | Self::NoteCalloutsEnabled,
+                | Self::NoteCalloutsEnabled
+                | Self::NoteOutlineSidebarEnabled
+                | Self::NoteOutlineSidebarDefaultOpen,
                 Bool(_),
             ) => true,
             (Self::FollowMouse | Self::StaticLocationEnabled | Self::MouseGesturesEnabled | Self::MouseGesturesPracticeMode | Self::MouseGesturesDebugLogging | Self::MouseGesturesShowTrail | Self::MouseGesturesShowHint | Self::ClipboardModifyHideAfterApply,
@@ -355,6 +366,7 @@ impl ScopedSetting {
             ) => true,
             (Self::ColorPickerColor, Color(_)) => true,
             (Self::NoteDefaultViewMode, NoteViewMode(_)) => true,
+            (Self::NoteMaxOutlineDepth, Count(depth)) => (1..=6).contains(depth),
             (Self::MouseGesturesTrailColor, Color(_))
             | (Self::MouseGesturesCancelBehavior, CancelBehavior(_))
             | (Self::MouseGesturesNoMatchBehavior, NoMatchBehavior(_))
@@ -1137,7 +1149,8 @@ impl Settings {
         let note_preview_field = [ScopedSetting::NoteRichMarkdownEnabled, ScopedSetting::NoteSplitViewEnabled,
             ScopedSetting::NoteTaskListsEnabled, ScopedSetting::NoteInteractiveCheckboxesEnabled,
             ScopedSetting::NoteCollapsibleSectionsEnabled, ScopedSetting::NoteCollapsedSectionsPersist,
-            ScopedSetting::NoteCalloutsEnabled, ScopedSetting::NoteDefaultViewMode]
+            ScopedSetting::NoteCalloutsEnabled, ScopedSetting::NoteDefaultViewMode,
+            ScopedSetting::NoteOutlineSidebarEnabled, ScopedSetting::NoteOutlineSidebarDefaultOpen, ScopedSetting::NoteMaxOutlineDepth]
             .into_iter().find(|field| seen.contains(field));
         let note_field = seen.contains(&ScopedSetting::NoteImagesAsLinks)
             .then_some(ScopedSetting::NoteImagesAsLinks).or(note_preview_field);

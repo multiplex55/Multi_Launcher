@@ -10,13 +10,13 @@ const CLICK_DISTANCE: f32 = 6.;
 const CLICK_DURATION: Duration = Duration::from_millis(800);
 
 #[derive(Clone, Copy)]
-pub(super) enum Precision {
+pub(in crate::gpui_frontend) enum Precision {
     Whole,
     Auto,
 }
 
 /// Pointer motion shared by the Note Editor's stock-style numeric controls.
-pub(super) struct NumberDrag {
+pub(in crate::gpui_frontend) struct NumberDrag {
     origin: Point<Pixels>,
     pressed_at: Instant,
     last: Point<Pixels>,
@@ -29,7 +29,7 @@ pub(super) struct NumberDrag {
 }
 
 impl NumberDrag {
-    pub(super) fn new(
+    pub(in crate::gpui_frontend) fn new(
         origin: Point<Pixels>,
         value: f64,
         speed: f64,
@@ -56,7 +56,7 @@ impl NumberDrag {
         dx * dx + dy * dy > CLICK_DISTANCE.powi(2)
     }
 
-    pub(super) fn update(
+    pub(in crate::gpui_frontend) fn update(
         &mut self,
         position: Point<Pixels>,
         pointer_inside: bool,
@@ -103,7 +103,7 @@ impl NumberDrag {
     }
 
     /// Release only distinguishes click-to-edit from a completed gesture.
-    pub(super) fn is_click(&self, position: Point<Pixels>, pointer_inside: bool) -> bool {
+    pub(in crate::gpui_frontend) fn is_click(&self, position: Point<Pixels>, pointer_inside: bool) -> bool {
         pointer_inside
             && !self.dragged
             && !self.outside_click(position)
@@ -111,13 +111,13 @@ impl NumberDrag {
     }
 
     #[cfg(test)]
-    pub(super) fn sampled_values(&self) -> (f64, f64) {
+    pub(in crate::gpui_frontend) fn sampled_values(&self) -> (f64, f64) {
         (self.precise, self.displayed)
     }
 }
 
 /// A transparent pointer layer laid out over exactly one numeric control.
-pub(super) fn number_drag_area(
+pub(in crate::gpui_frontend) fn number_drag_area(
     press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     motion: impl Fn(&MouseMoveEvent, bool, &mut Window, &mut App) + 'static,
     release: impl Fn(&MouseUpEvent, bool, &mut Window, &mut App) + 'static,

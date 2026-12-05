@@ -20,7 +20,7 @@ pub(super) mod note_print;
 #[path = "note_editor_child_form.rs"]
 pub(super) mod child_form;
 #[path = "note_editor_number_drag.rs"]
-mod number_drag;
+pub(super) mod number_drag;
 #[path = "note_editor_tags.rs"]
 mod tags;
 use super::*;
@@ -658,6 +658,10 @@ fn visible_editor_focus(mode: NoteViewMode, requested: Option<EditorFocus>) -> E
         (NoteViewMode::Edit, Some(EditorFocus::Preview)) | (_, None) => EditorFocus::Body,
         (_, Some(focus)) => focus,
     }
+}
+
+fn visible_outline_focus(requested: Option<EditorFocus>, outline_open: bool) -> Option<EditorFocus> {
+    requested.filter(|focus| outline_open || !matches!(focus, EditorFocus::OutlineInput(_) | EditorFocus::OutlinePane))
 }
 
 struct PreparedPresentation {
@@ -1389,7 +1393,7 @@ impl NoteEditor {
     }
 
     fn focus_handle_for(&self, focus: EditorFocus, cx: &App) -> Option<FocusHandle> {
-        match visible_editor_focus(self.mode, Some(focus)) {
+        match visible_editor_focus(self.mode, visible_outline_focus(Some(focus), self.outline.is_open())) {
             EditorFocus::Body => Some(self.body.focus_handle(cx)),
             EditorFocus::FindQuery => Some(self.find.query.focus_handle(cx)),
             EditorFocus::FindReplacement => Some(self.find.replacement.focus_handle(cx)),
@@ -1416,7 +1420,7 @@ impl NoteEditor {
     }
 
     fn pending_focus_handle(&self, focus: Option<EditorFocus>, cx: &App) -> Option<FocusHandle> {
-        self.pending_focus_handle_for(visible_editor_focus(self.mode, focus), cx)
+        self.pending_focus_handle_for(visible_editor_focus(self.mode, visible_outline_focus(focus, self.outline.is_open())), cx)
     }
 
     fn pending_focus_handle_for(&self, focus: EditorFocus, cx: &App) -> Option<FocusHandle> {
@@ -1494,6 +1498,10 @@ impl NoteEditor {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.pending_focus_is_exact(receipt, focus, window, cx) { return true; }
+        if let Some(hidden) = focus.filter(|focus| visible_outline_focus(Some(*focus), self.outline.is_open()).is_none()) {
+            return self.pending_focus_handle_for(hidden, cx).is_some_and(|handle| handle.is_focused(window))
+                && self.focus_pending_destination(receipt, focus, window, cx);
+        }
         let hidden = match self.mode {
             NoteViewMode::Edit => EditorFocus::Preview,
             NoteViewMode::Preview => EditorFocus::Body,
@@ -2160,6 +2168,7 @@ impl NoteEditor {
         } else {
             self.sync_preview_sections(cx);
         }
+        self.apply_outline_preferences(settings, cx);
         if let Some(disappearing_focus) = disappearing_focus {
             self.refresh_find_presentation(cx);
             let revision = self.link_revision.load(Ordering::Acquire);
@@ -3805,6 +3814,7 @@ impl Render for NoteEditor {
         if self.committed_quick_notes_wrap.is_some() {
             let _ = self.apply_pending_quick_notes_wrap(window, cx);
         }
+        self.flush_outline_filter_reset(window, cx);
         self.sync_outline_navigation(window, cx);
         let floating_suffix = match self.floating_key {
             floating_workspace::FloatingWindowKey::NoteEditor(id) => id.0,
@@ -6228,7 +6238,7 @@ mod tests {
 
     #[test]
     fn note_view_settings_rebind_only_content_focus_for_current_mode() {
-        use super::{EditorFocus::*, NoteViewMode::{Edit, Split}, visible_editor_focus};
+        use super::{EditorFocus::*, NoteViewMode::{Edit, Split}, visible_editor_focus, visible_outline_focus};
         let render = super::NoteViewMode::Preview;
 
         assert_eq!(visible_editor_focus(Edit, Some(Preview)), Body);
@@ -6242,6 +6252,10 @@ mod tests {
                 assert_eq!(visible_editor_focus(mode, Some(focus)), focus);
             }
         }
+        assert_eq!(visible_outline_focus(Some(OutlineInput(1)), true), Some(OutlineInput(1)));
+        assert_eq!(visible_outline_focus(Some(OutlinePane), false), None);
+        assert_eq!(visible_editor_focus(render, visible_outline_focus(Some(OutlineInput(0)), false)), Preview);
+        assert_eq!(visible_outline_focus(Some(FindQuery), false), Some(FindQuery));
     }
     #[test]
     fn inline_selection_adapter_preserves_unicode_crlf_and_exact_source() {

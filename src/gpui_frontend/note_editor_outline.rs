@@ -6,12 +6,16 @@ use multi_launcher::notes_markdown::{
     section_move::{AnchorChange, PreparedSectionMove, SectionPlacement},
 };
 use number_drag::{NumberDrag, Precision, number_drag_area};
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 const FILTER: usize = 0;
 const WIDTH: usize = 1;
 const MIN_WIDTH: f32 = 120.;
 const MAX_WIDTH: f32 = 360.;
+const MOVE_UP_FOCUS: usize = 0;
+const MOVE_DOWN_FOCUS: usize = 1;
+const CONFIRM_FOCUS: usize = 2;
+const CANCEL_FOCUS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Stamp {
@@ -21,6 +25,7 @@ struct Stamp {
     presentation: u64,
     window: WindowId,
     mode: NoteViewMode,
+    controls: u64,
 }
 
 #[derive(Clone)]
@@ -35,6 +40,7 @@ impl MoveStamp {
             && self.layout.presentation == current.presentation
             && self.layout.window == current.window
             && self.layout.mode == current.mode
+            && self.layout.controls == current.controls
     }
 }
 
@@ -210,6 +216,11 @@ pub(super) struct Outline {
     width_drag: Option<(Stamp, NumberDrag)>,
     moves: outline_moves::Moves<MoveStamp>,
     moved: Option<PendingMovedHeading>,
+    controls_revision: u64,
+    filter_reset_pending: bool,
+    row_focus_revision: u64,
+    row_focus: HashMap<usize, FocusHandle>,
+    action_focus: [FocusHandle; 4],
 }
 
 fn heading_matches(heading: &MarkdownHeading, depth: usize, folded_filter: &str) -> bool {
@@ -317,6 +328,11 @@ impl Outline {
             width_drag: None,
             moves: outline_moves::Moves::default(),
             moved: None,
+            controls_revision: 0,
+            filter_reset_pending: false,
+            row_focus_revision: 0,
+            row_focus: HashMap::new(),
+            action_focus: std::array::from_fn(|_| cx.focus_handle()),
         }
     }
 
@@ -325,10 +341,17 @@ impl Outline {
     }
 
     pub(super) fn focused_input(&self, window: &Window, cx: &App) -> Option<usize> {
+        if !self.open {
+            return None;
+        }
         self.inputs
             .fields
             .iter()
             .position(|input| input.focus_handle(cx).is_focused(window))
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open
     }
 
     pub(super) fn pane_focus(&self) -> FocusHandle {
@@ -425,6 +448,131 @@ impl Outline {
 }
 
 impl NoteEditor {
+    #[inline(never)]
+    pub(super) fn apply_outline_preferences(
+        &mut self,
+        settings: &NoteSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let disabled = self.settings.outline_sidebar_enabled && !settings.outline_sidebar_enabled;
+        let changed = self.settings.outline_sidebar_enabled != settings.outline_sidebar_enabled
+            || self.settings.max_outline_depth != settings.max_outline_depth;
+        self.settings.outline_sidebar_enabled = settings.outline_sidebar_enabled;
+        self.settings.max_outline_depth = settings.max_outline_depth;
+        if !changed {
+            return;
+        }
+        let disappearing_focus =
+            self.retiring_outline_focus(disabled, settings.max_outline_depth, cx);
+        self.outline.controls_revision = self.outline.controls_revision.wrapping_add(1);
+        self.outline.heading_press = None;
+        self.outline.width_drag = None;
+        self.outline.pending = None;
+        self.outline.moves.clear();
+        self.preview
+            .update(cx, |preview, cx| preview.clear_source_heading_location(cx));
+        if disabled {
+            self.outline.open = false;
+            self.outline.selected = None;
+            self.outline.moved = None;
+            self.outline.filter_reset_pending = true;
+            self.outline.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        if !disabled && disappearing_focus.is_empty() {
+            return;
+        }
+
+        let editor = cx.weak_entity();
+        let mount = self.mount.clone();
+        let host = self.host;
+        let revision = self.outline.controls_revision;
+        cx.defer(move |app| {
+            let _ = host.update(app, |_, window, app| {
+                let _ = editor.update(app, |view, cx| {
+                    if !mount.is_current() || !mount.matches(&view.mount) {
+                        return;
+                    }
+                    view.flush_outline_filter_reset(window, cx);
+                    if view.outline.open != disabled
+                        && (disabled || view.outline.controls_revision == revision)
+                        && !window.has_active_dialog(cx)
+                        && disappearing_focus
+                            .iter()
+                            .any(|focus| focus.is_focused(window))
+                        && view.view_settings_focus_host_current(cx.entity_id(), window, cx)
+                    {
+                        if disabled {
+                            view.focus_content(window, cx);
+                        } else {
+                            view.outline.pane_focus.focus(window, cx);
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn retiring_outline_focus(&self, disabled: bool, depth: usize, cx: &App) -> Vec<FocusHandle> {
+        let mut handles = Vec::new();
+        if !self.outline.open {
+            return handles;
+        }
+        if disabled {
+            handles.push(self.outline.pane_focus());
+            handles.extend(
+                self.outline
+                    .inputs
+                    .fields
+                    .iter()
+                    .map(|input| input.focus_handle(cx)),
+            );
+            handles.extend(self.outline.action_focus.iter().cloned());
+            handles.extend(self.outline.row_focus.values().cloned());
+            return handles;
+        }
+        // A mixed Settings save can change the editor mode before this review
+        // is cleared. Its retained handles still identify exact local focus.
+        handles.extend(
+            [CONFIRM_FOCUS, CANCEL_FOCUS].map(|index| self.outline.action_focus[index].clone()),
+        );
+        let source = self.find.model.content_revision();
+        if self.outline.row_focus_revision == source {
+            for section in self
+                .sections
+                .entries()
+                .iter()
+                .filter(|section| usize::from(section.heading.level) > depth.clamp(1, 6))
+            {
+                let start = section.heading.byte_range.start;
+                handles.extend(self.outline.row_focus.get(&start).cloned());
+                if self.outline.selected == Some(Selection { source, start }) {
+                    handles.extend(
+                        [MOVE_UP_FOCUS, MOVE_DOWN_FOCUS]
+                            .map(|index| self.outline.action_focus[index].clone()),
+                    );
+                }
+            }
+        }
+        handles
+    }
+
+    pub(super) fn flush_outline_filter_reset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.outline.filter_reset_pending
+            || !self.open
+            || !self.mount.is_current()
+            || self.transition_pending
+            || self.host.window_id() != window.window_handle().window_id()
+        {
+            return;
+        }
+        self.outline.filter_reset_pending = false;
+        self.outline.inputs.fields[FILTER]
+            .update(cx, |filter, cx| filter.set_value("", window, cx));
+    }
     fn outline_move_stamp(&self, cx: &App) -> MoveStamp {
         MoveStamp {
             layout: self.outline_stamp(cx),
@@ -643,6 +791,7 @@ impl NoteEditor {
             presentation: self.presentation_epoch,
             window: self.host.window_id(),
             mode: self.mode,
+            controls: self.outline.controls_revision,
         }
     }
 
@@ -910,6 +1059,10 @@ impl NoteEditor {
                 })
                 && heading_matches(&section.heading, self.settings.max_outline_depth, &filter)
         });
+        if self.outline.row_focus_revision != stamp.source {
+            self.outline.row_focus_revision = stamp.source;
+            self.outline.row_focus.clear();
+        }
         let mut rows = div().id("note-outline-rows").flex().flex_col();
         let bounds: RowBounds = Rc::new(std::cell::RefCell::new(
             (0..self.sections.entries().len()).map(|_| None).collect(),
@@ -928,6 +1081,12 @@ impl NoteEditor {
             let heading = &section.heading;
             let range = heading.byte_range.clone();
             let start = range.start;
+            let focus = self
+                .outline
+                .row_focus
+                .entry(start)
+                .or_insert_with(|| cx.focus_handle())
+                .clone();
             let mount = self.mount.clone();
             let mut row = div()
                 .id(("note-outline-row", start))
@@ -952,6 +1111,7 @@ impl NoteEditor {
                         .small()
                         .ghost()
                         .selected(selected == Some(index))
+                        .track_focus(&focus)
                         .tab_stop(true)
                         .disabled(blocked)
                         .capture_any_mouse_down(cx.listener(
@@ -1187,9 +1347,9 @@ impl NoteEditor {
             controls = controls.child(self.render_outline_move_review(review, enabled, cx));
         }
         let mut buttons = div().flex().flex_wrap().gap_1();
-        for ((id, label), request) in [
-            ("note-outline-up", "Move up"),
-            ("note-outline-down", "Move down"),
+        for ((id, label, focus), request) in [
+            ("note-outline-up", "Move up", MOVE_UP_FOCUS),
+            ("note-outline-down", "Move down", MOVE_DOWN_FOCUS),
         ]
         .into_iter()
         .zip(requests)
@@ -1198,6 +1358,7 @@ impl NoteEditor {
                 Button::new(id)
                     .label(label)
                     .small()
+                    .track_focus(&self.outline.action_focus[focus])
                     .disabled(request.is_none())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         let Some(request) = request.as_ref() else {
@@ -1296,6 +1457,7 @@ impl NoteEditor {
                         Button::new("note-outline-confirm-move")
                             .label("Confirm section move")
                             .small()
+                            .track_focus(&self.outline.action_focus[CONFIRM_FOCUS])
                             .disabled(!enabled)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.complete_outline_move(confirm.clone(), window, cx)
@@ -1305,6 +1467,7 @@ impl NoteEditor {
                         Button::new("note-outline-cancel-move")
                             .label("Cancel move")
                             .small()
+                            .track_focus(&self.outline.action_focus[CANCEL_FOCUS])
                             .disabled(!enabled)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.complete_outline_move(cancel.clone(), window, cx)
@@ -1443,6 +1606,7 @@ mod tests {
                 presentation: 4,
                 window: WindowId::from(6),
                 mode: NoteViewMode::Split,
+                controls: 0,
             },
             owner: Arc::new(MoveOwner {
                 mount: (7, 8),
@@ -1566,6 +1730,7 @@ mod tests {
             presentation: 4,
             window: WindowId::from(5),
             mode: Split,
+            controls: 0,
         };
         assert!(navigation_current(issued, 6, issued, 6));
         assert!(!navigation_current(issued, 6, issued, 7));
@@ -1576,6 +1741,10 @@ mod tests {
             },
             Stamp { fold: 8, ..issued },
             Stamp { parse: 9, ..issued },
+            Stamp {
+                controls: 9,
+                ..issued
+            },
             Stamp {
                 presentation: 10,
                 ..issued
@@ -1602,6 +1771,7 @@ mod tests {
             presentation: 4,
             window: WindowId::from(5),
             mode: NoteViewMode::Split,
+            controls: 0,
         };
         let down = MouseDownEvent {
             button: MouseButton::Left,
@@ -1650,6 +1820,7 @@ mod tests {
             presentation: 4,
             window: WindowId::from(5),
             mode: NoteViewMode::Edit,
+            controls: 0,
         };
         let mut pending = PendingHeading {
             source: edit.source,
