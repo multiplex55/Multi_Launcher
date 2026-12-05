@@ -26,6 +26,10 @@ Locked candidate `C8C597244E723D6AFB57FA3D87B3978F22A10019D23976F58E562E61C5439C
 
 Dragging the GPUI grip added 55 pixels of width and 43 of height. Right added another 16 pixels without moving the frame, and collapsing the workspace row kept the manual dimensions. The fixture hashes matched after shutdown. The locked build passed and the corrected runner passed both selected MultiManager mount cases, `7df050f2-b22a-44de-9883-75ef4e406017`. [Manual size after collapse](gpui/gpui-aligned-resized.jpg)
 
+### Numbered member cards
+
+The locked member-card candidate `237F57C27C63A2AB0A36F04AB8B3D7DC5C11F0259F11CD4B6A0A861EEAAF47C2` grouped each saved member under the stock Window heading. Alias, HWND, metadata and Home and Target values replaced the previous debug string. The first implementation reproduced an accessibility crash because the two geometry labels shared a call-site ID. The corrected candidate passed Windows workspace expansion, scrolling to Window 1, opening the exact member's editor and Cancel. Workspace and binding hashes matched after exit. Inline field editing, detailed binding status and member action density remain open. [GPUI member card](gpui/dec05-member-card.jpg) · [Stock member card entry](egui/stock-workspace-scroll.jpg)
+
 ## Empty workspaces
 
 Bare `mm` opens **Open MultiManager** in Search. The disposable profile used isolated, initially absent workspace and binding stores, with automatic reconnect, runtime MultiManager, autosave, save on exit, and both Paste Sequence shortcuts disabled. No real workspace data or window identities were used.

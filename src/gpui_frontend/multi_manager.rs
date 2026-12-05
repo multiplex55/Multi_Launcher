@@ -3291,11 +3291,31 @@ impl MultiManagerView {
                     let expected_row = shared_row.clone();
                     let expected_member = entry.clone();
                     let receipt = mount.clone();
+                    let border = cx.theme().border;
+                    let title = self.member_title(index, row, window_index, entry);
+                    let captured_title = (title != entry.fallback_title() && !entry.fallback_title().is_empty())
+                        .then(|| Label::new(format!("Captured title: {}", entry.fallback_title())));
+                    let hwnd = self.member_native(index, row, window_index)
+                        .map_or(entry.hwnd, |native| native.hwnd);
                     let member = div()
                         .id(SharedString::from(format!("mm-member-{window_index}")))
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .border_1()
+                        .border_color(border)
+                        .rounded(px(4.0))
+                        .p_1()
+                        .child(Label::new(format!("Window {}", window_index + 1)).text_size(px(16.0)))
+                        .child(Label::new(format!("Alias: {}", entry.alias)))
+                        .child(Label::new(format!("HWND: {hwnd}")))
+                        .child(Label::new("Window metadata").text_size(px(16.0)))
+                        .child(Label::new(format!("Title: {title}")))
+                        .children(captured_title)
+                        .child(Label::new(format!("Class: {}", entry.class_name)))
+                        .child(Label::new(format!("Executable: {}", entry.executable)))
+                        .child(member_geometry_summary("Home", entry.home_rect))
+                        .child(member_geometry_summary("Target", entry.target_rect))
                         .child(Button::new(SharedString::from(format!("mm-member-edit-{index}-{window_index}")))
                         .label(format!("Edit window {}", window_index + 1))
                         .disabled(self.pending || self.capture_slot.is_some())
@@ -3312,24 +3332,16 @@ impl MultiManagerView {
                             view.member_edit_epoch = view.member_edit_epoch.wrapping_add(1);
                             view.member_edit = Some(draft); view.message = None; cx.notify();
                         })));
-                    let member = member.child(
-                        div().flex().flex_wrap().gap_1()
-                            .child(self.render_recapture_member(index, row, window_index, cx))
-                            .child(self.render_delete_member(index, shared_row.clone(), window_index, cx)),
-                    ).child(Label::new(format!(
-                        "{}: {} · {} · home {:?} · target {:?}",
-                        window_index + 1,
-                        self.member_title(index, row, window_index, entry),
-                        entry.executable,
-                        entry.home_rect,
-                        entry.target_rect
-                    )));
                     card = card.child(member.child(
-                        self.render_member_order(index, shared_row.clone(), window_index, cx),
-                    ).child(
                         self.render_member_geometry(index, shared_row.clone(), window_index, cx),
                     ).child(
                         self.render_member_placement(index, shared_row.clone(), window_index, cx),
+                    ).child(
+                        div().flex().flex_wrap().gap_1()
+                            .child(self.render_recapture_member(index, row, window_index, cx))
+                            .child(self.render_delete_member(index, shared_row.clone(), window_index, cx)),
+                    ).child(
+                        self.render_member_order(index, shared_row.clone(), window_index, cx),
                     ));
                 }
                 if let Some(bindings) = self.binding_source.as_ref().and_then(|source| source.summary()) {
@@ -3724,6 +3736,16 @@ impl RootWindow {
         }
         ready
     }
+}
+
+fn member_geometry_summary(
+    label: &'static str,
+    rect: Option<multi_launcher::multi_manager::model::MmRect>,
+) -> Label {
+    Label::new(match rect {
+        Some(rect) => format!("{label}: x {} · y {} · w {} · h {}", rect.x, rect.y, rect.w, rect.h),
+        None => format!("{label}: unset"),
+    }).id(label)
 }
 
 fn multi_manager_size_key(window: floating_workspace::FloatingWindowKey) -> Option<UtilityToolKey> {

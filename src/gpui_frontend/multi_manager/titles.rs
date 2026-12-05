@@ -36,7 +36,6 @@ impl MultiManagerView {
         member: usize,
         entry: &MmWindow,
     ) -> String {
-        let label = entry.display_label();
         self.member_native(index, row, member)
             .and_then(|native| {
                 self.titles
@@ -44,14 +43,8 @@ impl MultiManagerView {
                     .get(&native.hwnd)
                     .filter(|(seen, _)| *seen == native)
             })
-            .map(|(_, title)| {
-                if label == entry.fallback_title() || label == title {
-                    title.clone()
-                } else {
-                    format!("{label} ({title})")
-                }
-            })
-            .unwrap_or_else(|| label.to_owned())
+            .map(|(_, title)| title.clone())
+            .unwrap_or_else(|| entry.current_display_title().to_owned())
     }
 
     #[inline(never)]
