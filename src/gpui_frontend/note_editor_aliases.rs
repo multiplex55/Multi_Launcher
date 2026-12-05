@@ -244,6 +244,7 @@ impl NoteEditor {
             let group = div()
                 .id(gpui::ElementId::View(input.entity_id()))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .max_w_full()
                 .gap_1()
@@ -253,34 +254,52 @@ impl NoteEditor {
                 ))
                 .rounded_sm()
                 .p_1()
-                .child(Label::new(alias.clone()))
-                .child(div().text_xs().child(metadata.clone()))
-                .child(remove)
+                .child(Label::new(alias.clone()).max_w_full())
+                .child(div().max_w_full().text_xs().child(metadata.clone()))
+                .child(remove.flex_shrink_0())
                 .child(
-                    Input::new(input)
-                        .small()
-                        .min_w_0()
-                        .w(px(280.))
-                        .readonly(disabled)
-                        .aria_label(format!("Rename alias {alias}")),
-                )
-                .child(rename);
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .w(px(352.))
+                        .max_w_full()
+                        .child(
+                            Input::new(input)
+                                .small()
+                                .flex_1()
+                                .min_w(px(72.))
+                                .readonly(disabled)
+                                .aria_label(format!("Rename alias {alias}")),
+                        )
+                        .child(rename.flex_shrink_0()),
+                );
             rows = rows.child(group);
         }
         let add = self.alias_button(0, "Add", AliasAction::Add, disabled, cx);
         let add_row = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .child(Label::new("Add alias:"))
             .child(
-                Input::new(&self.aliases.fields[0].1)
-                    .small()
-                    .w(px(280.))
-                    .readonly(disabled)
-                    .aria_label("New alias"),
-            )
-            .child(add);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .w(px(326.))
+                    .max_w_full()
+                    .child(
+                        Input::new(&self.aliases.fields[0].1)
+                            .small()
+                            .flex_1()
+                            .min_w(px(72.))
+                            .readonly(disabled)
+                            .aria_label("New alias"),
+                    )
+                    .child(add.flex_shrink_0()),
+            );
         Some(
             div()
                 .flex()

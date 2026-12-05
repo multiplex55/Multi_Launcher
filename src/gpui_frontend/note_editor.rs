@@ -29,6 +29,7 @@ pub(super) mod number_drag;
 mod tags;
 use super::*;
 use gpui_kit::base::Selectable;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::EntityInputHandler;
 use note_print::PreviewParent;
 use gpui_kit::base::text::{ImageInteraction, MarkdownExtensions, QuoteCard, TextView, TextViewState};
@@ -711,6 +712,7 @@ pub(super) enum EditorFocus {
     OutlineInput(usize),
     OutlinePane,
     AliasInput(usize),
+    DetailsPane,
     Preview,
     Resize,
     Pane,
@@ -726,6 +728,10 @@ fn visible_editor_focus(mode: NoteViewMode, requested: Option<EditorFocus>) -> E
 
 fn visible_outline_focus(requested: Option<EditorFocus>, outline_open: bool) -> Option<EditorFocus> {
     requested.filter(|focus| outline_open || !matches!(focus, EditorFocus::OutlineInput(_) | EditorFocus::OutlinePane))
+}
+
+fn visible_details_focus(requested: Option<EditorFocus>, details_open: bool) -> Option<EditorFocus> {
+    requested.filter(|focus| details_open || *focus != EditorFocus::DetailsPane)
 }
 
 struct PreparedPresentation {
@@ -819,6 +825,7 @@ pub(super) struct NoteEditor {
     find: find::FindOwner,
     sections: sections::Sections,
     details: details::Details,
+    details_focus: FocusHandle,
     aliases: aliases::Aliases,
     outline: outline::Outline,
     preview: Entity<TextViewState>,
@@ -1463,14 +1470,23 @@ impl NoteEditor {
         else if let Some(index) = self.outline.focused_input(window, cx) { Some(EditorFocus::OutlineInput(index)) }
         else if self.outline.owns_focus(window, cx) { Some(EditorFocus::OutlinePane) }
         else if let Some(index) = self.aliases.focused_input(window, cx) { Some(EditorFocus::AliasInput(index)) }
+        else if self.details_focus.is_focused(window) && self.details_pane_is_visible() { Some(EditorFocus::DetailsPane) }
         else if self.preview.read(cx).focus_handle().is_focused(window) { Some(EditorFocus::Preview) }
         else if self.resize_focus.is_focused(window) { Some(EditorFocus::Resize) }
         else if self.focus.is_focused(window) { Some(EditorFocus::Pane) }
         else { None }
     }
 
+    fn visible_auxiliary_focus(&self, requested: Option<EditorFocus>) -> Option<EditorFocus> {
+        let requested = visible_outline_focus(requested, self.outline.is_open());
+        visible_details_focus(
+            requested,
+            requested != Some(EditorFocus::DetailsPane) || self.details_pane_is_visible(),
+        )
+    }
+
     fn focus_handle_for(&self, focus: EditorFocus, cx: &App) -> Option<FocusHandle> {
-        match visible_editor_focus(self.mode, visible_outline_focus(Some(focus), self.outline.is_open())) {
+        match visible_editor_focus(self.mode, self.visible_auxiliary_focus(Some(focus))) {
             EditorFocus::Body => Some(self.body.focus_handle(cx)),
             EditorFocus::FindQuery => Some(self.find.query.focus_handle(cx)),
             EditorFocus::FindReplacement => Some(self.find.replacement.focus_handle(cx)),
@@ -1478,6 +1494,7 @@ impl NoteEditor {
             EditorFocus::OutlineInput(index) => self.outline.input_focus(index, cx),
             EditorFocus::OutlinePane => Some(self.outline.pane_focus()),
             EditorFocus::AliasInput(index) => self.aliases.input_focus(index, cx),
+            EditorFocus::DetailsPane => Some(self.details_focus.clone()),
             EditorFocus::Preview => Some(self.preview.read(cx).focus_handle().clone()),
             EditorFocus::Resize => Some(self.resize_focus.clone()),
             EditorFocus::Pane => Some(self.focus.clone()),
@@ -1498,7 +1515,7 @@ impl NoteEditor {
     }
 
     fn pending_focus_handle(&self, focus: Option<EditorFocus>, cx: &App) -> Option<FocusHandle> {
-        self.pending_focus_handle_for(visible_editor_focus(self.mode, visible_outline_focus(focus, self.outline.is_open())), cx)
+        self.pending_focus_handle_for(visible_editor_focus(self.mode, self.visible_auxiliary_focus(focus)), cx)
     }
 
     fn pending_focus_handle_for(&self, focus: EditorFocus, cx: &App) -> Option<FocusHandle> {
@@ -1511,6 +1528,7 @@ impl NoteEditor {
             EditorFocus::OutlineInput(index) => prepared.outline.input_focus(index, cx)?,
             EditorFocus::OutlinePane => self.outline.pane_focus(),
             EditorFocus::AliasInput(index) => prepared.aliases.input_focus(index, cx)?,
+            EditorFocus::DetailsPane => self.details_focus.clone(),
             EditorFocus::Preview => self.preview.read(cx).focus_handle().clone(),
             EditorFocus::Resize => prepared.resize_focus.clone(),
             EditorFocus::Pane => prepared.focus.clone(),
@@ -1577,7 +1595,7 @@ impl NoteEditor {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.pending_focus_is_exact(receipt, focus, window, cx) { return true; }
-        if let Some(hidden) = focus.filter(|focus| visible_outline_focus(Some(*focus), self.outline.is_open()).is_none()) {
+        if let Some(hidden) = focus.filter(|focus| self.visible_auxiliary_focus(Some(*focus)).is_none()) {
             return self.pending_focus_handle_for(hidden, cx).is_some_and(|handle| handle.is_focused(window))
                 && self.focus_pending_destination(receipt, focus, window, cx);
         }
@@ -2118,6 +2136,7 @@ impl NoteEditor {
             find,
             sections,
             details: details::Details::new(show_details, more_limit),
+            details_focus: cx.focus_handle(),
             aliases: aliases::Aliases::new(&note.aliases, window, cx),
             outline,
             preview,
@@ -2652,8 +2671,10 @@ impl NoteEditor {
 
     #[inline(never)]
     fn markdown_source(&self, cx: &mut Context<Self>) -> AnyElement {
+        let font_size = px(16.0 * appearance::current(cx).metrics.body_text_size / 14.0);
         div().id("note-editor-markdown-source").flex_1().min_w(px(0.0)).min_h(px(0.0)).overflow_hidden()
             .child(Textarea::new(&self.body).h(relative(1.0)).min_h(px(0.0))
+                .font_family(cx.theme().mono_font_family.clone()).text_size(font_size)
                 .readonly(self.pending || self.transition_pending).aria_label("Note Markdown"))
             .on_mouse_down(MouseButton::Right, cx.listener(|view, event: &MouseDownEvent, window, cx| {
                 if view.open_markdown_menu(event.position, MarkdownMenuOrigin::Source, window, cx) {
@@ -3759,7 +3780,7 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let mut toolbar = div().flex().flex_wrap().items_center().gap_2();
+        let mut toolbar = div().flex().flex_shrink_0().flex_wrap().items_center().gap_2();
         #[cfg(windows)]
         {
             let target = match self.presentation {
@@ -4045,9 +4066,7 @@ impl Render for NoteEditor {
                 }),
             );
         panel = self.render_header(panel, floating_suffix, window, cx);
-        panel = panel.children(self.render_details_tags(cx));
-        panel = panel.children(self.render_details_aliases(window, cx));
-        panel = panel.children(self.render_details_links(cx));
+        panel = panel.children(self.render_details(window, cx));
         let mut content = div()
             .flex()
             .flex_1()
@@ -4135,7 +4154,15 @@ impl Render for NoteEditor {
                 );
             }
         }
-        panel = panel.child(self.with_outline(content, window, cx));
+        // Reserve a few text lines even when expanded Details needs to scroll.
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h(px(52.0))
+                .min_w(px(0.0))
+                .child(self.with_outline(content, window, cx)),
+        );
         if self.body.read(cx).value().len() > 128 * 1024 {
             panel = panel.child(Label::new("Preview shows the beginning of this note."));
         }
@@ -6412,7 +6439,7 @@ mod tests {
 
     #[test]
     fn note_view_settings_rebind_only_content_focus_for_current_mode() {
-        use super::{EditorFocus::*, NoteViewMode::{Edit, Split}, visible_editor_focus, visible_outline_focus};
+        use super::{EditorFocus::*, NoteViewMode::{Edit, Split}, visible_details_focus, visible_editor_focus, visible_outline_focus};
         let render = super::NoteViewMode::Preview;
 
         assert_eq!(visible_editor_focus(Edit, Some(Preview)), Body);
@@ -6430,6 +6457,9 @@ mod tests {
         assert_eq!(visible_outline_focus(Some(OutlinePane), false), None);
         assert_eq!(visible_editor_focus(render, visible_outline_focus(Some(OutlineInput(0)), false)), Preview);
         assert_eq!(visible_outline_focus(Some(FindQuery), false), Some(FindQuery));
+        assert_eq!(visible_details_focus(Some(DetailsPane), true), Some(DetailsPane));
+        assert_eq!(visible_details_focus(Some(DetailsPane), false), None);
+        assert_eq!(visible_details_focus(Some(AliasInput(1)), true), Some(AliasInput(1)));
     }
     #[test]
     fn inline_selection_adapter_preserves_unicode_crlf_and_exact_source() {

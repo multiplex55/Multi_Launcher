@@ -1,6 +1,7 @@
 use super::*;
 use crate::gpui_restart::EffectPermit;
 use gpui_kit::component::notification::{Notification, NotificationDelivery};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use multi_launcher::settings::{ScopedSetting, ScopedSettingChange, ScopedSettingValue};
 use std::collections::VecDeque;
 
@@ -13,6 +14,7 @@ pub(super) struct Details {
     revision: u64,
     visibility_revision: u64,
     tags: Option<Vec<String>>,
+    scroll: ScrollHandle,
 }
 
 impl Details {
@@ -26,6 +28,7 @@ impl Details {
             revision: 0,
             visibility_revision: 0,
             tags: None,
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -185,6 +188,89 @@ fn tag_search_destination_current(
 }
 
 impl NoteEditor {
+    pub(super) fn details_pane_is_visible(&self) -> bool {
+        self.details.visible
+            && (self.settings.aliases_enabled
+                || self.details.tags.as_ref().map_or_else(
+                    || !note::extract_editor_tags(&self.preview_source).is_empty(),
+                    |tags| !tags.is_empty(),
+                )
+                || self.details.links.as_ref().map_or_else(
+                    || {
+                        extract_detail_links(&self.preview_source)
+                            .iter()
+                            .any(|link| link.is_visible(&self.note.slug))
+                    },
+                    |links| links.iter().any(|link| link.is_visible(&self.note.slug)),
+                ))
+    }
+
+    #[inline(never)]
+    pub(super) fn render_details(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.details.visible {
+            return None;
+        }
+        let tags = self.render_details_tags(cx);
+        let aliases = self.render_details_aliases(window, cx);
+        let links = self.render_details_links(cx);
+        let sections = [tags, aliases, links];
+        if sections.iter().all(Option::is_none) {
+            return None;
+        }
+
+        let scroll = self.details.scroll.clone();
+        Some(
+            div()
+                .id("note-editor-details")
+                .track_focus(&self.details_focus)
+                .tab_stop(true)
+                .flex()
+                .flex_col()
+                .flex_shrink_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .on_key_down({
+                    let scroll = scroll.clone();
+                    move |event, window, cx| {
+                        let keystroke = &event.keystroke;
+                        if keystroke.modifiers != Modifiers::none() {
+                            return;
+                        }
+                        let page = scroll.bounds().size.height;
+                        let delta = match keystroke.key.as_str() {
+                            "pageup" => page,
+                            "pagedown" => -page,
+                            _ => return,
+                        };
+                        let offset = scroll.offset();
+                        let y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
+                        if y != offset.y {
+                            scroll.set_offset(point(offset.x, y));
+                            window.prevent_default();
+                            window.refresh();
+                            cx.stop_propagation();
+                        }
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .children(sections.into_iter().flatten()),
+                )
+                .vertical_scrollbar(&scroll)
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn details_receipt(&self) -> DetailsReceipt {
         DetailsReceipt {
             revision: self.details.revision,
