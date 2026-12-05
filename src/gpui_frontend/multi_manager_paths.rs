@@ -345,16 +345,17 @@ impl PathsView {
                         view.bindings.update(cx, |input, cx| {
                             input.set_value(snapshot.paths.bindings.clone(), window, cx)
                         });
-                        view.auto_reconnect_on_load = snapshot.auto_reconnect_on_load;
                         // Closing the form preserves live preferences. The snapshot still guards Save.
                         if let Some(root) = view.root.upgrade() {
                             let settings = &root.read(cx).search_catalog.multi_manager_settings;
                             view.runtime_enabled = settings.enabled;
+                            view.auto_reconnect_on_load = settings.auto_reconnect_on_load;
                             view.ignore_launcher_capture = settings.ignore_launcher_window_on_capture;
                             view.auto_save = settings.auto_save;
                             view.save_on_exit = settings.save_on_exit;
                         } else {
                             view.runtime_enabled = snapshot.runtime_enabled;
+                            view.auto_reconnect_on_load = snapshot.auto_reconnect_on_load;
                             view.ignore_launcher_capture = snapshot.ignore_launcher_capture;
                             view.auto_save = snapshot.auto_save;
                             view.save_on_exit = snapshot.save_on_exit;
@@ -836,7 +837,13 @@ impl PathsView {
                             if !checkbox_mount.is_current() || !checkbox_mount.matches(&view.mount)
                                 || view.revision != revision || view.pending || view.uncertain
                                 || view.baseline.is_none() || !view.current(window, cx) { return; }
-                            view.auto_reconnect_on_load = state == CheckboxState::Checked;
+                            let checked = state == CheckboxState::Checked;
+                            let Some(root) = view.root.upgrade() else { return; };
+                            root.update(cx, |root, cx| {
+                                root.search_catalog.multi_manager_settings.auto_reconnect_on_load = checked;
+                                cx.notify();
+                            });
+                            view.auto_reconnect_on_load = checked;
                             view.revision = view.revision.wrapping_add(1);
                             cx.notify();
                         });

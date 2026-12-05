@@ -36,3 +36,9 @@ The corrected Windows Nextest run dcd3c852-886d-4ac5-8e71-fcaae0a879b1 passed al
 The next GPUI capture now reads the current Ignore launcher window on capture value from the launcher-owned settings at admission. The Settings form shows the live value on reopen. The existing checked Save persists it and the admitted capture retains its original preference for the duration of that operation.
 
 The Windows build succeeded and corrected Nextest run 7d5a950d-f007-4fb6-afee-aa6eef1b0681 passed all 20 selected cases. Native verification of the checked and unchecked capture paths remains open. The Windows controller found the candidate window but still reported no foreground process ID for the locked candidate SHA-256 `D7A1BAF9E743BBF9AD30378DF74C9BB12FB24D0E4BEE15BEEF81862024DE9049`.
+
+## Live Auto-reconnect on Reload
+
+The next GPUI Reload reads the live Auto-reconnect windows on load preference after loading the checked workspace. When enabled it runs the existing checked catalog reconnect against the newly loaded snapshot. Startup and ordinary pane opening still use startup authority, and an admitted explicit restore takes priority. Reopening Settings shows the live value, while explicit Save persists it.
+
+Windows Nextest run 5dfe42c6-1378-407f-b907-3baa68a0c163 passed all 20 selected workspace and Settings tests. Native comparison of Reload with both preference values remains open with the grouped Settings replay. Egui also restores the saved binding snapshot during Reload, which still requires reconciliation with the GPUI load path.

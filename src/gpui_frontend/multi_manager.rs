@@ -42,6 +42,12 @@ enum OverlaySource {
     Startup(Arc<checked::ReconnectCatalogPlan>, Arc<super::multi_manager_auto::Owner>),
     Restore(Arc<checked::RestorePlan>),
 }
+
+#[derive(Clone, Copy)]
+enum WorkspaceLoad {
+    Open,
+    Reload,
+}
 impl PlacementOverlay {
     fn member_binding_status(&self, member: usize) -> Option<MmBindingStatus> {
         match &self.source {
@@ -1175,7 +1181,7 @@ impl MultiManagerView {
             overlay_revision: 0,
             auto,
         };
-        view.reload(cx);
+        view.load_workspaces(WorkspaceLoad::Open, cx);
         view
     }
     fn editing(&self) -> bool { self.rename.is_some() || self.member_edit.is_some() || self.hotkey_edit.is_some() }
@@ -1764,11 +1770,11 @@ impl MultiManagerView {
             cx.notify();
         } else {
             self.retire_auto_reconnect();
-            self.reload(cx);
+            self.load_workspaces(WorkspaceLoad::Reload, cx);
         }
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    fn load_workspaces(&mut self, reason: WorkspaceLoad, cx: &mut Context<Self>) {
         if self.pending || !self.open {
             return;
         }
@@ -1829,7 +1835,18 @@ impl MultiManagerView {
                                 Some(format!("Could not load window bindings: {error}"))
                         }
                     }
-                    if loaded && view.restore_intent.is_none() { view.adopt_auto_reconnect(cx); }
+                    if loaded && view.restore_intent.is_none() {
+                        match reason {
+                            WorkspaceLoad::Open => view.adopt_auto_reconnect(cx),
+                            WorkspaceLoad::Reload => {
+                                if view.root.upgrade().is_some_and(|root| {
+                                    root.read(cx).search_catalog.multi_manager_settings.auto_reconnect_on_load
+                                }) {
+                                    view.start_catalog(None, window, cx);
+                                }
+                            }
+                        }
+                    }
                     if !loaded {
                         view.revoke_restore();
                     }
@@ -2653,7 +2670,7 @@ impl MultiManagerView {
                 if self.focus.contains_focused(window, cx) {
                     self.focus.focus(window, cx);
                 }
-                self.reload(cx);
+                self.load_workspaces(WorkspaceLoad::Reload, cx);
                 return;
             }
             Review::Close => {
@@ -3954,7 +3971,7 @@ impl RootWindow {
                     view.auto_save = auto_save;
                     view.open = true;
                     view.mount = view.owner.attach();
-                    view.reload(cx);
+                    view.load_workspaces(WorkspaceLoad::Open, cx);
                 }
                 view.collapsed = false;
                 view.focus_content(window, cx);
