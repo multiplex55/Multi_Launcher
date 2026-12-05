@@ -23531,15 +23531,25 @@ mod tests {
     }
 
     #[test]
-    fn multi_manager_settings_projects_only_from_exact_stock_query() {
+    fn multi_manager_projects_stock_results_for_bare_and_partial_queries() {
         let enabled = HashSet::from(["MultiManager".to_owned()]);
         let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
         let query = "mm settings";
         let raw = super::search_providers::search_routed(catalog.providers.plugins(), query, Some(&enabled), None);
         let rows = catalog.compose(query, raw, false);
         assert!(rows.iter().any(|row| row.action.action == "mm:settings" && matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == "MultiManager")));
-        let raw = super::search_providers::search_routed(catalog.providers.plugins(), "mm", Some(&enabled), None);
-        assert!(!raw.iter().any(|(_, action)| action.action == "mm:settings"));
+        for query in ["mm", "mm sa", "mm restore"] {
+            let raw = super::search_providers::search_routed(
+                catalog.providers.plugins(), query, Some(&enabled), None,
+            );
+            let projected: Vec<_> = raw.into_iter()
+                .filter_map(|(name, action)| (name == "MultiManager").then_some(action))
+                .collect();
+            assert_eq!(
+                projected,
+                multi_launcher::multi_manager::commands::search_mm_commands(query),
+            );
+        }
     }
 
     #[test]

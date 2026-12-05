@@ -199,7 +199,7 @@ pub(super) fn current_provider(
             ))
         )
         && super::search_providers::search_routed(
-            [&super::search_providers::MultiManagerBare as &dyn multi_launcher::plugin::Plugin],
+            [&multi_launcher::plugins::multi_manager::MultiManagerPlugin as &dyn multi_launcher::plugin::Plugin],
             query,
             enabled,
             capabilities,
@@ -3946,7 +3946,7 @@ mod tests {
                 .find(|row| row.action == "mm:restore-bindings")
                 .unwrap();
         assert!(current_provider("mm restore bindings", &action, None, None));
-        assert!(!current_provider("mm restore", &action, None, None));
+        assert!(current_provider("mm restore", &action, None, None));
         assert!(!current_provider(
             "mm restore bindings",
             &action,
@@ -3967,14 +3967,14 @@ mod tests {
     fn settings_provider_requires_exact_stock_action() {
         let action = multi_launcher::multi_manager::commands::search_mm_commands("mm settings").into_iter().find(|row| row.action == "mm:settings").unwrap();
         assert!(current_provider("mm settings", &action, None, None));
-        assert!(!current_provider("mm", &action, None, None));
+        assert!(current_provider("mm", &action, None, None));
         assert!(!current_provider("mm settings", &action, Some(&HashSet::new()), None));
     }
     #[test]
     fn reconnect_provider_requires_exact_stock_action() {
         let action = multi_launcher::multi_manager::commands::search_mm_commands("mm reconnect").into_iter().find(|row| row.action == "mm:reconnect").unwrap();
         assert!(current_provider("mm reconnect", &action, None, None));
-        assert!(!current_provider("mm", &action, None, None));
+        assert!(current_provider("mm", &action, None, None));
         assert!(!current_provider("mm reconnect", &action, Some(&HashSet::new()), None));
         assert_eq!(super::workspace_operation(&action), Some(super::WorkspaceOperationKind::CatalogReconnect));
         let restore = multi_launcher::multi_manager::commands::search_mm_commands("mm restore bindings").into_iter().find(|row| row.action == "mm:restore-bindings").unwrap();

@@ -12,7 +12,6 @@ pub(super) fn clipboard_catalog_is_current(
 #[derive(Default)]
 pub(super) struct CalculatorMetadata(multi_launcher::plugins_builtin::CalculatorPlugin);
 
-pub(super) struct MultiManagerBare;
 pub(super) struct TimerBare;
 pub(super) struct CalendarBare;
 struct ScreenshotProvider;
@@ -139,34 +138,6 @@ impl multi_launcher::plugin::Plugin for TimerBare {
     fn commands(&self) -> Vec<Action> {
         multi_launcher::plugin::Plugin::commands(&multi_launcher::plugins::timer::TimerPlugin)
             .into_iter().filter(|action| matches!(action.action.as_str(), "query:timer" | "query:alarm" | "query:timer add ")).collect()
-    }
-}
-impl multi_launcher::plugin::Plugin for MultiManagerBare {
-    fn name(&self) -> &str { "MultiManager" }
-    fn description(&self) -> &str { "Manage window workspaces, home/target positions, hotkeys, and rotations" }
-    fn capabilities(&self) -> &[&str] { &["workspace_manager", "window_manager", "hotkeys"] }
-    fn query_prefixes(&self) -> &[&str] { &["mm"] }
-    fn search(&self, query: &str) -> Vec<Action> {
-        let actions: &[&str] = match query.trim().to_ascii_lowercase().as_str() {
-            "mm" => &["mm:open", "mm:restore-bindings"],
-            "mm settings" => &["mm:settings"],
-            "mm reconnect" => &["mm:reconnect"],
-            "mm restore bindings" => &["mm:restore-bindings"],
-            "mm recapture all" => &["mm:recapture-all"],
-            "mm save" => &["mm:save"],
-            "mm reload" => &["mm:reload"],
-            "mm save bindings" => &["mm:save-bindings"],
-            "mm send all home" => &["mm:send-all-home"],
-            _ => return Vec::new(),
-        };
-        multi_launcher::multi_manager::commands::search_mm_commands(query)
-            .into_iter()
-            .filter(|action| action.args.is_none() && actions.contains(&action.action.as_str()))
-            .collect()
-    }
-    fn commands(&self) -> Vec<Action> {
-        multi_launcher::multi_manager::commands::all_mm_commands().into_iter()
-            .filter(|action| action.action == "mm:open").collect()
     }
 }
 
@@ -651,7 +622,7 @@ pub(super) struct InstalledLauncherProviders {
     #[cfg(windows)]
     zip_extractor: multi_launcher::plugins::zip_extractor::ZipExtractorPlugin,
     quick_notes: QuickNotesBare,
-    multi_manager: MultiManagerBare,
+    multi_manager: multi_launcher::plugins::multi_manager::MultiManagerPlugin,
     #[cfg(windows)]
     file_lock: multi_launcher::plugins::file_lock::FileLockPlugin,
     calculator: CalculatorMetadata,
@@ -864,7 +835,7 @@ impl InstalledLauncherProviders {
             #[cfg(windows)]
             zip_extractor: multi_launcher::plugins::zip_extractor::ZipExtractorPlugin,
             quick_notes,
-            multi_manager: MultiManagerBare,
+            multi_manager: multi_launcher::plugins::multi_manager::MultiManagerPlugin,
             #[cfg(windows)]
             file_lock: multi_launcher::plugins::file_lock::FileLockPlugin,
             calculator: CalculatorMetadata(multi_launcher::plugins_builtin::CalculatorPlugin::default()),

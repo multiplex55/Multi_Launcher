@@ -10,6 +10,10 @@ The stock toolbar entered at (17, 47) in a 352 × 420 frame. The GPUI frame ente
 
 Locked candidate `84A307C2F9B1C898AE9958E84601DAF9C237A0B7B206ABA2815F1C68EBC95812` centered the title in a 42-pixel active strip, moved the disclosure to the left, used a Close glyph, and restored the stock workspace guidance. A pointer click collapsed the frame, Enter expanded the same frame, the workspace disclosure opened the same row, and Close restored Search focus. Both fixture hashes matched the baseline. Frame placement and sizing, toolbar wraps and enablement styling, status and workspace-row presentation, and bare-query results remain open. [Corrected toolbar](gpui/gpui-corrected-toolbar.jpg) · [Corrected expanded](gpui/gpui-corrected-expanded.jpg)
 
+### Search command list
+
+Locked candidate `ED227FD0D27C91DDAC3352833C01D199EFF16CB9B3D6D02A13DD994E15FB2C97` uses the installed MultiManager provider shared with egui. Bare `mm` showed all nine commands in the stock order. Pointer activation opened Settings from the second row and Cancel returned to Search. Extending the query to `mm restore` left only Restore Bindings. Activating it reported zero restored and zero skipped. The fixture hashes matched the stock profile. The corrected Windows runner passed all 16 selected cases, run `24764dc0-deee-4ed4-a166-5c55ea297def`. [Bare result list](gpui/gpui-search-bare.jpg) · [Partial Restore result](gpui/gpui-search-restore.jpg)
+
 ## Empty workspaces
 
 Bare `mm` opens **Open MultiManager** in Search. The disposable profile used isolated, initially absent workspace and binding stores, with automatic reconnect, runtime MultiManager, autosave, save on exit, and both Paste Sequence shortcuts disabled. No real workspace data or window identities were used.
