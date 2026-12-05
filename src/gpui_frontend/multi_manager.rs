@@ -2788,7 +2788,7 @@ impl MultiManagerView {
     fn render_member_edit_actions(&self, cx: &mut Context<Self>) -> Div {
         let epoch = self.member_edit_epoch;
         div().flex().flex_wrap().gap_2()
-            .child(Button::new("mm-member-swap").label("Swap Home / Target").on_click(cx.listener(move |view, _, window, cx| {
+            .child(Button::new("mm-member-swap").label("Swap Home/Target").small().on_click(cx.listener(move |view, _, window, cx| {
                 if view.member_edit_epoch != epoch || !view.sync_member_edit(window, cx) { return; }
                 if let Some(mut draft) = view.member_edit.take() {
                     let result = draft.swap(window, cx);
@@ -3237,7 +3237,8 @@ impl MultiManagerView {
         let expected = row.clone();
         let revision = self.revision;
         Button::new(SharedString::from(format!("mm-member-recapture-{index}-{member}")))
-            .label(format!("Recapture window {}", member + 1))
+            .label("Recapture")
+            .accessibility_label(format!("Recapture window {}", member + 1))
             .small()
             .disabled(self.pending || row.disabled || !row.valid || !self.capture_available(cx))
             .on_click(cx.listener(move |view, _, window, cx| {
@@ -3248,24 +3249,25 @@ impl MultiManagerView {
     }
 
     #[inline(never)]
-    fn render_member_order(
+    fn append_member_order(
         &self,
+        mut actions: Div,
         index: usize,
         expected: Arc<MmWorkspace>,
         member: usize,
         cx: &mut Context<Self>,
     ) -> Div {
         let revision = self.revision;
-        let mut actions = div().flex().gap_1();
-        for (direction, destination) in [
-            ("up", member.checked_sub(1)),
-            ("down", (member + 1 < expected.windows.len()).then_some(member + 1)),
+        for (direction, label, destination) in [
+            ("up", "↑", member.checked_sub(1)),
+            ("down", "↓", (member + 1 < expected.windows.len()).then_some(member + 1)),
         ] {
             let mount = self.mount.clone();
             let expected = expected.clone();
             actions = actions.child(
                 Button::new(SharedString::from(format!("mm-member-{index}-{member}-{direction}")))
-                    .label(format!("Move window {} {direction}", member + 1))
+                    .label(label)
+                    .accessibility_label(format!("Move window {} {direction}", member + 1))
                     .small()
                     .disabled(self.pending || self.capture_slot.is_some() || destination.is_none())
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -3299,7 +3301,8 @@ impl MultiManagerView {
         let mount = self.mount.clone();
         let revision = self.revision;
         Button::new(SharedString::from(format!("mm-member-delete-{index}-{member}")))
-            .label(format!("Delete window {}", member + 1))
+            .label("Delete")
+            .accessibility_label(format!("Delete window {}", member + 1))
             .small()
             .disabled(self.pending || self.capture_slot.is_some())
             .on_click(cx.listener(move |view, _, window, cx| {
@@ -3314,6 +3317,37 @@ impl MultiManagerView {
                     index, member, expected: expected.clone(), revision,
                 });
                 view.review_cancel.focus(window, cx);
+                cx.notify();
+            }))
+    }
+
+    fn render_swap_member(
+        &self,
+        index: usize,
+        expected: Arc<MmWorkspace>,
+        member: usize,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let mount = self.mount.clone();
+        let revision = self.revision;
+        let entry = &expected.windows[member];
+        Button::new("mm-member-swap-idle")
+            .label("Swap Home/Target")
+            .small()
+            .disabled(self.pending || self.capture_slot.is_some() || self.editing()
+                || entry.home_rect == entry.target_rect)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.pending || view.capture_slot.is_some() || view.review.is_some() || view.editing()
+                    || !mount.is_current() || !mount.matches(&view.mount) || !view.current(window, cx)
+                    || !row_current(&view.rows, index, &expected, revision, view.revision)
+                {
+                    return;
+                }
+                view.retire_auto_reconnect();
+                view.overlays.clear();
+                let entry = &mut view.rows[index].windows[member];
+                std::mem::swap(&mut entry.home_rect, &mut entry.target_rect);
+                view.workspace_edited(cx);
                 cx.notify();
             }))
     }
@@ -3550,17 +3584,17 @@ impl MultiManagerView {
                         card = card.child(member.child(self.render_member_edit_actions(cx)));
                         continue;
                     }
-                    card = card.child(member.child(
-                        self.render_member_geometry(index, shared_row.clone(), window_index, cx),
-                    ).child(
-                        self.render_member_placement(index, shared_row.clone(), window_index, cx),
-                    ).child(
-                        div().flex().flex_wrap().gap_1()
-                            .child(self.render_recapture_member(index, row, window_index, cx))
-                            .child(self.render_delete_member(index, shared_row.clone(), window_index, cx)),
-                    ).child(
-                        self.render_member_order(index, shared_row.clone(), window_index, cx),
-                    ));
+                    let capture = self.append_member_geometry(
+                        div().flex().flex_wrap().gap_1(), index, shared_row.clone(), window_index, cx,
+                    );
+                    let placement = self.append_member_placement(
+                        div().flex().flex_wrap().gap_1(), index, shared_row.clone(), window_index, cx,
+                    ).child(self.render_recapture_member(index, row, window_index, cx));
+                    let authoring = div().flex().flex_wrap().gap_1()
+                        .child(self.render_swap_member(index, shared_row.clone(), window_index, cx));
+                    let authoring = self.append_member_order(authoring, index, shared_row.clone(), window_index, cx)
+                        .child(self.render_delete_member(index, shared_row.clone(), window_index, cx));
+                    card = card.child(member.child(capture).child(placement).child(authoring));
                 }
                 if let Some(bindings) = self.binding_source.as_ref().and_then(|source| source.summary()) {
                     for binding in bindings.iter().filter(|binding| {

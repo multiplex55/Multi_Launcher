@@ -29,14 +29,14 @@ impl MultiManagerView {
     }
 
     #[inline(never)]
-    pub(super) fn render_member_geometry(
+    pub(super) fn append_member_geometry(
         &self,
+        mut actions: Div,
         index: usize,
         row: Arc<MmWorkspace>,
         member: usize,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut actions = div().flex().flex_wrap().gap_1();
         let available = !self.pending && self.geometry_binding(index, &row, member).is_some();
         for (label, home) in [("Capture Home", true), ("Capture Target", false)] {
             let expected = row.clone();
@@ -67,14 +67,14 @@ impl MultiManagerView {
     }
 
     #[inline(never)]
-    pub(super) fn render_member_placement(
+    pub(super) fn append_member_placement(
         &self,
+        mut actions: Div,
         index: usize,
         row: Arc<MmWorkspace>,
         member: usize,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut actions = div().flex().flex_wrap().gap_1();
         let overlay = select_overlay(&self.overlays, index, &row, self.revision);
         let entry = &row.windows[member];
         let available = !self.pending
