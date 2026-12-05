@@ -170,6 +170,7 @@ struct FloatingWindowState {
     x: f32,
     y: f32,
     preferred_size: Option<PreferredWindowSize>,
+    automatic_size: Option<PreferredWindowSize>,
     client_rect: Option<FloatingRect>,
     stack_order: u64,
 }
@@ -229,6 +230,25 @@ impl FloatingWorkspace {
         Some(geometry)
     }
 
+    /// Keep the largest automatic content request until this window is retired.
+    /// Explicit resize dimensions still take precedence when the frame is fitted.
+    pub fn fit_content_sized_client_window(
+        &mut self,
+        key: FloatingWindowKey,
+        content_size: PreferredWindowSize,
+        collapsed_title_height: Option<f32>,
+    ) -> Option<FittedFloatingRect> {
+        let index = self.window_index(key)?;
+        let state = &mut self.windows[index];
+        let previous = state.automatic_size.unwrap_or(content_size);
+        let automatic_size = PreferredWindowSize {
+            width: previous.width.max(content_size.width),
+            height: previous.height.max(content_size.height),
+        };
+        state.automatic_size = Some(automatic_size);
+        self.fit_client_window(key, automatic_size, collapsed_title_height)
+    }
+
     fn is_passive_window(key: FloatingWindowKey) -> bool {
         matches!(key, FloatingWindowKey::TimerFinished)
     }
@@ -277,6 +297,7 @@ impl FloatingWorkspace {
                 x,
                 y,
                 preferred_size: None,
+                automatic_size: None,
                 client_rect: None,
                 stack_order: 0,
             });
@@ -904,6 +925,29 @@ mod tests {
         let paint = docked.relative_to(origin);
         assert_eq!(paint.fitted.y, -24.0);
         assert_eq!(paint.requested, docked.requested);
+    }
+
+    #[test]
+    fn note_client_content_size_grows_until_user_resizes() {
+        let mut workspace = FloatingWorkspace::default();
+        workspace.set_client_viewport(AppliedWindowSize { width: 1000.0, height: 700.0 });
+        let key = FloatingWindowKey::NoteEditor(NoteEditorWindowId(1));
+        let compact = PreferredWindowSize { width: 420.0, height: 320.0 };
+        let details = PreferredWindowSize { width: 700.0, height: 450.0 };
+        workspace.mount(key, mount(1));
+
+        let initial = workspace.fit_content_sized_client_window(key, compact, None).unwrap();
+        let expanded = workspace.fit_content_sized_client_window(key, details, None).unwrap();
+        assert_eq!((expanded.fitted.x, expanded.fitted.y), (initial.fitted.x, initial.fitted.y));
+        assert_eq!((expanded.fitted.width, expanded.fitted.height), (700.0, 450.0));
+
+        let hidden = workspace.fit_content_sized_client_window(key, compact, None).unwrap();
+        assert_eq!(hidden.fitted, expanded.fitted);
+        workspace.set_preferred_size(key, compact);
+        workspace.unmount(key);
+        workspace.mount(key, mount(2));
+        let docked = workspace.fit_content_sized_client_window(key, details, None).unwrap();
+        assert_eq!((docked.fitted.width, docked.fitted.height), (420.0, 320.0));
     }
 
     #[test]

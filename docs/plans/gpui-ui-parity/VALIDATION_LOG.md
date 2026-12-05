@@ -2253,3 +2253,7 @@ The locked fast-dev application build passed. The [paired native replay](evidenc
 ## P0.09 Split Note source appearance
 
 The corrected Windows Nextest runner passed 16/16 checks for Details, alias edits, links, Outline focus, callout projection, font sizing and attached placement in run `13f2c4a4-c010-4c5a-9586-72b4b8f1db66`. The locked fast-dev application build passed. The [native replay](evidence/visual/note-editor/README.md#split-source-pane-reconciliation) reused the paired reference and verified mouse and keyboard menu entry, keyboard submenu navigation, editing, undo and dismissal. The GPUI process exited 0 and Note and Todo seed hashes matched.
+
+## P0.09 Attached Note Details sizing
+
+The corrected Windows runner passed 13/13 in run `e79ea7b9-ed74-4868-9cf3-f3d3b8db3c2c` for Note client geometry, Details, alias and link behavior and Todo placement. The locked application builds passed before and after the measured label-width and body-space adjustment. The [final Windows replay](evidence/visual/note-editor/README.md#attached-sizing-with-notes-details) verified Details expansion, retained dimensions after hiding and after manual resize, Details wheel scrolling and Backlinks tab continuity across Pop Out and Dock. Both GPUI candidate processes exited 0, and all three Notes and Todo seed hashes matched.

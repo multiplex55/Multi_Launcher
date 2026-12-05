@@ -15,6 +15,7 @@ pub(super) struct Details {
     visibility_revision: u64,
     tags: Option<Vec<String>>,
     scroll: ScrollHandle,
+    attached_height: Rc<std::cell::Cell<Pixels>>,
 }
 
 impl Details {
@@ -29,6 +30,7 @@ impl Details {
             visibility_revision: 0,
             tags: None,
             scroll: ScrollHandle::new(),
+            attached_height: Rc::new(std::cell::Cell::new(px(0.0))),
         }
     }
 
@@ -209,6 +211,16 @@ impl NoteEditor {
                 ))
     }
 
+    pub(super) fn attached_content_height(&self) -> f32 {
+        if !self.details.visible {
+            return 0.0;
+        }
+        // Reserve room for the toolbar, title bar and a usable document body
+        // while the Details content remains independently scrollable.
+        const EDITOR_SPACE: f32 = 228.0;
+        self.details.attached_height.get().as_f32() + EDITOR_SPACE
+    }
+
     #[inline(never)]
     pub(super) fn render_details(
         &mut self,
@@ -227,6 +239,9 @@ impl NoteEditor {
         }
 
         let scroll = self.details.scroll.clone();
+        let measure_attached = self.presentation == note_editor_host::Presentation::Docked;
+        let attached_height = self.details.attached_height.clone();
+        let root = self.root.clone();
         Some(
             div()
                 .id("note-editor-details")
@@ -267,8 +282,22 @@ impl NoteEditor {
                         .flex()
                         .flex_col()
                         .flex_shrink_0()
+                        .relative()
                         .gap_2()
-                        .children(sections.into_iter().flatten()),
+                        .children(sections.into_iter().flatten())
+                        .when(measure_attached, |this| {
+                            this.child(canvas(
+                                move |bounds, window, cx| {
+                                    let height = bounds.size.height;
+                                    if attached_height.replace(height) != height {
+                                        window.defer(cx, move |_, cx| {
+                                            let _ = root.update(cx, |_, cx| cx.notify());
+                                        });
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            ).absolute().top_0().left_0().w_full().h_full())
+                        }),
                 )
                 .vertical_scrollbar(&scroll)
                 .into_any_element(),
@@ -340,6 +369,7 @@ impl NoteEditor {
                     let _ = root.update(app, |root, cx| {
                         root.note_editors.details_writes.push(visible, origin);
                         root.start_note_details_write(cx);
+                        cx.notify();
                     });
                 });
                 cx.notify();

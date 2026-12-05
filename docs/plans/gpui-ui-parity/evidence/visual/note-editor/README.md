@@ -246,3 +246,18 @@ Right-click at the same source position opened the same five ordered commands. T
 On the locked GPUI candidate `05664A0AD74017954B6DF22708FFFC8547AD61B9EB447A14AB1C616981328BFC`, the 1040 × 420 Split replay reused the same egui reference immediately above. The source now uses the common window surface color, its right edge matches stock at x528, and the divider and preview start within one pixel of stock. The new source line spacing matches the fixture at roughly 23 pixels per line. Remaining differences include glyph shapes, line wrapping, an approximately eight-pixel first-line offset and the menu height. The source context menu now measures approximately 116 pixels wide in both. Right-click, Down, Right and Enter invoked Add Checkbox. Ctrl+Z restored the exact source. Shift+F10 reopened the menu and Escape dismissed it.
 
 [Stock reference](egui/toolbar-egui-callout-split-menu.jpg) · [Updated GPUI source and menu](gpui/split-source-gpui-callout-menu.jpg)
+
+### Attached sizing with Notes Details
+
+The locked GPUI candidate `2C11E336BE8E03F867A3875F21DD62E1C55BDA31814A7132B0443B89ED14D213` reused the same Notes and Todo fixtures, default 420 × 320 size, dark appearance and display as the [stock sizing reference](#stock-initial-content-sizing). Frame measurements are approximate.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Zero aliases with Details visible | [420 × 374](egui/size-reference-egui-zero-aliases.jpg) | [420 × 373](gpui/size-gpui-zero-aliases.jpg) |
+| One alias with Details visible | [708 × 420](egui/size-reference-egui-one-alias.jpg) | [717 × 415](gpui/size-gpui-one-alias.jpg) |
+| Two aliases with Details hidden on open | [420 × 320](egui/size-reference-egui-two-aliases-details-hidden.jpg) | [420 × 320](gpui/size-gpui-two-aliases-hidden.jpg) |
+| Same Note after Show Details | [1244 × 558](egui/size-reference-egui-live-details-open.jpg) | [1445 × 563](gpui/size-gpui-two-aliases-details-open.jpg) |
+
+Both aliased GPUI rows now fit once expanded. The live GPUI width fits the complete row and is close to the 1427-pixel width of stock on a fresh open with Details visible. The stock live transition uses a narrower frame and briefly clips the second alias controls. Matching that transition and automatic width for long headings remain open. Hiding Details on the one-alias Note kept its frame. After manually resizing the two-alias Note to approximately 1019 × 463, toggling Details retained the frame. Actual wheel scrolling reached the bottom of Details independently. Related Notes and Mentions changed the active Backlinks tab. Pop Out and Dock retained the selected Mentions tab, Details scroll and attached size. The native child retired on Dock.
+
+[Manually resized Details](gpui/size-gpui-manual-details-scroll.jpg) · [Retained Details after Dock](gpui/size-gpui-manual-after-dock.jpg)

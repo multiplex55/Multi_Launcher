@@ -5,6 +5,9 @@ use multi_launcher::notes_markdown::alias_metadata::{
     add_alias_metadata, remove_alias_metadata, rename_alias_metadata,
 };
 
+const ALIAS_RENAME_ROW_WIDTH: f32 = 352.0;
+const ALIAS_GROUP_GAP: f32 = 3.0;
+
 pub(super) struct Aliases {
     // The Add alias field is first. Each remaining field belongs to its exact alias.
     fields: Vec<(Option<String>, Entity<InputState>)>,
@@ -201,6 +204,28 @@ impl NoteEditor {
         self.details.is_visible() && self.settings.aliases_enabled
     }
 
+    pub(super) fn details_aliases_width(&self, maximum: f32, window: &mut Window, cx: &App) -> f32 {
+        if !self.aliases_visible() || self.note.aliases.is_empty() {
+            return 0.0;
+        }
+        use gpui_kit::base::plot::label::measure_text_width;
+        let measure = |text: SharedString, size, window: &mut Window| measure_text_width(&text, size, window);
+        let label_size = cx.theme().font_size;
+        let metadata = format!("{} · {}", self.note.title, self.note.slug);
+        let alias_metadata_width = measure(metadata.into(), px(12.0), window);
+        let remove_width = measure("Remove".into(), label_size, window) + 22.0;
+        let group_fixed_width = alias_metadata_width + remove_width + ALIAS_RENAME_ROW_WIDTH
+            + ALIAS_GROUP_GAP * 3.0 + 10.0;
+        let mut width = measure("Aliases:".into(), label_size, window);
+        for alias in &self.note.aliases {
+            width += 4.0 + group_fixed_width + measure(alias.clone().into(), label_size, window);
+            if width >= maximum {
+                return maximum;
+            }
+        }
+        width
+    }
+
     #[inline(never)]
     pub(super) fn render_details_aliases(
         &mut self,
@@ -247,7 +272,7 @@ impl NoteEditor {
                 .flex_wrap()
                 .items_center()
                 .max_w_full()
-                .gap(px(3.0))
+                .gap(px(ALIAS_GROUP_GAP))
                 .border_1()
                 .border_color(appearance::to_hsla(
                     appearance::current(cx).palette.control_border,
@@ -262,7 +287,7 @@ impl NoteEditor {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .w(px(352.))
+                        .w(px(ALIAS_RENAME_ROW_WIDTH))
                         .max_w_full()
                         .child(
                             Input::new(input)

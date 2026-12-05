@@ -3864,9 +3864,17 @@ impl AttachedFrame {
         if note_key != *key || !root.floating_workspace.is_mounted(*key, mount) {
             return None;
         }
-        let Some(fitted) = root.floating_workspace.fit_client_window(
+        let viewport = root.floating_workspace.client_viewport_for(*key)?;
+        let mut content_size = editor.preferred_size();
+        if !collapsed {
+            let available_width = (viewport.width - 32.0).max(content_size.width);
+            let aliases_width = editor.details_aliases_width(available_width - 18.0, window, cx);
+            content_size.width = content_size.width.max(aliases_width + 18.0);
+            content_size.height = content_size.height.max(editor.attached_content_height());
+        }
+        let Some(fitted) = root.floating_workspace.fit_content_sized_client_window(
             *key,
-            editor.preferred_size(),
+            content_size,
             collapsed.then_some(40.0),
         ) else {
             return None;

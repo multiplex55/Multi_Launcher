@@ -3716,3 +3716,7 @@ Note Editor toolbar controls now use 28-pixel height and separate the font, sect
 ## P0.09 Split Note source appearance
 
 The source pane now uses the stock window-surface color and closer insets and line spacing. Split uses the stock divider composition, and the source context menu width now matches the reference. Glyphs, source wrapping and menu row height remain open. [Paired reference and native replay](evidence/visual/note-editor/README.md#split-source-pane-reconciliation) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.09 Attached Note Details sizing
+
+Automatic attached sizing now takes alias row width and measured Details layout height into account. Explicit resize keeps precedence through rehosting, and toggling Details off retains the automatically grown frame. The zero- and one-alias fixtures closely match stock. The two-alias live transition and heading-based width remain open. [Native replay and paired measurements](evidence/visual/note-editor/README.md#attached-sizing-with-notes-details) · [Windowing](DAILY_DRIVER_WINDOWING.md)
