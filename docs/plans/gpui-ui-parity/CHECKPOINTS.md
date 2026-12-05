@@ -3672,3 +3672,7 @@ The stock Note Editor uses the shared typed Note and Todo backlink projection. I
 ### P0.09 G23 Retained Todo View host
 
 The exact `todo view` Search action mounts a single retained View Todos utility with stock fixed frame size and shared attached, Pop Out and Dock lifecycle. Its filter, sort, scroll and checked completion retain the same owner. Scope covers the G12 Backlinks host dependency. Exact inline edit, checked Note-origin delivery, paired native replay and broader G23 Todo View criteria remain open. [Evidence](VALIDATION_LOG.md#p009-g23-retained-todo-view-host)
+
+### G23 Exact checked Todo entry save
+
+The shared Todo owner binds editing to the complete current record behind one unique stable ID. Its checked transaction preserves positional and object records, unknown fields and independent rows. It uses the stock Text, Priority, Tags and textual Note reference semantics. A changed target or revoked authority leaves the file untouched. The same record can be saved after unrelated changes or reordering. Continue with the retained editor and exact Note-origin delivery. [Evidence](VALIDATION_LOG.md#g23-exact-checked-todo-entry-save) · [Windowing](DAILY_DRIVER_WINDOWING.md)

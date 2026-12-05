@@ -1,5 +1,6 @@
-//! Profile-bound, read-only watched Todo snapshots and exact checked toggles.
+//! Profile-bound Todo snapshots and checked writes.
 use super::*;
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,8 +73,130 @@ pub struct CheckedTodoReceipt {
     action: Action,
 }
 
+/// The complete entry observed when an editor opens. This basis belongs to the
+/// issuing owner and can survive unrelated writes or reordering.
+#[derive(Clone)]
+pub struct CheckedTodoEditBasis {
+    owner: Arc<()>,
+    entry: TodoEntry,
+    raw: Box<RawValue>,
+}
+
+impl CheckedTodoEditBasis {
+    pub fn entry(&self) -> &TodoEntry {
+        &self.entry
+    }
+}
+
+pub struct CheckedTodoEdit {
+    pub text: String,
+    pub priority: u8,
+    pub tags: String,
+}
+
+fn unique_edit_index(entries: &[TodoEntry], id: &str) -> Option<usize> {
+    if id.trim().is_empty() {
+        return None;
+    }
+    let mut matches = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.id == id);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+fn add_text_note_refs(entry: &mut TodoEntry) {
+    for slug in entry
+        .text
+        .split_whitespace()
+        .filter_map(|token| token.strip_prefix("@note:"))
+    {
+        let slug = slug.trim();
+        if !slug.is_empty()
+            && !entry
+                .entity_refs
+                .iter()
+                .any(|reference| reference.kind == EntityKind::Note && reference.id == slug)
+        {
+            entry.entity_refs.push(EntityRef::new(
+                EntityKind::Note,
+                slug,
+                Some(slug.to_owned()),
+            ));
+        }
+    }
+}
+
+fn append_raw_refs(
+    raw: Option<&RawValue>,
+    additions: &[EntityRef],
+) -> anyhow::Result<Box<RawValue>> {
+    let mut references: Vec<Box<RawValue>> =
+        raw.map_or_else(|| Ok(Vec::new()), |raw| serde_json::from_str(raw.get()))?;
+    for reference in additions {
+        references.push(serde_json::value::to_raw_value(reference)?);
+    }
+    Ok(serde_json::value::to_raw_value(&references)?)
+}
+
+fn patch_edit_row(
+    raw: &RawValue,
+    before: &TodoEntry,
+    after: &TodoEntry,
+) -> anyhow::Result<Box<RawValue>> {
+    use serde_json::value::to_raw_value;
+
+    let additions = &after.entity_refs[before.entity_refs.len()..];
+    if raw.get().starts_with('{') {
+        let mut fields = serde_json::from_str::<UniqueRawObject>(raw.get())?.0;
+        if before.text != after.text {
+            fields.insert("text".into(), to_raw_value(&after.text)?);
+        }
+        if before.priority != after.priority {
+            fields.insert("priority".into(), to_raw_value(&after.priority)?);
+        }
+        if before.tags != after.tags {
+            fields.insert("tags".into(), to_raw_value(&after.tags)?);
+        }
+        if !additions.is_empty() {
+            let refs = append_raw_refs(fields.get("entity_refs").map(Box::as_ref), additions)?;
+            fields.insert("entity_refs".into(), refs);
+        }
+        return Ok(to_raw_value(&fields)?);
+    }
+
+    let mut fields: Vec<Box<RawValue>> = serde_json::from_str(raw.get())?;
+    anyhow::ensure!(fields.len() >= 3, "Todo row is missing required fields");
+    if before.text != after.text {
+        fields[1] = to_raw_value(&after.text)?;
+    }
+    if fields.len() == 3
+        && (before.priority != after.priority || before.tags != after.tags || !additions.is_empty())
+    {
+        fields.push(to_raw_value(&after.priority)?);
+    } else if before.priority != after.priority {
+        fields[3] = to_raw_value(&after.priority)?;
+    }
+    if fields.len() == 4 && (before.tags != after.tags || !additions.is_empty()) {
+        fields.push(to_raw_value(&after.tags)?);
+    } else if before.tags != after.tags {
+        fields[4] = to_raw_value(&after.tags)?;
+    }
+    if !additions.is_empty() {
+        let refs = append_raw_refs(fields.get(5).map(Box::as_ref), additions)?;
+        if fields.len() == 5 {
+            fields.push(refs);
+        } else {
+            fields[5] = refs;
+        }
+    }
+    Ok(to_raw_value(&fields)?)
+}
+
 pub struct CheckedTodoOwner {
     path: PathBuf,
+    edit_identity: Arc<()>,
     active: AtomicBool,
     seen_loaded: AtomicBool,
     state: RwLock<Arc<CheckedTodoSnapshot>>,
@@ -92,6 +215,7 @@ impl CheckedTodoOwner {
         let path = root.path().join(TODO_FILE);
         let owner = Arc::new(Self {
             path: path.clone(),
+            edit_identity: Arc::new(()),
             active: AtomicBool::new(true),
             seen_loaded: AtomicBool::new(false),
             state: RwLock::new(Arc::new(CheckedTodoSnapshot {
@@ -275,6 +399,123 @@ impl CheckedTodoOwner {
         })
     }
 
+    /// Bind an editor to the exact current row without accepting a fuzzy match or index.
+    pub fn edit_basis(
+        &self,
+        snapshot: &Arc<CheckedTodoSnapshot>,
+        id: &str,
+    ) -> Option<CheckedTodoEditBasis> {
+        if !self.active.load(Ordering::Acquire)
+            || !snapshot.actionable
+            || !Arc::ptr_eq(&self.snapshot(), snapshot)
+        {
+            return None;
+        }
+        let index = unique_edit_index(&snapshot.entries, id)?;
+        if !snapshot.writable.get(index).copied().unwrap_or(false) {
+            return None;
+        }
+        let mut rows: Vec<Box<RawValue>> =
+            serde_json::from_slice(snapshot.source.as_deref()?).ok()?;
+        if index >= rows.len() {
+            return None;
+        }
+        let raw = rows.swap_remove(index);
+        Some(CheckedTodoEditBasis {
+            owner: self.edit_identity.clone(),
+            entry: snapshot.entries[index].clone(),
+            raw,
+        })
+    }
+
+    /// Save the stock editor fields if the complete target record still matches.
+    /// The durable write remains successful if the caller loses authority just
+    /// after rename. In that case the watcher will publish the new file.
+    pub fn edit(
+        &self,
+        basis: &CheckedTodoEditBasis,
+        edit: &CheckedTodoEdit,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
+        let _operation = self
+            .operation_gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Todo operation unavailable"))?;
+        let _permit = crate::common::repair_watch::require_path_read(&self.path)?;
+        let _transaction = todo_transaction_guard();
+        let valid = || self.active.load(Ordering::Acquire) && current();
+        anyhow::ensure!(
+            Arc::ptr_eq(&self.edit_identity, &basis.owner) && valid(),
+            "Todo editor is no longer current"
+        );
+
+        let source = self
+            .read_source()?
+            .ok_or_else(|| anyhow::anyhow!("Todo file is missing"))?;
+        let mut entries: Vec<TodoEntry> = serde_json::from_slice(&source)?;
+        let index = unique_edit_index(&entries, &basis.entry.id)
+            .ok_or_else(|| anyhow::anyhow!("Todo entry is missing or ambiguous"))?;
+        let mut raw: Vec<Box<RawValue>> = serde_json::from_slice(&source)?;
+        let actual = &raw[index];
+        anyhow::ensure!(
+            entries[index] == basis.entry && actual.get() == basis.raw.get(),
+            "Todo entry changed; reopen it before saving"
+        );
+
+        let entry = &mut entries[index];
+        entry.text.clone_from(&edit.text);
+        entry.priority = edit.priority;
+        entry.tags = edit
+            .tags
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned)
+            .collect();
+        add_text_note_refs(entry);
+        let unchanged = *entry == basis.entry;
+        let bytes = if unchanged {
+            source
+        } else {
+            raw[index] = patch_edit_row(actual, &basis.entry, entry)?;
+            let bytes = serde_json::to_vec_pretty(&raw)?;
+            crate::common::atomic_file::save_atomic_if(&self.path, &bytes, || {
+                valid() && self.read_source().ok().flatten().as_ref() == Some(&source)
+            })?;
+            bytes
+        };
+
+        let writable = raw.iter().map(|row| row_writable(row)).collect::<Vec<_>>();
+        let publish = valid() && self.read_source().ok().flatten().as_ref() == Some(&bytes);
+        anyhow::ensure!(
+            !unchanged || publish,
+            "Todo editor or source changed before settlement"
+        );
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.actionable && state.source.as_deref() == Some(&bytes) {
+            return Ok(state.clone());
+        }
+        let next = Arc::new(CheckedTodoSnapshot {
+            entries: Arc::from(entries),
+            generation: state.generation.wrapping_add(1).max(1),
+            status: None,
+            actionable: true,
+            source: Some(Arc::new(bytes)),
+            writable: Arc::from(writable),
+        });
+        if publish {
+            *state = next.clone();
+        }
+        drop(state);
+        if publish && self.active.load(Ordering::Acquire) {
+            (self.wake)();
+        }
+        Ok(next)
+    }
+
     /// Reread the exact source and recheck the selected preimage at the durable rename boundary.
     pub fn toggle(
         &self,
@@ -378,6 +619,7 @@ mod tests {
     fn fixture(path: PathBuf) -> CheckedTodoOwner {
         CheckedTodoOwner {
             path,
+            edit_identity: Arc::new(()),
             active: AtomicBool::new(true),
             seen_loaded: AtomicBool::new(false),
             state: RwLock::new(Arc::new(CheckedTodoSnapshot {
@@ -393,6 +635,177 @@ mod tests {
             operation_gate: Mutex::new(()),
             wake: Arc::new(|| {}),
         }
+    }
+
+    #[test]
+    fn checked_edit_accepts_reorder_and_preserves_raw_fields_and_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TODO_FILE);
+        let target = r#"{"id":"a","text":"Old","done":true,"priority":1,"tags":["old"],"opaque":{"keep":1},"entity_refs":[{"kind":"note","id":"keep","title":"Saved title","extra":[1, 2]}]}"#;
+        let sibling = r#"["b","New sibling",false,5,["other"],[]]"#;
+        std::fs::write(
+            &path,
+            format!(r#"[{target},{{"id":"b","text":"Sibling","done":false}}]"#),
+        )
+        .unwrap();
+        let owner = fixture(path.clone());
+        owner.refresh();
+        let basis = owner.edit_basis(&owner.snapshot(), "a").unwrap();
+        std::fs::write(&path, format!("[{sibling},{target}]")).unwrap();
+        owner.refresh();
+        let next = owner
+            .edit(
+                &basis,
+                &CheckedTodoEdit {
+                    text: "Café @note:keep @note:new @note:new @note:".into(),
+                    priority: 255,
+                    tags: " one,, two , one ".into(),
+                },
+                || true,
+            )
+            .unwrap();
+        let entry = &next.entries[1];
+        assert_eq!(entry.id, "a");
+        assert!(entry.done);
+        assert_eq!(entry.priority, 255);
+        assert_eq!(entry.tags, ["one", "two", "one"]);
+        assert_eq!(
+            entry
+                .entity_refs
+                .iter()
+                .map(|reference| reference.id.as_str())
+                .collect::<Vec<_>>(),
+            ["keep", "new"]
+        );
+        let raw: Vec<Box<RawValue>> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw[0].get(), sibling);
+        let fields = serde_json::from_str::<UniqueRawObject>(raw[1].get())
+            .unwrap()
+            .0;
+        assert_eq!(fields["opaque"].get(), r#"{"keep":1}"#);
+        let references: Vec<Box<RawValue>> =
+            serde_json::from_str(fields["entity_refs"].get()).unwrap();
+        assert_eq!(
+            references[0].get(),
+            r#"{"kind":"note","id":"keep","title":"Saved title","extra":[1, 2]}"#
+        );
+    }
+
+    #[test]
+    fn checked_edit_preserves_positional_encoding_and_exact_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TODO_FILE);
+        let original = br#"[ ["id", "Old", true] ]"#;
+        std::fs::write(&path, original).unwrap();
+        let owner = fixture(path.clone());
+        owner.refresh();
+        let snapshot = owner.snapshot();
+        let basis = owner.edit_basis(&snapshot, "id").unwrap();
+        let unchanged = owner
+            .edit(
+                &basis,
+                &CheckedTodoEdit {
+                    text: "Old".into(),
+                    priority: 0,
+                    tags: " , ".into(),
+                },
+                || true,
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &unchanged));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        owner
+            .edit(
+                &basis,
+                &CheckedTodoEdit {
+                    text: "New @note:slug".into(),
+                    priority: 42,
+                    tags: "tag".into(),
+                },
+                || true,
+            )
+            .unwrap();
+        let raw: Vec<Box<RawValue>> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            raw[0].get(),
+            r#"["id","New @note:slug",true,42,["tag"],[{"kind":"note","id":"slug","title":"slug"}]]"#
+        );
+    }
+
+    #[test]
+    fn checked_edit_rejects_missing_ambiguous_malformed_foreign_and_changed_raw_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TODO_FILE);
+        let original = br#"[{"id":"id","text":"Old","done":false,"opaque":1}]"#;
+        std::fs::write(&path, original).unwrap();
+        let owner = fixture(path.clone());
+        owner.refresh();
+        let snapshot = owner.snapshot();
+        let basis = owner.edit_basis(&snapshot, "id").unwrap();
+        assert!(owner.edit_basis(&snapshot, " ").is_none());
+        let edit = CheckedTodoEdit {
+            text: "New".into(),
+            priority: 9,
+            tags: String::new(),
+        };
+        let foreign = fixture(path.clone());
+        assert!(foreign.edit(&basis, &edit, || true).is_err());
+        for (changed, can_reopen) in [
+            (br#"[]"#.as_slice(), false),
+            (br#"[{"id":"id","text":"Old","done":false,"opaque":2}]"#, true),
+            (br#"[{"id":"id","text":"Old","done":false,"opaque":1},{"id":"id","text":"Other","done":false}]"#, false),
+            (br#"[{"id":"id","text":"Old","done":false,"opaque":1,"opaque":1}]"#, false),
+            (br#"{incorrect json}"#, false),
+        ] {
+            std::fs::write(&path, changed).unwrap();
+            owner.refresh();
+            assert_eq!(owner.edit_basis(&owner.snapshot(), "id").is_some(), can_reopen);
+            assert!(owner.edit(&basis, &edit, || true).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), changed);
+        }
+    }
+
+    #[test]
+    fn checked_edit_rechecks_authority_and_latest_bytes_at_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TODO_FILE);
+        let original = br#"[{"id":"id","text":"Old","done":false}]"#;
+        std::fs::write(&path, original).unwrap();
+        let owner = fixture(path.clone());
+        owner.refresh();
+        let basis = owner.edit_basis(&owner.snapshot(), "id").unwrap();
+        let edit = CheckedTodoEdit {
+            text: "New".into(),
+            priority: 0,
+            tags: String::new(),
+        };
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            owner
+                .edit(&basis, &edit, || {
+                    calls.set(calls.get() + 1);
+                    calls.get() == 1
+                })
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let changed = br#"[{"id":"id","text":"Old","done":false},{"id":"sibling","text":"Other","done":false}]"#;
+        calls.set(0);
+        assert!(
+            owner
+                .edit(&basis, &edit, || {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 2 {
+                        std::fs::write(&path, changed).unwrap();
+                    }
+                    true
+                })
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
     }
 
     #[test]

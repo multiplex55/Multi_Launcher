@@ -2179,3 +2179,7 @@ The source correction reserves a usable Alias rename field, wraps its input and 
 ### P0.09 G23 Retained Todo View host
 
 Locked fast-dev launcher Nextest run `d031e278-8f2a-4a8d-8c81-37064588968c` passed all four selected tests for Todo Search routing, stale attached host receipts, the adjacent checked Dock acknowledgment and retained Quick Notes ownership. The final source yields Escape to an active Sort list context and returns Dock focus to the filter only while the interim pane holds focus. Exact entry editing and paired native Todo checks remain open. [Stock route evidence](evidence/visual/note-editor/README.md#paired-candidate-details-crash-and-stock-todo-destination)
+
+### G23 Exact checked Todo entry save
+
+Locked fast-dev library Nextest run `8a864570-fef1-4c6d-b8bd-16dff1bff71b` passed eight selected Todo tests and two shared Backlinks tests. The Todo cases cover save after reorder, raw sibling and reference preservation, positional records and byte-identical no-op, missing or ambiguous IDs, late authority and source changes, and existing checked completion in both directions. This verifies the canonical write used by the retained editor. Windows interaction with that editor remains open. [Stock attached reference](evidence/visual/note-editor/README.md#stock-todo-entry-and-scroll-reference)

@@ -33,7 +33,9 @@ use std::sync::{
 pub const TODO_FILE: &str = "todo.json";
 
 mod checked;
-pub use checked::{CheckedTodoOwner, CheckedTodoReceipt, CheckedTodoSnapshot};
+pub use checked::{
+    CheckedTodoEdit, CheckedTodoEditBasis, CheckedTodoOwner, CheckedTodoReceipt, CheckedTodoSnapshot,
+};
 
 static TODO_VERSION: AtomicU64 = AtomicU64::new(0);
 static NEXT_TODO_ID: AtomicU64 = AtomicU64::new(1);
