@@ -72,3 +72,9 @@ The locked candidate SHA-256 was `C9DD96474D2A4A0B2E81E386398F13FC4DF76D9BA97A8E
 ## Scrollbar interaction
 
 The locked candidate B29C4DB09DFBA972F42064E78EC7FBC2195D7E93197BA0CB649D4F93F742E0B6 ran from the stable launcher executable against the disposable working directory. Pointer dragging the Settings thumb reached Save, and wheel scrolling continued to navigate the workspace member cards. The GPUI thumb is more subdued than the stock scrollbar and fades after scrolling. All 20 focused Windows cases passed. [Settings replay](gpui/dec05-scrollbar.jpg) [Workspace replay](../multi-manager/gpui/dec05-scrollbar.jpg) [Stock reference](egui/scrolled-form.jpg)
+
+### Stable-identity capture preference replay
+
+Both frontends ran the stable launcher artifact B29C4DB09DFBA972F42064E78EC7FBC2195D7E93197BA0CB649D4F93F742E0B6 with separate disposable working directories. Computer Use reused the same launcher identity for both frontends and the stable fixture identity for both titles, with no new application-approval prompts observed. GPUI excluded its own foreground window while Ignore launcher window on capture was checked, then captured the owned fixture. Unchecking the preference without pressing Settings Save allowed the next capture to record the GPUI launcher itself. Workspace readback contained both intended records and Settings still matched the seed.
+
+Egui rejected the external fixture when its title contained Multi Launcher, and its capture trace identified that title rule. It captured the same executable after relaunch under the neutral title Parity Capture Target. The unchecked egui self-capture did not settle on the attempted Enter presses and was cancelled. Egui workspace readback contained only the neutral fixture addition and Settings matched the seed. The scope of the exclusion predicate and positive egui self-capture remain open. All owned processes exited.
