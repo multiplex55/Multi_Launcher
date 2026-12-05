@@ -18,3 +18,9 @@ Stock and the initial GPUI comparison used source `4cd8f9db1` and locked executa
 The original GPUI form measured 360 × 360 and placed a full-width poll input after all toggles. The corrected form puts the interval and units on one line above the reconnect, capture and launcher visibility controls. Save MultiManager Settings and Cancel remain visible below the independent scroll region. GPUI uses the standard workspace title below Search and retains explicit Save. Stock places its Save action at the bottom of the scrolled content.
 
 At approximately 360 × 292, Windows replay scrolled the settings body and saved a change from 50 to 75 ms. Both configured paths and the unrelated Settings payload were preserved. Neither workspace nor binding file was created. Cancel then discarded a 90 ms draft, restored Search and preserved the saved Settings bytes. Stock Force recapture prompt and Developer debugging are outside this layout checkpoint.
+
+## Live Enabled setting
+
+GPUI now reconfigures the launcher-lifetime MultiManager hotkey owner when Enabled changes. Closing and reopening Settings within the same session reads the live value. The checked settings snapshot remains the basis for the explicit Save, which persists the value against the current file. Stock egui likewise updates runtime enablement on form change and writes settings on Save.
+
+Windows Nextest run 84687972-2f25-4fec-938d-c772a390d7c8 compiled the changed launcher and passed both selected Settings admission and reopen-geometry tests. Native verification still needs to demonstrate hotkey behavior before Save, across form closure, and after relaunch. The controller could enumerate the disposable GPUI window but continued to report a missing foreground process ID on the December 5 retry, so inline Delete replay also stays open.

@@ -347,7 +347,11 @@ impl PathsView {
                         });
                         view.auto_reconnect_on_load = snapshot.auto_reconnect_on_load;
                         view.ignore_launcher_capture = snapshot.ignore_launcher_capture;
-                        view.runtime_enabled = snapshot.runtime_enabled;
+                        // Closing the form preserves live enablement. The snapshot still guards Save.
+                        view.runtime_enabled = view.root.upgrade().map_or(
+                            snapshot.runtime_enabled,
+                            |root| root.read(cx).search_catalog.multi_manager_settings.enabled,
+                        );
                         view.auto_save = snapshot.auto_save;
                         view.save_on_exit = snapshot.save_on_exit;
                         view.hide_launcher_before_toggle = snapshot.hide_launcher_before_toggle;
@@ -660,7 +664,14 @@ impl PathsView {
                     {
                         return;
                     }
-                    view.runtime_enabled = state == CheckboxState::Checked;
+                    let enabled = state == CheckboxState::Checked;
+                    let Some(root) = view.root.upgrade() else { return; };
+                    root.update(cx, |root, cx| {
+                        root.search_catalog.multi_manager_settings.enabled = enabled;
+                        root.configure_multi_manager_hotkeys();
+                        cx.notify();
+                    });
+                    view.runtime_enabled = enabled;
                     view.revision = view.revision.wrapping_add(1);
                     cx.notify();
                 });
