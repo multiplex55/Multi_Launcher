@@ -1,6 +1,7 @@
 use super::*;
 use gpui_kit::component::input::NumberInput;
 use multi_launcher::actions::screenshot;
+use multi_launcher::notes_markdown::MarkdownSection;
 use multi_launcher::notes_markdown::callouts::parse_callouts;
 use multi_launcher::notes_markdown::links::project_wiki_links_with_rewrites;
 use multi_launcher::notes_markdown::publication::{parse_note_image_target, split_note_image_target};
@@ -31,6 +32,7 @@ pub(super) struct PreviewSourceMap {
     image_rewrites: Vec<PreviewRewrite>,
     wiki_rewrites: Vec<PreviewRewrite>,
     task_rewrites: Vec<PreviewRewrite>,
+    heading_rewrites: Vec<PreviewRewrite>,
     callout_rewrites: Vec<PreviewRewrite>,
     todo_rewrites: Vec<PreviewRewrite>,
     todo_occurrences: HashMap<String, PreviewTodoOccurrence>,
@@ -111,7 +113,8 @@ impl PreviewSourceMap {
             let image = project_rewrite_boundary(&self.image_rewrites, position)?;
             let wiki = project_rewrite_boundary(&self.wiki_rewrites, image)?;
             let task = project_rewrite_boundary(&self.task_rewrites, wiki)?;
-            let callout = project_rewrite_boundary(&self.callout_rewrites, task)?;
+            let heading = project_rewrite_boundary(&self.heading_rewrites, task)?;
+            let callout = project_rewrite_boundary(&self.callout_rewrites, heading)?;
             project_rewrite_boundary(&self.todo_rewrites, callout)
         };
         Some(project_boundary(source.start)?..project_boundary(end)?)
@@ -320,22 +323,113 @@ pub(super) fn project_note_preview_with_tasks(
 pub(super) fn project_rich_note_preview(
     source: &str, slug: &str, images_as_links: bool, task_lists: bool, callouts: bool,
 ) -> (String, PreviewSourceMap) {
-    project_rich_note_preview_with_todos(source, slug, images_as_links, task_lists, callouts, &HashMap::new())
+    project_rich_note_preview_with_todos(source, slug, images_as_links, task_lists, callouts, &HashMap::new(), &[])
 }
 
 pub(super) fn project_rich_note_preview_with_todos(
     source: &str, slug: &str, images_as_links: bool, task_lists: bool, callouts: bool,
     todo_labels: &HashMap<String, String>,
+    literal_headings: &[MarkdownSection],
 ) -> (String, PreviewSourceMap) {
-    let (text, map) = project_note_preview_with_callouts(source, slug, images_as_links, task_lists, callouts);
+    let (text, map) = project_note_preview_with_tasks(source, slug, images_as_links, task_lists);
+    let (text, map) = project_literal_section_headings(source, text, map, literal_headings);
+    let (text, map) = if callouts {
+        project_note_preview_with_callouts(source, text, map)
+    } else {
+        (text, map)
+    };
     project_preview_todos(source, text, map, todo_labels)
 }
 
-fn project_note_preview_with_callouts(
-    source: &str, slug: &str, images_as_links: bool, task_lists: bool, callouts: bool,
+fn heading_title_spans(source: &str, section: &MarkdownSection) -> Option<Vec<Range<usize>>> {
+    let heading = &section.heading;
+    let written = source.get(heading.byte_range.clone())?;
+    let first_line = written.lines().next()?;
+    let first = first_line.trim_start();
+    let level = usize::from(heading.level);
+    let prefix = first.bytes().take_while(|&byte| byte == b'#').count();
+    if prefix == level && first[prefix..].starts_with([' ', '\t']) {
+        let raw_title = &first[prefix..];
+        let title = raw_title.trim_start();
+        if !title.starts_with(&heading.title) {
+            return None;
+        }
+        let start = heading.byte_range.start + first_line.len() - first.len()
+            + prefix + raw_title.len() - title.len();
+        return Some(vec![start..start + heading.title.len()]);
+    }
+    let mut rows: Vec<_> = written.split_inclusive('\n').scan(heading.byte_range.start, |offset, row| {
+        let trimmed = row.trim();
+        let start = *offset + row.len() - row.trim_start().len();
+        *offset += row.len();
+        Some((trimmed, start..start + trimmed.len()))
+    }).collect();
+    rows.pop()?;
+    if rows.iter().map(|(title, _)| *title).collect::<Vec<_>>().join(" ") != heading.title {
+        return None;
+    }
+    Some(rows.into_iter().map(|(_, span)| span).collect())
+}
+
+fn project_literal_section_headings(
+    source: &str,
+    text: String,
+    mut map: PreviewSourceMap,
+    sections: &[MarkdownSection],
 ) -> (String, PreviewSourceMap) {
-    let (text, mut map) = project_note_preview_with_tasks(source, slug, images_as_links, task_lists);
-    if !callouts { return (text, map); }
+    let mut projected = PreviewProjection {
+        source: &text, text: String::new(), copied: Vec::new(), rewrites: Vec::new(),
+    };
+    let mut title_copies = Vec::new();
+    let mut cursor = 0;
+    let mut escape_budget = 128 * 1024;
+    for section in sections {
+        let heading = &section.heading;
+        if heading.byte_range.end > map.capped_source_len { break; }
+        let escapes = heading.title.bytes().filter(u8::is_ascii_punctuation).count();
+        if escapes == 0 || escapes > escape_budget { continue; }
+        let Some(whole) = map.project_section_range(source, heading.byte_range.clone()) else { continue; };
+        let Some(title_spans) = heading_title_spans(source, section) else { continue; };
+        if whole.start < cursor { continue; }
+
+        escape_budget -= escapes;
+        projected.copy(cursor..whole.start);
+        let start = projected.text.len();
+        projected.text.extend(std::iter::repeat_n('#', usize::from(heading.level)));
+        projected.text.push(' ');
+        for (index, title) in title_spans.into_iter().enumerate() {
+            if index > 0 { projected.text.push(' '); }
+            for (offset, character) in source[title.clone()].char_indices() {
+                if character.is_ascii_punctuation() { projected.text.push('\\'); }
+                let offset = title.start + offset;
+                PreviewSourceMap::push_copied(
+                    &mut title_copies, offset..offset + character.len_utf8(), projected.text.len(),
+                );
+                projected.text.push(character);
+            }
+        }
+        let written = &source[heading.byte_range.clone()];
+        projected.text.push_str(if written.ends_with("\r\n") { "\r\n" }
+            else if written.ends_with('\n') { "\n" } else { "" });
+        cursor = whole.end;
+        projected.record_rewrite(whole, start);
+    }
+    if projected.rewrites.is_empty() { return (text, map); }
+    projected.copy(cursor..text.len());
+    let earlier = std::mem::take(&mut map.copied);
+    let mut first = 0;
+    for (copied, output) in projected.copied {
+        rebase_copied_range(&earlier, &mut first, copied, output, &mut map.copied);
+    }
+    map.copied.extend(title_copies);
+    map.copied.sort_unstable_by_key(|(source, _)| source.start);
+    map.heading_rewrites = projected.rewrites;
+    (projected.text, map)
+}
+
+fn project_note_preview_with_callouts(
+    source: &str, text: String, mut map: PreviewSourceMap,
+) -> (String, PreviewSourceMap) {
     let capped = preview_source(source);
     let canonical = parse_callouts(capped);
     if canonical.is_empty() { return (text, map); }
@@ -851,11 +945,47 @@ mod tests {
     use gpui_kit::{ImageSource, Resource, point, px};
 
     #[test]
+    fn literal_fold_headings_keep_authored_find_ranges_and_leave_body_links_live() {
+        let source = concat!(
+            "## **Café** [[peer|Label]] @todo:anchor\r\n\r\n",
+            "Body @todo:anchor\r\n\r\n",
+            "A `setext`\r\n",
+            "second & more\r\n",
+            "---\r\n\r\n",
+            "> [!NOTE] Example\r\n",
+            "> Body\r\n",
+        );
+        let sections = multi_launcher::notes_markdown::sections::analyze_sections(source);
+        let labels = std::collections::HashMap::from([("anchor".into(), "Live task".into())]);
+        let (preview, map) = project_rich_note_preview_with_todos(
+            source, "note", false, true, true, &labels, &sections,
+        );
+        let titles: String = pulldown_cmark::Parser::new(&preview)
+            .filter_map(|event| match event {
+                pulldown_cmark::Event::Text(text) => Some(text.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(titles.contains("**Café** [[peer|Label]] @todo:anchor"));
+        assert!(titles.contains("A `setext` second & more"));
+        assert_eq!(map.todo_occurrences.len(), 1);
+        assert_eq!(map.callouts.len(), 1);
+
+        let begin = source.find("Café").unwrap();
+        let café = map.project(begin..begin + "Café".len()).unwrap();
+        assert_eq!(&preview[café], "Café");
+        for section in sections {
+            let projected = map.project_section_range(source, section.heading.byte_range).unwrap();
+            assert!(preview[projected].starts_with('#'));
+        }
+    }
+
+    #[test]
     fn rich_preview_todo_occurrences_preserve_literals_punctuation_and_authored_find() {
         let source = "前 @todo:build, @todo:build! @todo:missing.valid \u{1F331}";
         let label = "*儲存* [display](https://example.test) & ready";
         let labels = [("build".to_owned(), label.to_owned())].into_iter().collect();
-        let (preview, map) = project_rich_note_preview_with_todos(source, "note", false, true, true, &labels);
+        let (preview, map) = project_rich_note_preview_with_todos(source, "note", false, true, true, &labels, &[]);
         let occurrences: Vec<_> = (0..3)
             .map(|index| map.todo_occurrence(&format!("note-todo://preview/{index}")).unwrap())
             .collect();
@@ -908,7 +1038,7 @@ mod tests {
     fn rich_preview_todo_keeps_rejected_syntax_and_its_find_mapping() {
         let source = r"\@todo:build, !@todo:build; @todo:build.";
         let labels = [("build".to_owned(), "Compile".to_owned())].into_iter().collect();
-        let (preview, map) = project_rich_note_preview_with_todos(source, "note", false, true, true, &labels);
+        let (preview, map) = project_rich_note_preview_with_todos(source, "note", false, true, true, &labels, &[]);
         assert_eq!(preview, r"\@todo:build, !@todo:build; [Compile](note-todo://preview/2).");
         let prefix_end = source.rfind('@').unwrap();
         assert_eq!(&preview[map.project(0..prefix_end).unwrap()], &source[..prefix_end]);
@@ -922,7 +1052,7 @@ mod tests {
         let source = "@todo:build ".repeat(30);
         let label = "*".repeat(32 * 1024);
         let labels = [("build".to_owned(), label)].into_iter().collect();
-        let (preview, map) = project_rich_note_preview_with_todos(&source, "note", false, true, true, &labels);
+        let (preview, map) = project_rich_note_preview_with_todos(&source, "note", false, true, true, &labels, &[]);
         assert!(preview.len() < 130 * 1024);
         assert!(preview.contains("[\\*\\*"));
         assert!(preview.contains("[build](note-todo://preview/29)"));

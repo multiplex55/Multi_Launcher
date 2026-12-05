@@ -3696,3 +3696,7 @@ Matched Windows captures verified the smaller heading gaps, fully visible fold c
 ### G12 and G23 exact attached Todo placement
 
 The exact Todo reached from the wide Split Note opens below its source at the stock position. Its dirty draft survived native Pop Out and Dock, and the restored frame kept its position. The captured stock zero-, one-, and two-alias Notes establish the range for the next attached Details sizing correction. [Windows evidence](evidence/visual/note-editor/README.md#attached-todo-below-the-source-note) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+### G12 Literal foldable heading labels
+
+Foldable headings display the stock literal title through the retained source projection. The paired Windows Split replay verified ATX and multiline Setext syntax, fold interaction, exact Find navigation and a still-actionable body Todo link. Stock initial width also grows to fit a long literal heading with Details hidden. Continue the same family with attached sizing, literal task labels, callout selection and remaining interaction differences. [Windows replay](evidence/visual/note-editor/README.md#literal-foldable-headings-and-find) · [Windowing](DAILY_DRIVER_WINDOWING.md)

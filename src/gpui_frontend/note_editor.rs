@@ -2192,9 +2192,14 @@ impl NoteEditor {
                 && matches!(identity, Identity::Existing(_)),
         );
         let preview_todos = backlinks::PreviewTodos::capture(&backlink_todos);
+        let literal_headings = if settings.collapsible_sections_enabled {
+            sections.entries()
+        } else {
+            &[]
+        };
         let (initial_preview, preview_source_map) = image_upload::project_rich_note_preview_with_todos(
             &preview_source, &note.slug, images_as_links, settings.task_lists_enabled, settings.callouts_enabled,
-            &preview_todos.labels,
+            &preview_todos.labels, literal_headings,
         );
         let preview_tasks = Arc::new(if settings.task_lists_enabled {
             tasks::TaskMarkers::new(&preview_source, &initial_preview, &preview_source_map)
@@ -2347,9 +2352,14 @@ impl NoteEditor {
         if source != self.preview_source { self.details.invalidate_source(); }
         self.sections.update_projection((source != self.preview_source).then_some(source.as_str()));
         self.preview_source = source;
+        let literal_headings = if self.settings.collapsible_sections_enabled {
+            self.sections.entries()
+        } else {
+            &[]
+        };
         let (projected, map) = image_upload::project_rich_note_preview_with_todos(
             &self.preview_source, &self.note.slug, self.images_as_links, self.settings.task_lists_enabled,
-            self.settings.callouts_enabled, &self.preview_todos.labels,
+            self.settings.callouts_enabled, &self.preview_todos.labels, literal_headings,
         );
         self.preview_tasks = Arc::new(if self.settings.task_lists_enabled {
             tasks::TaskMarkers::new(&self.preview_source, &projected, &map)
@@ -2367,6 +2377,7 @@ impl NoteEditor {
     fn apply_view_settings(&mut self, settings: &NoteSettings, cx: &mut Context<Self>) {
         let tasks_were_interactive = self.settings.can_render_interactive_tasks();
         let sections_were_enabled = self.settings.collapsible_sections_enabled;
+        let sections_changed = sections_were_enabled != settings.collapsible_sections_enabled;
         let task_lists_changed = self.settings.task_lists_enabled != settings.task_lists_enabled;
         let callouts_changed = self.settings.callouts_enabled != settings.callouts_enabled;
         if self.settings.backlinks_enabled != settings.backlinks_enabled {
@@ -2381,7 +2392,7 @@ impl NoteEditor {
         self.settings.collapsed_sections_persist = settings.collapsed_sections_persist;
         self.settings.callouts_enabled = settings.callouts_enabled;
         let tasks_are_interactive = self.settings.can_render_interactive_tasks();
-        if task_lists_changed || callouts_changed || tasks_were_interactive != tasks_are_interactive {
+        if task_lists_changed || callouts_changed || sections_changed || tasks_were_interactive != tasks_are_interactive {
             self.link_revision.fetch_add(1, Ordering::AcqRel);
         }
         if sections_were_enabled && !self.settings.collapsible_sections_enabled {
@@ -2401,7 +2412,7 @@ impl NoteEditor {
             }
             Some(disappearing_focus)
         } else { None };
-        if task_lists_changed || callouts_changed {
+        if task_lists_changed || callouts_changed || sections_changed {
             self.update_projected_preview(cx);
         } else {
             self.sync_preview_sections(cx);

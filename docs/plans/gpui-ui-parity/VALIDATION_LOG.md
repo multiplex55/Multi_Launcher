@@ -2231,3 +2231,7 @@ The locked fast-dev launcher build completed in 4m 12s. Explicit egui and GPUI f
 ### Attached Todo placement and stock Note size reference
 
 The locked fast-dev executable `750573E8…` opened View Todos at (17, 621) below the wide Split Note, matching the saved stock frame. A real pointer drag, Pop Out and Dock, independent scroll, and Cancel preserved the exact task draft until Cancel restored Priority 1. The launcher exited 0 and fixture hashes matched. Locked fast-dev Nextest run `e0594a07-66ff-4046-bb84-6576dd70497b` passed 9/9 selected client-placement and Todo View cases. The separate stock zero-, one-, and two-alias sizing preflight recorded content-dependent expansion and exited 0. [Todo replay and stock sizing](evidence/visual/note-editor/README.md#attached-todo-below-the-source-note)
+
+### Literal headings in the foldable Note preview
+
+Locked fast-dev Nextest passed 17/17 selected literal-heading, fold, Find, rich Todo and callout projection tests with the corrected Windows runner, run `b5b1c59a-c990-4c51-bab4-fedefac22fcd`. The linked GPUI app `66F4F2505CB27A395F7CCE5C81C6C550207CA0F4CF6CCF60913B2D39AE73F820` and stock `750573E8…` both verified literal ATX and Setext appearance, pointer fold and Find navigation in Split. GPUI still opened the exact ordinary body Todo. Both processes exited 0, with all four notes and the Todo JSON retaining seed hashes. [Matched-width Windows captures](evidence/visual/note-editor/README.md#literal-foldable-headings-and-find)

@@ -193,3 +193,14 @@ A separate fresh stock fixture used the locked `E225100B…` candidate. With the
 - [One alias](egui/size-reference-egui-one-alias.jpg)
 - [Two aliases with Details hidden at first open](egui/size-reference-egui-two-aliases-details-hidden.jpg)
 - [Two aliases after Show Details](egui/size-reference-egui-live-details-open.jpg)
+
+### Literal foldable headings and Find
+
+The stock `750573E8…` and GPUI `66F4F250…` Windows candidates opened identical notes with Details hidden on the same display. Both attached Note frames started at (17, 47). After widening GPUI to the stock Split width, each frame measured about 1243 pixels wide. Stock remained about 320 pixels tall while the GPUI resize clamped at 360. Stock also widened the initial Render frame to fit the long literal heading, so automatic width depends on more than the Details content.
+
+Both previews showed the literal emphasis, wiki syntax and Todo token in the ATX heading, and preserved code ticks and emphasis in the multiline Setext title. Clicking the first fold button hid the exact section. Ctrl+F, typing `needle` and pressing Enter highlighted the second match and its authored Setext source in both. The ordinary body Todo link remained actionable and opened the exact task in GPUI. Both applications exited 0 and all four Markdown files and the Todo JSON matched their seed hashes in both profiles.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Literal ATX and Setext headings in Split | [Capture](egui/literal-heading-egui-split.jpg) | [Capture](gpui/literal-heading-gpui-split.jpg) |
+| Folded first section and Find 2/2 | [Capture](egui/literal-heading-egui-find-second.jpg) | [Capture](gpui/literal-heading-gpui-find-second.jpg) |
