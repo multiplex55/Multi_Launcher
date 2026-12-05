@@ -3720,3 +3720,7 @@ The source pane now uses the stock window-surface color and closer insets and li
 ## P0.09 Attached Note Details sizing
 
 Automatic attached sizing now takes alias row width and measured Details layout height into account. Explicit resize keeps precedence through rehosting, and toggling Details off retains the automatically grown frame. The zero- and one-alias fixtures closely match stock. The two-alias live transition and heading-based width remain open. [Native replay and paired measurements](evidence/visual/note-editor/README.md#attached-sizing-with-notes-details) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.09 Attached Note width for literal headings
+
+Visible foldable headings now contribute a measured content width for attached Render and Split. Explicit resize still takes precedence. Native replay verified closely matched frame widths without dragging and exact folding without frame shrink. [Paired heading evidence](evidence/visual/note-editor/README.md#attached-width-from-literal-fold-headings) · [Windowing](DAILY_DRIVER_WINDOWING.md)

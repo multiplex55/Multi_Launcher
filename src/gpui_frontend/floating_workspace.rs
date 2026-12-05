@@ -437,6 +437,11 @@ impl FloatingWorkspace {
         })
     }
 
+    pub fn has_explicit_size(&self, key: FloatingWindowKey) -> bool {
+        self.window_index(key)
+            .is_some_and(|index| self.windows[index].preferred_size.is_some())
+    }
+
     pub fn preferred_size(
         &self,
         key: FloatingWindowKey,

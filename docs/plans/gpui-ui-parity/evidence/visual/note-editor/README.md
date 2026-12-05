@@ -261,3 +261,9 @@ The locked GPUI candidate `2C11E336BE8E03F867A3875F21DD62E1C55BDA31814A7132B0443
 Both aliased GPUI rows now fit once expanded. The live GPUI width fits the complete row and is close to the 1427-pixel width of stock on a fresh open with Details visible. The stock live transition uses a narrower frame and briefly clips the second alias controls. Matching that transition and automatic width for long headings remain open. Hiding Details on the one-alias Note kept its frame. After manually resizing the two-alias Note to approximately 1019 × 463, toggling Details retained the frame. Actual wheel scrolling reached the bottom of Details independently. Related Notes and Mentions changed the active Backlinks tab. Pop Out and Dock retained the selected Mentions tab, Details scroll and attached size. The native child retired on Dock.
 
 [Manually resized Details](gpui/size-gpui-manual-details-scroll.jpg) · [Retained Details after Dock](gpui/size-gpui-manual-after-dock.jpg)
+
+### Attached width from literal fold headings
+
+The locked GPUI candidate `012D4087A7345ABE968538CB035B25D1F5E183E16663E0BD549A129DBCEF71DA` reused the [stock literal heading fixture and reference](#literal-foldable-headings-and-find). With Details hidden, the Note opened at approximately 622 × 320 in Render and expanded to about 1246 × 320 after clicking Split. The corresponding stock widths were approximately 621 and 1243 pixels. Both literal headings fit on single lines. Clicking the first heading fold removed the matching body and kept the frame. Clicking again restored the fixture view. The actual Split source wraps the long source line differently from egui, and the preview still differs in font and block spacing.
+
+[GPUI Render](gpui/heading-fit-gpui-render.jpg) · [Stock Split](egui/literal-heading-egui-split.jpg) · [GPUI Split](gpui/heading-fit-gpui-split.jpg)

@@ -3866,10 +3866,11 @@ impl AttachedFrame {
         }
         let viewport = root.floating_workspace.client_viewport_for(*key)?;
         let mut content_size = editor.preferred_size();
-        if !collapsed {
+        if !collapsed && !root.floating_workspace.has_explicit_size(*key) {
             let available_width = (viewport.width - 32.0).max(content_size.width);
             let aliases_width = editor.details_aliases_width(available_width - 18.0, window, cx);
-            content_size.width = content_size.width.max(aliases_width + 18.0);
+            let heading_width = editor.attached_heading_width(available_width - 18.0, window, cx);
+            content_size.width = content_size.width.max(aliases_width.max(heading_width) + 18.0);
             content_size.height = content_size.height.max(editor.attached_content_height());
         }
         let Some(fitted) = root.floating_workspace.fit_content_sized_client_window(

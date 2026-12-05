@@ -8,6 +8,12 @@ use multi_launcher::notes_markdown::{
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
+const FOLD_CONTROL_WIDTH: f32 = 30.0;
+
+fn heading_indent(level: u8) -> f32 {
+    10.0 * f32::from(level.saturating_sub(1))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Receipt {
     revision: u64,
@@ -163,7 +169,7 @@ impl Sections {
                 key,
                 label: format!("{action} section {}", section.heading.title),
                 collapsed: is_collapsed,
-                indent: px(10. * f32::from(section.heading.level.saturating_sub(1))),
+                indent: px(heading_indent(section.heading.level)),
             });
         }
         (controls, hidden)
@@ -171,6 +177,53 @@ impl Sections {
 }
 
 impl NoteEditor {
+    pub(super) fn attached_heading_width(&self, maximum: f32, window: &mut Window, cx: &App) -> f32 {
+        if self.mode == NoteViewMode::Edit
+            || !self.settings.rich_preview_enabled()
+            || !self.settings.collapsible_sections_enabled
+        {
+            return 0.0;
+        }
+
+        use gpui_kit::base::plot::label::measure_text_width;
+        // Include the space beside the rendered heading and the Split divider
+        // with its two gutters when reserving two equal-width panes.
+        const HEADING_TRAILING_SPACE: f32 = 13.0;
+        const SPLIT_DIVIDER_SPACE: f32 = 17.0;
+        let panel_width = |heading| {
+            let preview_width = heading + HEADING_TRAILING_SPACE;
+            if self.mode == NoteViewMode::Split {
+                2.0 * preview_width + SPLIT_DIVIDER_SPACE
+            } else {
+                preview_width
+            }
+        };
+        let note_font = self.note_font_size(cx);
+        let cap = preview_source(&self.preview_source).len();
+        let mut widest = 0.0_f32;
+        let mut hidden_until = 0;
+        for section in self.sections.entries() {
+            let heading = &section.heading;
+            if heading.byte_range.end > cap {
+                break;
+            }
+            if heading.byte_range.start < hidden_until {
+                continue;
+            }
+            if self.sections.is_collapsed(&self.note.slug, section) {
+                hidden_until = section.body_byte_range.end;
+            }
+
+            let title = SharedString::from(heading.title.clone());
+            let text_width = measure_text_width(&title, note_heading_font_size(note_font, heading.level), window);
+            widest = widest.max(text_width + heading_indent(heading.level) + FOLD_CONTROL_WIDTH + 4.0);
+            if panel_width(widest) >= maximum {
+                return maximum;
+            }
+        }
+        panel_width(widest).min(maximum)
+    }
+
     pub(super) fn section_projection_revision(&self) -> u64 { self.sections.revision }
 
     pub(super) fn collapsed_heading_for_match(&self, range: &Range<usize>, cx: &App) -> Option<Range<usize>> {
@@ -218,7 +271,7 @@ impl NoteEditor {
                         .label(if control.collapsed { "▶" } else { "▼" })
                         .accessibility_label(control.label.clone())
                         .small()
-                        .w(px(30.))
+                        .w(px(FOLD_CONTROL_WIDTH))
                         .h(px(22.))
                         .p_0()
                         .on_click(move |_, window, app| {

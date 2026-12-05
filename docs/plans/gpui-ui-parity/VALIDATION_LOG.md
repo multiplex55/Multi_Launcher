@@ -2257,3 +2257,7 @@ The corrected Windows Nextest runner passed 16/16 checks for Details, alias edit
 ## P0.09 Attached Note Details sizing
 
 The corrected Windows runner passed 13/13 in run `e79ea7b9-ed74-4868-9cf3-f3d3b8db3c2c` for Note client geometry, Details, alias and link behavior and Todo placement. The locked application builds passed before and after the measured label-width and body-space adjustment. The [final Windows replay](evidence/visual/note-editor/README.md#attached-sizing-with-notes-details) verified Details expansion, retained dimensions after hiding and after manual resize, Details wheel scrolling and Backlinks tab continuity across Pop Out and Dock. Both GPUI candidate processes exited 0, and all three Notes and Todo seed hashes matched.
+
+## P0.09 Attached Note width for literal headings
+
+The corrected Windows runner passed 5/5 in run `1601b16d-ca7d-4773-9e35-dc071f430548`, covering workspace size and placement, literal heading mapping and fold behavior. The locked first and corrected fit candidates built. The [native replay](evidence/visual/note-editor/README.md#attached-width-from-literal-fold-headings) verified automatic Render and Split widths, single-line headings, and fold and expand. The corrected process exited 0 and the four Markdown fixtures and Todo JSON matched the stock copy.
