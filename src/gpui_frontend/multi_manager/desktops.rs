@@ -118,14 +118,16 @@ impl MultiManagerView {
         section.child(
             Button::new(SharedString::from(format!("mm-desktop-bind-{index}")))
                 .label("Bind / rebind…")
+                .dropdown_caret(true)
+                .w(px(130.0))
                 .small()
                 .h(px(28.0))
                 .disabled(disabled)
                 .dropdown_menu(move |mut menu, _, _| {
                     let catalog = match &catalog {
                         Ok(desktops) if !desktops.is_empty() => desktops,
-                        Ok(_) => return menu.item(PopupMenuItem::new("No desktops found").disabled(true)),
-                        Err(message) => return menu.item(PopupMenuItem::new(message.clone()).disabled(true)),
+                        Ok(_) => return menu.label("No desktops found"),
+                        Err(message) => return menu.min_w(px(218.0)).label(message.clone()),
                     };
                     for desktop in catalog.iter() {
                         let binding = VirtualDesktopBinding {

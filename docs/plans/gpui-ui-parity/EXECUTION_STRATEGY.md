@@ -14,6 +14,8 @@ Deliver complete GUI-by-GUI parity with the egui application through official GP
 
 ## Balanced agent allocation
 
+Use actual configured subagents for substantive implementation and independent review. Delegate architectural planning when warranted. On resumption, confirm configured roles through a real assignment and collect its result before relying on the handoff. The orchestrator may make trivial integration edits and owns the shared build and native desktop. Diagnose and record any delegation failure before considering direct substantive implementation.
+
 Maximize accepted milestones and verified capabilities per percentage point of weekly Codex allowance. Elapsed time is secondary. Spend more reasoning or compile longer when it improves verified outcomes within that allowance.
 
 At restart, check the installed Codex version, trusted project and user configuration, current custom definitions and effective session overrides. Record any limits that the runtime cannot confirm or that require a client or thread restart. Retire obsolete agents and confirm that earlier source, build and desktop operations have ended. Keep permissions and deliberate Plan mode settings.

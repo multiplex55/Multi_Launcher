@@ -324,6 +324,8 @@ It is complete when its acceptance criteria and required scoped verification hav
 
 # Sequential Write Rule
 
+For the GPUI parity migration, the primary agent orchestrates and delegates substantive source changes and regression fixes to the configured implementation roles. Use the configured planner for architectural decisions when warranted and a configured reviewer for independent checkpoint review. Confirm delegation by collecting actual agent results. The primary agent owns integration, checkpoints and serialized Windows Computer Use. Limit direct source edits to trivial integration or record a verified delegation blocker before taking on substantive implementation.
+
 Write-heavy implementation milestones affecting the same repository state must execute sequentially.
 
 Only one implementation agent should own source modifications for a shared milestone at a time. For GPUI parity, follow the [execution strategy](docs/plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation) when assigning independent packages with disjoint source and component ownership.
