@@ -1915,7 +1915,7 @@ impl NoteEditor {
             return Err("Finish the active Note Editor operation before changing windows.".to_owned());
         }
         let content = self.body.read(cx).value().to_string();
-        let body = cx.new(|cx| TextareaState::new(target_window, cx).context_menu(false).default_value(content).auto_grow(8, 24));
+        let body = cx.new(|cx| TextareaState::new(target_window, cx).prefer_word_breaks(cx).context_menu(false).default_value(content).auto_grow(8, 24));
         if self.committed_quick_notes_wrap.is_some() {
             body.update(cx, |body, cx| body.set_readonly(true, cx));
         }
@@ -2206,7 +2206,7 @@ impl NoteEditor {
         let Destination { note, identity, .. } = destination;
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
-        let body = cx.new(|cx| TextareaState::new(window, cx).context_menu(false).auto_grow(8, 24));
+        let body = cx.new(|cx| TextareaState::new(window, cx).prefer_word_breaks(cx).context_menu(false).auto_grow(8, 24));
         body.update(cx, |body, cx| {
             body.set_value(note.content.clone(), window, cx)
         });

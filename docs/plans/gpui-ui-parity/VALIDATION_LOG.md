@@ -2273,3 +2273,7 @@ The corrected Windows Nextest runner passed 3/3 on the final change in run `913e
 ## P0.09 Note window surface and vertical alignment
 
 The locked fast-dev application build passed. The [native GPUI replay](evidence/visual/note-editor/README.md#note-window-surface-and-vertical-alignment) reused the valid stock capture and verified title collapse and expand, drag resize, Split, source right-click and Escape. The process exited 0 and the callout and Todo hashes matched their seeds.
+
+## P0.09 Note source word wrapping
+
+The isolated locked Kit `wrap_width` selection passed 7/7, including the opt-in word break, Unicode fallback, default wrapping and incremental cache checks. The locked application build passed. The [paired Windows replay](evidence/visual/note-editor/README.md#source-word-wrapping-across-hosts) verified the stock line break, pointer editing, Undo and rehosting. The app exited 0 and all four Notes and Todo fixtures matched their stock copies.

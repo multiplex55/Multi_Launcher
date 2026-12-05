@@ -130,6 +130,10 @@ impl WrapMap {
     }
 
     /// Set the wrapping indent mode for continuation lines.
+    pub(super) fn prefer_word_breaks(&mut self, cx: &mut App) {
+        self.wrapper.prefer_word_breaks(cx);
+    }
+
     pub(super) fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
         self.wrapper.set_wrapping_indent(wrapping_indent, cx);
     }

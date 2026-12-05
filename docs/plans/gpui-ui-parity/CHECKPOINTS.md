@@ -3736,3 +3736,7 @@ Both frontends now use shared file URL resolution and checked Explorer selection
 ## P0.09 Note window surface and vertical alignment
 
 The locked fast-dev build and [matched native replay](evidence/visual/note-editor/README.md#note-window-surface-and-vertical-alignment) verified the window fill, toolbar and Split source placement, title collapse and expand, manual resize, right-click and Escape. GPUI exited 0 and the callout and Todo fixtures retained their seed hashes. [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.09 Note source word wrapping
+
+Plain Note source now prefers fitting word boundaries over later ASCII punctuation breaks. The matched Windows fixture reproduces the stock Todo-token wrap. Pointer editing, Undo, Pop Out and Dock passed. [Paired replay](evidence/visual/note-editor/README.md#source-word-wrapping-across-hosts) · [Windowing](DAILY_DRIVER_WINDOWING.md)

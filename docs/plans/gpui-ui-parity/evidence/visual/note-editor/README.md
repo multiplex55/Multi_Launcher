@@ -289,3 +289,9 @@ The locked GPUI candidate `3D72480C26CA40BFCC5316E6B7EE9F2D913AEC310B3345FC46D45
 Clicking the attached title arrow collapsed the Note to its title. A second click restored the exact frame. Dragging the resize handle widened it by 120 pixels and Split and right-click remained reachable.
 
 [GPUI Render](gpui/chrome-gpui-render.jpg) · [Stock Split](egui/toolbar-egui-callout-split-menu.jpg) · [GPUI Split](gpui/chrome-gpui-split-menu.jpg)
+
+### Source word wrapping across hosts
+
+The locked GPUI candidate `B96C1CB9EBD3A0E4F611ED2FDD5119B196178C2E4CD10FBC30D366C00C778C10` reproduced the stock line break in the matched Split fixture. The authored `@todo:parity-todo` moved as one token to the second visual line. The numeric positions and line spacing of the first source lines closely matched at the approximately 1246 × 320 GPUI frame and 1243 × 320 stock frame. Clicking within the second visual line and typing a Unicode marker edited the corresponding original byte location. Ctrl+Z restored the exact heading and source. Pop Out used the compact native frame. Dock restored the attached Split layout and retired the exact native child. Remaining gaps include preview block spacing and some menu geometry.
+
+[Stock Split](egui/literal-heading-egui-split.jpg) · [GPUI Split](gpui/source-word-wrap-gpui-split.jpg) · [GPUI after Dock](gpui/source-word-wrap-gpui-docked.jpg)

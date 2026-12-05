@@ -113,6 +113,7 @@ fn measured_wrap(
     text: &str,
     width: Pixels,
     wrapping_indent: WrappingIndent,
+    prefer_word_breaks: bool,
     mut measure: impl FnMut(&str) -> Pixels,
 ) -> MeasuredWrap {
     #[cfg(test)]
@@ -207,6 +208,17 @@ fn measured_wrap(
         if end == text.len() {
             break;
         }
+        let end = if prefer_word_breaks {
+            let fitting_words = words.partition_point(|&ix| ix <= end);
+            words[..fitting_words]
+                .iter()
+                .rev()
+                .copied()
+                .find(|&ix| text[..ix].chars().next_back().is_some_and(|ch| !ch.is_ascii_punctuation()))
+                .unwrap_or(end)
+        } else {
+            end
+        };
         result.push(gpui::Boundary {
             ix: end,
             next_indent: indent as u32,
@@ -349,6 +361,7 @@ pub(crate) struct TextWrapper {
     /// If is none, it means the text is not wrapped
     wrap_width: Option<Pixels>,
     wrapping_indent: WrappingIndent,
+    prefer_word_breaks: bool,
     /// Spaces per tab stop, so tabs are measured as they are drawn.
     tab_size: usize,
     /// The lines by split \n
@@ -369,6 +382,7 @@ impl TextWrapper {
             font_size,
             wrap_width,
             wrapping_indent: WrappingIndent::default(),
+            prefer_word_breaks: false,
             tab_size: TabSize::default().tab_size,
             lines: SumTree::new(&()),
             inline_metrics: Rc::from([]),
@@ -482,6 +496,15 @@ impl TextWrapper {
         self.update_all(&self.text.clone(), cx);
     }
 
+    pub(crate) fn prefer_word_breaks(&mut self, cx: &mut App) {
+        if !self.prefer_word_breaks {
+            self.prefer_word_breaks = true;
+            if self.is_prepared() {
+                self.update_all(&self.text.clone(), cx);
+            }
+        }
+    }
+
     /// Returns whether the tab size changed, and so the wrapping.
     pub(crate) fn set_tab_size(&mut self, tab_size: usize, cx: &mut App) -> bool {
         if tab_size == self.tab_size {
@@ -552,6 +575,7 @@ impl TextWrapper {
         let font = self.font.clone();
         let font_size = self.font_size;
         let wrapping_indent = self.wrapping_indent;
+        let prefer_word_breaks = self.prefer_word_breaks;
         let tab_stop = tab_stop_width(&text_system, &font, font_size, self.tab_size);
         self.update_lines(
             changed_text,
@@ -582,7 +606,7 @@ impl TextWrapper {
                     offset = range.end;
                 }
                 if fragments.is_empty() {
-                    return measured_wrap(line_str, wrap_width, wrapping_indent, |text| {
+                    return measured_wrap(line_str, wrap_width, wrapping_indent, prefer_word_breaks, |text| {
                         measurements.borrow_mut().measure(text, || {
                             let layout = text_system.layout_line(
                                 text,

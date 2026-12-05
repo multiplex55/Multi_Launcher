@@ -27,3 +27,8 @@ are preserved for other callers.
 Source-backed quote cards allow the Note callout header to keep the document
 selection and copy behavior. The existing decorative quote-card API remains
 available for callers with independent labels.
+
+Plain Note source opts into preferring ordinary word boundaries before
+punctuation. The display map still uses the existing shaped widths, cached
+wrap thresholds, Unicode breaks and complete-grapheme fallback. Default
+wrapping is retained for other inputs and for inline element runs.

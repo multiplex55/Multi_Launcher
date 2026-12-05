@@ -45,10 +45,25 @@ fn resize(wrapper: &mut TextWrapper, text: &Rope, width: Pixels, reuse: bool) ->
         reuse,
         &mut |line, width, _| {
             calls += 1;
-            measured_wrap(line, width, indent, measure)
+            measured_wrap(line, width, indent, false, measure)
         },
     );
     calls
+}
+
+#[test]
+fn preferred_words_move_before_a_fitting_dash_and_keep_oversized_fallback() {
+    let width = |part: &str| px(part.graphemes(true).count() as f32);
+    let source = "label alpha-beta";
+    let default = measured_wrap(source, px(13.0), WrappingIndent::None, false, width);
+    let preferred = measured_wrap(source, px(13.0), WrappingIndent::None, true, width);
+    assert_eq!(default.boundaries[0].ix, "label alpha-".len());
+    assert_eq!(preferred.boundaries[0].ix, "label ".len());
+
+    let oversized = measured_wrap("alpha-beta", px(7.0), WrappingIndent::None, true, width);
+    assert_eq!(oversized.boundaries[0].ix, "alpha-".len());
+    let unbroken = measured_wrap("a🦀bc", px(2.0), WrappingIndent::None, true, width);
+    assert_eq!(unbroken.boundaries[0].ix, "a🦀".len());
 }
 
 #[test]
@@ -60,7 +75,7 @@ fn oversized_words_keep_measurement_work_local() {
                 for width in [80., 256., 512.] {
                     let mut measured_bytes = 0;
                     let mut longest_probe = 0;
-                    let measured = measured_wrap(&text, px(width), indent, |part| {
+                    let measured = measured_wrap(&text, px(width), indent, false, |part| {
                         measured_bytes += part.len();
                         longest_probe = longest_probe.max(part.len());
                         px(part.len() as f32)

@@ -240,6 +240,11 @@ impl DisplayMap {
         self.rebuild_fold_projection();
     }
 
+    pub(crate) fn prefer_word_breaks(&mut self, cx: &mut App) {
+        self.wrap_map.prefer_word_breaks(cx);
+        self.rebuild_fold_projection();
+    }
+
     /// Set the wrapping indent for continuation lines.
     pub fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
         self.wrap_map.set_wrapping_indent(wrapping_indent, cx);

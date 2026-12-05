@@ -14298,6 +14298,12 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Prefer a fitting word boundary over a later punctuation break in plain text.
+    pub fn prefer_word_breaks(mut self, cx: &mut App) -> Self {
+        self.display_map.prefer_word_breaks(cx);
+        self
+    }
+
     /// Set how soft-wrapped continuation lines are indented, default is [`WrappingIndent::Same`]
     #[doc(hidden)]
     pub fn wrapping_indent(mut self, wrapping_indent: WrappingIndent) -> Self {
