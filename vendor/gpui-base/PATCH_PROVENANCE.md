@@ -17,3 +17,9 @@ The local Textarea also exposes a range reveal that centers laid-out source
 text while another control, such as Find, keeps keyboard focus. It uses the
 editor's wrapped rows and scroll bounds and leaves selection and history
 alone. Ordinary caret-follow behavior continues to use the existing path.
+
+The retained Note preview opts out of GFM bare-prose autolinking and default
+link underlines to match the stock Note presentation. Explicit Markdown links,
+angle-bracket autolinks, text selection and link activation remain available.
+The parser option participates in configuration identity. Both Kit defaults
+are preserved for other callers.

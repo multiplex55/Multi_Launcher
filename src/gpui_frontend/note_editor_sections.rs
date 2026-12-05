@@ -216,7 +216,11 @@ impl NoteEditor {
                     let key = control.key.clone();
                     let button = Button::new(SharedString::from(format!("note-fold-{heading}")))
                         .label(if control.collapsed { "▶" } else { "▼" })
-                        .accessibility_label(control.label.clone()).small().w(px(20.)).h(px(18.))
+                        .accessibility_label(control.label.clone())
+                        .small()
+                        .w(px(30.))
+                        .h(px(22.))
+                        .p_0()
                         .on_click(move |_, window, app| {
                             let _ = owner.update(app, |view, cx| {
                                 if mount.matches(&view.mount) && mount.is_current()

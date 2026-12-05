@@ -2884,6 +2884,33 @@ mod tests {
     }
 
     #[test]
+    fn disabling_gfm_autolink_literals_keeps_authored_links() {
+        let source = "www.example.com [label](https://example.com) <https://example.com>";
+        let extensions = MarkdownExtensions::default();
+        let literal_disabled = extensions.clone().gfm_autolink_literals(false);
+        assert!(!extensions.has_same_parser_configuration(&literal_disabled));
+
+        for (markdown_extensions, link_count) in [(extensions, 3), (literal_disabled, 2)] {
+            let mut cx = NodeContext {
+                markdown_extensions: Arc::new(markdown_extensions),
+                ..Default::default()
+            };
+            let document = parse(source, &mut cx).unwrap();
+            let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+                panic!("expected paragraph");
+            };
+            assert!(paragraph.text().starts_with("www.example.com"));
+            assert_eq!(
+                paragraph.children.iter()
+                    .flat_map(|child| &child.marks)
+                    .filter(|(_, mark)| mark.link.is_some())
+                    .count(),
+                link_count,
+            );
+        }
+    }
+
+    #[test]
     fn inline_html_formatting_tags_pair_across_siblings() {
         let source = "a <strong>b *c* <em>d</em></strong> e <b>f</b> <i>g</i> <del>h</del> <br> <strong>unclosed";
         let mut cx = NodeContext::default();

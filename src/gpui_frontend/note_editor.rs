@@ -4398,9 +4398,13 @@ impl Render for NoteEditor {
                 let font_size = self.note_font_size(cx);
                 let preview_style = TextViewStyle::from_theme(&gpui_kit::base::Theme::global(cx))
                     .with_link(appearance::to_hsla(appearance::current(cx).palette.hyperlink))
+                    .with_link_underline(false)
                     .with_heading(move |level| {
                         let mut style = gpui::StyleRefinement::default();
                         style.text.font_size = Some(note_heading_font_size(font_size, level).into());
+                        style.text.font_weight = Some(gpui::FontWeight::NORMAL);
+                        style.padding.top = Some(px(0.).into());
+                        style.padding.bottom = Some(px(0.).into());
                         style
                     });
                 let text = TextView::new(&self.preview)
@@ -4408,7 +4412,9 @@ impl Render for NoteEditor {
                     .line_height(font_size * 1.25)
                     .style(preview_style)
                     .selectable(true)
-                    .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+                    .markdown_extensions(
+                        MarkdownExtensions::default().raw_html(false).gfm_autolink_literals(false),
+                    )
                     .on_locate_reveal(move |line, window, app| {
                         if let Some(receipt) = &find_reveal {
                             window.defer(app, {

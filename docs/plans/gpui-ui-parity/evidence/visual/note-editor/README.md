@@ -164,3 +164,16 @@ In GPUI, pointer drag moved the Note to (117, 97) and the resize handle expanded
 | Quick Notes opens below the editor | [Capture](egui/placement-egui-stacked.jpg) | [Capture](gpui/placement-gpui-stacked.jpg) |
 
 [GPUI moved and resized after Dock](gpui/placement-gpui-docked.jpg) · [Stock rendered typography, folds, task, callout and bare www text](egui/placement-egui-render-reference.jpg)
+
+### Render typography, folds and task replay
+
+Explicit egui and GPUI used the same locked Windows candidate `E225100B80A223243B7E23CD206E8DC11081CFB89B151FD18176AD05741F69A9`, with identical starting fixtures and dark settings, matched 1518 × 969 launcher captures and an approximately 1427 × 558 Note at (17, 47). Details was hidden in both. GPUI closed the former large heading gaps and matched the stock link colors without the earlier persistent underlines. The `www.example.invalid/second` text is plain in both. The GPUI fold buttons now show full arrow glyphs. Clicking Café first hid its body and the nested section, and expanding restored both. Stock still groups the fold heading rows more tightly and draws a different expanded glyph and task checkbox. Its callout starts about 47 pixels higher than GPUI in this state.
+
+The preview checkbox changed the exact source marker to `[x]` in both frontends. GPUI Ctrl+Z from Split restored the original marker and the preview checkbox. Stock Ctrl+Z after switching from Render to Split left the checkbox selected in this replay, and a second pointer click restored it. The ordinary rendered Todo link still opened the exact task in both frontends. Stock placed the attached Todo below the wide editor, whereas GPUI overlapped the Note. Both isolated processes exited 0 and all three Notes and Todo JSON matched the seed hashes.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Matched Render with Details hidden | [Capture](egui/preview-egui-render-reference.jpg) | [Capture](gpui/preview-gpui-render-corrected.jpg) |
+| Checked task and authored marker in Split | [Capture](egui/preview-egui-task-checked-split.jpg) | [Capture](gpui/preview-gpui-task-checked-split.jpg) |
+
+[Stock preview Todo placement](egui/preview-egui-todo-open.jpg)

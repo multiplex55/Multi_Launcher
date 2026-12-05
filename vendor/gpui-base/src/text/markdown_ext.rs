@@ -250,6 +250,7 @@ pub struct MarkdownExtensions {
     enable_mdx: bool,
     enable_frontmatter: bool,
     disable_raw_html: bool,
+    disable_gfm_autolink_literals: bool,
     block_parsers: Vec<Arc<MarkdownBlockParserFn>>,
     block_renderers: HashMap<SharedString, Arc<MarkdownBlockRenderFn>>,
     inline_parsers: Vec<Arc<MarkdownInlineParserFn>>,
@@ -299,6 +300,14 @@ impl MarkdownExtensions {
     /// `<https://example.com>` are not HTML and still render as links.
     pub fn raw_html(mut self, enabled: bool) -> Self {
         self.disable_raw_html = !enabled;
+        self.bump_revision();
+        self
+    }
+
+    /// Control links inferred from bare prose. Explicit Markdown links and
+    /// CommonMark autolinks in angle brackets are still parsed.
+    pub fn gfm_autolink_literals(mut self, enabled: bool) -> Self {
+        self.disable_gfm_autolink_literals = !enabled;
         self.bump_revision();
         self
     }
@@ -427,6 +436,7 @@ impl MarkdownExtensions {
             && self.enable_mdx == other.enable_mdx
             && self.enable_frontmatter == other.enable_frontmatter
             && self.disable_raw_html == other.disable_raw_html
+            && self.disable_gfm_autolink_literals == other.disable_gfm_autolink_literals
             && self.block_parsers.len() == other.block_parsers.len()
             && self.block_renderers.len() == other.block_renderers.len()
             && self.inline_parsers.len() == other.inline_parsers.len()
@@ -471,6 +481,7 @@ impl MarkdownExtensions {
 
     pub(crate) fn parse_options(&self) -> ParseOptions {
         let mut options = ParseOptions::gfm();
+        options.constructs.gfm_autolink_literal = !self.disable_gfm_autolink_literals;
         options.constructs.frontmatter = self.enable_frontmatter;
         options.constructs.math_text = true;
         // Both fences or neither: with only `math_text` on, the inline

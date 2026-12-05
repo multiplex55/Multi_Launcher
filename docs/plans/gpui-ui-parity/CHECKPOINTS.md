@@ -3688,3 +3688,7 @@ The retained editor now exposes the stock Details links and editing paths, check
 ### G12 Note and Quick Notes attached placement
 
 Note Editor and Quick Notes use shared client-coordinate placement, with a paint translation at the workspace boundary. The paired Windows candidate matched the first attached frame origin and placed Quick Notes below the editor with the stock gap to within one pixel. GPUI retained the moved and resized frame through exact activation, Pop Out and Dock. Stock initial content-based expansion, preview typography and link treatment remain open. [Paired placement](evidence/visual/note-editor/README.md#attached-client-placement) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+### G12 Note Render heading and link presentation
+
+Matched Windows captures verified the smaller heading gaps, fully visible fold controls, unadorned bare www text, exact native checkbox-to-source mutation, and continued preview Todo activation. Stock still has tighter fold rhythm, a different checkbox surface, and distinct attached Todo placement. Carry the same fixture forward for those differences and the literal heading, task and callout requirements. [Paired replay](evidence/visual/note-editor/README.md#render-typography-folds-and-task-replay) · [Windowing](DAILY_DRIVER_WINDOWING.md)
