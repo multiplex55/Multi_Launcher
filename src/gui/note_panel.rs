@@ -34,7 +34,7 @@ use crate::plugins::note::{
     available_tags, extract_aliases, image_files, load_notes, note_alias_conflict_display_labels,
     note_cache_snapshot, note_cache_snapshot_with_version,
     note_link_menu_targets_snapshot_with_version, note_version, resolve_note_query, save_note,
-    save_note_image_asset, spawn_external,
+    save_note_image_asset, spawn_external, extract_editor_tags as extract_tags,
 };
 use crate::plugins::todo::{TODO_FILE, load_todos_or_last_good, todo_version};
 use crate::settings::{NoteSettings, NoteViewMode};
@@ -11334,28 +11334,6 @@ fn insert_tag_menu(
             }
         });
     inserted
-}
-
-fn extract_tags(content: &str) -> Vec<String> {
-    static TAG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"#([A-Za-z0-9_]+)").unwrap());
-    let mut tags: Vec<String> = Vec::new();
-    let mut in_code = false;
-    for line in content.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            continue;
-        }
-        for cap in TAG_RE.captures_iter(line) {
-            tags.push(cap[1].to_lowercase());
-        }
-    }
-    tags.sort();
-    tags.dedup();
-    tags
 }
 
 pub fn extract_links(content: &str) -> Vec<(String, String)> {

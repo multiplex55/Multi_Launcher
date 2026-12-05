@@ -5,6 +5,8 @@ mod find;
 mod sections;
 #[path = "note_editor_outline.rs"]
 mod outline;
+#[path = "note_editor_details.rs"]
+mod details;
 #[path = "note_editor_tasks.rs"]
 mod tasks;
 #[path = "note_editor_insert_link.rs"]
@@ -768,6 +770,7 @@ pub(super) struct NoteEditor {
     image_upload_in_progress: bool,
     find: find::FindOwner,
     sections: sections::Sections,
+    details: details::Details,
     outline: outline::Outline,
     preview: Entity<TextViewState>,
     preview_scroll: ScrollHandle,
@@ -808,6 +811,7 @@ pub(super) struct Owner {
     save_reservations: SaveReservationRegistry,
     next_window_id: u64,
     next_mount_generation: u64,
+    details_writes: details::DetailsWrites,
 }
 
 impl Owner {
@@ -1971,6 +1975,8 @@ impl NoteEditor {
         note_ui_state_path: PathBuf,
         images_as_links: bool,
         external_open: NoteExternalOpen,
+        show_details: bool,
+        more_limit: usize,
         save_on_close: bool,
         confirm_discard: bool,
         root: WeakEntity<RootWindow>,
@@ -2054,6 +2060,7 @@ impl NoteEditor {
             body,
             find,
             sections,
+            details: details::Details::new(show_details, more_limit),
             outline,
             preview,
             preview_scroll: ScrollHandle::new(),
@@ -2134,6 +2141,7 @@ impl NoteEditor {
     fn update_projected_preview(&mut self, cx: &mut Context<Self>) {
         self.clear_find_preview(cx);
         let source = self.body.read(cx).value();
+        if source != self.preview_source { self.details.invalidate_tags(); }
         self.sections.update_projection((source != self.preview_source).then_some(source.as_str()));
         self.preview_source = source;
         let (projected, map) = image_upload::project_rich_note_preview(
@@ -3747,6 +3755,7 @@ impl NoteEditor {
                     })),
             );
         }
+        toolbar = toolbar.child(self.render_details_toggle(cx));
         let toolbar = self.render_section_controls(toolbar, cx);
         panel = panel.child(toolbar.children(self.outline_toggle(cx)));
         if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
@@ -3927,6 +3936,7 @@ impl Render for NoteEditor {
                 }),
             );
         panel = self.render_header(panel, floating_suffix, window, cx);
+        panel = panel.children(self.render_details_tags(cx));
         let mut content = div()
             .flex()
             .flex_1()
@@ -5696,6 +5706,8 @@ impl RootWindow {
         let settings = self.search_catalog.note_settings.clone();
         let images_as_links = self.search_catalog.note_images_as_links;
         let external_open = self.search_catalog.note_external_open;
+        let show_details = self.search_catalog.note_show_details;
+        let more_limit = self.search_catalog.note_more_limit;
         let save = self.search_catalog.note_save_on_close;
         let confirm = self.search_catalog.note_confirm_discard;
         let visibility = self.root_visibility.clone();
@@ -5709,6 +5721,8 @@ impl RootWindow {
             note_ui_state_path,
             images_as_links,
             external_open,
+            show_details,
+            more_limit,
             save,
             confirm,
             owner,

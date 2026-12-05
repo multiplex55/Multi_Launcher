@@ -439,6 +439,16 @@ fn persist_template_file(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result
 }
 
 fn extract_tags(content: &str) -> Vec<String> {
+    extract_tags_matching(content, &TAG_RE)
+}
+
+/// Tags shown in a note editor's live Details strip.
+pub fn extract_editor_tags(content: &str) -> Vec<String> {
+    static HASH_TAG: Lazy<Regex> = Lazy::new(|| Regex::new(r"#([A-Za-z0-9_]+)").unwrap());
+    extract_tags_matching(content, &HASH_TAG)
+}
+
+fn extract_tags_matching(content: &str, pattern: &Regex) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     let mut in_code = false;
     for line in content.lines() {
@@ -450,7 +460,7 @@ fn extract_tags(content: &str) -> Vec<String> {
         if in_code {
             continue;
         }
-        for cap in TAG_RE.captures_iter(line) {
+        for cap in pattern.captures_iter(line) {
             if let Some(tag) = cap.get(1) {
                 tags.push(tag.as_str().to_lowercase());
             }

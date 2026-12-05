@@ -269,6 +269,8 @@ pub(crate) struct LauncherSearchStartup {
     pub note_settings: multi_launcher::settings::NoteSettings,
     pub note_images_as_links: bool,
     pub note_external_open: multi_launcher::plugins::note::NoteExternalOpen,
+    pub note_show_details: bool,
+    pub note_more_limit: usize,
     pub note_panel_default_size: (f32, f32),
     pub note_provider_settings: Option<serde_json::Value>,
     pub note_save_on_close: bool,
@@ -354,6 +356,8 @@ struct LauncherSearchCatalog {
     note_settings: multi_launcher::settings::NoteSettings,
     note_images_as_links: bool,
     note_external_open: multi_launcher::plugins::note::NoteExternalOpen,
+    note_show_details: bool,
+    note_more_limit: usize,
     note_panel_default_size: (f32, f32),
     note_provider_settings: Option<serde_json::Value>,
     note_save_on_close: bool,
@@ -464,6 +468,8 @@ impl LauncherSearchCatalog {
             note_settings: startup.note_settings,
             note_images_as_links: startup.note_images_as_links,
             note_external_open: startup.note_external_open,
+            note_show_details: startup.note_show_details,
+            note_more_limit: startup.note_more_limit,
             note_panel_default_size: startup.note_panel_default_size,
             note_provider_settings: startup.note_provider_settings,
             note_save_on_close: startup.note_save_on_close,
@@ -12702,6 +12708,11 @@ impl RootWindow {
         else {
             return Err("the Query Set outcome does not contain a new query".to_owned());
         };
+        self.set_launcher_query_and_local_focus(query, focus, window, cx);
+        Ok(())
+    }
+
+    fn set_launcher_query_and_local_focus(&mut self, query: String, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.query_history.reset();
         self.search_completion.clear_for_query_replacement();
         self.launcher_search_error = None;
@@ -12711,7 +12722,6 @@ impl RootWindow {
         if focus {
             self.query.focus_handle(cx).focus(window, cx);
         }
-        Ok(())
     }
 
     fn next_hash_mount_generation(&mut self) -> u64 {
@@ -23073,6 +23083,8 @@ mod tests {
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_external_open: multi_launcher::plugins::note::NoteExternalOpen::Wezterm,
+                note_show_details: multi_launcher::settings::default_note_show_details(),
+                note_more_limit: multi_launcher::settings::default_note_more_limit(),
                 note_images_as_links: false,
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
@@ -24088,6 +24100,8 @@ mod tests {
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_external_open: multi_launcher::plugins::note::NoteExternalOpen::Wezterm,
+                note_show_details: multi_launcher::settings::default_note_show_details(),
+                note_more_limit: multi_launcher::settings::default_note_more_limit(),
                 note_images_as_links: false,
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
@@ -24141,6 +24155,8 @@ mod tests {
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_external_open: multi_launcher::plugins::note::NoteExternalOpen::Wezterm,
+                note_show_details: multi_launcher::settings::default_note_show_details(),
+                note_more_limit: multi_launcher::settings::default_note_more_limit(),
                 note_images_as_links: false,
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
@@ -24362,6 +24378,8 @@ mod tests {
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_external_open: multi_launcher::plugins::note::NoteExternalOpen::Wezterm,
+                note_show_details: multi_launcher::settings::default_note_show_details(),
+                note_more_limit: multi_launcher::settings::default_note_more_limit(),
                 note_images_as_links: false,
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
@@ -24585,6 +24603,8 @@ mod tests {
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_external_open: multi_launcher::plugins::note::NoteExternalOpen::Wezterm,
+                note_show_details: multi_launcher::settings::default_note_show_details(),
+                note_more_limit: multi_launcher::settings::default_note_more_limit(),
                 note_images_as_links: false,
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
@@ -24647,6 +24667,8 @@ mod tests {
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_external_open: multi_launcher::plugins::note::NoteExternalOpen::Wezterm,
+                note_show_details: multi_launcher::settings::default_note_show_details(),
+                note_more_limit: multi_launcher::settings::default_note_more_limit(),
                 note_images_as_links: false,
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
@@ -25386,6 +25408,8 @@ mod tests {
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_external_open: multi_launcher::plugins::note::NoteExternalOpen::Wezterm,
+                note_show_details: multi_launcher::settings::default_note_show_details(),
+                note_more_limit: multi_launcher::settings::default_note_more_limit(),
                 note_images_as_links: false,
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
@@ -25470,6 +25494,8 @@ mod tests {
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_external_open: multi_launcher::plugins::note::NoteExternalOpen::Wezterm,
+                note_show_details: multi_launcher::settings::default_note_show_details(),
+                note_more_limit: multi_launcher::settings::default_note_more_limit(),
                 note_images_as_links: false,
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,

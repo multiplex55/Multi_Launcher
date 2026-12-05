@@ -124,6 +124,7 @@ pub enum ScopedSetting {
     NoteCalloutsEnabled,
     NoteDefaultViewMode,
     NoteExternalOpen,
+    NoteShowDetails,
     NoteOutlineSidebarEnabled,
     NoteOutlineSidebarDefaultOpen,
     NoteMaxOutlineDepth,
@@ -269,6 +270,7 @@ impl ScopedSetting {
             Self::NoteCalloutsEnabled => ("note", Some("callouts_enabled")),
             Self::NoteDefaultViewMode => ("note", Some("default_view_mode")),
             Self::NoteExternalOpen => ("plugin_settings", Some("note")),
+            Self::NoteShowDetails => ("note_show_details", None),
             Self::NoteOutlineSidebarEnabled => ("note", Some("outline_sidebar_enabled")),
             Self::NoteOutlineSidebarDefaultOpen => ("note", Some("outline_sidebar_default_open")),
             Self::NoteMaxOutlineDepth => ("note", Some("max_outline_depth")),
@@ -318,6 +320,7 @@ impl ScopedSetting {
             Self::NoteCollapsedSectionsPersist => Bool(settings.note.collapsed_sections_persist),
             Self::NoteCalloutsEnabled => Bool(settings.note.callouts_enabled),
             Self::NoteDefaultViewMode => NoteViewMode(settings.note.default_view_mode),
+            Self::NoteShowDetails => Bool(settings.note_show_details),
             Self::NoteExternalOpen => NoteExternalOpen(settings.plugin_settings.get("note")
                 .and_then(|value| serde_json::from_value::<NotePluginSettings>(value.clone()).ok()).unwrap_or_default().external_open),
             Self::NoteOutlineSidebarEnabled => Bool(settings.note.outline_sidebar_enabled),
@@ -364,7 +367,8 @@ impl ScopedSetting {
                 | Self::NoteCollapsedSectionsPersist
                 | Self::NoteCalloutsEnabled
                 | Self::NoteOutlineSidebarEnabled
-                | Self::NoteOutlineSidebarDefaultOpen,
+                | Self::NoteOutlineSidebarDefaultOpen
+                | Self::NoteShowDetails,
                 Bool(_),
             ) => true,
             (Self::FollowMouse | Self::StaticLocationEnabled | Self::MouseGesturesEnabled | Self::MouseGesturesPracticeMode | Self::MouseGesturesDebugLogging | Self::MouseGesturesShowTrail | Self::MouseGesturesShowHint | Self::ClipboardModifyHideAfterApply,
@@ -1190,7 +1194,8 @@ impl Settings {
         let note_external = seen.contains(&ScopedSetting::NoteExternalOpen);
         let note_field = seen.contains(&ScopedSetting::NoteImagesAsLinks)
             .then_some(ScopedSetting::NoteImagesAsLinks).or(note_preview_field)
-            .or(note_external.then_some(ScopedSetting::NoteExternalOpen));
+            .or(note_external.then_some(ScopedSetting::NoteExternalOpen))
+            .or(seen.contains(&ScopedSetting::NoteShowDetails).then_some(ScopedSetting::NoteShowDetails));
         let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
             .into_iter().find(|field| seen.contains(field));
         let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || note_field.is_some() || paste_field.is_some()

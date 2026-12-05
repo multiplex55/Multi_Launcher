@@ -3652,3 +3652,7 @@ Notes Settings saves the stock sidebar enable switch, future default-open switch
 ### P0.09 Live Note external editor preference
 
 Notes Settings exposes the stock Legacy note options combo. The checked typed write preserves adjacent raw JSON and changes the singular Note option only. An absent setting displays the default and malformed data disables the target with the stock reason. A matching save acknowledgement updates current and future editors and fences stale toolbar actions. Already accepted launch intent keeps its editor choice. Native Settings and launch replay remain open. [Evidence](VALIDATION_LOG.md#p009-live-note-external-editor-preference) · [Continuation](PROGRESS.md#current-resume-point) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+### P0.09 Note Details and live Tags
+
+The stock Details toggle retains local editor visibility and saves the default for future editors through an ordered checked write. Each accepted write holds restart admission through settlement. The Tags strip uses the shared stock editor parser against the current draft. It uses the saved expansion threshold and sends the stock tag query to Search without revealing a hidden launcher. Continue with the Links strip. Alias editing, Backlinks and paired Windows replay remain open. [Evidence](VALIDATION_LOG.md#p009-note-details-and-live-tags) · [Continuation](PROGRESS.md#current-resume-point) · [Windowing](DAILY_DRIVER_WINDOWING.md)
