@@ -73,3 +73,16 @@ Compact alias inputs, stock editor font and sizing controls, and native geometry
 The same stock candidate `70ADFF13…` opened the exact synthetic task from the Dashboard in a fresh copy of the Notes fixture. The 360 × 260 attached View Todos kept Sort, Filter and the bottom Close / Pop Out row fixed as the Tasks editor scrolled. The top showed Text and Priority. The lower scroll position exposed the stock Link note picker and Save / Cancel. [Stock editor top](egui/todo-exact-editor-top.jpg) · [stock lower controls](egui/todo-exact-editor-bottom.jpg)
 
 Pop Out produced a stock native window named `View Todos — 1`. Two screenshot-only captures showed a blank content area, and the accessibility query exposed only system chrome. This run verifies the attached editor and its scrolling. The content of the native stock editor and Dock remain open for matched replay. The source note and Todo store matched their untouched fixture hashes.
+
+### Unobstructed stock native Note and Todo
+
+Explicit egui on the same `70ADFF13…` candidate used a fresh copy of the dark Notes fixture with the original timestamps and both Paste Sequence shortcuts unset. The attached launcher capture measured 1518 × 969. In Split, A+ increased text size in source and preview without resizing the Details controls. The expanded attached editor popped out at the configured compact size, with outer bounds of 422 × 352 and the title `Note editor #1`. Dock retired the child and kept Split and the larger text.
+
+The launcher visibly overlaid the native Note child and produced the same apparent blank content previously observed for Todo. Minimizing the fixture launcher through its own window chrome exposed each native child for screenshot and pointer input. Launching the fixture outside the build sandbox was also necessary on this run because the sandboxed stock process received access denied when checking the current virtual desktop. Both findings apply to this candidate and controller session. DPI was not measured independently.
+
+Backlinks → Linked Todos → Open mounted the exact Todo editor. Native `View Todos — 1` measured 362 × 292. Sort, Filter and Close / Dock remained fixed when the Tasks editor scrolled. At the lower scroll position, Select existing note opened above its anchor with Parity Anchor, Parity Mention and Parity Peer in order. Choosing Peer appended `@note:parity-peer` to the draft. Dock retired the native child and retained the draft under the same Note. Cancel returned to the list, and the three note files and Todo store matched the untouched hashes. The pointer drag attempt produced no observed change to Priority.
+
+- [Attached Split after A+](egui/stock-note-split-font-plus.jpg)
+- [Native compact Note with Details](egui/stock-note-native-compact-clear.jpg)
+- [Native exact Todo editor](egui/stock-todo-native-exact-clear.jpg)
+- [Native Todo Link note popup](egui/stock-todo-native-link-picker.jpg)

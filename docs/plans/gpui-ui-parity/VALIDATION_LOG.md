@@ -2187,3 +2187,7 @@ Locked fast-dev library Nextest run `8a864570-fef1-4c6d-b8bd-16dff1bff71b` passe
 ### G12 Backlinks snippet offsets
 
 The same locked library run passed the frozen egui eager comparison and the corrected snippet test. A Unicode lowercase expansion can place the match at a different authored byte offset even when both strings have the same total byte length. The shared projection now maps the matched region back to the authored text before choosing valid snippet boundaries. This closes the offset gap recorded in the shared projection checkpoint. GPUI Backlinks and paired Windows verification remain open.
+
+### G12 stock native Notes and Todo reference
+
+The disposable egui `70ADFF13…` candidate rendered attached Split after A+, native Note at 422 × 352, and the native exact Todo editor at 362 × 292. Minimizing the overlapping fixture launcher recovered both child captures. Native Todo Link note appended the chosen Peer slug to the draft. Dock retained the text, and Cancel left the store and all three notes untouched. GPUI paired replay remains open. [Captures and controller observations](evidence/visual/note-editor/README.md#unobstructed-stock-native-note-and-todo)
