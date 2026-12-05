@@ -4,6 +4,10 @@ Use the [current resume point](PROGRESS.md#current-resume-point) and [Execution 
 
 Read and follow [EXECUTION_STRATEGY.md](EXECUTION_STRATEGY.md) before continuing, planning, implementing, reviewing, or verifying migration work. Include its link and relevant requirements in every agent handoff and continuation record.
 
+## P0.10 MultiManager workspace authoring
+
+GPUI workspace authoring now follows the stock control order. Paired Windows replay verified Disabled, Rotate, and byte-identical Save. Continue with expanded-row indentation, control wrapping, and desktop binding presentation alongside the remaining G24 native checks. [Workspace authoring replay](evidence/visual/multi-manager/README.md#workspace-authoring-controls)
+
 ## P0.10 Paired MultiManager workspace chrome
 
 The matched Windows captures exposed the attached title, workspace guidance, placement, wrapping, row and Search differences. The GPUI candidate now uses the stock-style title strip and workspace guidance. Live replay confirmed pointer collapse, keyboard expansion, workspace disclosure and Search focus restoration on Close. The grouped corrected Nextest run passed 22 MultiManager and Explorer delivery cases. Native cross-window Explorer drop remains open under P0.05. [Paired evidence](evidence/visual/multi-manager/README.md#december-5-paired-workspace-chrome) · [Windowing](DAILY_DRIVER_WINDOWING.md) · [Visual parity](VISUAL_PARITY.md)

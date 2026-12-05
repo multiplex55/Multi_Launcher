@@ -3415,10 +3415,11 @@ impl MultiManagerView {
     }
 
     #[inline(never)]
-    fn render_workspace_rotation(
+    fn render_workspace_checkbox(
         &self,
         index: usize,
         row: &MmWorkspace,
+        action: RowAction,
         cx: &mut Context<Self>,
     ) -> Checkbox {
         let mount = self.mount.clone();
@@ -3426,25 +3427,31 @@ impl MultiManagerView {
         let expected = row.clone();
         let weak = cx.weak_entity();
         let palette = appearance::current(cx).palette;
-        Checkbox::new("workspace-rotate")
-            .checked(row.rotate)
-            .disabled(self.pending)
-            .accessibility_label(format!("Rotate windows in {}", row.name))
+        let (id, label, checked) = if matches!(action, RowAction::ToggleRotation) {
+            ("workspace-rotate", "Rotate", row.rotate)
+        } else {
+            ("workspace-disabled", "Disabled", row.disabled)
+        };
+        Checkbox::new(id)
+            .checked(checked)
+            .disabled(self.pending || self.editing() || self.review.is_some())
+            .accessibility_label(format!("{label} for {}", row.name))
             .on_change(move |_, _, window, app| {
                 let _ = weak.update(app, |view, cx| {
                     if mount.is_current() && mount.matches(&view.mount) {
-                        view.row_action(RowAction::ToggleRotation, index, &expected, revision, window, cx);
+                        view.row_action(action, index, &expected, revision, window, cx);
                     }
                 });
             })
             .child(div().flex().items_center().gap_1()
-                .child(super::multi_manager_paths::preference_indicator(row.rotate, false, palette))
-                .child(Label::new("Rotate")))
+                .child(super::multi_manager_paths::preference_indicator(checked, false, palette).size(px(16.0)))
+                .child(Label::new(label).text_size(px(13.0))))
     }
 
     #[inline(never)]
-    fn render_workspace_actions(
+    fn append_workspace_actions(
         &self,
+        mut controls: Div,
         index: usize,
         row: &MmWorkspace,
         actions: &[(&str, RowAction)],
@@ -3452,7 +3459,6 @@ impl MultiManagerView {
     ) -> Div {
         let issued_revision = self.revision;
         let mount = self.mount.clone();
-        let mut controls = div().flex().flex_wrap().gap_1();
         for &(label, action) in actions {
         let expected = row.clone();
         let receipt = mount.clone();
@@ -3474,9 +3480,15 @@ impl MultiManagerView {
                 RowAction::Home | RowAction::Target => self.dirty() || !overlay_ready,
                 _ => false,
             };
+        let accessible = match action {
+            RowAction::Up => format!("Move {} up", row.name),
+            RowAction::Down => format!("Move {} down", row.name),
+            _ => label.to_owned(),
+        };
         controls = controls.child(
             Button::new(SharedString::from(format!("mm-{index}-{label}")))
                 .label(label)
+                .accessibility_label(accessible)
                 .small()
                 .disabled(unavailable)
                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -3573,15 +3585,15 @@ impl MultiManagerView {
             }
             if expanded {
                 card = card.child(Label::new("Workspace").text_size(px(16.0)));
-                let authoring = [
-                    ("Rename", RowAction::Rename),
-                    (if row.disabled { "Enable" } else { "Disable" }, RowAction::Toggle),
-                    ("Up", RowAction::Up),
-                    ("Down", RowAction::Down),
-                    ("Delete", RowAction::Delete),
-                ];
-                card = card.child(self.render_workspace_actions(index, row, &authoring, cx)
-                    .child(self.render_workspace_rotation(index, row, cx)));
+                let authoring = div().flex().flex_wrap().items_center().gap_1();
+                let authoring = self.append_workspace_actions(
+                    authoring, index, row, &[("Rename", RowAction::Rename)], cx,
+                ).child(self.render_workspace_checkbox(index, row, RowAction::Toggle, cx))
+                    .child(self.render_workspace_checkbox(index, row, RowAction::ToggleRotation, cx));
+                card = card.child(self.append_workspace_actions(
+                    authoring, index, row,
+                    &[("↑", RowAction::Up), ("↓", RowAction::Down), ("Delete", RowAction::Delete)], cx,
+                ));
                 let hotkey_label = row.hotkey.as_ref().map_or_else(
                     || "Hotkey".to_owned(),
                     |hotkey| format!("Hotkey: {}", hotkey.sequence().unwrap_or_default()),
@@ -3599,11 +3611,9 @@ impl MultiManagerView {
                     ("Move to Home", RowAction::Home),
                     ("Move to Target", RowAction::Target),
                 ];
-                card = card.child(self.render_workspace_actions(index, row, &operations, cx));
-                card = card.child(Label::new(format!(
-                    "Workspace ID: {} · Home: {:?} · Target: {:?}",
-                    row.id, row.home_rect, row.target_rect
-                )));
+                card = card.child(self.append_workspace_actions(
+                    div().flex().flex_wrap().gap_1(), index, row, &operations, cx,
+                ));
                 let shared_row = Arc::new(row.clone());
                 let overlay = self.overlays.iter().rev().find(|overlay| {
                     overlay_current(overlay, index, row, self.revision)

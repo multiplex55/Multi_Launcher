@@ -286,3 +286,14 @@ The locked GPUI candidate SHA-256 was `BD7E47277FFCC922214837E1DD8E4F672C4410957
 ### Paired Reload binding writeback
 
 Repeated both Windows runs with the inline-confirmation candidate (SHA-256 `BD7E47277FFCC922214837E1DD8E4F672C441095778BE1C8B9286D669AE12220`). The profiles began with identical files and only Beta bound. Both enabled Auto-reconnect without saving Settings, confirmed toolbar Reload, and exited with both windows connected. Auto-save and Save on launcher exit were off. Before exit, both binding files still had the seed hash. After exit, the two binding files matched byte-for-byte and contained the exact Alpha and Beta handles in workspace order. Parsed settings matched the seed, and the workspace bytes agreed across frontends. Both disposable launchers and target windows closed.
+
+## Workspace authoring controls
+
+On December 5, both frontends ran the stable launcher with the same disposable fixture at 1516 × 937 in the dark theme. The SHA-256 was `1900EA1E8A9BE2466EE9C40D257B15F24ABA00026714E11B5E8319F0D4A88F8F`. Both modes used the existing Computer Use identity.
+
+- Expanded workspace with unchecked Disabled and Rotate. [egui](egui/dec05-workspace-authoring.jpg) · [GPUI](gpui/dec05-workspace-authoring.jpg)
+- Both checkboxes checked with the workspace saved. [egui](egui/dec05-workspace-authoring-saved.jpg) · [GPUI](gpui/dec05-workspace-authoring-saved.jpg)
+
+Both modes saved byte-identical workspace JSON and preserved the binding bytes. GPUI preserved the settings bytes. Egui reformatted the existing window size on exit and preserved its values. The corrected Windows Nextest run passed all 18 selected MultiManager tests.
+
+GPUI now follows the stock authoring order and removes the internal workspace ID and geometry summary. The comparison leaves expanded-row indentation, button dimensions, wrapping of Delete, desktop binding presentation, and Save acknowledgement placement open.
