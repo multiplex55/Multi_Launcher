@@ -2183,3 +2183,7 @@ Locked fast-dev launcher Nextest run `d031e278-8f2a-4a8d-8c81-37064588968c` pass
 ### G23 Exact checked Todo entry save
 
 Locked fast-dev library Nextest run `8a864570-fef1-4c6d-b8bd-16dff1bff71b` passed eight selected Todo tests and two shared Backlinks tests. The Todo cases cover save after reorder, raw sibling and reference preservation, positional records and byte-identical no-op, missing or ambiguous IDs, late authority and source changes, and existing checked completion in both directions. This verifies the canonical write used by the retained editor. Windows interaction with that editor remains open. [Stock attached reference](evidence/visual/note-editor/README.md#stock-todo-entry-and-scroll-reference)
+
+### G12 Backlinks snippet offsets
+
+The same locked library run passed the frozen egui eager comparison and the corrected snippet test. A Unicode lowercase expansion can place the match at a different authored byte offset even when both strings have the same total byte length. The shared projection now maps the matched region back to the authored text before choosing valid snippet boundaries. This closes the offset gap recorded in the shared projection checkpoint. GPUI Backlinks and paired Windows verification remain open.

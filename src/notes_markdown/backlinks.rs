@@ -68,28 +68,27 @@ pub(crate) fn extract_snippet_around(content: &str, needle: &str) -> String {
         observer.record_materialized_string(NoteRefreshStringClass::Snippet, &needle_lower);
     }
     if let Some(pos) = lower.find(&needle_lower) {
-        let mut start = pos.saturating_sub(WINDOW);
-        let mut end = (pos + needle_lower.len() + WINDOW).min(compact.len());
-        if compact.get(start..end).is_none() {
-            // Preserve valid stock byte windows. On an invalid range, map the
-            // lowercase match to source characters before establishing new edges.
+        let lowercase_end = pos + needle_lower.len();
+        let mut match_start = pos;
+        let mut match_end = lowercase_end;
+        if !compact.get(..lowercase_end).is_some_and(str::is_ascii) {
+            // Lowercasing can move a match even when the resulting byte
+            // offsets happen to be valid boundaries in the authored text.
             let mut lowercase_offset = 0;
-            let mut match_start = None;
-            let mut match_end = compact.len();
             for (offset, character) in compact.char_indices() {
+                let character_start = lowercase_offset;
                 lowercase_offset += character.to_lowercase().map(char::len_utf8).sum::<usize>();
-                if lowercase_offset > pos && match_start.is_none() {
-                    match_start = Some(offset);
+                if (character_start..lowercase_offset).contains(&pos) {
+                    match_start = offset;
                 }
-                if lowercase_offset >= pos + needle_lower.len() {
+                if lowercase_offset >= lowercase_end {
                     match_end = offset + character.len_utf8();
                     break;
                 }
             }
-            let match_start = match_start.unwrap_or(match_end);
-            start = compact.floor_char_boundary(match_start.saturating_sub(WINDOW));
-            end = compact.ceil_char_boundary((match_end + WINDOW).min(compact.len()));
         }
+        let start = compact.floor_char_boundary(match_start.saturating_sub(WINDOW));
+        let end = compact.ceil_char_boundary((match_end + WINDOW).min(compact.len()));
         let mut out = compact[start..end].trim().to_string();
         #[cfg(test)]
         if let Some(observer) = &observer {
@@ -551,5 +550,14 @@ mod tests {
         let snippet = extract_snippet_around(&expanded, "[[target]]");
         assert!(snippet.starts_with('…'));
         assert!(snippet.ends_with("[[TARGET]]"));
+
+        let padded = format!("{expanded} {}", "x".repeat(200));
+        let snippet = extract_snippet_around(&padded, "[[target]]");
+        assert!(snippet.starts_with('…') && snippet.ends_with('…'));
+        assert!(snippet.contains("[[TARGET]]"));
+
+        let balanced = format!("{padded}{}", "K".repeat(70));
+        assert_eq!(balanced.len(), balanced.to_lowercase().len());
+        assert_eq!(extract_snippet_around(&balanced, "[[target]]"), snippet);
     }
 }

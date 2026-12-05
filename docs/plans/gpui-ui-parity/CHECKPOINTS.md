@@ -3676,3 +3676,7 @@ The exact `todo view` Search action mounts a single retained View Todos utility 
 ### G23 Exact checked Todo entry save
 
 The shared Todo owner binds editing to the complete current record behind one unique stable ID. Its checked transaction preserves positional and object records, unknown fields and independent rows. It uses the stock Text, Priority, Tags and textual Note reference semantics. A changed target or revoked authority leaves the file untouched. The same record can be saved after unrelated changes or reordering. Continue with the retained editor and exact Note-origin delivery. [Evidence](VALIDATION_LOG.md#g23-exact-checked-todo-entry-save) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+### G12 Backlinks snippet offsets
+
+The shared projection retains the authored match when Unicode lowercasing changes the byte offset, including when a later contraction balances an earlier expansion. The frozen eager comparison and focused Unicode cases passed. The next retained Backlinks checkpoint uses this projection for all three tabs. [Evidence](VALIDATION_LOG.md#g12-backlinks-snippet-offsets)
