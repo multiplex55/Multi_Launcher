@@ -29,7 +29,7 @@ pub use store::{
     SettingsBooleanPreference, SettingsBooleanSaveAcknowledgement, SettingsBooleanSaveError,
     SettingsBooleanSaveRequest, SettingsBooleanSaveToken,
     StatelessPlugin, PluginMembershipSnapshot, PluginMembershipRequest, PluginMembershipError, PluginMembershipAcknowledgement,
-    MultiManagerPaths, MultiManagerPathsSnapshot, MultiManagerPathsAcknowledgement, MultiManagerPathsError,
+    MultiManagerDiagnostics, MultiManagerPaths, MultiManagerPathsSnapshot, MultiManagerPathsAcknowledgement, MultiManagerPathsError,
     CalculationPadFormatAcknowledgement, CalculationPadFormatError, CalculationPadFormatSnapshot,
     CalculationPadResultFormat,
 };

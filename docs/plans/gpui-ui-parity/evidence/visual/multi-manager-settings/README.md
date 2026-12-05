@@ -1,5 +1,9 @@
 # MultiManager Settings
 
+## Force recapture prompt and developer debugging
+
+The locked Windows candidate `BC84D026E192F40BAEB292AC21ED6E355D68CF36BDC68AB508562755757EA043` placed both stock controls between Save on launcher exit and Hotkey poll interval. On the paired dark 1516 × 937 fixture, GPUI checked and saved both values. A separate stock process displayed both GPUI-saved values as checked. Comparing the parsed documents found only the two intended Settings keys changed. Workspace and binding hashes matched their seeds. Corrected Nextest run `095c53ef-5fa8-4d4a-adc5-e531f91f2f5c` passed all 18 selected tests, including object and positional writes and stale draft rejection. The stock footer and live application of other settings remain open. [GPUI Save](gpui/dec05-diagnostics.jpg) · [Stock readback](egui/dec05-diagnostics.jpg)
+
 ## December 5 attached geometry
 
 Both frontends opened the same disposable profile at (17, 47) in a 340 × 420 attached frame on the 1516 × 937 Windows launcher. GPUI candidate `629F05207C5BDA279EDC52E0E68BBE0239078674D90DDE07A5CD0A6EF4C27463` aligns the title and disclosure. A pointer resize to 391 × 471 wrote only the Settings size preference under its stock key. Cancel returned to Search and workspace and binding hashes matched the fixture. Stock egui opened the copied geometry at 391 × 471. The locked build passed and the corrected Windows runner passed 18 selected cases in run `cc74b73a-b4f5-414c-b8d7-ed4485f8d997`. The control order, live setting effects and footer still differ. [Stock default](egui/dec05-aligned.jpg) · [GPUI default](gpui/dec05-aligned.jpg) · [Stock size readback](egui/dec05-size-readback.jpg)

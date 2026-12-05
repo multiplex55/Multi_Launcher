@@ -16,7 +16,7 @@ mod plugin_membership;
 pub use plugin_membership::{StatelessPlugin, PluginMembershipSnapshot, PluginMembershipRequest, PluginMembershipError, PluginMembershipAcknowledgement};
 #[path = "multi_manager_paths.rs"]
 mod multi_manager_paths;
-pub use multi_manager_paths::{MultiManagerPaths, MultiManagerPathsSnapshot, MultiManagerPathsAcknowledgement, MultiManagerPathsError};
+pub use multi_manager_paths::{MultiManagerDiagnostics, MultiManagerPaths, MultiManagerPathsSnapshot, MultiManagerPathsAcknowledgement, MultiManagerPathsError};
 pub(crate) use multi_manager_paths::with_checked_multi_manager_sources;
 #[path = "calculation_pad_format.rs"]
 mod calculation_pad_format;

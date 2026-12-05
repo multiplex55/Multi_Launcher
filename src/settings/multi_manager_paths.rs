@@ -8,6 +8,12 @@ pub struct MultiManagerPaths {
     pub workspaces: String,
     pub bindings: String,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MultiManagerDiagnostics {
+    pub developer_debugging: bool,
+    pub show_force_recapture_prompt: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultiManagerPathsSnapshot {
     pub paths: MultiManagerPaths,
@@ -18,8 +24,9 @@ pub struct MultiManagerPathsSnapshot {
     pub auto_save: bool,
     pub save_on_exit: bool,
     pub hide_launcher_before_toggle: bool,
+    pub diagnostics: MultiManagerDiagnostics,
     path: PathBuf,
-    owned: [Option<String>; 9],
+    owned: [Option<String>; 11],
     positional: bool,
     group_positional: bool,
 }
@@ -233,6 +240,8 @@ fn inspect(
                 a.get(3).map(|v| v.get().to_owned()),
                 a.get(4).map(|v| v.get().to_owned()),
                 a.get(9).map(|v| v.get().to_owned()),
+                a.get(5).map(|v| v.get().to_owned()),
+                a.get(6).map(|v| v.get().to_owned()),
             ]
         }
         Some(raw) => {
@@ -247,6 +256,8 @@ fn inspect(
                 o.get("auto_save").map(|v| v.get().to_owned()),
                 o.get("save_on_exit").map(|v| v.get().to_owned()),
                 o.get("hide_launcher_before_toggle").map(|v| v.get().to_owned()),
+                o.get("developer_debugging").map(|v| v.get().to_owned()),
+                o.get("show_force_recapture_prompt").map(|v| v.get().to_owned()),
             ]
         }
     };
@@ -263,6 +274,10 @@ fn inspect(
             auto_save: settings.multi_manager.auto_save,
             save_on_exit: settings.multi_manager.save_on_exit,
             hide_launcher_before_toggle: settings.multi_manager.hide_launcher_before_toggle,
+            diagnostics: MultiManagerDiagnostics {
+                developer_debugging: settings.multi_manager.developer_debugging,
+                show_force_recapture_prompt: settings.multi_manager.show_force_recapture_prompt,
+            },
             path: path.to_owned(),
             owned,
             positional: matches!(root, Root::Positional(_)),
@@ -291,7 +306,7 @@ impl Settings {
         desired: &MultiManagerPaths,
         current: impl Fn() -> bool,
     ) -> Result<MultiManagerPathsAcknowledgement, MultiManagerPathsError> {
-        save(path.as_ref(), baseline, desired, None, None, None, None, None, None, None, None, current)
+        save(path.as_ref(), baseline, desired, None, None, None, None, None, None, None, None, None, current)
     }
     pub fn save_multi_manager_settings_checked(
         path: impl AsRef<Path>,
@@ -300,7 +315,7 @@ impl Settings {
         auto_reconnect_on_load: bool,
         current: impl Fn() -> bool,
     ) -> Result<MultiManagerPathsAcknowledgement, MultiManagerPathsError> {
-        save(path.as_ref(), baseline, desired, Some(auto_reconnect_on_load), None, None, None, None, None, None, None, current)
+        save(path.as_ref(), baseline, desired, Some(auto_reconnect_on_load), None, None, None, None, None, None, None, None, current)
     }
     pub(crate) fn save_multi_manager_paths_cancellable(
         path: &Path,
@@ -313,13 +328,14 @@ impl Settings {
         auto_save: Option<bool>,
         save_on_exit: Option<bool>,
         hide_launcher_before_toggle: Option<bool>,
+        diagnostics: Option<MultiManagerDiagnostics>,
         token: &SettingsBooleanSaveToken,
         current: impl Fn() -> bool,
     ) -> Result<MultiManagerPathsAcknowledgement, MultiManagerPathsError> {
         if !token.mark_waiting_for_settings() {
             return Err(MultiManagerPathsError::Canceled);
         }
-        save(path, baseline, desired, auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, hotkey_poll_ms, auto_save, save_on_exit, hide_launcher_before_toggle, Some(token), current)
+        save(path, baseline, desired, auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, hotkey_poll_ms, auto_save, save_on_exit, hide_launcher_before_toggle, diagnostics, Some(token), current)
     }
 }
 fn save(
@@ -333,6 +349,7 @@ fn save(
     auto_save: Option<bool>,
     save_on_exit: Option<bool>,
     hide_launcher_before_toggle: Option<bool>,
+    diagnostics: Option<MultiManagerDiagnostics>,
     token: Option<&SettingsBooleanSaveToken>,
     current: impl Fn() -> bool,
 ) -> Result<MultiManagerPathsAcknowledgement, MultiManagerPathsError> {
@@ -351,7 +368,7 @@ fn save(
         && actual.owned[..2] == baseline.owned[..2]
         && actual.positional == baseline.positional
         && actual.group_positional == baseline.group_positional;
-    if !paths_match || ((auto_reconnect_on_load.is_some() || ignore_launcher_capture.is_some() || runtime_enabled.is_some() || hotkey_poll_ms.is_some() || auto_save.is_some() || save_on_exit.is_some() || hide_launcher_before_toggle.is_some()) && actual != *baseline) {
+    if !paths_match || ((auto_reconnect_on_load.is_some() || ignore_launcher_capture.is_some() || runtime_enabled.is_some() || hotkey_poll_ms.is_some() || auto_save.is_some() || save_on_exit.is_some() || hide_launcher_before_toggle.is_some() || diagnostics.is_some()) && actual != *baseline) {
         return Err(MultiManagerPathsError::Conflict);
     }
     let auto_reconnect_on_load = auto_reconnect_on_load.unwrap_or(actual.auto_reconnect_on_load);
@@ -377,9 +394,12 @@ fn save(
     let save_on_exit = save_on_exit.unwrap_or(actual.save_on_exit);
     let save_on_exit_changed = save_on_exit != actual.save_on_exit;
     let hide_launcher_before_toggle = hide_launcher_before_toggle.unwrap_or(actual.hide_launcher_before_toggle);
+    let diagnostics = diagnostics.unwrap_or(actual.diagnostics);
+    let developer_changed = diagnostics.developer_debugging != actual.diagnostics.developer_debugging;
+    let force_prompt_changed = diagnostics.show_force_recapture_prompt != actual.diagnostics.show_force_recapture_prompt;
     let hide_changed = hide_launcher_before_toggle != actual.hide_launcher_before_toggle;
     let preferences_changed = auto_changed || capture_changed || runtime_changed || poll_changed
-        || auto_save_changed || save_on_exit_changed || hide_changed;
+        || auto_save_changed || save_on_exit_changed || hide_changed || developer_changed || force_prompt_changed;
     let source_basis = if paths_changed || !preferences_changed {
         if desired.workspaces.trim().is_empty() || desired.bindings.trim().is_empty() {
             return Err(MultiManagerPathsError::Store("Source paths cannot be empty".into()));
@@ -450,6 +470,10 @@ fn save(
         .map_err(|e| MultiManagerPathsError::Store(e.to_string()))?;
     let hide_raw = serde_json::value::to_raw_value(&hide_launcher_before_toggle)
         .map_err(|e| MultiManagerPathsError::Store(e.to_string()))?;
+    let developer_raw = serde_json::value::to_raw_value(&diagnostics.developer_debugging)
+        .map_err(|e| MultiManagerPathsError::Store(e.to_string()))?;
+    let force_prompt_raw = serde_json::value::to_raw_value(&diagnostics.show_force_recapture_prompt)
+        .map_err(|e| MultiManagerPathsError::Store(e.to_string()))?;
     let new_group = if old.is_some_and(|v| v.get().trim_start().starts_with('[')) {
         let mut a: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(old.unwrap().get())
             .map_err(|e| MultiManagerPathsError::Store(e.to_string()))?;
@@ -461,6 +485,10 @@ fn save(
             9
         } else if poll_changed {
             8
+        } else if force_prompt_changed {
+            7
+        } else if developer_changed {
+            6
         } else if save_on_exit_changed {
             5
         } else if auto_save_changed {
@@ -477,7 +505,8 @@ fn save(
                 2 => serde_json::value::to_raw_value(&actual.paths.bindings),
                 3 => serde_json::value::to_raw_value(&actual.auto_save),
                 4 => serde_json::value::to_raw_value(&actual.save_on_exit),
-                5 | 6 => serde_json::value::to_raw_value(&false),
+                5 => serde_json::value::to_raw_value(&actual.diagnostics.developer_debugging),
+                6 => serde_json::value::to_raw_value(&actual.diagnostics.show_force_recapture_prompt),
                 7 => serde_json::value::to_raw_value(&actual.hotkey_poll_ms),
                 8 => serde_json::value::to_raw_value(&actual.auto_reconnect_on_load),
                 9 => serde_json::value::to_raw_value(&actual.hide_launcher_before_toggle),
@@ -513,6 +542,12 @@ fn save(
         if hide_changed {
             a[9] = hide_raw;
         }
+        if developer_changed {
+            a[5] = developer_raw;
+        }
+        if force_prompt_changed {
+            a[6] = force_prompt_raw;
+        }
         serde_json::value::to_raw_value(&a)
     } else {
         let mut o = match old {
@@ -547,6 +582,12 @@ fn save(
         if capture_changed {
             o.insert("ignore_launcher_window_on_capture".into(), capture_raw);
         }
+        if developer_changed {
+            o.insert("developer_debugging".into(), developer_raw);
+        }
+        if force_prompt_changed {
+            o.insert("show_force_recapture_prompt".into(), force_prompt_raw);
+        }
         serde_json::value::to_raw_value(&o)
     }
     .map_err(|e| MultiManagerPathsError::Store(e.to_string()))?;
@@ -575,6 +616,7 @@ fn save(
         || expected.auto_save != auto_save
         || expected.save_on_exit != save_on_exit
         || expected.hide_launcher_before_toggle != hide_launcher_before_toggle
+        || expected.diagnostics != diagnostics
     {
         return Err(MultiManagerPathsError::Store(
             "MultiManager paths failed round trip".into(),
@@ -754,11 +796,45 @@ mod tests {
         std::fs::write(dir.path().join("broken.json"), b"broken").unwrap();
 
         let baseline = Settings::multi_manager_paths_snapshot(&path).unwrap();
-        let ack = save(&path, &baseline, &baseline.paths, None, None, None, None, Some(false), None, None, None, || true).unwrap();
+        let ack = save(&path, &baseline, &baseline.paths, None, None, None, None, Some(false), None, None, None, None, || true).unwrap();
         assert!(!ack.snapshot.auto_save);
         group[3] = serde_json::json!(false);
         let result: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(result, serde_json::json!({"multi_manager": group, "opaque": 9}));
+    }
+
+    #[test]
+    fn diagnostics_update_only_the_stock_fields_and_reject_a_stale_draft() {
+        for mut document in [
+            serde_json::json!({"multi_manager": {"workspaces_path": "workspaces.json", "opaque": 7}, "opaque": 9}),
+            serde_json::json!({"multi_manager": [true, "workspaces.json", "bindings.json", true, false, false, false, 75, true, false, true], "opaque": 9}),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            let baseline = Settings::multi_manager_paths_snapshot(&path).unwrap();
+            let diagnostics = MultiManagerDiagnostics {
+                developer_debugging: true,
+                show_force_recapture_prompt: true,
+            };
+            let save_draft = || save(
+                &path, &baseline, &baseline.paths, None, None, None, None,
+                None, None, None, Some(diagnostics), None, || true,
+            );
+            assert_eq!(save_draft().unwrap().snapshot.diagnostics, diagnostics);
+            let group = &mut document["multi_manager"];
+            if group.is_array() {
+                group[5] = true.into();
+                group[6] = true.into();
+            } else {
+                group["developer_debugging"] = true.into();
+                group["show_force_recapture_prompt"] = true.into();
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), document);
+            assert!(matches!(save_draft(), Err(MultiManagerPathsError::Conflict)));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]
@@ -770,7 +846,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"multi_manager": group.clone(), "opaque": 9})).unwrap()).unwrap();
         std::fs::write(dir.path().join("broken.json"), b"broken").unwrap();
         let baseline = Settings::multi_manager_paths_snapshot(&path).unwrap();
-        let ack = save(&path, &baseline, &baseline.paths, None, Some(false), None, None, None, None, None, None, || true).unwrap();
+        let ack = save(&path, &baseline, &baseline.paths, None, Some(false), None, None, None, None, None, None, None, || true).unwrap();
         assert!(!ack.snapshot.ignore_launcher_capture);
         let result: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         for index in 0..11 {
