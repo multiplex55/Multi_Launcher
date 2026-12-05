@@ -10,7 +10,7 @@ This directive clarifies the visual and structural expectations for the GPUI mig
 
 The GPUI implementation is progressing well functionally, but several interfaces look and feel substantially different from their existing egui counterparts.
 
-I want GPUI to provide a cleaner native implementation of the familiar Multi Launcher interface, rather than a substantially reorganized application that happens to provide equivalent operations.
+GPUI replaces the frontend technology. It should reproduce the appearance, organization and behavior of the existing Multi Launcher interface as closely as technically achievable.
 
 The existing egui UI should remain the authoritative reference for the placement, organization, grouping, information density, and ordinary interaction of each plugin interface.
 
@@ -37,7 +37,7 @@ If live desktop capture is unavailable, record the limitation and continue eligi
 
 ## 3. Preserve structural layout
 
-Preserve the established egui organization wherever it is appropriate to the underlying workflow.
+Preserve the established egui organization on every applicable workflow.
 
 This includes:
 
@@ -65,17 +65,7 @@ Preserve intentional embedded, floating attached, native Pop Out/Dock, and modal
 
 ## 4. Visual appearance
 
-Use the existing GPUI design system, semantic theme mapping, and GPUI Kit components.
-
-Improve component styling where appropriate, including typography, borders, icons, hover states, focus feedback, and visual consistency.
-
-However, prioritize recognizable organization over framework-default layouts.
-
-The GPUI version should feel like a modernized version of the same application.
-
-Pixel-identical rendering is not required. Material differences in the placement and grouping of controls, window proportions, density, or ordinary interaction should be corrected or explicitly justified.
-
-Preserve configured themes, text size, density, and relevant preferences.
+Use shared components and semantic theme mapping where they reproduce the egui reference. Use custom GPUI composition where framework defaults differ materially. Match typography, colors, borders, icons, hover, disabled and focus states, spacing, density, and configured preferences. Correct meaningful discrepancies and keep unavoidable differences open under the [Execution Directive](EXECUTION_DIRECTIVE.md#replicate-egui).
 
 ## 5. Persist actual screenshot references
 
@@ -117,6 +107,10 @@ Short recordings may supplement screenshots when an interaction or animation can
 ## 6. Timing and maturity requirements
 
 Adopt this directive immediately at the next coherent checkpoint.
+
+Before advancing from the Notes family, compare actual egui and GPUI Quick Notes and Note Editor states, including representative Details, Links, Aliases, Backlinks and editor workflows. Use equivalent disposable fixtures, configuration, window dimensions, DPI and themes. Compare control placement and dimensions, spacing, color, typography, density, menus, context menus, scrolling, and window behavior. Exercise right-click menus, keyboard navigation, editing, resizing, and Pop Out or Undock and Dock with actual Windows input. Correct meaningful differences in a grouped build and replay. Follow this cycle for each later family at its coherent checkpoint so the visual queue stays bounded.
+
+When capture or input fails, diagnose the affected controller operation separately and retry with an owned fixture. Keep the affected visual acceptance open if useful observation cannot be restored, and continue independently actionable implementation. Reuse applicable native evidence and selectively reverify important earlier behavior with the corrected Windows launcher runner in the relevant grouped checkpoint.
 
 Do not restart completed implementation or interrupt an unsafe in-progress native transition.
 

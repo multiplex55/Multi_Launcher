@@ -26,3 +26,14 @@ The bounded Split candidate built over `0d85446e8` used SHA-256 `38C09DB23A042CB
 The same bounded Split artifact also verified native-parent Open and Save. From popped-out Quick Notes, Open activated a separate Note Editor for the exact synthetic row while leaving Quick Notes open. In Edit, Save persisted a synthetic new paragraph to the expected fixture file. Closing the editor showed the updated content in Quick Notes. Filtering on the new paragraph and reopening the note read the saved source. The disposable note was restored after the launcher exited.
 
 - [Native Note Editor after Save](gpui/native-parent-save.jpg)
+
+## Stock Outline capture with working Windows input
+
+On December 4, 2026 the verified Windows candidate at SHA-256 `6ACED752B967E839BE78E08C1FD11D99BF3A941CEFE2E3856C0D61E1C5DA1D98` ran explicitly with egui. The disposable dark profile fixed the launcher position and requested 1516 × 937, started with Outline open, and disabled both Paste Sequence shortcuts. The captured outer windows measured 1518 × 969 for the launcher and 422 × 352 for the native child. The diagnostic did not independently measure DPI. The fixture note contained duplicate Café headings and a nested branch.
+
+Search opened the exact synthetic note. Split widened the attached editor and exposed the left Outline, source and preview. Right-click in the source showed Markdown, Insert link, Insert image, Link todo and Insert tag. Escape dismissed the menu. Pop Out opened a separate native Note Editor with Split and Outline retained. Dock returned the editor to the launcher and retired the child. The note hash remained unchanged.
+
+- [Stock attached Split source menu](egui/outline-split-source-menu.jpg)
+- [Stock native Split with Outline](egui/outline-native-split.jpg)
+
+These captures establish the stock reference and restore a usable screenshot and pointer path. The consolidated current-candidate GPUI comparison remains open.
