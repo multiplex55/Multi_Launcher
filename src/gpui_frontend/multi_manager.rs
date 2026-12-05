@@ -1634,29 +1634,11 @@ impl MultiManagerView {
                     if current {
                         match result {
                             Ok(plan) => {
-                                let plan = Arc::new(plan);
-                                let replacements = plan
-                                    .rows()
-                                    .iter()
-                                    .filter_map(|row| {
-                                        let index = row.index();
-                                        view.rows.get(index).cloned().map(|expected| {
-                                            PlacementOverlay {
-                                                index,
-                                                revision,
-                                                expected,
-                                                source: OverlaySource::Restore(plan.clone()),
-                                            }
-                                        })
-                                    })
-                                    .collect::<Vec<_>>();
-                                replace_restore_entries(&mut view.overlays, replacements, |old| {
-                                    matches!(&old.source, OverlaySource::Restore(_))
-                                });
                                 view.message = Some(format!(
                                     "Restored {} window(s), skipped {}.",
                                     plan.bound, plan.skipped
                                 ));
+                                view.install_restore_overlay(plan);
                             }
                             Err(error) => {
                                 view.message =
@@ -1774,6 +1756,22 @@ impl MultiManagerView {
         }
     }
 
+    fn install_restore_overlay(&mut self, plan: checked::RestorePlan) {
+        let plan = Arc::new(plan);
+        let replacements = plan.rows().iter().filter_map(|row| {
+            let index = row.index();
+            self.rows.get(index).cloned().map(|expected| PlacementOverlay {
+                index,
+                revision: self.revision,
+                expected,
+                source: OverlaySource::Restore(plan.clone()),
+            })
+        });
+        replace_restore_entries(&mut self.overlays, replacements, |old| {
+            matches!(&old.source, OverlaySource::Restore(_))
+        });
+    }
+
     fn load_workspaces(&mut self, reason: WorkspaceLoad, cx: &mut Context<Self>) {
         if self.pending || !self.open {
             return;
@@ -1791,15 +1789,20 @@ impl MultiManagerView {
         let binding_path = self.bindings_path.clone();
         let admission = self.admission.clone();
         let task = cx.background_executor().spawn(async move {
+            let current = || worker_receipt.is_current() && !admission.is_fenced();
             let (workspace, bindings) =
-                checked::load_editor_sources_with_binding_checked(&path, &binding_path, || {
-                    worker_receipt.is_current() && !admission.is_fenced()
-                });
-            (workspace, bindings.map_err(|error| format!("{error:#}")))
+                checked::load_editor_sources_with_binding_checked(&path, &binding_path, current);
+            let restored = match (reason, &workspace, &bindings) {
+                (WorkspaceLoad::Reload, Ok(workspace), Ok(bindings)) if bindings.summary().is_some() => {
+                    Some(checked::restore_checked(workspace, &binding_path, current, &checked::NativeRestore))
+                }
+                _ => None,
+            };
+            (workspace, bindings.map_err(|error| format!("{error:#}")), restored)
         });
         let host = self.host;
         cx.spawn(async move |weak, cx| {
-            let (workspace, bindings) = task.await;
+            let (workspace, bindings, restored) = task.await;
             let delivered = host.update(cx, |_, window, cx| {
                 let _ = weak.update(cx, |view, cx| {
                     if !attempt_current(&receipt, &view.mount, attempt, view.attempt) {
@@ -1839,6 +1842,20 @@ impl MultiManagerView {
                         match reason {
                             WorkspaceLoad::Open => view.adopt_auto_reconnect(cx),
                             WorkspaceLoad::Reload => {
+                                match restored {
+                                    Some(Ok(plan)) if view.binding_source.as_ref()
+                                        .is_some_and(|source| plan.matches_binding_source(source)) =>
+                                    {
+                                        view.install_restore_overlay(plan);
+                                    }
+                                    Some(Err(error)) => {
+                                        view.message = Some(format!("Could not restore bindings on reload: {error:#}").into());
+                                    }
+                                    Some(Ok(_)) => {
+                                        view.message = Some("Bindings changed during reload; reload again.".into());
+                                    }
+                                    None => {}
+                                }
                                 if view.root.upgrade().is_some_and(|root| {
                                     root.read(cx).search_catalog.multi_manager_settings.auto_reconnect_on_load
                                 }) {

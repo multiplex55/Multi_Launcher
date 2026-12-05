@@ -259,3 +259,9 @@ The first candidate saved a direct Home and Target swap on member 1, and Escape 
 The [egui Windows reference](egui/dec05-inline-delete.jpg) shows the warning, Delete and Cancel immediately after the selected member's action rows, with neighboring cards still rendered. GPUI now places the same controls in the selected member and uses its existing review receipt and keyboard cancellation path.
 
 The locked Windows candidate SHA-256 was `BA51BA89FF08F459A46F193A85DCC0D74ABDCDE54F3DDE2DA0DCFF3B2E015C9A`. All 18 selected MultiManager Nextest cases passed. The controller repeatedly reported that the foreground window lacked a process ID, including after restarting the isolated candidate. Windows GPUI screenshots and replay of Cancel, Escape and confirmed deletion remain open. Both disposable GPUI files matched their seeds.
+
+## Saved bindings on Reload
+
+Explicit GPUI Reload now checks saved bindings against the newly loaded workspace before starting optional catalog reconnect. It installs the existing Restore overlay only if the returned plan matches the binding bytes loaded by the editor. Missing binding files stay optional. An admitted explicit Restore still takes priority. A later catalog result with some matches can supersede the restored row, so mixed rows still need reconnect seeded from the restored identities.
+
+Corrected Windows Nextest run 2eadeedd-5713-4860-ad5b-f4a3a611e77d passed all 20 selected workspace and Settings cases, including stale binding-byte rejection. Native comparison of automatic and restore-only Reload remains open with the grouped Windows replay.
