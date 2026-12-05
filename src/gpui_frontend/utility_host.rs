@@ -3970,6 +3970,7 @@ impl RootWindow {
                                         T::KIND,
                                         utility_mount::UtilityKind::FileSearch
                                             | utility_mount::UtilityKind::Json
+                                            | utility_mount::UtilityKind::QuickNotes
                                     )
                                 {
                                     return None;

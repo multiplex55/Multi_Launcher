@@ -1555,6 +1555,10 @@ impl QuickNotesView {
             .accessibility_label("Close Quick Notes")
             .tooltip("Close")
             .small()
+            .ghost()
+            .w(px(28.0))
+            .px_0()
+            .text_size(px(18.0))
             .track_focus(&self.title_close_focus)
             .tab_index(0)
             .on_click(cx.listener(move |view, _, window, cx| {
@@ -2821,13 +2825,14 @@ impl AttachedFrame {
             resize_capture,
             palette,
             metrics,
+            root.floating_workspace.focused_window() == Some(*key),
             window,
             cx,
         ))
     }
 }
 
-pub(super) fn floating_frame(
+fn floating_frame(
     view: Entity<QuickNotesView>,
     key: floating_workspace::FloatingWindowKey,
     mount: floating_workspace::MountIdentity,
@@ -2837,6 +2842,7 @@ pub(super) fn floating_frame(
     resize_capture: floating_workspace::PointerCapturePayload,
     palette: multi_launcher::gui::theme::SemanticPalette,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
+    selected: bool,
     window: &Window,
     cx: &mut Context<RootWindow>,
 ) -> AnyElement {
@@ -2856,6 +2862,7 @@ pub(super) fn floating_frame(
     let resize_mouse_down = resize_payload.clone();
     let resize_drag = resize_payload;
     let close_button = view.update(cx, |view, cx| view.floating_close_button(key, mount, cx));
+    let focused = view.read(cx).owns_floating_focus(window, cx);
     let title_bar = div()
         .id("quick-notes-floating-titlebar")
         .role(Role::Group)
@@ -2864,10 +2871,13 @@ pub(super) fn floating_frame(
         .flex_shrink_0()
         .items_center()
         .w_full()
-        .h(px(36.0))
+        .h(px(42.0))
         .px(px(metrics.panel_padding))
-        .gap_2()
-        .bg(appearance::to_hsla(palette.panel_surface))
+        .bg(appearance::to_hsla(if selected {
+            palette.control_active_fill
+        } else {
+            palette.panel_surface
+        }))
         .text_color(appearance::to_hsla(palette.primary_text))
         .child(
             div()
@@ -2878,6 +2888,7 @@ pub(super) fn floating_frame(
                 .flex_1()
                 .h_full()
                 .items_center()
+                .justify_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |root, event: &MouseDownEvent, window, cx| {
@@ -2906,7 +2917,7 @@ pub(super) fn floating_frame(
         .key_context("QuickNotesWindow")
         .track_focus(&resize_focus)
         .tab_index(0)
-        .bg(appearance::to_hsla(palette.panel_surface))
+        .bg(appearance::to_hsla(palette.window_surface))
         .text_color(appearance::to_hsla(palette.accent))
         .on_mouse_down(
             MouseButton::Left,
@@ -2935,12 +2946,11 @@ pub(super) fn floating_frame(
             }
         }))
         .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
-    let focused = view.read(cx).owns_floating_focus(window, cx);
     floating_workspace::floating_frame(
         SharedString::from("quick-notes-floating-frame"),
         "Quick Notes floating window",
         fitted.relative_to(workspace_origin),
-        appearance::to_hsla(palette.panel_surface),
+        appearance::to_hsla(palette.window_surface),
         appearance::to_hsla(if focused {
             palette.focus
         } else {
@@ -3119,7 +3129,6 @@ impl Render for QuickNotesView {
                         .child(
                             Button::new("quick-notes-add")
                                 .label("Add Note")
-                                .primary()
                                 .small()
                                 .h(browse_button_height)
                                 .disabled(!controls_enabled)
@@ -3150,7 +3159,7 @@ impl Render for QuickNotesView {
                 .child(
                     div().flex().flex_col().flex_shrink_0().gap_1()
                         .child(Label::new("Search").line_height(title_line))
-                        .child(Input::new(&filter).small().h(filter_height).w_full().aria_label("Search notes"))
+                        .child(Input::new(&filter).small().h(filter_height).w_full().bg(cx.theme().background).aria_label("Search notes"))
                         .capture_key_down(move |event: &KeyDownEvent, window, app| {
                             if !event.is_held && event.keystroke.key == "tab"
                                 && event.keystroke.modifiers == Modifiers::default()
@@ -3247,8 +3256,7 @@ impl Render for QuickNotesView {
                                 });
                             })
                             .child(
-                                Label::new(title).text_size(title_size).line_height(title_line)
-                                    .font_weight(FontWeight::SEMIBOLD),
+                                Label::new(title).text_size(title_size).line_height(title_line),
                             )
                             .child(
                                 Label::new(row.metadata).text_size(detail_size).line_height(detail_line)

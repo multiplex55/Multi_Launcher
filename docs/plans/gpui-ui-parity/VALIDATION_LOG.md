@@ -2277,3 +2277,7 @@ The locked fast-dev application build passed. The [native GPUI replay](evidence/
 ## P0.09 Note source word wrapping
 
 The isolated locked Kit `wrap_width` selection passed 7/7, including the opt-in word break, Unicode fallback, default wrapping and incremental cache checks. The locked application build passed. The [paired Windows replay](evidence/visual/note-editor/README.md#source-word-wrapping-across-hosts) verified the stock line break, pointer editing, Undo and rehosting. The app exited 0 and all four Notes and Todo fixtures matched their stock copies.
+
+## P0.09 Quick Notes Browse chrome and native size
+
+The corrected Windows Nextest runner passed Browse optional actions and attached placement in run `11283d65-d3ff-4105-8ff0-1a57061a6bda`. The existing exact popup client size and DPI-aware centering test passed in run `1dc0c751-aaf3-451a-a489-a805a8fb3367`. Both locked application candidates built. The [paired replay](evidence/visual/quick-notes/README.md#browse-chrome-row-menu-and-native-geometry) covered exact menu order, Meta, retained filtering, native placement, resize, rehosting and title Close. Both frontends exited 0 and the disposable Notes and Todo fixture hashes matched.

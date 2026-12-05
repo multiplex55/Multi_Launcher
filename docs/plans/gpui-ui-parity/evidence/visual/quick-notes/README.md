@@ -35,3 +35,18 @@ On this candidate, GPUI Manage aliases terminated during first paint of the two-
 ### Corrected compact Browse
 
 The grouped Windows correction candidate SHA-256 `8D4D28723EFC124902D9BA2218DDDF3EE3B4AA029DBB7C6A7F5BF611DD2C7747` used a fresh copy of the untouched fixture. At the same 360 × 240 frame size, Cedar Alias showed its preview below the metadata, matching the stock presence and order. Tab moved from Search to the Cedar Alias row. Shift+F10 opened the current row menu and Manage aliases opened the exact retained Note Editor. No pristine fixture bytes changed. Menu line height, title alignment and initial placement remain open. [Corrected Browse](gpui/paired-details-fixture-browse-corrected.jpg)
+
+## Browse chrome, row menu and native geometry
+
+Explicit egui and GPUI used locked `EF4B55015F3C366DD2ACF8FEBDF5E575E907F9662156E91C3AF840875735B28F` with byte-identical Notes settings, the dark theme, the same display and a 360 × 240 attached frame at (17, 47). GPUI now centers the 42-pixel title bar, uses the window surface color, and positions the toolbar at the stock y98. Both show Cedar Alias, metadata and preview in that order. GPUI still has a stronger Search focus ring, a smaller title close glyph and denser menu rows. Right-click at (63, 222) showed the same actions and Meta opened Wrap links in note in both. The stock menu is approximately 40 pixels taller and its nested keyboard dismissal differs. GPUI also opened Manage aliases on the exact attached editor from the keyboard menu while Browse remained open.
+
+Both retained the Cedar filter through native Pop Out and Dock. Stock first opened at 362 × 272. GPUI initially opened at 1906 × 1052 because its hidden native host had no saved size and did not run the default geometry fallback. The locked correction `37D939CB193EA95A5FD6DAA5F48BE0151278E0A1C08DC76088806ADBEAF0813C` opened at 362 × 272 with the same filter. The Windows Size system menu resized the GPUI native window to 406 × 294. Dock restored the independent 360 × 240 attached frame, and a second Pop Out restored 406 × 294. Dock retired the native child and the title close returned focus to launcher Search.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Attached Browse | [Capture](egui/browse-chrome-egui.jpg) | [Capture](gpui/browse-chrome-gpui.jpg) |
+| Row context menu | [Capture](egui/browse-chrome-egui-menu.jpg) | [Capture](gpui/browse-chrome-gpui-menu.jpg) |
+| Meta submenu | [Capture](egui/browse-chrome-egui-meta.jpg) | [Capture](gpui/browse-chrome-gpui-meta.jpg) |
+| Initial native Browse | [362 × 272](egui/browse-chrome-egui-native.jpg) | [362 × 272](gpui/browse-chrome-gpui-native.jpg) |
+
+[GPUI native size restored after a second Pop Out](gpui/browse-chrome-gpui-native-resized.jpg)

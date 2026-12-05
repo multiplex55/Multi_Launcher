@@ -3740,3 +3740,7 @@ The locked fast-dev build and [matched native replay](evidence/visual/note-edito
 ## P0.09 Note source word wrapping
 
 Plain Note source now prefers fitting word boundaries over later ASCII punctuation breaks. The matched Windows fixture reproduces the stock Todo-token wrap. Pointer editing, Undo, Pop Out and Dock passed. [Paired replay](evidence/visual/note-editor/README.md#source-word-wrapping-across-hosts) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.09 Quick Notes Browse chrome and native size
+
+Matched Browse and Meta captures verify the centered title, stock window surface and toolbar placement. The existing default native geometry route now restores the stock size before showing a fresh Quick Notes window. Native resize, Dock, second Pop Out and title Close passed. [Paired replay](evidence/visual/quick-notes/README.md#browse-chrome-row-menu-and-native-geometry) · [Windowing](DAILY_DRIVER_WINDOWING.md)
