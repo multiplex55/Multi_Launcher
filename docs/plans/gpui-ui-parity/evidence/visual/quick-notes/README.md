@@ -31,3 +31,7 @@ Search `note` → **edit notes** opened Browse. Right-click on Cedar Alias opene
 - [Paired GPUI Browse](gpui/paired-details-fixture-browse.jpg) and [row menu](gpui/paired-details-fixture-row-menu.jpg)
 
 On this candidate, GPUI Manage aliases terminated during first paint of the two-alias editor because two sibling Alias labels shared an accessibility ID. See the [Note Editor diagnosis](../note-editor/README.md#paired-candidate-details-crash-and-stock-todo-destination).
+
+### Corrected compact Browse
+
+The grouped Windows correction candidate SHA-256 `8D4D28723EFC124902D9BA2218DDDF3EE3B4AA029DBB7C6A7F5BF611DD2C7747` used a fresh copy of the untouched fixture. At the same 360 × 240 frame size, Cedar Alias showed its preview below the metadata, matching the stock presence and order. Tab moved from Search to the Cedar Alias row. Shift+F10 opened the current row menu and Manage aliases opened the exact retained Note Editor. No pristine fixture bytes changed. Menu line height, title alignment and initial placement remain open. [Corrected Browse](gpui/paired-details-fixture-browse-corrected.jpg)

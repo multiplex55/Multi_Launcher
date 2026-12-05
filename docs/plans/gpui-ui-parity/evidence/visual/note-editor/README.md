@@ -54,3 +54,16 @@ In Edit, typing a synthetic body marker and adding the Unicode alias Élan Added
 The `e02a8d069` candidate at SHA-256 `70ADFF130FEA88ADB1EAD88B2703E0429B784AA3E04A6309B6805C355224E107` used the [paired Browse settings and fixture](../quick-notes/README.md#paired-browse-and-row-menu-on-the-alias-checkpoint). In egui, Backlinks → Linked Todos → Open displayed the exact synthetic task as an inline editor in a separate attached **View Todos** window. The source Note and Quick Notes remained open. [Stock Todo destination](egui/details-fixture-todo-editor-open.jpg)
 
 The same GPUI executable terminated with the duplicate accessibility node diagnostic when Manage aliases opened Parity Anchor. A subsequent launch opened notes with zero and one aliases. Opening Parity Anchor directly reproduced the same class of failure. An isolated run with the default view set to Edit also reproduced it with rich preview out of the render path. All paired anchor and diagnostic note files retained their initial SHA-256 `EFFE9AA2AF364C49F295FFD032BC644671DB6E48B804CB1169C311244837A715`. The paired Details images, successful two-alias replay and final grouped Notes acceptance remain open.
+
+### Corrected Alias and Split replay
+
+The grouped correction candidate SHA-256 `8D4D28723EFC124902D9BA2218DDDF3EE3B4AA029DBB7C6A7F5BF611DD2C7747` opened the two-alias fixture without the accessibility panic through both the direct dashboard route and Quick Notes Manage aliases. The untouched replay retained both original aliases and its initial note hash. At the compact attached width, the rename inputs could still collapse. Resizing exposed both working fields and the Details Links. On this candidate a stock-order source context menu opened in Split and Escape dismissed it. The native Split window retained a dirty body edit and Details through Pop Out and Dock, and Dock retired the native child. The capture recorded an invalid-window-handle warning during the round trip despite the observed successful Dock.
+
+After docking, Add alias saved the same Unicode alias and pending body marker used in the stock reference. The GPUI and stock result files were byte-identical at SHA-256 `C46637EF893DA2504BC0FF1A2A5B1FFF04B1434902454F74352033643F59545A`.
+
+- [Manage aliases in the compact original fixture](gpui/corrected-manage-aliases-pristine.jpg)
+- [Resized Split source menu](gpui/corrected-details-split-source-menu.jpg)
+- [Native dirty Split and Details](gpui/corrected-native-dirty-split.jpg)
+- [Checked Alias save after Dock](gpui/corrected-alias-saved.jpg)
+
+Compact alias inputs, stock editor font and sizing controls, and native geometry require further reconciliation. The current GPUI Backlinks destination and full Notes acceptance remain open.

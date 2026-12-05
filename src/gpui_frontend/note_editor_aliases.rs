@@ -242,8 +242,10 @@ impl NoteEditor {
                 cx,
             );
             let group = div()
+                .id(gpui::ElementId::View(input.entity_id()))
                 .flex()
-                .flex_col()
+                .items_center()
+                .max_w_full()
                 .gap_1()
                 .border_1()
                 .border_color(appearance::to_hsla(
@@ -251,29 +253,18 @@ impl NoteEditor {
                 ))
                 .rounded_sm()
                 .p_1()
+                .child(Label::new(alias.clone()))
+                .child(div().text_xs().child(metadata.clone()))
+                .child(remove)
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(Label::new(alias.clone()))
-                        .child(div().text_xs().child(metadata.clone()))
-                        .child(remove),
+                    Input::new(input)
+                        .small()
+                        .min_w_0()
+                        .w(px(280.))
+                        .readonly(disabled)
+                        .aria_label(format!("Rename alias {alias}")),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            Input::new(input)
-                                .small()
-                                .w(px(280.))
-                                .readonly(disabled)
-                                .aria_label(format!("Rename alias {alias}")),
-                        )
-                        .child(rename),
-                );
+                .child(rename);
             rows = rows.child(group);
         }
         let add = self.alias_button(0, "Add", AliasAction::Add, disabled, cx);

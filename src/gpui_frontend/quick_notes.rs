@@ -368,7 +368,7 @@ impl QuickNotesView {
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter notes"));
+        let filter = cx.new(|cx| InputState::new(window, cx));
         let body = cx.new(|cx| TextareaState::new(window, cx).context_menu(false).auto_grow(2, 6));
         let subscriptions = Self::subscribe_editors(&filter, &body, cx);
         let mut view = Self {
@@ -545,11 +545,7 @@ impl QuickNotesView {
         cx: &mut Context<Self>,
     ) {
         let filter_value = self.filter.read(cx).value().to_string();
-        let filter = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(filter_value)
-                .placeholder("Filter notes")
-        });
+        let filter = cx.new(|cx| InputState::new(window, cx).default_value(filter_value));
         let body = cx.new(|cx| TextareaState::new(window, cx).context_menu(false).auto_grow(2, 6));
         let copied_filter = self.filter.read(cx)
             .preflight_transfer_to(&filter.read(cx))
@@ -950,11 +946,7 @@ impl QuickNotesView {
         }
         let filter_text = self.filter.read(cx).value().to_string();
         let body_text = self.body.read(cx).value().to_string();
-        let filter = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(filter_text)
-                .placeholder("Filter notes")
-        });
+        let filter = cx.new(|cx| InputState::new(window, cx).default_value(filter_text));
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .context_menu(false)
@@ -1477,11 +1469,13 @@ impl QuickNotesView {
         &mut self,
         key: floating_workspace::FloatingWindowKey,
         mount: floating_workspace::MountIdentity,
+        browse_height: Option<Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         Button::new("quick-notes-popout")
             .label("Pop Out")
             .small()
+            .when_some(browse_height, |button, height| button.h(height))
             .disabled(self.rehosting || self.pending || self.loading)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.floating_workspace_key() == key && view.floating_mount_is_current(mount) {
@@ -1570,10 +1564,11 @@ impl QuickNotesView {
             }))
             .into_any_element()
     }
-    fn native_dock_button(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn native_dock_button(&mut self, browse_height: Option<Pixels>, cx: &mut Context<Self>) -> AnyElement {
         Button::new("quick-notes-native-dock")
             .label("Dock")
             .small()
+            .when_some(browse_height, |button, height| button.h(height))
             .disabled(self.rehosting || self.pending || self.loading)
             .on_click(cx.listener(|view, _, window, cx| {
                 view.request_rehost(false, window, cx);
@@ -3013,6 +3008,7 @@ impl Render for QuickNotesView {
         let body = staged.map_or_else(|| self.body.clone(), |prepared| prepared.body.clone());
         let list_scroll = staged.map_or_else(|| self.scroll.clone(), |prepared| prepared.scroll.clone());
         let controls_enabled = !self.rehosting;
+        let browse_metrics = appearance::current(cx).metrics;
         let mut panel = div()
             .id("quick-notes-pane")
             .key_context("QuickNotesPane")
@@ -3042,12 +3038,17 @@ impl Render for QuickNotesView {
             .h_full()
             .min_h(px(0.0))
             .min_w(px(0.0))
-            .p_3()
+            .when(self.draft.is_some(), |panel| panel.p_3())
+            .when(self.draft.is_none(), |panel| {
+                panel.p(px(browse_metrics.window_padding))
+            })
             .overflow_hidden();
+        let browse_button_height = px(browse_metrics.row_min_height);
+        let browse_height = self.draft.is_none().then_some(browse_button_height);
         let presentation_action = if self.popout {
-            self.native_dock_button(cx)
+            self.native_dock_button(browse_height, cx)
         } else {
-            self.request_popout_button(self.floating_workspace_key(), self.floating_mount_identity(), cx)
+            self.request_popout_button(self.floating_workspace_key(), self.floating_mount_identity(), browse_height, cx)
         };
         if let Some(message) = &self.message {
             panel = panel.child(
@@ -3098,6 +3099,12 @@ impl Render for QuickNotesView {
                         .child(presentation_action),
                 );
         } else {
+            let text_scale = browse_metrics.body_text_size / 14.;
+            let title_size = px(browse_metrics.body_text_size);
+            let title_line = px(16. * text_scale);
+            let detail_size = px(browse_metrics.small_text_size);
+            let detail_line = px(14. * text_scale);
+            let filter_height = px(24. * text_scale);
             let rows = self.rows.clone();
             let filtered = self.filtered.clone();
             let count = filtered.len();
@@ -3116,16 +3123,19 @@ impl Render for QuickNotesView {
                                 .label("Add Note")
                                 .primary()
                                 .small()
+                                .h(browse_button_height)
                                 .disabled(!controls_enabled)
                                 .on_click(cx.listener(|view, _, window, cx| view.begin_edit(None, window, cx))),
                         )
                         .child(
                             Button::new("quick-notes-unused-assets").label("Unused Assets").small()
+                                .h(browse_button_height)
                                 .disabled(!controls_enabled)
                                 .on_click(cx.listener(|view, _, window, cx| view.open_unused_assets(window, cx))),
                         )
                         .children(self.note_settings.templates_enabled.then(|| {
                             Button::new("quick-notes-templates").label("Templates").small()
+                                .h(browse_button_height)
                                 .disabled(!controls_enabled)
                                 .on_click(cx.listener(|view, _, window, cx| view.open_templates(window, cx)))
                         }))
@@ -3133,6 +3143,7 @@ impl Render for QuickNotesView {
                             Button::new("quick-notes-close")
                                 .label("Close")
                                 .small()
+                                .h(browse_button_height)
                                 .disabled(!controls_enabled)
                                 .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
                         )
@@ -3140,8 +3151,8 @@ impl Render for QuickNotesView {
                 )
                 .child(
                     div().flex().flex_col().flex_shrink_0().gap_1()
-                        .child(Label::new("Search"))
-                        .child(Input::new(&filter).w_full().aria_label("Search notes"))
+                        .child(Label::new("Search").line_height(title_line))
+                        .child(Input::new(&filter).small().h(filter_height).w_full().aria_label("Search notes"))
                         .capture_key_down(move |event: &KeyDownEvent, window, app| {
                             if !event.is_held && event.keystroke.key == "tab"
                                 && event.keystroke.modifiers == Modifiers::default()
@@ -3237,8 +3248,14 @@ impl Render for QuickNotesView {
                                     }
                                 });
                             })
-                            .child(Label::new(title).font_weight(FontWeight::SEMIBOLD))
-                            .child(Label::new(row.metadata).text_size(px(12.0)).text_color(muted));
+                            .child(
+                                Label::new(title).text_size(title_size).line_height(title_line)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                Label::new(row.metadata).text_size(detail_size).line_height(detail_line)
+                                    .text_color(muted),
+                            );
                         Some(
                             div()
                                 .id(("quick-notes-row", row_index))
@@ -3247,13 +3264,14 @@ impl Render for QuickNotesView {
                                 .flex()
                                 .flex_col()
                                 .child(header)
-                                .child(
-                                    div().max_h(px(36.0)).overflow_hidden().child(
-                                        Label::new(row.preview).text_size(px(12.0)).id(SharedString::from(format!(
-                                            "quick-note-preview-{index}"
-                                        ))),
-                                    ),
-                                )
+                                .when(!row.preview.is_empty(), |body| {
+                                    body.child(
+                                        div().max_h(px(36.0)).overflow_hidden().child(
+                                            Label::new(row.preview).text_size(detail_size).line_height(detail_line)
+                                                .text_color(muted).id(("quick-note-preview", row_index)),
+                                        ),
+                                    )
+                                })
                                 .into_any_element(),
                         )
                     })

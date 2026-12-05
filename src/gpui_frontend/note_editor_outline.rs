@@ -1440,13 +1440,20 @@ impl NoteEditor {
                     .id("note-outline-review-changes")
                     .max_h(px(100.))
                     .overflow_y_scroll()
-                    .children(review.anchor_changes.iter().map(|change| {
-                        Label::new(if change.before == change.after {
-                            format!("#{} will open a different section.", change.after)
-                        } else {
-                            format!("#{} → #{}", change.before, change.after)
-                        })
-                    })),
+                    .children(
+                        review
+                            .anchor_changes
+                            .iter()
+                            .enumerate()
+                            .map(|(index, change)| {
+                                Label::new(if change.before == change.after {
+                                    format!("#{} will open a different section.", change.after)
+                                } else {
+                                    format!("#{} → #{}", change.before, change.after)
+                                })
+                                .id(("note-outline-review-change", index))
+                            }),
+                    ),
             )
             .child(
                 div()
