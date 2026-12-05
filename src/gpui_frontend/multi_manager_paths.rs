@@ -651,9 +651,7 @@ impl PathsView {
                     cx.notify();
                 });
             })
-            .child(div().flex().items_center().gap_2()
-                .child(preference_indicator(checked, self.capture_focus.is_focused(window), appearance::current(cx).palette))
-                .child(Label::new(label)))
+            .child(settings_preference_contents(label, checked, self.capture_focus.is_focused(window), appearance::current(cx).palette))
     }
 
     #[inline(never)]
@@ -687,9 +685,7 @@ impl PathsView {
                     cx.notify();
                 });
             })
-            .child(div().flex().items_center().gap_2()
-                .child(preference_indicator(checked, false, appearance::current(cx).palette))
-                .child(Label::new(label)))
+            .child(settings_preference_contents(label, checked, false, appearance::current(cx).palette))
     }
 }
 
@@ -704,6 +700,17 @@ pub(super) fn preference_indicator(
         .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
             .text_color(appearance::to_hsla(palette.primary_text)))
         .items_center().justify_center().child(if checked { "✓" } else { "" })
+}
+
+fn settings_preference_contents(
+    label: &'static str,
+    checked: bool,
+    focused: bool,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Div {
+    div().flex().items_center().gap_1().min_h(px(24.0))
+        .child(preference_indicator(checked, focused, palette).size(px(16.0)))
+        .child(Label::new(label).text_size(px(13.0)))
 }
 
 impl Render for PathsView {
@@ -768,9 +775,7 @@ impl PathsView {
                     cx.notify();
                 });
             })
-            .child(div().flex().items_center().gap_2()
-                .child(preference_indicator(checked, false, appearance::current(cx).palette))
-                .child(Label::new(label)))
+            .child(settings_preference_contents(label, checked, false, appearance::current(cx).palette))
     }
 
     #[inline(never)]
@@ -788,21 +793,21 @@ impl PathsView {
             .flex_shrink_0()
             .gap_2()
             .w_full()
-            .p_3()
+            .p_2()
             .child(Label::new("Settings").text_size(px(16.0)))
             .children(self.status.as_ref().filter(|_| self.baseline.is_none()).cloned().map(Label::new))
             .child(self.runtime_preference(cx))
-            .child(Label::new("Workspace file path"))
+            .child(Label::new("Workspace file path").text_size(px(13.0)))
             .child(
-                Input::new(&self.workspace)
+                div().w_full().max_w(px(280.0)).child(Input::new(&self.workspace).small()
                     .aria_label("Workspaces path")
-                    .readonly(self.pending || self.uncertain || self.baseline.is_none()),
+                    .readonly(self.pending || self.uncertain || self.baseline.is_none())),
             )
-            .child(Label::new("Bindings file path"))
+            .child(Label::new("Bindings file path").text_size(px(13.0)))
             .child(
-                Input::new(&self.bindings)
+                div().w_full().max_w(px(280.0)).child(Input::new(&self.bindings).small()
                     .aria_label("Bindings path")
-                    .readonly(self.pending || self.uncertain || self.baseline.is_none()),
+                    .readonly(self.pending || self.uncertain || self.baseline.is_none())),
             )
             .child(self.save_preference("mm-auto-save", "Auto-save", self.auto_save,
                 Self::set_auto_save, cx))
@@ -819,14 +824,14 @@ impl PathsView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .child(Label::new("Hotkey poll interval"))
-                    .child(div().w(px(76.0)).child(
-                        Input::new(&self.hotkey_poll)
+                    .gap_1()
+                    .child(Label::new("Hotkey poll interval").text_size(px(13.0)))
+                    .child(div().w(px(54.0)).child(
+                        Input::new(&self.hotkey_poll).small()
                             .aria_label("Hotkey poll interval in milliseconds")
                             .readonly(self.pending || self.uncertain || self.baseline.is_none()),
                     ))
-                    .child(Label::new("ms")),
+                    .child(Label::new("ms").text_size(px(13.0))),
             )
             .child(
                 Checkbox::new(SharedString::from(format!("mm-auto-reconnect-{:?}-{revision}", cx.entity_id())))
@@ -850,9 +855,7 @@ impl PathsView {
                             cx.notify();
                         });
                     })
-                    .child(div().flex().items_center().gap_2()
-                        .child(preference_indicator(checked, focused, palette))
-                        .child(Label::new("Auto-reconnect windows on load"))),
+                    .child(settings_preference_contents("Auto-reconnect windows on load", checked, focused, palette)),
             )
             .child(self.capture_preference(window, cx))
             .child(self.save_preference(

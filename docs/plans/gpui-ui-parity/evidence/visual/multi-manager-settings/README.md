@@ -62,3 +62,9 @@ The follow-up stock run used the same executable and a fresh copy of the seed. A
 The [GPUI Windows replay](gpui/dec05-visible-save-status.jpg) verifies that Settings reveals its save acknowledgement without another scroll. The locked candidate SHA-256 was `4146E2BA7CB01FCDEDD5B030EC23BCAB99E0FE379986D8A31E1984E49B170F40`. Only the selected force recapture preference changed and both workspace and binding files matched their seeds. The corrected Windows Nextest runner passed all 20 focused cases in run d382b9a3-a8fa-4ff7-8912-89848a37bf4c.
 
 A separate live-hotkey attempt used an owned window reporting its bounds, a 10 ms polling interval and the saved Ctrl+Alt+F10 chord. Short controller presses produced no movement with Enabled off or on, and the disposable Settings bytes matched the seed. The controller exposed no chord-hold duration, so a positive live activation before Settings Save remains open.
+
+## Compact Settings controls
+
+The [stock form](egui/dec05-live-preferences.jpg) and [compact GPUI form](gpui/dec05-compact-settings.jpg) show the same enabled and Auto-save states, matching seed paths, and 340 × 420 attached frames in 1516 × 937 dark Windows launchers. GPUI now uses the stock 16-pixel checkbox size, 280-pixel path widths and a 54-pixel poll field. Its field and checkbox labels use 13-pixel text, and the left inset now aligns with stock. The stock immediate-apply hint still shifts subsequent controls down, and scrollbar and input focus styling differ.
+
+The locked candidate SHA-256 was `C9DD96474D2A4A0B2E81E386398F13FC4DF76D9BA97A8E9EE0148B4322DE95F8`. Native replay typed 75 in the compact poll field, scrolled to Save and verified the visible acknowledgement. The parsed Settings diff changed only the poll interval and both workspace files matched their seeds. Corrected Nextest run 5807f981-af5a-407e-a84d-c69c82e002ec passed all 20 focused cases.
