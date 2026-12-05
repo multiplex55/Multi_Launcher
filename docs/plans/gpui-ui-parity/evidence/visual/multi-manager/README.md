@@ -30,6 +30,10 @@ Dragging the GPUI grip added 55 pixels of width and 43 of height. Right added an
 
 The locked member-card candidate `237F57C27C63A2AB0A36F04AB8B3D7DC5C11F0259F11CD4B6A0A861EEAAF47C2` grouped each saved member under the stock Window heading. Alias, HWND, metadata and Home and Target values replaced the previous debug string. The first implementation reproduced an accessibility crash because the two geometry labels shared a call-site ID. The corrected candidate passed Windows workspace expansion, scrolling to Window 1, opening the exact member's editor and Cancel. Workspace and binding hashes matched after exit. Inline field editing, detailed binding status and member action density remain open. [GPUI member card](gpui/dec05-member-card.jpg) · [Stock member card entry](egui/stock-workspace-scroll.jpg)
 
+### Editing inside a member card
+
+Locked Windows candidate `F74233DD4798BF6E25A33ABBA2198AC236F0768BE99A1F431EC9EBEA369BB988` keeps the checked member editor inside its numbered card. On the matched dark 1516 × 937 fixture, opening Window 1 preserved the scroll position and neighboring card. Typing an alias and choosing Cancel discarded the edit. Reopening and selecting Swap Home / Target and Apply updated the workspace draft, with the workspace file hash still matching the seed. Toolbar Save persisted only Window 1's two swapped rectangles. The binding file stayed byte-for-byte unchanged. All 18 selected tests passed in corrected Nextest run `c9d2b0d3-7d06-4a8c-87a7-a159048e0850`. Stock fields are directly editable, while entering GPUI's checked inline editor still requires an explicit action. [GPUI inline draft](gpui/dec05-inline-editor.jpg) · [Stock member card](egui/stock-workspace-scroll.jpg)
+
 ## Empty workspaces
 
 Bare `mm` opens **Open MultiManager** in Search. The disposable profile used isolated, initially absent workspace and binding stores, with automatic reconnect, runtime MultiManager, autosave, save on exit, and both Paste Sequence shortcuts disabled. No real workspace data or window identities were used.

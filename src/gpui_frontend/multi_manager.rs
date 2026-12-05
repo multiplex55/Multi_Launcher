@@ -2526,9 +2526,6 @@ impl Render for MultiManagerView {
         if let Some(rename) = self.rename.clone() {
             return self.render_rename(panel, rename, cx);
         }
-        if let Some(draft) = &self.member_edit {
-            return self.render_member_edit(panel, draft, cx);
-        }
         if let Some(draft) = &self.hotkey_edit {
             return panel.child(self.render_hotkey_edit(draft, cx));
         }
@@ -2708,7 +2705,7 @@ impl MultiManagerView {
     }
 
     #[inline(never)]
-    fn render_member_edit(&self, mut panel: Stateful<Div>, draft: &member_edit::MemberDraft, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_member_edit(&self, draft: &member_edit::MemberDraft, cx: &mut Context<Self>) -> Div {
         let receipt = self.mount.clone();
         let epoch = self.member_edit_epoch;
         let row = draft.row; let member = draft.member; let revision = draft.revision;
@@ -2725,8 +2722,9 @@ impl MultiManagerView {
                     .child(Input::new(&draft.inputs[i]).aria_label(label)),
             );
         }
-        panel = panel.child(Label::new(format!("Edit window {}", member + 1))).child(fields)
-            .child(div().flex().gap_2()
+        div().flex().flex_col().gap_2()
+            .child(fields)
+            .child(div().flex().flex_wrap().gap_2()
                 .child(Button::new("mm-member-swap").label("Swap Home / Target").on_click(cx.listener(move |view, _, window, cx| {
                     if view.member_edit_epoch != epoch || !view.current(window, cx) || view.pending { return; }
                     if view.member_edit.as_ref().is_some_and(|draft| draft.inputs.iter().any(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()))) { return; }
@@ -2752,8 +2750,7 @@ impl MultiManagerView {
                 })))
                 .child(Button::new("mm-member-cancel").label("Cancel").on_click(cx.listener(move |view, _, window, cx| {
                     if view.member_edit_epoch == epoch && view.current(window, cx) && !view.pending { view.member_edit = None; view.message = None; view.adopt_pending_auto_after_edit(cx); view.settle_wait(cx); view.focus.focus(window, cx); cx.notify(); }
-                }))));
-        panel
+                }))))
     }
 
     #[inline(never)]
@@ -2838,7 +2835,7 @@ impl MultiManagerView {
                     .label("Add Workspace")
                     .small()
                     .h(px(28.0))
-                    .disabled(self.pending || self.snapshot.is_none())
+                    .disabled(self.pending || self.editing() || self.snapshot.is_none())
                     .on_click({
                         let mount = mount.clone();
                         cx.listener(move |view, _, window, cx| {
@@ -2869,7 +2866,7 @@ impl MultiManagerView {
                     .label("Save")
                     .small()
                     .h(px(28.0))
-                    .disabled(self.pending || !self.dirty())
+                    .disabled(self.pending || self.editing() || !self.dirty())
                     .on_click({
                         let mount = mount.clone();
                         cx.listener(move |view, _, window, cx| {
@@ -2887,7 +2884,7 @@ impl MultiManagerView {
                     .label("Reload")
                     .small()
                     .h(px(28.0))
-                    .disabled(self.pending)
+                    .disabled(self.pending || self.editing())
                     .on_click({
                         let mount = mount.clone();
                         cx.listener(move |view, _, window, cx| {
@@ -2998,6 +2995,7 @@ impl MultiManagerView {
             .label(if self.all_expanded { "Collapse All" } else { "Expand All" })
             .small()
             .h(px(28.0))
+            .disabled(self.pending || self.editing())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if mount.is_current()
                     && mount.matches(&view.mount)
@@ -3150,7 +3148,7 @@ impl MultiManagerView {
         let receipt = mount.clone();
         let overlay_ready =
             select_overlay(&self.overlays, index, row, issued_revision).is_some();
-        let unavailable = self.pending
+        let unavailable = self.pending || self.editing()
             || match action {
                 RowAction::Capture | RowAction::CaptureMultiple => {
                     !self.capture_available(cx)
@@ -3229,7 +3227,7 @@ impl MultiManagerView {
                         .border_color(gpui::transparent_black())
                         .focus_visible(move |style| style.border_color(focus_ring))
                         .accessibility_label(format!("{} {label}", if expanded { "Collapse" } else { "Expand" }))
-                        .disabled(self.pending)
+                        .disabled(self.pending || self.editing())
                         .child(if expanded { "▾" } else { "▸" })
                         .child(div().size(px(7.0)).rounded_full().bg(color))
                         .child(div().text_color(color).child(label))
@@ -3313,12 +3311,19 @@ impl MultiManagerView {
                         .child(Label::new(format!("Title: {title}")))
                         .children(captured_title)
                         .child(Label::new(format!("Class: {}", entry.class_name)))
-                        .child(Label::new(format!("Executable: {}", entry.executable)))
+                        .child(Label::new(format!("Executable: {}", entry.executable)));
+                    if let Some(draft) = self.member_edit.as_ref().filter(|draft| {
+                        draft.row == index && draft.member == window_index
+                    }) {
+                        card = card.child(member.child(self.render_member_edit(draft, cx)));
+                        continue;
+                    }
+                    let member = member
                         .child(member_geometry_summary("Home", entry.home_rect))
                         .child(member_geometry_summary("Target", entry.target_rect))
                         .child(Button::new(SharedString::from(format!("mm-member-edit-{index}-{window_index}")))
                         .label(format!("Edit window {}", window_index + 1))
-                        .disabled(self.pending || self.capture_slot.is_some())
+                        .disabled(self.pending || self.capture_slot.is_some() || self.editing())
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if view.pending || view.capture_slot.is_some() || view.review.is_some() || view.editing()
                                 || !receipt.is_current() || !receipt.matches(&view.mount) || !view.current(window, cx)
