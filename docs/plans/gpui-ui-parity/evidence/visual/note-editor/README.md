@@ -105,3 +105,17 @@ At comparable attached frame dimensions, stock began at (17, 47) within its laun
 | Exact Todo from native Note | [Opened](egui/reconcile-egui-todo-inherited-native.jpg) | [Refused](gpui/reconcile-gpui-note-native-todo-refused.jpg) |
 
 [GPUI compact attached Note](gpui/reconcile-gpui-note-compact.jpg) · [GPUI collapsed dirty Close decision](gpui/reconcile-gpui-note-dirty-title-close.jpg) · [GPUI Todo Pop Out refusal](gpui/reconcile-gpui-todo-popout-refused.jpg)
+
+### Correction replay and egui readback of GPUI Todo Save
+
+The grouped GPUI correction candidate SHA-256 `A516AD210026AD679C0719980AD2EDF157F0E377C1926F096CBDD19A44A39FF6` ran on a fresh copy of the same fixture. At the paired attached width both Alias groups fit on one row, the active Backlinks tab used the blue selection color, and the Split preview links were legible. The separate Note window opened at 422 × 352 and docked back to its original attached size. Its initial desktop position still differed. At this compact native size the Details content clipped before Links or the preview. A wheel attempt there produced no visible movement. The larger native presentation reached Backlinks normally.
+
+The exact Todo initially scrolled past Text when opened from the attached Note. Native Note-origin Open still refused the inherited child. Ordinary clean Todo Pop Out worked and produced a 362 × 292 window. Native Edit showed Text first and dragging Priority changed the unsaved value from 1 to 45. Dirty Dock refused and retained 45, while Cancel restored 1. A subsequent clean Dock reported that the launcher could not be focused. Ordinary dirty Pop Out reported a Filter-state transfer error. Source investigation traced that mislabeled error to the Priority input's numeric mask and identified a separate premature GPUI active-state requirement on the native Note-origin route. Both paths require replay after correction.
+
+On this candidate, GPUI saved the exact Todo with `@note:parity-peer`, one typed Note reference, priority 1, tag `parity` and its original stable ID. Parity Anchor's Backlinks refreshed while the launcher remained open. A sequential egui launch using the same executable and saved profile showed the task in the Dashboard and Parity Peer's Linked Todos with the reason `todo linked to note`. The final Todo SHA-256 `BFEEAB96520EB12A30DE832FAAE1516A50AE98EE3E77FBCCC63762DB4B1E98B0` matched before and after stock readback. All three Note files matched the untouched fixture bytes.
+
+- [Corrected wide Alias layout and Split link contrast](gpui/corrected-reconciliation-note-links-wide.jpg)
+- [Corrected native Note dimensions](gpui/corrected-reconciliation-note-native.jpg)
+- [Native Todo Priority drag](gpui/corrected-reconciliation-todo-native-priority.jpg)
+- [Mislabeled dirty Todo transfer refusal](gpui/corrected-reconciliation-todo-filter-refusal.jpg)
+- [egui recognizes the GPUI-saved Todo reference](egui/corrected-reconciliation-egui-todo-save-readback.jpg)
