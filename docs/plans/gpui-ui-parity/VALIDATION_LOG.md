@@ -2281,3 +2281,11 @@ The isolated locked Kit `wrap_width` selection passed 7/7, including the opt-in 
 ## P0.09 Quick Notes Browse chrome and native size
 
 The corrected Windows Nextest runner passed Browse optional actions and attached placement in run `11283d65-d3ff-4105-8ff0-1a57061a6bda`. The existing exact popup client size and DPI-aware centering test passed in run `1dc0c751-aaf3-451a-a489-a805a8fb3367`. Both locked application candidates built. The [paired replay](evidence/visual/quick-notes/README.md#browse-chrome-row-menu-and-native-geometry) covered exact menu order, Meta, retained filtering, native placement, resize, rehosting and title Close. Both frontends exited 0 and the disposable Notes and Todo fixture hashes matched.
+
+## G05 paired compact Grid keypad replay
+
+**G05-PAIRED-GRID-CONTROLLER-KEYPAD.** The same stable Windows launcher (SHA-256 `DC59AAC066B4FB875F274B52A51BCB5CFF6E761486CCD816A65EC80E323D35E6`) opened separate disposable copies of a recreated seven-row PageFixture catalog (SHA-256 `CA3826CA18ACA11893DFECC09A5FBB2F7705F14524BBBEA5E909E48EA6F80C1F`). Both used exact Search, completion disabled, a three-column Grid, and both Paste Sequence shortcuts disabled. Native Size produced matched 1516 × 280 roots.
+
+In both modes, KP_2 then KP_6 selected 02, KP_4 then two KP_2 presses revealed and selected 07, and KP_8 returned to 04. Search stayed `app PageFixture` through navigation. Another KP_2 and separate Enter applied exact `owned row 07`. Both catalog hashes stayed unchanged. [egui reveal](evidence/visual/launcher-grid/egui/dec05-keypad-grid-row07.jpg) · [GPUI reveal](evidence/visual/launcher-grid/gpui/dec05-keypad-grid-row07.jpg) · [egui Enter](evidence/visual/launcher-grid/egui/dec05-keypad-grid-enter.jpg) · [GPUI Enter](evidence/visual/launcher-grid/gpui/dec05-keypad-grid-enter.jpg)
+
+Card alignment, colors and scroll offset differ. This supports controller keypad behavior on both frontends. Physical hardware in both Num Lock states remains open.
