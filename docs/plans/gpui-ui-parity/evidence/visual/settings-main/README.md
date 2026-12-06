@@ -102,4 +102,4 @@ On December 5, 2026 both frontends ran from the same stable executable (SHA-256 
 - [egui after Save](egui/dec05-placement-follow-saved.jpg)
 - [GPUI after Save](gpui/dec05-placement-follow-saved.jpg)
 
-The paired Save and Cancel results agree. The screenshots show different Settings placement, header controls, and Save button sizing. The next checked reveal and cross-frontend readback of this fixture remain open.
+The paired Save and Cancel results agree. The screenshots show different Settings placement, header controls, and Save button sizing. Stock egui opened a disposable copy of the GPUI-saved profile and showed Follow mouse checked with Use static position disabled. Its launcher initially opened with the title bar above the visible area, so the Windows system menu was used to reach Settings. The next checked reveal remains open. See the [egui readback](egui/dec05-placement-gpui-readback.jpg).
