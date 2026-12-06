@@ -114,3 +114,13 @@ The delegated GPUI Settings revision adds a compact subtitle and aligns the poll
 Both modes stepped Down to 4999. A wheel over the field scrolled each form without changing the interval. GPUI drag clamped at 5000, and typing 260 narrowed the readout before the reachable Save committed that value. The parsed profiles differed only in the saved interval, and all five targeted Windows Nextest cases passed. [egui wheel](egui/dec05-spacing-wheel.jpg) · [GPUI wheel](gpui/dec05-spacing-wheel.jpg) · [GPUI at 260 ms](gpui/dec05-spacing-typical.jpg)
 
 GPUI qualifies the stock subtitle because path and poll changes still require Save. Scroll distance, spacing between a few rows and default focus styling differ. Positive live activation and the shared toast and notification-inbox items stay open.
+
+## Checked workspace and bindings paths
+
+The paired Windows replay used SHA-256 `3F635A201178EF3809A795154E0E12A4E4A40F9BB12A7D25AB07013C44CF028D`, identical 1516 × 937 launcher bounds, two disposable relative path pairs and both Paste Sequences shortcuts disabled. Each workspace store contained one distinct named workspace with no window members. Both Settings panes opened at (17, 47), 340 × 420, and showed the same two initial paths. [egui](egui/dec06-paths-initial.jpg) · [GPUI](gpui/dec06-paths-initial.jpg)
+
+GPUI refused the exact `mm` handoff while the beta paths were dirty. Escape from the focused field closed the pane, and reopening restored the alpha draft. Save then persisted the beta pair and a fresh `mm` used **Owned Path beta** in the same process. All four candidate data files retained their original hashes. [Dirty refusal](gpui/dec06-paths-dirty-refused.jpg) · [After Escape](gpui/dec06-paths-after-escape.jpg) · [Reopened](gpui/dec06-paths-reopened.jpg) · [Saved](gpui/dec06-paths-saved.jpg) · [Beta workspace](gpui/dec06-paths-loaded.jpg)
+
+Stock title Close retained the draft on reopen without writing it. Stock Save persisted the beta pair and also preserved all four data files. Its running workspace view kept **Owned Path alpha**, even after explicit Reload. A fresh stock process opened a copy of the GPUI settings, displayed both beta paths and loaded **Owned Path beta**. [Retained stock draft](egui/dec06-paths-closed-reopen.jpg) · [Stock Save](egui/dec06-paths-saved.jpg) · [Stock Reload](egui/dec06-paths-after-reload.jpg) · [Stock settings readback](egui/dec06-paths-saved-readback.jpg) · [Stock beta on startup](egui/dec06-paths-beta-readback.jpg)
+
+The GPUI dirty-handoff warning currently renders behind the path editor and becomes fully visible only after Escape. The live editor needs to own that feedback. The form fonts, vertical spacing and scroll positions still differ.

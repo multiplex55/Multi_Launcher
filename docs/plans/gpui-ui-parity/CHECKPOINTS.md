@@ -2121,7 +2121,7 @@ The shared transaction validates the existing candidate stores without writing t
 
 Scoped locked `fast-dev` checks passed for the shared and corrected shared changes in 59.47s and 25.11s, and for the mounted and corrected launcher in 39.32s and 6.46s. Independent source review covered stale candidate data, aliases, exact Search, deferred save admission, current workspace handoff, and pane focus. The grouped library, launcher, and stock integration link took 12m 39s. Nextest run `7374d236-3ba7-4a0a-b8e0-0cea6f96b993` passed 13 of 13 in 3.710 s with 9555 skips.
 
-P0.10 remains Stage 2. Paired 1516 × 937 Windows replay remains open with two owned source pairs and both Paste Sequence shortcuts disabled. Verify the exact form, Cancel and Escape, dirty refusal, Save preserving the four data files, and a fresh `mm` reading the new pair. Check egui readback after relaunch. Other Settings controls, the runtime and hotkeys stay open.
+P0.10 remains Stage 2. Paired 1516 × 937 Windows replay covered the exact form, dirty refusal, Escape, Save preserving all four owned data files, fresh GPUI `mm` using the new pair and stock readback after relaunch. The live Settings warning is partially behind the form and needs local placement. See the [paired path replay](evidence/visual/multi-manager-settings/README.md#checked-workspace-and-bindings-paths). Other Settings controls, the runtime and hotkeys stay open.
 
 Continue P0.10 checked whole-catalog Reconnect while essential Windows replay is paused. Reuse the existing matcher and checked workspace owner.
 
