@@ -1,8 +1,10 @@
 //! Retained Calculation Pad result-format settings.
 use super::*;
 use multi_launcher::settings::{
-    CalculationPadDisplayPreferences, CalculationPadFormatError, CalculationPadFormatSnapshot,
-    CalculationPadResultFormat, CalculationPadSourceDisplay,
+    CalculationPadDisplayPreferences, CalculationPadDocumentUsage,
+    CalculationPadDocumentUsageError, CalculationPadDocumentUsageSnapshot,
+    CalculationPadFormatError, CalculationPadFormatSnapshot, CalculationPadResultFormat,
+    CalculationPadSourceDisplay,
     CalculationPadSourceDisplayError, CalculationPadSourceDisplaySnapshot,
 };
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
@@ -22,11 +24,26 @@ pub(super) struct FormatOwner {
     pub precision_slider: Entity<SliderState>,
     _precision_slider_subscription: Subscription,
     pub source_display: SourceDisplayOwner,
+    pub document_usage: DocumentUsageOwner,
 }
 
 pub(super) struct SourceDisplayOwner {
     pub baseline: Option<CalculationPadSourceDisplaySnapshot>,
     pub pending: Option<CalculationPadSourceDisplay>,
+    pub loading: bool,
+    pub busy: bool,
+    pub uncertain: bool,
+    pub conflicted: bool,
+    pub revision: u64,
+    pub status: Option<String>,
+    pub lease: Option<Arc<AtomicBool>>,
+    pub blur: Option<Subscription>,
+    pub activation: Option<Subscription>,
+}
+
+pub(super) struct DocumentUsageOwner {
+    pub baseline: Option<CalculationPadDocumentUsageSnapshot>,
+    pub pending: Option<CalculationPadDocumentUsage>,
     pub loading: bool,
     pub busy: bool,
     pub uncertain: bool,
@@ -70,10 +87,30 @@ impl FormatOwner {
             lease: None,
             blur: None,
             activation: None,
-            focus: std::array::from_fn(|_| cx.focus_handle()),
+            focus: std::array::from_fn(|index| {
+                let focus = cx.focus_handle();
+                if index == 10 {
+                    focus.tab_stop(true)
+                } else {
+                    focus
+                }
+            }),
             precision_slider,
             _precision_slider_subscription: precision_slider_subscription,
             source_display: SourceDisplayOwner {
+                baseline: None,
+                pending: None,
+                loading: false,
+                busy: false,
+                uncertain: false,
+                conflicted: false,
+                revision: 0,
+                status: None,
+                lease: None,
+                blur: None,
+                activation: None,
+            },
+            document_usage: DocumentUsageOwner {
                 baseline: None,
                 pending: None,
                 loading: false,
@@ -120,11 +157,21 @@ impl FormatOwner {
     pub fn source_display(&self) -> Option<CalculationPadSourceDisplay> {
         self.source_display.display()
     }
+    pub fn document_usage_display(&self) -> Option<CalculationPadDocumentUsage> {
+        self.document_usage.display().or_else(|| {
+            self.baseline
+                .as_ref()
+                .map(|snapshot| CalculationPadDocumentUsage::from(snapshot.display))
+        })
+    }
     pub fn revoke(&self) {
         if let Some(lease) = &self.lease {
             lease.store(false, Ordering::Release);
         }
         if let Some(lease) = &self.source_display.lease {
+            lease.store(false, Ordering::Release);
+        }
+        if let Some(lease) = &self.document_usage.lease {
             lease.store(false, Ordering::Release);
         }
     }
@@ -141,11 +188,25 @@ impl FormatOwner {
         self.source_display.blur = None;
         self.source_display.activation = None;
     }
+
+    fn settle_document_usage(&mut self) {
+        self.document_usage.busy = false;
+        self.document_usage.lease = None;
+        self.document_usage.blur = None;
+        self.document_usage.activation = None;
+    }
 }
 
 impl SourceDisplayOwner {
     pub fn display(&self) -> Option<CalculationPadSourceDisplay> {
         self.pending.or_else(|| self.baseline.as_ref().map(|snapshot| snapshot.display))
+    }
+}
+
+impl DocumentUsageOwner {
+    pub fn display(&self) -> Option<CalculationPadDocumentUsage> {
+        self.pending
+            .or_else(|| self.baseline.as_ref().map(|snapshot| snapshot.display))
     }
 }
 impl CalculationPadView {
@@ -230,6 +291,349 @@ impl CalculationPadView {
                         view.apply_source_display_change(previous_display, window, cx);
                     }
                 });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn load_document_usage_if_missing(&mut self, cx: &mut Context<Self>) {
+        if self.format.document_usage.baseline.is_none()
+            || self.format.document_usage.conflicted
+            || self.format.document_usage.uncertain
+        {
+            self.load_document_usage(cx);
+        }
+    }
+
+    pub(super) fn load_document_usage(&mut self, cx: &mut Context<Self>) {
+        let usage = &self.format.document_usage;
+        if usage.loading
+            || usage.busy
+            || self.pending_copy
+            || self.transition_pending
+            || !self.open
+            || self
+                .session
+                .as_ref()
+                .is_none_or(|session| session.pending_transition().is_some())
+        {
+            return;
+        }
+        let Some(host_authority) = self.host_authority_receipt() else {
+            self.format.document_usage.status = Some(
+                "Calculation Pad's native window could not be verified for Document usage.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let (receiver, permit) = {
+            let root = root.read(cx);
+            let Some(permit) = root.restart_admission.admit() else {
+                return;
+            };
+            match root
+                .settings_save_workers
+                .begin_calculation_pad_document_usage_read(root.settings_path.clone())
+            {
+                Ok(receiver) => (receiver, permit),
+                Err(error) => {
+                    self.format.document_usage.status = Some(error.clone());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        self.format.document_usage.loading = true;
+        self.format.document_usage.status = Some("Reading Document usage…".into());
+        let mount = self.mount.clone();
+        let revision = self.format.document_usage.revision;
+        let presentation_epoch = self.presentation_epoch;
+        let task = cx
+            .background_executor()
+            .spawn(async move { receiver.recv() });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                let mount_is_current = mount.is_current() && mount.matches(&view.mount);
+                let operation_is_current = view.format.document_usage.loading
+                    && view.format.document_usage.revision == revision;
+                if !mount_is_current || !operation_is_current {
+                    return;
+                }
+                let presentation_is_current = view.open
+                    && !view.transition_pending
+                    && view.presentation_epoch == presentation_epoch;
+                let host_is_current = host_authority.matches_view(view)
+                    && host_authority.worker_current(&view.visibility, &view.admission)
+                    && view.host.window_id() == host_authority.host;
+                let owner = &mut view.format.document_usage;
+                owner.loading = false;
+                if !presentation_is_current || !host_is_current {
+                    owner.revision = owner.revision.wrapping_add(1).max(1);
+                    owner.status = Some(
+                        "Document usage read was superseded; retry from Config Menu.".into(),
+                    );
+                    view.settle_format_wait(cx);
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        owner.baseline = Some(snapshot);
+                        owner.pending = None;
+                        owner.uncertain = false;
+                        owner.conflicted = false;
+                        owner.status = None;
+                    }
+                    Ok(Err(error)) => {
+                        owner.status = Some(error.to_string());
+                    }
+                    Err(error) => {
+                        owner.status = Some(error.to_string());
+                    }
+                }
+                owner.revision = owner.revision.wrapping_add(1).max(1);
+                view.settle_format_wait(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn save_document_usage(
+        &mut self,
+        receipt: &super::ConfigMenuReceipt,
+        desired: CalculationPadDocumentUsage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = &self.format.document_usage;
+        if !self.config_menu_action_is_current(receipt, window, cx)
+            || owner.revision != receipt.document_usage_revision
+            || owner.display() != receipt.document_usage
+            || owner.loading
+            || owner.busy
+            || owner.uncertain
+            || owner.conflicted
+        {
+            return;
+        }
+        let Some(baseline) = owner.baseline.clone() else {
+            self.load_document_usage(cx);
+            return;
+        };
+        if baseline.display == desired {
+            return;
+        }
+        let Some(host_authority) = self.host_authority_receipt() else {
+            self.format.document_usage.status = Some(
+                "Calculation Pad's native window could not be verified for Document usage.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        if !host_authority.matches_view(self)
+            || !self.host_authority_is_current(&host_authority, window, cx)
+        {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let (permit, workers, path) = {
+            let root = root.read(cx);
+            let Some(permit) = root.restart_admission.admit() else {
+                return;
+            };
+            (
+                permit,
+                root.settings_save_workers.clone(),
+                root.settings_path.clone(),
+            )
+        };
+
+        self.format.document_usage.pending = Some(desired);
+        self.format.document_usage.revision =
+            self.format.document_usage.revision.wrapping_add(1).max(1);
+        let revision = self.format.document_usage.revision;
+        self.format.document_usage.busy = true;
+        self.format.document_usage.status = Some("Saving Document usage…".into());
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        self.format.document_usage.blur = Some(cx.on_focus_out(
+            &self.config_focus,
+            window,
+            move |_, _, _, _| blur.store(false, Ordering::Release),
+        ));
+        let active = lease.clone();
+        self.format.document_usage.activation = Some(cx.observe_window_activation(
+            window,
+            move |_, window, _| {
+                if !window.is_window_active() {
+                    active.store(false, Ordering::Release);
+                }
+            },
+        ));
+        self.format.document_usage.lease = Some(lease.clone());
+
+        let mount = self.mount.clone();
+        let worker_mount = mount.clone();
+        let visibility = self.visibility.clone();
+        let admission = self.admission.clone();
+        let worker_host_authority = host_authority.clone();
+        let worker_lease = lease.clone();
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            worker_mount.is_current()
+                && worker_lease.load(Ordering::Acquire)
+                && !admission.is_fenced()
+                && worker_host_authority.worker_current(&visibility, &admission)
+        });
+        let (receiver, token) = match workers.begin_calculation_pad_document_usage_save(
+            path,
+            baseline.clone(),
+            desired,
+            current,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                self.format.document_usage.pending = None;
+                self.format.settle_document_usage();
+                self.format.document_usage.status = Some(error.clone());
+                self.settle_format_wait(cx);
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { receiver.recv() });
+        let presentation_epoch = receipt.presentation_epoch;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let result = task.await;
+            workers.acknowledge_boolean_preference_save(token.id());
+            let settled = weak.update(cx, |view, cx| {
+                if !mount.is_current() || !mount.matches(&view.mount) {
+                    return None;
+                }
+                let owns_operation = {
+                    let owner = &view.format.document_usage;
+                    owner.busy
+                        && owner.revision == revision
+                        && owner.baseline.as_ref() == Some(&baseline)
+                        && owner
+                            .lease
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &lease))
+                };
+                if !owns_operation {
+                    return None;
+                }
+                view.format.settle_document_usage();
+                let mut reload = false;
+                match result {
+                    Ok(Ok(ack)) if ack.snapshot.display == desired => {
+                        view.format.document_usage.baseline = Some(ack.snapshot);
+                        view.format.document_usage.pending = None;
+                        view.format.document_usage.uncertain = false;
+                        view.format.document_usage.conflicted = false;
+                        view.format.document_usage.status = None;
+                    }
+                    Ok(Ok(_)) => {
+                        view.format.document_usage.pending = None;
+                        view.format.document_usage.uncertain = true;
+                        view.format.document_usage.status = Some(
+                            "Document usage visibility was saved but could not be verified; reloading the checked value.".into(),
+                        );
+                        reload = true;
+                    }
+                    Ok(Err(CalculationPadDocumentUsageError::CommittedUnverified(error))) => {
+                        view.format.document_usage.pending = None;
+                        view.format.document_usage.uncertain = true;
+                        view.format.document_usage.status = Some(format!(
+                            "Document usage visibility may have been saved: {error}. Reloading the checked value."
+                        ));
+                        reload = true;
+                    }
+                    Ok(Err(CalculationPadDocumentUsageError::Conflict)) => {
+                        view.format.document_usage.pending = None;
+                        view.format.document_usage.conflicted = true;
+                        view.format.document_usage.status = Some(
+                            "Document usage visibility changed elsewhere; refreshing the checked value.".into(),
+                        );
+                        reload = true;
+                    }
+                    Ok(Err(CalculationPadDocumentUsageError::Canceled)) => {
+                        view.format.document_usage.pending = None;
+                        view.format.document_usage.status = None;
+                    }
+                    Ok(Err(error)) => {
+                        view.format.document_usage.pending = None;
+                        view.format.document_usage.status = Some(error.to_string());
+                    }
+                    Err(error) => {
+                        view.format.document_usage.pending = None;
+                        view.format.document_usage.uncertain = true;
+                        view.format.document_usage.status = Some(format!(
+                            "Document usage save acknowledgement is uncertain: {error}. Reloading the checked value."
+                        ));
+                        reload = true;
+                    }
+                }
+                view.format.document_usage.revision =
+                    view.format.document_usage.revision.wrapping_add(1).max(1);
+                let current_mount = view.mount.clone();
+                let current_host = view.host;
+                let current_authority = host_authority.clone();
+                view.settle_format_wait(cx);
+                cx.notify();
+                Some((
+                    current_mount,
+                    current_host,
+                    current_authority,
+                    presentation_epoch,
+                    view.format.document_usage.revision,
+                    reload,
+                ))
+            });
+            if let Ok(Some((
+                current_mount,
+                current_host,
+                current_authority,
+                presentation_epoch,
+                current_revision,
+                reload,
+            ))) = settled
+                && reload
+            {
+                let Some(view_entity) = weak.upgrade() else {
+                    return;
+                };
+                let _ = update_kit_window_content(
+                    current_host,
+                    &view_entity,
+                    cx,
+                    |view, window, cx| {
+                        if current_mount.is_current()
+                            && current_mount.matches(&view.mount)
+                            && view.open
+                            && !view.transition_pending
+                            && view.presentation_epoch == presentation_epoch
+                            && view.format.document_usage.revision == current_revision
+                            && current_authority.matches_view(view)
+                            && window.window_handle().window_id() == current_authority.host
+                        {
+                            view.load_document_usage(cx);
+                        }
+                    },
+                );
             }
         })
         .detach();
@@ -967,11 +1371,90 @@ impl CalculationPadView {
         let Some(menu) = self.config_menu.as_ref() else {
             return false;
         };
+        let number_format_focus = menu
+            .number_format_focus
+            .try_borrow()
+            .ok()
+            .and_then(|focus| focus.as_ref().cloned());
         window.focused(cx).is_some_and(|focus| {
             focus == menu.focus
                 || menu.focus.contains(&focus, window)
+                || number_format_focus
+                    .as_ref()
+                    .is_some_and(|focus| focus.is_focused(window))
                 || self.format.focus[10].is_focused(window)
         })
+    }
+
+    pub(super) fn handle_precision_menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.handle_precision_menu_keystroke(
+            event.keystroke.key.as_str(),
+            event.keystroke.modifiers,
+            event.is_held,
+            window,
+            cx,
+        )
+    }
+
+    pub(super) fn handle_precision_menu_keystroke(
+        &mut self,
+        key: &str,
+        modifiers: Modifiers,
+        is_held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if modifiers != Modifiers::default() {
+            return false;
+        }
+        let Some(menu) = self.config_menu.as_ref() else {
+            return false;
+        };
+        let receipt = menu.receipt.clone();
+        let precision_enabled = menu.precision_enabled;
+        let number_format_focus = menu
+            .number_format_focus
+            .try_borrow()
+            .ok()
+            .and_then(|focus| focus.as_ref().cloned());
+        let Some(number_format_focus) = number_format_focus else {
+            return false;
+        };
+        if !self.format_menu_popup_is_current(&receipt, window, cx) {
+            return false;
+        }
+
+        match key {
+            "tab"
+                if !is_held
+                    && precision_enabled
+                    && !self.format.focus[10].is_focused(window)
+                    && number_format_focus.contains(&self.format.focus[10], window)
+                    && self.format_menu_preview_is_current(&receipt) =>
+            {
+                self.format.focus[10].focus(window, cx);
+                true
+            }
+            "left" | "right" if self.format.focus[10].is_focused(window) => {
+                if precision_enabled && self.format_menu_preview_is_current(&receipt) {
+                    let delta = if key == "right" {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    self.format.precision_slider.update(cx, |slider, cx| {
+                        slider.step_thumb(false, delta, window, cx);
+                    });
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn preview_format_precision(&mut self, value: f32, cx: &mut Context<Self>) {

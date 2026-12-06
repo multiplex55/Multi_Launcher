@@ -1,9 +1,12 @@
 //! Retained Calculation Pad editor, backed by the shared session.
 use super::*;
 use gpui_kit::EntityInputHandler;
+use gpui_kit::base::{
+    LogicalStyledExt as _, Slider as BaseSlider, SliderIndicator, SliderThumb, SliderTrack,
+};
 use gpui_kit::base::input::TextDecoration;
-use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::slider::{Slider, SliderValue};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
+use gpui_kit::component::slider::SliderValue;
 #[path = "calculation_pad_find.rs"]
 mod find;
 #[path = "calculation_pad_format.rs"]
@@ -206,6 +209,7 @@ enum ConfigMenuAction {
     CommitFormat,
     LineNumbers(bool),
     WordWrap(bool),
+    DocumentUsage(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +231,8 @@ struct ConfigMenuReceipt {
     format_revision_guard: Rc<Cell<u64>>,
     source_display_revision: u64,
     source_display: Option<multi_launcher::settings::CalculationPadSourceDisplay>,
+    document_usage_revision: u64,
+    document_usage: Option<multi_launcher::settings::CalculationPadDocumentUsage>,
     serial: u64,
 }
 
@@ -235,9 +241,12 @@ struct ConfigMenu {
     receipt: ConfigMenuReceipt,
     menu: Entity<PopupMenu>,
     focus: FocusHandle,
+    number_format_focus: Rc<RefCell<Option<FocusHandle>>>,
+    precision_enabled: bool,
     selection: Rc<Cell<Option<ConfigMenuAction>>>,
     precision_gesture: Rc<RefCell<PrecisionSliderGesture>>,
     _dismiss: Subscription,
+    _precision_keys: Subscription,
 }
 
 #[derive(Default)]
@@ -261,7 +270,7 @@ fn precision_slider_menu_item(
     enabled: bool,
     serial: u64,
 ) -> PopupMenuItem {
-    PopupMenuItem::element(move |_, app| {
+    PopupMenuItem::element(move |window, app| {
         let render_view = view.clone();
         let current_enabled = enabled
             && render_view.upgrade().is_some_and(|view| {
@@ -273,7 +282,13 @@ fn precision_slider_menu_item(
                     && !view.transition_pending
                     && !view.admission.is_fenced()
             });
-        let displayed = slider.read(app).value().end().round() as u8;
+        let slider_state = slider.read(app);
+        let displayed = slider_state.value().end().round() as u8;
+        let percentage = slider_state.percentage();
+        let progress = gpui::relative(percentage.end);
+        let bar_color = app.theme().tokens.slider_bar;
+        let thumb_color = app.theme().tokens.slider_thumb;
+        let focus_ring = focus.is_focused(window);
         let event_gesture = gesture.clone();
         let event_view = view.clone();
         let event_slider = canvas(
@@ -347,12 +362,85 @@ fn precision_slider_menu_item(
             .child(
                 div()
                     .relative()
-                    .track_focus(&focus)
                     .child(
-                        Slider::new(&slider)
+                        BaseSlider::new(&slider)
+                            .track_focus(&focus)
                             .accessibility_label("Decimal places")
                             .disabled(!current_enabled)
-                            .w(px(104.0)),
+                            .w(px(104.0))
+                            .h(px(24.0))
+                            .flex()
+                            .items_center()
+                            .child(
+                                SliderTrack::new(&slider)
+                                    .disabled(!current_enabled)
+                                    .flex()
+                                    .items_center()
+                                    .h_6()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .child(
+                                        SliderIndicator::new(&slider)
+                                            .relative()
+                                            .w_full()
+                                            .h_1p5()
+                                            .rounded_full()
+                                            .bg(bar_color.opacity(0.2))
+                                            .active(|this| this.bg(bar_color.opacity(0.4)))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .inset_s(
+                                                        gpui::relative(percentage.start),
+                                                        app,
+                                                    )
+                                                    .inset_e(
+                                                        gpui::relative(1.0 - percentage.end),
+                                                        app,
+                                                    )
+                                                    .h_full()
+                                                    .bg(bar_color)
+                                                    .rounded_full(),
+                                            )
+                                            .child(
+                                                SliderThumb::new(&slider)
+                                                    .absolute()
+                                                    .inset_s(progress, app)
+                                                    .top(px(-5.0))
+                                                    .ms(px(-8.0), app)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(bar_color.opacity(0.5))
+                                                    .size_4()
+                                                    .p(px(1.0))
+                                                    .when(focus_ring, |thumb| {
+                                                        thumb.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(-3.0))
+                                                                .left(px(-3.0))
+                                                                .right(px(-3.0))
+                                                                .bottom(px(-3.0))
+                                                                .rounded_full()
+                                                                .border(px(3.0))
+                                                                .border_color(
+                                                                    app.theme().ring.opacity(0.5),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .size_full()
+                                                            .rounded_full()
+                                                            .bg(thumb_color),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
                     )
                     .child(event_slider),
             )
@@ -551,6 +639,21 @@ fn document_receipt_current(session: Option<&CalculationPadSession>, basis: Opti
         && revision == expected_revision
 }
 
+fn document_usage_limit_status(
+    used: usize,
+    limit: usize,
+    near: &'static str,
+    over: &'static str,
+) -> &'static str {
+    if used > limit {
+        over
+    } else if used.saturating_mul(10) >= limit.saturating_mul(9) {
+        near
+    } else {
+        ""
+    }
+}
+
 fn close_settlement_is_terminal(
     close_command: bool,
     succeeded: bool,
@@ -710,6 +813,7 @@ pub(super) struct CalculationPadView {
     documents_scroll: ScrollHandle,
     find: find::FindOwner,
     format: format::FormatOwner,
+    document_usage_expanded: bool,
     document_panel: DocumentPanel,
     document_panel_revision: u64,
     escape_handled_frame: bool,
@@ -860,6 +964,7 @@ impl CalculationPadView {
             documents_scroll: ScrollHandle::new(),
             find,
             format,
+            document_usage_expanded: false,
             document_panel: DocumentPanel::Closed,
             document_panel_revision: 0,
             escape_handled_frame: false,
@@ -892,7 +997,7 @@ impl CalculationPadView {
         }
     }
     pub(super) fn blocks_close(&self) -> bool {
-        self.open && (self.transition_pending || self.session.as_ref().is_none_or(|session| session.is_dirty() || session.pending_transition().is_some()) || self.pending_copy || self.format.busy || self.format.source_display.loading || self.format.source_display.busy || (self.format.dirty() && !self.format.uncertain))
+        self.open && (self.transition_pending || self.session.as_ref().is_none_or(|session| session.is_dirty() || session.pending_transition().is_some()) || self.pending_copy || self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || (self.format.dirty() && !self.format.uncertain))
     }
     pub(super) fn format_requires_relaunch(&self) -> bool { self.format.uncertain }
 
@@ -959,6 +1064,7 @@ impl CalculationPadView {
             self.load_format(cx);
         }
         self.load_source_display_if_missing(cx);
+        self.load_document_usage_if_missing(cx);
     }
 
     pub(super) fn format_retry_after_cancel_is_current(
@@ -1002,6 +1108,7 @@ impl CalculationPadView {
                 self.load_format(cx);
             }
             self.load_source_display_if_missing(cx);
+            self.load_document_usage_if_missing(cx);
         }
     }
 
@@ -1315,7 +1422,7 @@ impl CalculationPadView {
             self.copy_lease.is_some(),
             self.document_lease.is_some(),
             self.session.is_some(),
-            self.format.busy || self.format.source_display.loading || self.format.source_display.busy,
+            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy,
             self.format.uncertain,
         ) {
             self.message = Some("Finish the active Calculation Pad operation before changing windows.".into());
@@ -1420,7 +1527,7 @@ impl CalculationPadView {
             || self.pending_copy
             || self.document_lease.is_some()
             || !transition_format_allowed(
-                self.format.busy || self.format.source_display.loading || self.format.source_display.busy,
+                self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy,
                 self.format.uncertain,
                 transfer_state,
             )
@@ -1514,7 +1621,7 @@ impl CalculationPadView {
             self.copy_lease.is_some(),
             self.document_lease.is_some(),
             self.session.is_some(),
-            self.format.busy,
+            self.format.busy || self.format.document_usage.busy,
         )
     }
 
@@ -1598,6 +1705,8 @@ impl CalculationPadView {
             || self.format.busy
             || self.format.source_display.loading
             || self.format.source_display.busy
+            || self.format.document_usage.loading
+            || self.format.document_usage.busy
             || self.session.is_none()
             || !native_window_is_valid(native)
         {
@@ -1607,7 +1716,7 @@ impl CalculationPadView {
             return Err("Calculation Pad destination was not prepared.".into());
         };
         if !transition_format_allowed(
-            self.format.busy || self.format.source_display.loading || self.format.source_display.busy,
+            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy,
             self.format.uncertain,
             prepared.transfer_state,
         ) {
@@ -1727,6 +1836,8 @@ impl CalculationPadView {
             || self.session.is_none()
             || self.pending_copy
             || self.format.busy
+            || self.format.document_usage.loading
+            || self.format.document_usage.busy
             || self.format.source_display.loading
             || self.format.source_display.busy
             || self.format.dirty() && !self.format.uncertain
@@ -1736,6 +1847,8 @@ impl CalculationPadView {
 
     fn attached_collapse_disabled(&self) -> bool {
         self.document_panel != DocumentPanel::Closed
+            || self.format.document_usage.loading
+            || self.format.document_usage.busy
             || self.format.source_display.loading
             || self.format.source_display.busy
             || self.transition_pending
@@ -1999,7 +2112,7 @@ impl CalculationPadView {
     }
 
     fn document_command(&mut self, command: DocumentCommand, expected: Option<EvaluationBasis>, expected_pending: Option<calculation_pad::PendingTransition>, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_copy || self.format.busy || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
+        if self.pending_copy || self.format.busy || self.format.document_usage.busy || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
             || self.document_panel != DocumentPanel::Closed
                 && matches!(command, DocumentCommand::New | DocumentCommand::Save | DocumentCommand::Close)
             || !document_receipt_current(self.session.as_ref(), expected, expected_pending, self.document_revision, revision) { return; }
@@ -2617,6 +2730,7 @@ impl CalculationPadView {
             && self.config_menu_receipt_matches(receipt, window)
             && self.current(window, cx)
             && !self.format.busy
+            && !self.format.document_usage.busy
             && self.host_authority_is_current(&receipt.host, window, cx)
     }
 
@@ -2755,6 +2869,16 @@ impl CalculationPadView {
                     cx,
                 );
             }
+            ConfigMenuAction::DocumentUsage(enabled) => {
+                self.save_document_usage(
+                    receipt,
+                    multi_launcher::settings::CalculationPadDocumentUsage {
+                        show_document_usage: enabled,
+                    },
+                    window,
+                    cx,
+                );
+            }
         }
     }
 
@@ -2771,6 +2895,7 @@ impl CalculationPadView {
             return false;
         }
         self.load_source_display_if_missing(cx);
+        self.load_document_usage_if_missing(cx);
         let Some(host) = self.host_authority_receipt() else {
             return false;
         };
@@ -2782,6 +2907,7 @@ impl CalculationPadView {
         let basis = session.evaluation_basis();
         let evaluation = session.shared_evaluation();
         let source_display = self.format.source_display();
+        let document_usage = self.format.document_usage_display();
         let number_format_precision = evaluation
             .iter()
             .flat_map(|evaluation| evaluation.lines.iter())
@@ -2820,11 +2946,14 @@ impl CalculationPadView {
             format_revision_guard,
             source_display_revision: self.format.source_display.revision,
             source_display: source_display.clone(),
+            document_usage_revision: self.format.document_usage.revision,
+            document_usage,
             serial: self.config_menu_serial,
         };
         let enabled = !self.transition_pending
             && pending.is_none()
             && !self.format.busy
+            && !self.format.document_usage.busy
             && !self.pending_copy
             && !self.admission.is_fenced();
         let calculation_enabled = enabled && options.is_some();
@@ -2842,8 +2971,22 @@ impl CalculationPadView {
         } else {
             "Source display unavailable"
         };
+        let document_usage_enabled = self.format.document_usage.baseline.is_some()
+            && !self.format.document_usage.loading
+            && !self.format.document_usage.busy
+            && !self.format.document_usage.uncertain
+            && !self.format.document_usage.conflicted;
+        let document_usage_status = self.format.document_usage.status.clone();
+        let document_usage_unavailable = document_usage_status.clone().unwrap_or_else(|| {
+            if self.format.document_usage.loading {
+                "Loading Document usage…".into()
+            } else {
+                "Document usage unavailable".into()
+            }
+        });
         let selected = Rc::new(Cell::new(None));
         let precision_gesture = Rc::new(RefCell::new(PrecisionSliderGesture::default()));
+        let number_format_focus = Rc::new(RefCell::new(None));
         let config_focus = self.config_focus.clone();
         let selected_in_root = selected.clone();
         let calculation = options;
@@ -2852,10 +2995,12 @@ impl CalculationPadView {
             && !self.format.uncertain
             && !self.format.conflicted;
         let number_format_slider = self.format.precision_slider.clone();
-        let number_format_slider_focus = self.format.focus[10].clone();
+        let precision_focus = self.format.focus[10].clone();
         let number_format_gesture = precision_gesture.clone();
         let number_format_view = cx.entity().downgrade();
         let number_format_serial = receipt.serial;
+        let number_format_focus_for_build = number_format_focus.clone();
+        let precision_focus_for_build = precision_focus.clone();
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             let document_selected = selected_in_root.clone();
             let calculation_selected = selected_in_root.clone();
@@ -2888,7 +3033,7 @@ impl CalculationPadView {
                     .disabled(!number_format_enabled || !available)
                     .on_click(move |_, _, _| selected.set(Some(ConfigMenuAction::Format(action))))
             };
-            let menu = menu.action_context(config_focus.clone())
+            let mut menu = menu.action_context(config_focus.clone())
                 .submenu("Document", window, cx, move |menu, _, _| {
                     menu.item(document("New", ConfigMenuAction::New))
                         .item(document("Open", ConfigMenuAction::Open))
@@ -2929,7 +3074,35 @@ impl CalculationPadView {
                         ));
                     menu
                 });
-            let mut menu = menu.submenu("Number format", window, cx, move |menu, _, _| {
+            let document_usage_selected = selected_in_root.clone();
+            menu = menu.submenu("View", window, cx, move |menu, _, _| {
+                if let Some(usage) = document_usage {
+                    let selected = document_usage_selected.clone();
+                    let mut menu = menu.item(
+                        PopupMenuItem::new("Document usage")
+                            .checked(usage.show_document_usage)
+                            .disabled(!document_usage_enabled)
+                            .on_click(move |_, _, _| {
+                                selected.set(Some(ConfigMenuAction::DocumentUsage(
+                                    !usage.show_document_usage,
+                                )));
+                            }),
+                    );
+                    if let Some(status) = document_usage_status.clone() {
+                        menu = menu.item(PopupMenuItem::new(status).disabled(true));
+                    }
+                    menu
+                } else {
+                    menu.item(
+                        PopupMenuItem::new(document_usage_unavailable.clone()).disabled(true),
+                    )
+                }
+            });
+            let mut menu = menu.submenu("Number format", window, cx, move |menu, _window, cx| {
+                let submenu_focus = menu.focus_handle(cx);
+                if let Ok(mut current) = number_format_focus_for_build.try_borrow_mut() {
+                    *current = Some(submenu_focus);
+                }
                 use multi_launcher::settings::{
                     CalculationPadExactMode as Exact,
                     CalculationPadNumberMode as Number,
@@ -2948,7 +3121,7 @@ impl CalculationPadView {
                     .item(precision_slider_menu_item(
                         number_format_view.clone(),
                         number_format_slider.clone(),
-                        number_format_slider_focus.clone(),
+                        precision_focus_for_build.clone(),
                         number_format_gesture.clone(),
                         number_format_enabled && number_format_precision,
                         number_format_serial,
@@ -2976,6 +3149,30 @@ impl CalculationPadView {
         });
         let menu_focus = menu.focus_handle(cx);
         let weak = cx.entity().downgrade();
+        let precision_key_weak = weak.clone();
+        let precision_key_serial = receipt.serial;
+        let precision_keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.modifiers != Modifiers::default() {
+                return;
+            }
+            let handled = precision_key_weak
+                .update(cx, |view, cx| {
+                    view.config_menu.as_ref().is_some_and(|menu| {
+                        menu.receipt.serial == precision_key_serial
+                    }) && view.handle_precision_menu_keystroke(
+                        event.keystroke.key.as_str(),
+                        event.keystroke.modifiers,
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap_or(false);
+            if handled {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        });
         let dismiss_receipt = receipt.clone();
         let dismiss_focus = self.config_focus.clone();
         let dismiss_menu_focus = menu_focus.clone();
@@ -3033,9 +3230,12 @@ impl CalculationPadView {
             receipt,
             menu,
             focus: menu_focus.clone(),
+            number_format_focus,
+            precision_enabled: number_format_enabled && number_format_precision,
             selection: selected,
             precision_gesture,
             _dismiss: dismiss,
+            _precision_keys: precision_keys,
         });
         menu_focus.focus(window, cx);
         cx.notify();
@@ -3072,13 +3272,25 @@ impl CalculationPadView {
             return None;
         }
         let menu = self.config_menu.as_ref()?;
+        let keyboard_receipt = receipt.clone();
+        let menu_keys = cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+            if view
+                .config_menu
+                .as_ref()
+                .is_some_and(|menu| menu.receipt.serial == keyboard_receipt.serial)
+                && view.handle_precision_menu_key(event, window, cx)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        });
         Some(
             deferred(
                 anchored()
                     .anchor(Anchor::TopLeft)
                     .attach(menu.bounds, Anchor::BottomLeft)
                     .snap_to_window_with_margin(px(8.0))
-                    .child(menu.menu.clone()),
+                    .child(div().capture_key_down(menu_keys).child(menu.menu.clone())),
             )
             .with_priority(gpui_kit::base::POPUP_PRIORITY)
             .into_any_element(),
@@ -4160,6 +4372,231 @@ impl CalculationPadView {
         decision
     }
 
+    fn render_document_usage(
+        &mut self,
+        usage: calculation_pad::CalculationPadUsageSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let limits = usage.profile_limits;
+        let bytes_status = document_usage_limit_status(
+            usage.source_bytes,
+            limits.bytes,
+            " near limit",
+            " over limit",
+        );
+        let rows_status = document_usage_limit_status(
+            usage.physical_rows,
+            limits.lines,
+            " near limit",
+            " over limit",
+        );
+        let title = format!(
+            "Document Usage ({:?}) · {} / {} bytes{} · {} / {} rows{}",
+            usage.profile,
+            usage.source_bytes,
+            limits.bytes,
+            bytes_status,
+            usage.physical_rows,
+            limits.lines,
+            rows_status,
+        );
+        let expanded = self.document_usage_expanded;
+        let disclosure = Button::new("calculation-pad-document-usage-disclosure")
+            .small()
+            .text()
+            .w_full()
+            .h(px(20.0))
+            .accessibility_label(if expanded {
+                "Collapse Document Usage details"
+            } else {
+                "Expand Document Usage details"
+            })
+            .on_click(cx.listener(|view, _, window, cx| {
+                if view.open
+                    && !view.transition_pending
+                    && view.document_panel == DocumentPanel::Closed
+                    && view.mount.is_current()
+                    && view.current(window, cx)
+                {
+                    view.document_usage_expanded = !view.document_usage_expanded;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_start()
+                    .gap(px(1.0))
+                    .child(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size_2(),
+                    )
+                    .child(Label::new(title)),
+            );
+        let mut panel = div()
+            .id("calculation-pad-document-usage")
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(disclosure);
+        if expanded {
+            let details = usage.limit_details;
+            let line = |id: &'static str, label: &str, used: usize, limit: usize| {
+                let status = document_usage_limit_status(
+                    used,
+                    limit,
+                    " · approaching limit",
+                    " · over limit",
+                );
+                Label::new(format!("{label}: {used} / {limit}{status}"))
+                    .id(id)
+                    .text_size(px(12.0))
+                    .text_color(if status.is_empty() {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().warning
+                    })
+            };
+            let mut counts = div().flex().flex_col().gap(px(0.0)).pl_4();
+            counts = counts
+                .child(line(
+                    "calculation-pad-document-usage-source-bytes",
+                    "Source bytes",
+                    usage.source_bytes,
+                    limits.bytes,
+                ))
+                .child(line(
+                    "calculation-pad-document-usage-physical-rows",
+                    "Physical rows",
+                    usage.physical_rows,
+                    limits.lines,
+                ));
+            if usage.source_bytes > limits.bytes || usage.physical_rows > limits.lines {
+                let guidance = match usage.profile {
+                    DocumentProfile::Standard => "Reduce the source, or choose Extended document under Config Menu → Calculation. Source remains editable and saveable.",
+                    DocumentProfile::Extended => "Reduce the source to evaluate it. Source remains editable and saveable within the absolute admission limit.",
+                };
+                counts = counts.child(
+                    Label::new(guidance)
+                        .text_size(px(12.0))
+                        .text_color(cx.theme().warning),
+                );
+            }
+            counts = match usage.counter_availability {
+                calculation_pad::EvaluationCounterAvailability::Available(counters) => counts
+                    .child(line(
+                        "calculation-pad-document-usage-work-units",
+                        "Work units",
+                        counters.work_units,
+                        details.max_work_units,
+                    ))
+                    .child(line(
+                        "calculation-pad-document-usage-vector-component-work",
+                        "Vector component work",
+                        counters.vector_component_work,
+                        details.max_vector_component_work,
+                    ))
+                    .child(line(
+                        "calculation-pad-document-usage-loop-iterations",
+                        "Loop iterations",
+                        counters.loop_iterations,
+                        details.max_loop_iterations,
+                    )),
+                calculation_pad::EvaluationCounterAvailability::CurrentEvaluationWithoutUsage => {
+                    counts.child(Label::new(format!(
+                        "Evaluation counters unavailable for this source (limits: {} work units, {} loop iterations).",
+                        details.max_work_units, details.max_loop_iterations
+                    )).text_size(px(12.0)))
+                }
+                calculation_pad::EvaluationCounterAvailability::AwaitingCurrentEvaluation => {
+                    counts.child(Label::new(format!(
+                        "Evaluation counters unavailable until current calculation completes (limits: {} work units, {} loop iterations).",
+                        details.max_work_units, details.max_loop_iterations
+                    )).text_size(px(12.0)))
+                }
+            };
+            let limit_line = |id: &'static str, text: String| {
+                Label::new(text)
+                    .id(id)
+                    .text_size(px(12.0))
+                    .line_height(px(14.0))
+                    .text_color(cx.theme().muted_foreground)
+            };
+            let mut limits = div().flex().flex_col().gap(px(4.0)).pl_4();
+            limits = limits
+                .child(limit_line("calculation-pad-document-usage-source-admission", format!(
+                    "Absolute source admission: {} bytes / {} rows",
+                    details.absolute_source_bytes, details.absolute_source_rows
+                )))
+                .child(limit_line("calculation-pad-document-usage-storage-envelopes", format!(
+                    "Saved document / recovery envelopes: {} / {} bytes",
+                    details.saved_document_envelope_bytes, details.saved_recovery_envelope_bytes
+                )))
+                .child(limit_line("calculation-pad-document-usage-undo-history", format!(
+                    "Undo history: {} bytes / {} entries",
+                    details.undo_history_bytes, details.undo_history_entries
+                )))
+                .child(limit_line("calculation-pad-document-usage-expression-limits", format!(
+                    "Ordinary expression: {} bytes; vector literal expression: {} bytes; nesting: {}",
+                    details.ordinary_expression_bytes,
+                    details.vector_literal_expression_bytes,
+                    details.expression_nesting
+                )))
+                .child(limit_line("calculation-pad-document-usage-identifier-limits", format!(
+                    "Identifiers: {} per document / {} per expression; name: {} bytes",
+                    details.identifiers_per_document,
+                    details.identifiers_per_expression,
+                    details.identifier_name_bytes
+                )))
+                .child(limit_line("calculation-pad-document-usage-range-vector-limits", format!(
+                    "Range / sequence elements: {}; vector components: {}; vector parse work: {}",
+                    details.range_sequence_elements,
+                    details.vector_components,
+                    details.vector_parse_work
+                )))
+                .child(limit_line("calculation-pad-document-usage-nesting-limits", format!(
+                    "Loop nesting: {}; control block nesting: {}",
+                    details.loop_nesting, details.control_block_nesting
+                )))
+                .child(limit_line("calculation-pad-document-usage-exact-limits", format!(
+                    "Exact number: {} bits / {} decimal places",
+                    details.exact_number_bits, details.exact_number_decimal_places
+                )))
+                .child(limit_line("calculation-pad-document-usage-function-limits", format!(
+                    "Functions: {} definitions / {} parameters / {} call depth",
+                    details.function_definitions,
+                    details.function_parameters_per_definition,
+                    details.function_call_depth
+                )));
+            panel = panel
+                .child(counts)
+                .child(limits)
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .mt(px(12.0))
+                        .mb(px(9.0))
+                        .bg(cx.theme().border),
+                );
+        }
+        if let Some(status) = self.format.document_usage.status.as_ref() {
+            panel = panel.child(
+                Label::new(status.clone())
+                    .text_size(px(12.0))
+                    .text_color(cx.theme().warning),
+            );
+        }
+        panel.into_any_element()
+    }
+
     #[inline(never)]
     fn render_results(
         &mut self,
@@ -4306,6 +4743,7 @@ impl Render for CalculationPadView {
         let basis = session.evaluation_basis();
         let displayed = session.displayed_evaluation();
         let current_result = session.shared_evaluation();
+        let document_usage_snapshot = session.document_usage();
         let current_evaluation = current_result.is_some();
         let status = match session.evaluation_status() {
             calculation_pad::EvaluationStatus::Ready => "Ready".to_owned(),
@@ -4360,6 +4798,11 @@ impl Render for CalculationPadView {
                 if view.handle_escape(window, cx, false) { cx.stop_propagation(); }
             }))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if view.handle_precision_menu_key(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" && event.keystroke.modifiers == Modifiers::default()
                     && !event.is_held {
                     if view.handle_escape(window, cx, false) {
@@ -4453,6 +4896,14 @@ impl Render for CalculationPadView {
         panel = panel.child(toolbar);
         if let Some(message) = &self.message {
             panel = panel.child(Label::new(message.clone()));
+        }
+        if self
+            .format
+            .document_usage_display()
+            .is_some_and(|display| display.show_document_usage)
+            && let Some(usage) = document_usage_snapshot
+        {
+            panel = panel.child(self.render_document_usage(usage, cx));
         }
         if let Some(receipt) = self.document_panel_receipt() {
             panel = panel.child(self.render_documents(
@@ -4668,6 +5119,7 @@ impl RootWindow {
                     }
                     if view.open {
                         view.load_source_display_if_missing(cx);
+                        view.load_document_usage_if_missing(cx);
                     }
                 });
             });

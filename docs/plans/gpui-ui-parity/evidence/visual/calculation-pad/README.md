@@ -150,12 +150,26 @@ The corrected Windows Nextest run `dd4d0146-1a65-4977-b973-b6cf295317a4` passed 
 
 A follow-up on the same artifact verified the keyboard difference. In stock, Tab reached the accessible Decimal places slider at 6. Right changed it to 7, updated formatted results and left the submenu open. GPUI exposed the slider in its accessibility tree, but Tab focused the launcher Search field behind the still-open popup. Arrow keys after a GPUI pointer drag did not change precision. [Stock keyboard step](egui/dec06-format-keyboard-step.jpg) · [GPUI focus after Tab](gpui/dec06-format-keyboard-focus-gap.jpg)
 
+### Paired Decimal places keyboard replay
+
+Both modes ran SHA-256 `0EBC00EE720F61150BF6E3D263B6346ADAC6B8688488F243465F9CC28D787930` with identical 1516 × 937 roots, 900 × 650 attached Pads and disposable Fixed six-place settings. Both evaluated the four expressions above and showed the same formatted results. With the pointer-opened submenu, stock traversed ordinary menu items by Tab before reaching the slider. GPUI Tab moved directly to the slider without reaching launcher chrome. Left and Right stepped the focused control and retained its submenu. At seven places, both showed `33.3333333%` and `2.0000000 m`. [Stock focus](egui/dec06-precision-paired-focus.jpg) · [GPUI focus](gpui/dec06-precision-paired-focus.jpg) · [Stock seven places](egui/dec06-precision-paired-right.jpg) · [GPUI seven places](gpui/dec06-precision-paired-right.jpg)
+
+With the GPUI keyboard-only menu route, Down four times and Right opened Number format, then Tab and Right changed and persisted seven places. Left restored six and Escape closed the menu. The full stock Tab sequence across menu rows, popup dimensions, and selection styling remain open for Config menu reconciliation. [Keyboard-only route](gpui/dec06-precision-paired-keyboard-menu.jpg) · [Left step](gpui/dec06-precision-paired-left.jpg) · [Escape](gpui/dec06-precision-paired-escape.jpg)
+
 ### Stock View and Document usage
 
 Artifact SHA-256 `3F635A201178EF3809A795154E0E12A4E4A40F9BB12A7D25AB07013C44CF028D` showed View → Document usage immediately above the source/results divider. The disclosure opened collapsed. Standard limits displayed 65536 bytes and 256 physical rows. The original CRLF document showed 638 bytes and 82 rows, with evaluation counters unavailable before Calculate. After calculation, the present-basis work, vector component and loop counters were visible. Changing to Extended changed limits to 131072 bytes and 1024 rows and hid the stale counters. Discard left the CRLF document byte-identical and preserved the separate display preference.
 
 - [View menu](egui/dec06-usage-menu.jpg) · [Collapsed usage](egui/dec06-usage-collapsed.jpg) · [Empty details](egui/dec06-usage-expanded-empty.jpg)
 - [Manual before Calculate](egui/dec06-usage-crlf-uncalculated.jpg) · [After Calculate](egui/dec06-usage-crlf-calculated.jpg) · [Extended with stale result](egui/dec06-usage-extended-stale.jpg)
+
+### GPUI Document Usage behavior
+
+Both modes ran `0EBC00EE720F61150BF6E3D263B6346ADAC6B8688488F243465F9CC28D787930` from matching disposable profiles and matched attached bounds. The GPUI disclosure expanded repeatedly after assigning distinct accessibility IDs. The CRLF source showed 638 bytes and 82 physical rows. The current counters appeared after Calculate, stayed expanded through Pop Out and Dock, and became unavailable after switching to Extended. Discard preserved the seed SHA-256 `D1BCDAA4CA15CEFFEE751E3286A66778BC03B0E033E08AA2B520F192253FF938` in both modes. A fresh stock launcher opened a copy of the GPUI-written settings and displayed the collapsed disclosure immediately. [Before Calculate](gpui/dec06-usage-functional-stale.jpg) · [Calculated](gpui/dec06-usage-functional-calculated.jpg) · [Pop Out](gpui/dec06-usage-functional-native.jpg) · [Dock](gpui/dec06-usage-functional-docked.jpg) · [Extended](gpui/dec06-usage-functional-extended.jpg) · [Stock settings readback](egui/dec06-usage-gpui-preference-readback.jpg)
+
+The paired density build `EE3C3C3AB3000C5511AAD46ED292B647B7AD3E8AAD1C85FF53ECBCCEA4301753` used identical saved settings and 900 × 650 attached Pads in 1516 × 937 roots. The revised 20 px count rows and 18 px limit rows placed the Source heading at about y461, close to stock y457 and up from the initial GPUI y513. The GPUI disclosure heading remains about 11 px lower, and the separator and typography still differ. [Stock collapsed](egui/dec06-usage-density-collapsed.jpg) · [GPUI collapsed](gpui/dec06-usage-density-collapsed.jpg) · [Stock expanded](egui/dec06-usage-density-expanded.jpg) · [GPUI expanded](gpui/dec06-usage-density-expanded.jpg)
+
+After resizing the GPUI Pad to 700 × 388, a wheel over the expanded details reached Source, Results and the footer. The stock resize grip stayed at its original bounds during this controller replay, so the compact resize evidence covers GPUI only. [Resized](gpui/dec06-usage-density-resized.jpg) · [Scrolled](gpui/dec06-usage-density-scrolled.jpg)
 
 ### Stock Output watches
 
