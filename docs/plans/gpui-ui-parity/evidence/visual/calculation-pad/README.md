@@ -33,3 +33,13 @@ On the same saved-document candidate, a synthetic Pad put `19 * 3` on physical s
 - [GPUI offscreen source revealed](gpui/offscreen-source-revealed.jpg)
 
 On the same candidate, the replay changed `r1 * 3` to `r1 * 4` in the native Pad, then docked the calculation with result 48. The docked Undo button restored `r1 * 3` and 36. Redo restored `r1 * 4` and 48. Discard closed the unsaved Pad. This checks retained document history through the Pad controls. Keyboard shortcut delivery and exact caret position remain open.
+
+## Paired CRLF source navigation baseline
+
+The December 5 replay used the same stable launcher in both frontends at 1516 × 937 (SHA-256 `64C0730AD2E9E68A4612509E3A737B296DC6B9339C323E98CDC8A28B69B4B423`), with an owned manual document containing 82 physical CRLF lines, division by zero on line 80, and a final blank line. Both files retained SHA-256 `D1BCDAA4CA15CEFFEE751E3286A66778BC03B0E033E08AA2B520F192253FF938`.
+
+- Stock Ctrl+G focused the compact Go to line field. Enter reached 80 before evaluation, 83 produced feedback, and 82 reached the final blank line. Escape retired the strip. [Line 80](egui/dec05-pad-goto-80.jpg) · [Invalid line](egui/dec05-pad-invalid.jpg) · [Blank line](egui/dec05-pad-goto-82.jpg)
+- In the GPUI baseline, Ctrl+G opened the full-width strip and left Source focused. Typing 80 and Enter edited Source. After explicitly clicking the field, Enter still left Source in place, while the Go button scrolled to the tail. Escape retired the strip. The diagnostic edit was discarded. [Focus leak](gpui/dec05-baseline-pad-goto-80.jpg) · [Enter after pointer focus](gpui/dec05-baseline-pad-goto-80-pointer.jpg) · [Go button](gpui/dec05-baseline-pad-goto-80-go.jpg)
+- The stock value row used a popup with Go to source, Select for comparison, Copy and Copy formatted. The GPUI baseline inserted Go to source into the row and kept separate copy controls. Pointer Go to source returned the source to row 1 in both. [egui result menu](egui/dec05-pad-result-context.jpg) · [egui source reveal](egui/dec05-pad-result-source.jpg) · [GPUI result actions](gpui/dec05-baseline-pad-result-context.jpg)
+
+The frames measured approximately 900 × 650 with different placement and chrome. Root Ctrl+G did not open Hash during either short controller replay after closing the Pad. The stock error row kept Go to source enabled and disabled the three value actions. Pointer Go revealed physical line 80. Root shortcut handling and paired keyboard and error-row checks remain open. [egui error menu](egui/dec05-pad-error-context.jpg) · [egui error source](egui/dec05-pad-error-source.jpg)
