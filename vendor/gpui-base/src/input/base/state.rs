@@ -14542,6 +14542,20 @@ impl InputBaseState<crate::input::InputMode> {
 
 /// Methods that only ordinary multi-line text offers.
 impl InputBaseState<crate::input::TextareaMode> {
+    /// Display physical line numbers in this textarea's gutter.
+    pub fn line_numbers(mut self, enabled: bool) -> Self {
+        self.extras.line_numbers = enabled;
+        self
+    }
+
+    /// Change gutter visibility without changing the text or its history.
+    pub fn set_line_numbers(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.extras.line_numbers != enabled {
+            self.extras.line_numbers = enabled;
+            cx.notify();
+        }
+    }
+
     /// Whether an IME composition is active or awaiting its final commit.
     pub fn has_active_composition(&self) -> bool {
         self.transfer_has_active_composition()

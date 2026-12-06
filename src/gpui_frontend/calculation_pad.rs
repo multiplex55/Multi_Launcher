@@ -1,6 +1,7 @@
 //! Retained Calculation Pad editor, backed by the shared session.
 use super::*;
 use gpui_kit::EntityInputHandler;
+use gpui_kit::base::input::TextDecoration;
 use gpui_kit::component::ActiveTheme as _;
 #[path = "calculation_pad_find.rs"]
 mod find;
@@ -8,6 +9,7 @@ mod find;
 mod format;
 use multi_launcher::calculation_pad::{
     self, CalculationPadSession, CalculationPolicy, EvaluationBasis, LineId, LineOutcome,
+    SyntaxKind, syntax_spans,
 };
 use multi_launcher::plugin::Plugin;
 
@@ -32,6 +34,7 @@ struct PreparedPresentation {
     receipt: calculation_pad_host::TransitionReceipt,
     target_window: AnyWindowHandle,
     editor: Entity<TextareaState>,
+    source_colors: SourceSyntaxColors,
     editor_receipt: Option<TextareaTransferReceipt>,
     editor_subscription: Subscription,
     find: find::PreparedInputs,
@@ -122,6 +125,50 @@ pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 420.0,
     height: 300.0,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SourceSyntaxColors {
+    foreground: Hsla,
+    muted_foreground: Hsla,
+    link: Hsla,
+    warning: Hsla,
+}
+
+impl SourceSyntaxColors {
+    fn current(cx: &App) -> Self {
+        let theme = cx.theme();
+        Self {
+            foreground: theme.foreground,
+            muted_foreground: theme.muted_foreground,
+            link: theme.link,
+            warning: theme.warning,
+        }
+    }
+
+    fn color(self, kind: SyntaxKind) -> Hsla {
+        match kind {
+            SyntaxKind::Comment | SyntaxKind::Operator => self.muted_foreground,
+            SyntaxKind::Number => self.link,
+            SyntaxKind::Keyword | SyntaxKind::Constant => self.warning,
+            SyntaxKind::Text | SyntaxKind::Name | SyntaxKind::Call => self.foreground,
+        }
+    }
+}
+
+fn source_syntax_decorations(source: &str, colors: SourceSyntaxColors) -> Vec<TextDecoration> {
+    syntax_spans(source)
+        .into_iter()
+        .map(|span| {
+            TextDecoration::new(
+                span.range,
+                HighlightStyle {
+                    color: Some(colors.color(span.kind)),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CopyTarget {
@@ -467,6 +514,7 @@ pub(super) struct CalculationPadView {
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     editor: Entity<TextareaState>,
+    source_colors: SourceSyntaxColors,
     floating_body_scroll: ScrollHandle,
     attached_collapsed: bool,
     attached_title_focus: FocusHandle,
@@ -516,6 +564,11 @@ impl CalculationPadView {
                 let Some(session) = view.session.as_mut() else { return; };
                 match session.replace_source(text) {
                     Ok(_) => {
+                        let source = session.source().unwrap_or("").to_owned();
+                        let source_colors = SourceSyntaxColors::current(cx);
+                        view.source_colors = source_colors;
+                        let decorations = source_syntax_decorations(&source, source_colors);
+                        editor.update(cx, |editor, cx| editor.set_decorations(decorations, cx));
                         view.message = None;
                         session.advance_automatic();
                     }
@@ -523,7 +576,13 @@ impl CalculationPadView {
                         view.message = Some(format!("Could not edit document: {error}"));
                         view.updating = true;
                         let source = session.source().unwrap_or("").to_owned();
-                        editor.update(cx, |editor, cx| editor.set_value(source, window, cx));
+                        let source_colors = SourceSyntaxColors::current(cx);
+                        view.source_colors = source_colors;
+                        let decorations = source_syntax_decorations(&source, source_colors);
+                        editor.update(cx, |editor, cx| {
+                            editor.set_value(source, window, cx);
+                            editor.set_decorations(decorations, cx);
+                        });
                         view.updating = false;
                     }
                 }
@@ -543,13 +602,25 @@ impl CalculationPadView {
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
-        let editor = cx.new(|cx| TextareaState::new(window, cx).auto_grow(8, 20));
+        let format = format::FormatOwner::new(cx);
+        let display = format.display();
+        let mut session = CalculationPadSession::new(&data);
+        let source = session.source().unwrap_or("").to_owned();
+        let source_colors = SourceSyntaxColors::current(cx);
+        let decorations = source_syntax_decorations(&source, source_colors);
+        let editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .default_value(source)
+                .line_numbers(display.line_numbers)
+                .soft_wrap(display.word_wrap)
+                .auto_grow(8, 20)
+        });
+        editor.update(cx, |editor, cx| editor.set_decorations(decorations, cx));
         let save_name = cx.new(|cx| InputState::new(window, cx).placeholder("Saved Pad name"));
         let subscription = Self::subscribe_editor_changes(&editor, window, cx);
         let find = find::FindOwner::new(window, cx);
         let wake = Arc::new(HashWakeSignal::default());
         let notify = wake.clone();
-        let mut session = CalculationPadSession::new(&data);
         session.enable_background_evaluation(move || notify.notify());
         session.advance_automatic();
         let receiver = wake.clone();
@@ -586,12 +657,13 @@ impl CalculationPadView {
             owner,
             mount,
             editor,
+            source_colors,
             floating_body_scroll: ScrollHandle::new(),
             attached_collapsed: false,
             attached_title_focus: cx.focus_handle(),
             results_scroll: ScrollHandle::new(),
             find,
-            format: format::FormatOwner::new(cx),
+            format,
             config_open: false,
             _editor_subscription: subscription,
             session: Some(session),
@@ -1154,14 +1226,20 @@ impl CalculationPadView {
             .and_then(|session| session.source())
             .ok_or_else(|| "Calculation Pad has no retained source for its destination.".to_owned())?
             .to_owned();
+        let display = self.format.display();
+        let source_colors = SourceSyntaxColors::current(cx);
+        let decorations = source_syntax_decorations(&source_text, source_colors);
         if transfer_state && self.editor.read(cx).value().as_str() != source_text {
             return Err("Calculation Pad source changed before its destination was prepared.".into());
         }
         let editor = cx.new(|cx| {
             TextareaState::new(target_window, cx)
                 .default_value(source_text)
+                .line_numbers(display.line_numbers)
+                .soft_wrap(display.word_wrap)
                 .auto_grow(8, 20)
         });
+        editor.update(cx, |editor, cx| editor.set_decorations(decorations, cx));
         let editor_receipt = if transfer_state {
             Some(self.editor.read(cx)
                 .preflight_transfer_to(&editor.read(cx))
@@ -1183,6 +1261,7 @@ impl CalculationPadView {
             receipt,
             target_window: target_window.window_handle(),
             editor,
+            source_colors,
             editor_receipt,
             editor_subscription,
             find,
@@ -1391,6 +1470,7 @@ impl CalculationPadView {
         }
 
         self.editor = prepared.editor;
+        self.source_colors = prepared.source_colors;
         self._editor_subscription = prepared.editor_subscription;
         self.find.install_inputs(prepared.find);
         self.save_name = prepared.save_name;
@@ -2438,6 +2518,9 @@ impl CalculationPadView {
         self.reset_find_if_document_changed(window, cx);
         let Some(session) = self.session.as_mut() else { return; };
         let source = session.source().unwrap_or("").to_owned();
+        let source_colors = SourceSyntaxColors::current(cx);
+        self.source_colors = source_colors;
+        let decorations = source_syntax_decorations(&source, source_colors);
         let selection = self.editor.read(cx).selected_range();
         let reversed = self.editor.read(cx).is_selection_reversed();
         self.updating = true;
@@ -2445,9 +2528,32 @@ impl CalculationPadView {
             .update(cx, |editor, cx| {
                 editor.set_value(source, window, cx);
                 editor.set_selected_range_with_direction(selection, reversed, cx);
+                editor.set_decorations(decorations, cx);
             });
         self.updating = false;
         session.advance_automatic();
+    }
+
+    fn apply_source_display_change(
+        &mut self,
+        previous: multi_launcher::settings::CalculationPadDisplayPreferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let display = self.format.display();
+        if previous.line_numbers == display.line_numbers
+            && previous.word_wrap == display.word_wrap
+        {
+            return;
+        }
+        self.editor.update(cx, |editor, cx| {
+            if previous.line_numbers != display.line_numbers {
+                editor.set_line_numbers(display.line_numbers, cx);
+            }
+            if previous.word_wrap != display.word_wrap {
+                editor.set_soft_wrap(display.word_wrap, window, cx);
+            }
+        });
     }
 }
 impl Drop for CalculationPadView {
@@ -3010,12 +3116,26 @@ impl CalculationPadView {
 }
 impl Render for CalculationPadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_source_colors = SourceSyntaxColors::current(cx);
+        if self.source_colors != current_source_colors {
+            // Decorations store concrete theme colors; only rebuild spans after a palette change.
+            self.source_colors = current_source_colors;
+            let source = self.editor.read(cx).value().to_string();
+            let decorations = source_syntax_decorations(&source, current_source_colors);
+            self.editor.update(cx, |editor, cx| editor.set_decorations(decorations, cx));
+        }
+        let mono_font_family = cx.theme().mono_font_family.clone();
+        let mono_font_size = cx.theme().mono_font_size;
         let Some(session) = self.session.as_mut() else {
             return div().id("calculation-pad-busy").key_context("CalculationPad").track_focus(&self.focus)
                 .capture_action(cx.listener(|_, _: &CalculationPadGoToLine, _, cx| cx.stop_propagation()))
                 .flex().flex_col().gap_2()
                 .child(Label::new("Calculation Pad"))
-                .child(Textarea::new(&self.editor).readonly(true).aria_label("Calculation Pad source"))
+                .child(Textarea::new(&self.editor)
+                    .font_family(mono_font_family.clone())
+                    .text_size(mono_font_size)
+                    .readonly(true)
+                    .aria_label("Calculation Pad source"))
                 .child(Label::new("Working with the saved Pad…")).into_any_element();
         };
         session.advance_automatic();
@@ -3146,6 +3266,8 @@ impl Render for CalculationPadView {
             .child(Label::new("Source"))
             .child(
                 Textarea::new(&self.editor)
+                    .font_family(mono_font_family)
+                    .text_size(mono_font_size)
                     .readonly(controls_pending)
                     .aria_label("Calculation Pad source"),
             );

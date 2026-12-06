@@ -72,12 +72,17 @@ impl MultiLineMode for EditorMode {}
 /// renderer is generic over the mode, so it cannot name `EditorExtras` and
 /// reach its fields directly, and these are the accessors it goes through
 /// instead. Every one of them has an empty answer, which is what a plain input
-/// gives; a textarea answers only [`Self::decoration_layers`].
+/// gives; a textarea can supply decorations and opt into the line-number gutter.
 ///
 /// [`InputModeKind`] is *behavior*: points where the engine hands control back
 /// during an edit. Adding a field an editor renders belongs here and leaves
 /// the engine's callbacks alone.
 pub trait InputExtras: Default + 'static {
+    /// Whether this input opts into line numbers outside code-editor mode.
+    fn show_line_numbers(&self) -> bool {
+        false
+    }
+
     /// Decoration ranges to paint, innermost collection first.
     fn decoration_layers(&self) -> Vec<&[TextDecoration]> {
         Vec::new()
@@ -382,14 +387,19 @@ impl InputModeKind for TextareaMode {
     }
 }
 
-/// What a textarea adds: one layer of text decorations, such as inline marks.
-/// Their ranges follow edits like an editor's decoration collections.
+/// Optional presentation for a textarea. Decoration ranges follow edits like
+/// an editor's decoration collections.
 #[derive(Default)]
 pub struct TextareaExtras {
+    pub(crate) line_numbers: bool,
     pub(crate) decorations: Vec<TextDecoration>,
 }
 
 impl InputExtras for TextareaExtras {
+    fn show_line_numbers(&self) -> bool {
+        self.line_numbers
+    }
+
     fn decoration_layers(&self) -> Vec<&[TextDecoration]> {
         if self.decorations.is_empty() {
             Vec::new()

@@ -65,3 +65,17 @@ Both restored the dirty draft after expand. In GPUI, typing after expand without
 In the manual CRLF fixture, Shift+F10 opened the popup below the focused scrolled error row. Down and Enter moved Source from line 1 to physical line 80. A partially visible row also anchored its menu at the visible edge. The fixture hashes were preserved. All 45 Calculation Pad and floating workspace tests passed on the corrected Windows runner. [Scrolled error popup](gpui/dec05-pad-frame-scrolled-keyboard.jpg) · [Keyboard Go to source](gpui/dec05-pad-frame-scrolled-keyboard-source.jpg) · [Partially visible row](gpui/dec05-pad-frame-partial-keyboard.jpg)
 
 Source gutter and syntax, toolbar grouping, Config menu, comparison actions, and remaining frame decoration differences stay open.
+
+### Stock source presentation references
+
+The stable stock Windows launcher at SHA-256 `D3EE43764703F68F60A7909133A2C8520AABE7B4CCE0FF8686C78049B0634456` replayed two disposable drafts in the dark 1516 × 937 root. The four-line fixture shows number, operator, and comment styling with gutter enabled and disabled. The wrapped three-line fixture uses a 34-term expression on its first physical line and shows no repeated number on visual continuations. [Mixed syntax](egui/dec05-pad-source-syntax.jpg) · [Source display submenu](egui/dec05-pad-source-options.jpg) · [Line numbers off](egui/dec05-pad-source-no-gutter.jpg) · [Wrap and continuation lines](egui/dec05-pad-source-wrapped.jpg)
+
+### GPUI source presentation replay
+
+The locked launcher SHA-256 was `DC59AAC066B4FB875F274B52A51BCB5CFF6E761486CCD816A65EC80E323D35E6`. Delegated work added opt-in retained Textarea numbering and ported the stock classifier unchanged into the shared calculation module. Independent review checked both primitives and integration. The corrected Windows runner passed the stock editor module tests and all 19 selected GPUI Calculation Pad tests.
+
+- Both frontends showed syntax classes and number gutter for the same four physical lines, with results 12, 36, and 9. The GPUI editor also honored the persisted no-gutter preference while retaining syntax colors. [GPUI mixed syntax](gpui/dec05-pad-source-syntax.jpg) · [GPUI numbers off](gpui/dec05-pad-source-no-gutter.jpg)
+- With Word wrap enabled, continuation rows showed no repeated number. Clicking line 3 below wrapped rows and appending 0 changed its result from 1190 to 11900. The separate CRLF fixture showed aligned gutter line 80 after keyboard navigation and retained its exact bytes. [GPUI wrap](gpui/dec05-pad-source-wrapped.jpg) · [Caret edit below wraps](gpui/dec05-pad-source-wrapped-edit.jpg) · [Scrolled CRLF source](gpui/dec05-pad-source-scrolled.jpg)
+- Dirty Pop Out preserved line numbers, colors and the changed result of 16. Dock followed by Undo restored the exact final line and result 9. [GPUI Pop Out](gpui/dec05-pad-source-popout.jpg) · [GPUI Dock and Undo](gpui/dec05-pad-source-docked-undo.jpg)
+
+GPUI uses the shared syntax classifications with the current frontend palette. Monospace glyph size, background, gutter styling, and pane height still differ from the stock captures. Source display menu authoring remains open. The added vendored gutter unit test belongs to the standalone crate and was outside this launcher replay.

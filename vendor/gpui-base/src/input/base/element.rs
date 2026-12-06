@@ -63,8 +63,8 @@ const MIN_LINE_NUMBER_DIGITS: usize = 3;
 const MAX_LINE_NUMBER_DIGITS: usize = 7;
 const MAX_DISPLAYED_LINE_NUMBER: usize = 9_999_999;
 
-fn line_number_len(total_lines: usize) -> usize {
-    (total_lines.max(1).ilog10() as usize + 1).clamp(MIN_LINE_NUMBER_DIGITS, MAX_LINE_NUMBER_DIGITS)
+fn line_number_len(total_lines: usize, minimum: usize) -> usize {
+    (total_lines.max(1).ilog10() as usize + 1).clamp(minimum, MAX_LINE_NUMBER_DIGITS)
 }
 
 fn displayed_line_number(number: usize) -> usize {
@@ -1491,13 +1491,19 @@ impl<M: InputModeKind> TextElement<M> {
         window: &mut Window,
     ) -> (Pixels, usize) {
         let total_lines = text.lines_len();
-        // Reserve three digits for small documents, then follow the actual
-        // line count up to seven digits.
-        let line_number_len = line_number_len(total_lines);
+        let textarea_line_numbers = state.extras.show_line_numbers();
+        // Only editor mode reserves three digits for small documents.
+        let minimum = if textarea_line_numbers { 1 } else { MIN_LINE_NUMBER_DIGITS };
+        let line_number_len = line_number_len(total_lines, minimum);
 
-        let mut line_number_width = if state.mode.line_number() {
+        let mut line_number_width = if state.mode.line_number() || textarea_line_numbers {
+            let width_sample = if textarea_line_numbers {
+                displayed_line_number(total_lines).max(1).to_string()
+            } else {
+                "+".repeat(line_number_len)
+            };
             let empty_line_number = window.text_system().shape_line(
-                "+".repeat(line_number_len).into(),
+                width_sample.into(),
                 font_size,
                 &[TextRun {
                     len: line_number_len,
@@ -1510,7 +1516,12 @@ impl<M: InputModeKind> TextElement<M> {
                 None,
             );
 
-            empty_line_number.width + LINE_NUMBER_RIGHT_MARGIN
+            let margin = if textarea_line_numbers {
+                px(8.)
+            } else {
+                LINE_NUMBER_RIGHT_MARGIN
+            };
+            empty_line_number.width + margin
         } else if state.is_code_editor() {
             LINE_NUMBER_RIGHT_MARGIN
         } else {
@@ -3617,7 +3628,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         );
 
         let state = self.state.read(cx);
-        let line_numbers = if state.mode.line_number() {
+        let line_numbers = if state.mode.line_number() || state.extras.show_line_numbers() {
             let mut line_numbers = Vec::with_capacity(last_layout.visible_buffer_lines.len());
             let other_line_runs = vec![TextRun {
                 len: line_number_len,
@@ -4426,14 +4437,17 @@ mod tests {
 
     #[test]
     fn line_number_column_stays_at_three_digits_then_grows_up_to_seven() {
-        assert_eq!(line_number_len(1), 3);
-        assert_eq!(line_number_len(9), 3);
-        assert_eq!(line_number_len(10), 3);
-        assert_eq!(line_number_len(999), 3);
-        assert_eq!(line_number_len(1_000), 4);
-        assert_eq!(line_number_len(999_999), 6);
-        assert_eq!(line_number_len(9_999_999), 7);
-        assert_eq!(line_number_len(10_000_000), 7);
+        assert_eq!(line_number_len(1, MIN_LINE_NUMBER_DIGITS), 3);
+        assert_eq!(line_number_len(9, MIN_LINE_NUMBER_DIGITS), 3);
+        assert_eq!(line_number_len(10, MIN_LINE_NUMBER_DIGITS), 3);
+        assert_eq!(line_number_len(999, MIN_LINE_NUMBER_DIGITS), 3);
+        assert_eq!(line_number_len(1_000, MIN_LINE_NUMBER_DIGITS), 4);
+        assert_eq!(line_number_len(999_999, MIN_LINE_NUMBER_DIGITS), 6);
+        assert_eq!(line_number_len(9_999_999, MIN_LINE_NUMBER_DIGITS), 7);
+        assert_eq!(line_number_len(10_000_000, MIN_LINE_NUMBER_DIGITS), 7);
+        assert_eq!(line_number_len(0, 1), 1);
+        assert_eq!(line_number_len(10, 1), 2);
+        assert_eq!(line_number_len(10_000_000, 1), 7);
     }
 
     #[test]
@@ -4477,6 +4491,41 @@ mod tests {
                     .child(crate::input::Textarea::new(&self.0)),
             )
         }
+    }
+
+    #[gpui::test]
+    fn textarea_line_number_gutter_is_opt_in_and_keeps_textarea_transfer(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ScaledTextareaHarness(cx.new(|cx| {
+                crate::input::TextareaState::new(window, cx).default_value("α\r\nβ\r\n")
+            }))
+        });
+        let input = view.read_with(cx, |view, _| view.0.clone());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                input.read(cx).last_layout.as_ref().unwrap().line_number_width,
+                px(0.)
+            );
+            input.update(cx, |state, cx| state.set_line_numbers(true, cx));
+            window.draw(cx).clear(cx);
+            assert!(
+                input.read(cx).last_layout.as_ref().unwrap().line_number_width > px(8.)
+            );
+            let destination = cx.new(|cx| {
+                crate::input::TextareaState::new(window, cx)
+                    .line_numbers(true)
+                    .default_value("α\r\nβ\r\n")
+            });
+            assert!(input.read(cx).preflight_transfer_to(destination.read(cx)).is_ok());
+            input.update(cx, |state, cx| state.set_line_numbers(false, cx));
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                input.read(cx).last_layout.as_ref().unwrap().line_number_width,
+                px(0.)
+            );
+        });
     }
 
     fn textarea_layout(

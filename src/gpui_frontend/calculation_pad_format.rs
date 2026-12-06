@@ -107,25 +107,45 @@ impl CalculationPadView {
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
             let result = task.await;
-            let _ = weak.update(cx, |view, cx| {
+            let source_display_change = weak.update(cx, |view, cx| {
                 if !mount.is_current() || !mount.matches(&view.mount) || !view.format.busy {
-                    return;
+                    return None;
                 }
+                let previous_display = view.format.display();
                 view.format.settle();
-                match result {
+                let source_display_changed = match result {
                     Ok(Ok(snapshot)) => {
+                        let display = snapshot.display;
                         view.format.draft = Some(snapshot.display.into());
                         view.format.baseline = Some(snapshot);
                         view.format.conflicted = false;
                         view.format.revision = view.format.revision.wrapping_add(1).max(1);
                         view.format.status = None;
+                        previous_display.line_numbers != display.line_numbers
+                            || previous_display.word_wrap != display.word_wrap
                     }
-                    Ok(Err(error)) => view.format.status = Some(error.to_string()),
-                    Err(error) => view.format.status = Some(error.to_string()),
-                }
+                    Ok(Err(error)) => { view.format.status = Some(error.to_string()); false }
+                    Err(error) => { view.format.status = Some(error.to_string()); false }
+                };
                 view.settle_format_wait(cx);
                 cx.notify();
+                source_display_changed.then_some((view.host, previous_display))
             });
+            if let Ok(Some((host, previous_display))) = source_display_change
+                && let Some(view_entity) = weak.upgrade()
+            {
+                let current_mount = mount.clone();
+                let _ = update_kit_window_content(host, &view_entity, cx, |view, window, cx| {
+                    if current_mount.is_current()
+                        && current_mount.matches(&view.mount)
+                        && view.open
+                        && !view.transition_pending
+                        && view.host.window_id() == window.window_handle().window_id()
+                    {
+                        view.apply_source_display_change(previous_display, window, cx);
+                    }
+                });
+            }
         })
         .detach();
         cx.notify();
@@ -258,22 +278,27 @@ impl CalculationPadView {
                     let _permit = permit;
                     let result = task.await;
                     workers.acknowledge_boolean_preference_save(token.id());
-                    let _ = weak.update(cx, |view, cx| {
+                    let source_display_change = weak.update(cx, |view, cx| {
                         if !mount.is_current() || !mount.matches(&view.mount) || !view.format.busy {
-                            return;
+                            return None;
                         }
                         if view.format.revision != revision {
                             view.format.settle(); view.format.uncertain = true;
                             view.format.revision = view.format.revision.wrapping_add(1).max(1);
                             view.format.status = Some("Format acknowledgement is uncertain. Close Multi Launcher and manually relaunch; reopening this Pad does not reconcile it.".into());
-                            view.settle_format_wait(cx); cx.notify(); return;
+                            view.settle_format_wait(cx); cx.notify(); return None;
                         }
+                        let previous_display = view.format.display();
+                        let mut source_display_changed = false;
                         view.format.settle();
                         match result {
                             Ok(Ok(ack))
                                 if CalculationPadResultFormat::from(ack.snapshot.display)
                                     == draft =>
                             {
+                                let display = ack.snapshot.display;
+                                source_display_changed = previous_display.line_numbers != display.line_numbers
+                                    || previous_display.word_wrap != display.word_wrap;
                                 view.format.baseline = Some(ack.snapshot);
                                 view.format.draft = Some(draft);
                                 view.format.revision = view.format.revision.wrapping_add(1).max(1);
@@ -299,7 +324,23 @@ impl CalculationPadView {
                         }
                         view.settle_format_wait(cx);
                         cx.notify();
+                        source_display_changed.then_some((view.host, previous_display))
                     });
+                    if let Ok(Some((host, previous_display))) = source_display_change
+                        && let Some(view_entity) = weak.upgrade()
+                    {
+                        let current_mount = mount.clone();
+                        let _ = update_kit_window_content(host, &view_entity, cx, |view, window, cx| {
+                            if current_mount.is_current()
+                                && current_mount.matches(&view.mount)
+                                && view.open
+                                && !view.transition_pending
+                                && view.host.window_id() == window.window_handle().window_id()
+                            {
+                                view.apply_source_display_change(previous_display, window, cx);
+                            }
+                        });
+                    }
                 })
                 .detach();
             });

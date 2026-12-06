@@ -32,3 +32,8 @@ Plain Note source opts into preferring ordinary word boundaries before
 punctuation. The display map still uses the existing shaped widths, cached
 wrap thresholds, Unicode breaks and complete-grapheme fallback. Default
 wrapping is retained for other inputs and for inline element runs.
+
+Calculation Pad opts its retained Textarea into the existing line-number
+gutter. The opt-in uses physical line numbers and the shared wrapped-row
+layout, scrolling, and hit testing. Other textareas keep their original
+default, and CodeEditor keeps its existing gutter sizing.

@@ -28,6 +28,8 @@ mod quantity;
 pub(crate) mod reference;
 mod session;
 mod sensitivity;
+mod source_highlighting;
+pub use source_highlighting::{SyntaxKind, SyntaxSpan, syntax_spans};
 mod statistics;
 mod vector;
 mod worker;
