@@ -8,6 +8,15 @@ use multi_launcher::settings::{
 };
 
 pub(super) const WAIT: &str = "Save or Cancel MultiManager settings before closing.";
+pub(super) const WORKSPACE_BLOCKED_STATUS: &str =
+    "Save or Cancel MultiManager paths before opening a workspace; relaunch if reconciliation is required.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkspaceRetirement {
+    Retired,
+    Blocked,
+    BlockedWithEditorStatus,
+}
 const TITLE_HEIGHT: f32 = 42.0;
 const MIN_HOTKEY_POLL_MS: u64 = 10;
 const MAX_HOTKEY_POLL_MS: u64 = 5000;
@@ -240,21 +249,37 @@ impl PathsView {
         self.open
             && (self.load_scheduled || self.pending || (!self.uncertain && self.dirty(cx)))
     }
-    pub(super) fn retire_for_workspace(&mut self, cx: &App) -> bool {
+    pub(super) fn retire_for_workspace(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> WorkspaceRetirement {
+        let dirty = self.dirty(cx);
         if !can_retire_for_workspace(
             self.open,
             self.load_scheduled,
             self.pending,
             self.uncertain,
-            self.dirty(cx),
+            dirty,
         ) {
-            return false;
+            if self.open
+                && !self.collapsed
+                && !self.load_scheduled
+                && !self.pending
+                && !self.uncertain
+                && dirty
+            {
+                self.status = Some(WORKSPACE_BLOCKED_STATUS.into());
+                self.body_scroll.scroll_to_bottom();
+                cx.notify();
+                return WorkspaceRetirement::BlockedWithEditorStatus;
+            }
+            return WorkspaceRetirement::Blocked;
         }
         self.open = false;
         self.load_scheduled = false;
         self.hotkey_poll_drag = None;
         self.owner.retire();
-        true
+        WorkspaceRetirement::Retired
     }
     pub(super) fn revoke(&mut self) {
         self.hotkey_poll_drag = None;
@@ -1150,7 +1175,18 @@ impl PathsView {
                         }
                     })),
             )
-            .children(self.status.as_ref().filter(|_| self.baseline.is_some()).cloned().map(Label::new))
+            .children(
+                self.status
+                    .as_ref()
+                    .filter(|_| self.baseline.is_some())
+                    .cloned()
+                    .map(|status| {
+                        Label::new(status)
+                            .w_full()
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                    }),
+            )
     }
 }
 

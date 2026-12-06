@@ -123,4 +123,8 @@ GPUI refused the exact `mm` handoff while the beta paths were dirty. Escape from
 
 Stock title Close retained the draft on reopen without writing it. Stock Save persisted the beta pair and also preserved all four data files. Its running workspace view kept **Owned Path alpha**, even after explicit Reload. A fresh stock process opened a copy of the GPUI settings, displayed both beta paths and loaded **Owned Path beta**. [Retained stock draft](egui/dec06-paths-closed-reopen.jpg) · [Stock Save](egui/dec06-paths-saved.jpg) · [Stock Reload](egui/dec06-paths-after-reload.jpg) · [Stock settings readback](egui/dec06-paths-saved-readback.jpg) · [Stock beta on startup](egui/dec06-paths-beta-readback.jpg)
 
-The GPUI dirty-handoff warning currently renders behind the path editor and becomes fully visible only after Escape. The live editor needs to own that feedback. The form fonts, vertical spacing and scroll positions still differ.
+### Dirty path feedback
+
+The GPUI candidate `D5EFB71C2CBC4FC014BCF2D9F08D7D4C1429EAF47BB12605B8C57CA1CF84B5DE` scrolled the expanded editor to the complete wrapped refusal. With the editor collapsed, a fresh refusal appeared below Search. Expanding the editor and retrying returned the message to the form. Escape from the focused field closed Settings, cleared the warning, and left both configured paths pointing at alpha. A fresh `mm` loaded **Owned Path alpha**. [Expanded refusal](gpui/dec06-paths-feedback-visible.jpg) · [Collapsed refusal](gpui/dec06-paths-feedback-collapsed.jpg) · [After Escape](gpui/dec06-paths-feedback-escape.jpg) · [Original workspace](gpui/dec06-paths-feedback-loaded.jpg)
+
+The form fonts, vertical spacing and scroll positions still differ.

@@ -2293,3 +2293,9 @@ Card alignment, colors and scroll offset differ. This supports controller keypad
 ## Calculation Pad compact document panels and Source display settings
 
 Locked Windows artifact SHA-256 `B987E1D6DFD0A1EEB00A11D18EB3C92EFBC3E99B0C36339BE91712A4175D335C` built successfully. The grouped Nextest run `97135e16-2c47-4afe-bebe-58fc0ccf7999` returned exit status 0 with 22 selected tests passed. This covered the launcher Pad and Find regressions and three shared settings tests for preserving result, editor and opaque values, rejecting stale source display changes and retaining positional settings. The scoped source display writer is verified at the settings boundary. Wiring and native verification of its two controls remain open. [Paired document panels and native findings](evidence/visual/calculation-pad/README.md#paired-compact-document-panels)
+
+## MultiManager dirty path refusal
+
+Native Windows replay used the stable launcher SHA-256 `D5EFB71C2CBC4FC014BCF2D9F08D7D4C1429EAF47BB12605B8C57CA1CF84B5DE` and an owned disposable profile. The expanded editor scrolled to the full refusal. The collapsed editor showed the refusal below Search. Escape from the expanded editor cleared the warning, preserved the configured alpha path pair and allowed a fresh `mm` to open **Owned Path alpha**. All four workspace and bindings fixture hashes matched the paired replay. [Native captures](evidence/visual/multi-manager-settings/README.md#dirty-path-feedback)
+
+Grouped Windows Nextest run `46099d6a-62ca-487c-940d-0b4051ae5909` passed all 26 selected cases, including the three MultiManager path checks and the Pad document session checks.

@@ -4088,11 +4088,42 @@ impl RootWindow {
     }
 
     fn retire_clean_multi_manager_paths(&mut self, cx: &mut Context<Self>) -> bool {
-        let ready = !self.multi_manager_paths_uncertain && self.multi_manager_paths.as_ref().is_none_or(|view| view.update(cx, |view, cx| view.retire_for_workspace(cx)));
-        if !ready {
-            self.launcher_search_error = Some("Save or Cancel MultiManager paths before opening a workspace; relaunch if reconciliation is required.".into());
-            cx.notify();
+        let path_retirement = if self.multi_manager_paths_uncertain {
+            None
         } else {
+            self.multi_manager_paths
+                .as_ref()
+                .map(|view| view.update(cx, |view, cx| view.retire_for_workspace(cx)))
+        };
+        let ready = !self.multi_manager_paths_uncertain
+            && path_retirement.is_none_or(|result| {
+                result == super::multi_manager_paths::WorkspaceRetirement::Retired
+            });
+        if !ready {
+            let editor_owns_refusal = !self.multi_manager_paths_uncertain
+                && path_retirement
+                    == Some(
+                        super::multi_manager_paths::WorkspaceRetirement::BlockedWithEditorStatus,
+                    );
+            if editor_owns_refusal {
+                if self.launcher_search_error.as_deref()
+                    == Some(super::multi_manager_paths::WORKSPACE_BLOCKED_STATUS)
+                {
+                    self.launcher_search_error = None;
+                    cx.notify();
+                }
+            } else if self.launcher_search_error.is_none() {
+                self.launcher_search_error =
+                    Some(super::multi_manager_paths::WORKSPACE_BLOCKED_STATUS.into());
+                cx.notify();
+            }
+        } else {
+            if self.launcher_search_error.as_deref()
+                == Some(super::multi_manager_paths::WORKSPACE_BLOCKED_STATUS)
+            {
+                self.launcher_search_error = None;
+                cx.notify();
+            }
             self.floating_workspace.unmount(super::multi_manager_paths::FLOATING_KEY);
         }
         ready
