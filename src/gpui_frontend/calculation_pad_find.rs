@@ -43,6 +43,79 @@ fn goto_paint_current(open: bool, goto: bool, epoch: u64, issued_epoch: u64, pai
     open && goto && epoch == issued_epoch && painted == Some(issued)
 }
 
+fn goto_submit_authorized(pad_focus: bool, goto_input_focus: bool, require_input_focus: bool) -> bool {
+    (pad_focus || goto_input_focus) && (!require_input_focus || goto_input_focus)
+}
+
+fn schedule_goto_focus_after_paint(
+    pad: WeakEntity<CalculationPadView>,
+    basis: EvaluationBasis,
+    mount: utility_mount::MountReceipt,
+    visibility_revision: u64,
+    epoch: u64,
+    initiating_focus: FocusHandle,
+    retries_remaining: u8,
+    window: &mut Window,
+) {
+    let retry_pad = pad.clone();
+    let retry_mount = mount.clone();
+    let retry_focus = initiating_focus.clone();
+    window.on_next_frame(move |window, cx| {
+        let retry = pad
+            .update(cx, |view, cx| {
+                if !view.current(window, cx)
+                    || !view.mount.matches(&mount)
+                    || !mount.is_current()
+                    || !basis_current(view.session.as_ref(), basis)
+                    || !view.find.goto_reveal_receipt_current(
+                        basis,
+                        &mount,
+                        visibility_revision,
+                        epoch,
+                        false,
+                    )
+                    || view.visibility.request_revision.load(Ordering::Acquire)
+                        != visibility_revision
+                {
+                    return false;
+                }
+
+                let input_focus = view.find.goto_input.focus_handle(cx).is_focused(window);
+                let initiating_focus_retained = window.focused(cx).as_ref() == Some(&initiating_focus);
+                if !initiating_focus_retained && !input_focus {
+                    return false;
+                }
+
+                if !view.find.goto_reveal_receipt_current(
+                    basis,
+                    &mount,
+                    visibility_revision,
+                    epoch,
+                    true,
+                ) {
+                    return true;
+                }
+
+                view.find.goto_input.focus_handle(cx).focus(window, cx);
+                false
+            })
+            .unwrap_or(false);
+
+        if retry && retries_remaining > 0 {
+            schedule_goto_focus_after_paint(
+                retry_pad,
+                basis,
+                retry_mount,
+                visibility_revision,
+                epoch,
+                retry_focus,
+                retries_remaining - 1,
+                window,
+            );
+        }
+    });
+}
+
 fn replacement_for(
     model: &mut calculation_pad::FindReplace,
     source: &str,
@@ -89,7 +162,7 @@ impl FindOwner {
     pub(super) fn new(window: &mut Window, cx: &mut Context<CalculationPadView>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
         let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("Replace"));
-        let goto_input = cx.new(|cx| InputState::new(window, cx).placeholder("Line number"));
+        let goto_input = cx.new(|cx| InputState::new(window, cx));
         let goto_subscription = cx.subscribe_in(&goto_input, window, |view: &mut CalculationPadView, _, event: &InputEvent, window, cx| {
             match event {
                 InputEvent::Change => { view.find.goto_error = None; cx.notify(); }
@@ -152,7 +225,6 @@ impl FindOwner {
         let goto_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(self.goto_input.read(cx).value().to_string())
-                .placeholder("Line number")
         });
         let transfer_receipts = if transfer_state {
             Some((
@@ -264,6 +336,7 @@ impl CalculationPadView {
             || self.session.as_ref().is_none_or(|session| session.pending_transition().is_some()) {
             return false;
         }
+        let Some(initiating_focus) = window.focused(cx) else { return false; };
         let Some(basis) = self.session.as_ref().and_then(|session| session.evaluation_basis()) else { return false; };
         if self.editor.update(cx, |editor, cx| editor.marked_text_range(window, cx).is_some()) { return false; }
         self.result_context = None;
@@ -274,12 +347,25 @@ impl CalculationPadView {
         self.find.goto_error = None;
         self.find.replace = false;
         self.find.basis = Some(basis);
-        self.find.goto_input.focus_handle(cx).focus(window, cx);
+        let mount = self.mount.clone();
+        let visibility_revision = self.visibility.request_revision.load(Ordering::Acquire);
+        let epoch = self.find.epoch;
+        let pad = cx.entity().downgrade();
+        schedule_goto_focus_after_paint(
+            pad,
+            basis,
+            mount.clone(),
+            visibility_revision,
+            epoch,
+            initiating_focus,
+            1,
+            window,
+        );
         self.reveal_goto_source(
             basis,
             self.mount.clone(),
-            self.visibility.request_revision.load(Ordering::Acquire),
-            self.find.epoch,
+            visibility_revision,
+            epoch,
             false,
             window,
             cx,
@@ -293,8 +379,11 @@ impl CalculationPadView {
             || !self.current(window, cx)
             || !receipt.mount.is_current() || !receipt.mount.matches(&self.mount)
             || self.visibility.request_revision.load(Ordering::Acquire) != receipt.visibility_revision
-            || (require_input_focus && !self.find.goto_input.focus_handle(cx).is_focused(window))
-            || !self.focus.contains_focused(window, cx)
+            || !goto_submit_authorized(
+                self.focus.contains_focused(window, cx),
+                self.find.goto_input.focus_handle(cx).is_focused(window),
+                require_input_focus,
+            )
             || self.find.goto_input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) {
             return;
         }
@@ -395,8 +484,11 @@ impl CalculationPadView {
     }
 
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let goto_input_focused = self.find.goto
+            && self.find.goto_input.focus_handle(cx).is_focused(window);
         if !self.find.open
             || (!self.focus.contains_focused(window, cx)
+                && !goto_input_focused
                 && !self.resize_focus.is_focused(window))
             || !self.current(window, cx)
             || self
@@ -515,16 +607,49 @@ impl CalculationPadView {
             let receipt = GotoReceipt { basis, mount: self.mount.clone(),
                 visibility_revision: self.visibility.request_revision.load(Ordering::Acquire), epoch: self.find.epoch };
             self.find.goto_painted = Some(receipt.clone());
-            return Some(div().id("calculation-pad-goto").flex().flex_wrap().gap_2()
-                .child(Input::new(&self.find.goto_input).aria_label("Go to line").readonly(pending))
-                .child(Button::new("calculation-pad-goto-submit").label("Go").disabled(pending)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.submit_goto(&receipt, false, window, cx);
-                    })))
-                .child(Button::new("calculation-pad-goto-close").label("Close")
-                    .on_click(cx.listener(|view, _, window, cx| { view.close_find(window, cx); })))
-                .children(self.find.goto_error.clone().map(Label::new))
-                .into_any_element());
+            return Some(
+                div()
+                    .id("calculation-pad-goto")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Label::new("Go to line"))
+                            .child(
+                                div()
+                                    .w(px(70.))
+                                    .child(
+                                        Input::new(&self.find.goto_input)
+                                            .aria_label("Go to line")
+                                            .small()
+                                            .readonly(pending),
+                                    ),
+                            )
+                            .child(
+                                Button::new("calculation-pad-goto-submit")
+                                    .label("Go")
+                                    .h(px(28.0))
+                                    .disabled(pending)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.submit_goto(&receipt, false, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("calculation-pad-goto-close")
+                                    .label("Close")
+                                    .h(px(28.0))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.close_find(window, cx);
+                                    })),
+                            ),
+                    )
+                    .children(self.find.goto_error.clone().map(Label::new))
+                    .into_any_element(),
+            );
         }
         if self.find.basis.is_none_or(|old| {
             old.document != basis.document || old.incarnation != basis.incarnation
@@ -661,7 +786,7 @@ fn goto_range(source: &str, input: &str) -> Option<std::ops::Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{basis_current, mode_current, replacement_for};
+    use super::{basis_current, goto_submit_authorized, mode_current, replacement_for};
     use multi_launcher::{
         calculation_pad::{CalculationPadSession, FindReplace},
         platform::app_data::AppDataRoot,
@@ -691,6 +816,14 @@ mod tests {
         assert!(!super::goto_paint_current(true, true, 3, 3, Some(fresh), old));
         assert!(!super::goto_paint_current(true, true, 4, 3, Some(fresh), fresh));
         assert!(!super::goto_paint_current(true, false, 3, 3, Some(fresh), fresh));
+    }
+
+    #[test]
+    fn goto_submission_accepts_its_input_focus_without_admitting_unrelated_focus() {
+        assert!(goto_submit_authorized(false, true, true));
+        assert!(goto_submit_authorized(true, false, false));
+        assert!(!goto_submit_authorized(false, false, false));
+        assert!(!goto_submit_authorized(true, false, true));
     }
 
     #[test]
