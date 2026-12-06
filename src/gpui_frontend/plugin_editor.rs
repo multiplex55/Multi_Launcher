@@ -652,7 +652,12 @@ impl PluginEditorView {
                                 || view.membership.as_ref() != Some(&baseline) { return None; }
                             view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None;
                             let value = match result {
-                                Ok(Ok(ack)) if ack.snapshot.enabled.as_ref() == Some(&desired) && ack.snapshot.plugin_dirs == baseline.plugin_dirs => { view.membership = Some(Arc::new(ack.snapshot.clone())); view.status = Some(format!("Saved {} Enabled.", plugin.id())); Some(Ok(ack.snapshot.enabled)) }
+                                Ok(Ok(ack)) if ack.snapshot.enabled.as_ref() == Some(&desired) && ack.snapshot.plugin_dirs == baseline.plugin_dirs => {
+                                    let state = if ack.snapshot.enabled.as_ref().is_some_and(|enabled| enabled.contains(plugin.id())) { "Enabled" } else { "Disabled" };
+                                    view.membership = Some(Arc::new(ack.snapshot.clone()));
+                                    view.status = Some(format!("Saved {} {state}.", plugin.id()));
+                                    Some(Ok(ack.snapshot.enabled))
+                                }
                                 Ok(Err(PluginMembershipError::CommittedUnverified(error))) => { view.membership = None; view.status = Some(format!("Membership may have changed: {error}. Close and manually relaunch.")); Some(Err(true)) }
                                 Ok(Ok(_)) | Err(_) => { view.membership = None; view.status = Some("Membership acknowledgement is uncertain. Close and manually relaunch.".into()); Some(Err(true)) }
                                 Ok(Err(error)) => { view.status = Some(format!("Could not save membership: {error}")); Some(Err(false)) }
@@ -1097,7 +1102,12 @@ impl Render for PluginEditorView {
                     .gap_2()
                     .when_some(membership_control, |row, control| row.child(control))
                     .child(search)
-                    .when(name == "web_search", |row| row.child(Label::new("Explicit g searches remain available when Enabled is off; Search controls them separately.")))
+                    .when(name == "web_search", |row| row.child(
+                        Label::new("Explicit g searches remain available when Enabled is off; Search controls them separately.")
+                            .w_full()
+                            .min_w(px(0.0))
+                            .whitespace_normal(),
+                    ))
             })
             .collect::<Vec<_>>();
         div()
