@@ -147,3 +147,12 @@ GPUI's result menu copied `0.333333` and `33.333333%` through the separate actio
 Changing the disposable profile's saved precision from six to seven while the menu was open made the next Scientific write report a conflict. Discard restored the accepted display and left Reload visible. Reload adopted the external seven-place Fixed value and cleared the recovery panel. [Conflict](gpui/dec06-format-final-conflict.jpg) · [After Discard](gpui/dec06-format-final-conflict-discard.jpg) · [Reloaded](gpui/dec06-format-final-conflict-reloaded.jpg)
 
 The corrected Windows Nextest run `dd4d0146-1a65-4977-b973-b6cf295317a4` passed all 32 selected tests. Slider-only keyboard stepping was not established. The slider styling, check and selected indicators, menu sizes and remaining stock Config groups still require reconciliation.
+
+A follow-up on the same artifact verified the keyboard difference. In stock, Tab reached the accessible Decimal places slider at 6. Right changed it to 7, updated formatted results and left the submenu open. GPUI exposed the slider in its accessibility tree, but Tab focused the launcher Search field behind the still-open popup. Arrow keys after a GPUI pointer drag did not change precision. [Stock keyboard step](egui/dec06-format-keyboard-step.jpg) · [GPUI focus after Tab](gpui/dec06-format-keyboard-focus-gap.jpg)
+
+### Stock View and Document usage
+
+Artifact SHA-256 `3F635A201178EF3809A795154E0E12A4E4A40F9BB12A7D25AB07013C44CF028D` showed View → Document usage immediately above the source/results divider. The disclosure opened collapsed. Standard limits displayed 65536 bytes and 256 physical rows. The original CRLF document showed 638 bytes and 82 rows, with evaluation counters unavailable before Calculate. After calculation, the present-basis work, vector component and loop counters were visible. Changing to Extended changed limits to 131072 bytes and 1024 rows and hid the stale counters. Discard left the CRLF document byte-identical and preserved the separate display preference.
+
+- [View menu](egui/dec06-usage-menu.jpg) · [Collapsed usage](egui/dec06-usage-collapsed.jpg) · [Empty details](egui/dec06-usage-expanded-empty.jpg)
+- [Manual before Calculate](egui/dec06-usage-crlf-uncalculated.jpg) · [After Calculate](egui/dec06-usage-crlf-calculated.jpg) · [Extended with stale result](egui/dec06-usage-extended-stale.jpg)
