@@ -35,6 +35,13 @@ pub(super) struct OutputWatches {
     document_incarnation: Option<calculation_pad::DocumentIncarnation>,
     name: Entity<InputState>,
     status: Rc<RefCell<Option<String>>>,
+    copy_feedback: Rc<RefCell<Option<CopyFeedback>>>,
+}
+
+#[derive(Clone)]
+struct CopyFeedback {
+    message: String,
+    is_error: bool,
 }
 
 #[derive(Clone)]
@@ -76,6 +83,7 @@ impl OutputWatches {
             document_incarnation: None,
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Name")),
             status: Rc::new(RefCell::new(None)),
+            copy_feedback: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -107,6 +115,18 @@ impl OutputWatches {
         self.name
             .update(cx, |name, cx| name.set_value("", window, cx));
         *self.status.borrow_mut() = None;
+        *self.copy_feedback.borrow_mut() = None;
+    }
+
+    pub(super) fn clear_copy_feedback(&self) {
+        *self.copy_feedback.borrow_mut() = None;
+    }
+
+    pub(super) fn set_copy_feedback(&self, message: impl Into<String>, is_error: bool) {
+        *self.copy_feedback.borrow_mut() = Some(CopyFeedback {
+            message: message.into(),
+            is_error,
+        });
     }
 
     /// Rebuild the window-bound Name input for a Pad host transition.
@@ -196,7 +216,7 @@ impl OutputWatches {
             .flex_col()
             .gap_1()
             .p_2()
-            .min_w(px(156.0))
+            .min_w(px(152.0))
             .max_w_full()
             .self_start()
             .border_1()
@@ -261,7 +281,8 @@ impl OutputWatches {
             let mut rows = div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_2()
+                .mt(px(4.0))
                 .max_h(px(100.0))
                 .overflow_y_scrollbar()
                 .id("calculation-pad-output-watch-rows");
@@ -434,7 +455,17 @@ impl OutputWatches {
             panel = panel.child(rows);
         }
 
-        panel.into_any_element()
+        let mut presentation = div().flex().flex_col().gap_2().items_start().child(panel);
+        if let Some(feedback) = self.copy_feedback.borrow().clone() {
+            let label = Label::new(feedback.message).text_size(px(13.0));
+            let label = if feedback.is_error {
+                label.text_color(cx.theme().danger)
+            } else {
+                label
+            };
+            presentation = presentation.child(label);
+        }
+        presentation.into_any_element()
     }
 }
 
@@ -546,7 +577,9 @@ fn watch_element_id(id: OutputWatchId, part: &str) -> String {
 }
 
 fn watch_label(id: OutputWatchId, part: &str, text: impl Into<SharedString>) -> Label {
-    Label::new(text).id(watch_element_id(id, part))
+    Label::new(text)
+        .id(watch_element_id(id, part))
+        .text_size(px(12.5))
 }
 
 fn watch_value_type(value: &CalculationValue) -> &'static str {

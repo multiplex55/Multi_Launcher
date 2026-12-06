@@ -214,6 +214,7 @@ enum ConfigMenuAction {
     LineNumbers(bool),
     WordWrap(bool),
     DocumentUsage(bool),
+    ParameterHints(bool),
     OutputWatches(bool),
 }
 
@@ -238,6 +239,8 @@ struct ConfigMenuReceipt {
     source_display: Option<multi_launcher::settings::CalculationPadSourceDisplay>,
     document_usage_revision: u64,
     document_usage: Option<multi_launcher::settings::CalculationPadDocumentUsage>,
+    parameter_hints_revision: u64,
+    parameter_hints: Option<multi_launcher::settings::CalculationPadParameterHints>,
     serial: u64,
 }
 
@@ -1029,7 +1032,7 @@ impl CalculationPadView {
         }
     }
     pub(super) fn blocks_close(&self) -> bool {
-        self.open && (self.transition_pending || self.session.as_ref().is_none_or(|session| session.is_dirty() || session.pending_transition().is_some()) || self.pending_copy || self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || (self.format.dirty() && !self.format.uncertain))
+        self.open && (self.transition_pending || self.session.as_ref().is_none_or(|session| session.is_dirty() || session.pending_transition().is_some()) || self.pending_copy || self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || (self.format.dirty() && !self.format.uncertain))
     }
     pub(super) fn format_requires_relaunch(&self) -> bool { self.format.uncertain }
 
@@ -1097,6 +1100,7 @@ impl CalculationPadView {
         }
         self.load_source_display_if_missing(cx);
         self.load_document_usage_if_missing(cx);
+        self.load_parameter_hints_if_missing(cx);
     }
 
     pub(super) fn format_retry_after_cancel_is_current(
@@ -1141,6 +1145,7 @@ impl CalculationPadView {
             }
             self.load_source_display_if_missing(cx);
             self.load_document_usage_if_missing(cx);
+            self.load_parameter_hints_if_missing(cx);
         }
     }
 
@@ -1454,7 +1459,7 @@ impl CalculationPadView {
             self.copy_lease.is_some(),
             self.document_lease.is_some(),
             self.session.is_some(),
-            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy,
+            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy,
             self.format.uncertain,
         ) {
             self.message = Some("Finish the active Calculation Pad operation before changing windows.".into());
@@ -1559,7 +1564,7 @@ impl CalculationPadView {
             || self.pending_copy
             || self.document_lease.is_some()
             || !transition_format_allowed(
-                self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy,
+                self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy,
                 self.format.uncertain,
                 transfer_state,
             )
@@ -1655,7 +1660,7 @@ impl CalculationPadView {
             self.copy_lease.is_some(),
             self.document_lease.is_some(),
             self.session.is_some(),
-            self.format.busy || self.format.document_usage.busy,
+            self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy,
         )
     }
 
@@ -1741,6 +1746,8 @@ impl CalculationPadView {
             || self.format.source_display.busy
             || self.format.document_usage.loading
             || self.format.document_usage.busy
+            || self.format.parameter_hints.loading
+            || self.format.parameter_hints.busy
             || self.session.is_none()
             || !native_window_is_valid(native)
         {
@@ -1750,7 +1757,7 @@ impl CalculationPadView {
             return Err("Calculation Pad destination was not prepared.".into());
         };
         if !transition_format_allowed(
-            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy,
+            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy,
             self.format.uncertain,
             prepared.transfer_state,
         ) {
@@ -1888,6 +1895,8 @@ impl CalculationPadView {
             || self.format.document_usage.busy
             || self.format.source_display.loading
             || self.format.source_display.busy
+            || self.format.parameter_hints.loading
+            || self.format.parameter_hints.busy
             || self.format.dirty() && !self.format.uncertain
             || self.document_panel != DocumentPanel::Closed
             || self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
@@ -1899,6 +1908,8 @@ impl CalculationPadView {
             || self.format.document_usage.busy
             || self.format.source_display.loading
             || self.format.source_display.busy
+            || self.format.parameter_hints.loading
+            || self.format.parameter_hints.busy
             || self.transition_pending
             || self.session.as_ref().is_none_or(|session| session.pending_transition().is_some())
     }
@@ -2160,7 +2171,7 @@ impl CalculationPadView {
     }
 
     fn document_command(&mut self, command: DocumentCommand, expected: Option<EvaluationBasis>, expected_pending: Option<calculation_pad::PendingTransition>, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_copy || self.format.busy || self.format.document_usage.busy || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
+        if self.pending_copy || self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
             || self.document_panel != DocumentPanel::Closed
                 && matches!(command, DocumentCommand::New | DocumentCommand::Save | DocumentCommand::Close)
             || !document_receipt_current(self.session.as_ref(), expected, expected_pending, self.document_revision, revision) { return; }
@@ -2779,6 +2790,7 @@ impl CalculationPadView {
             && self.current(window, cx)
             && !self.format.busy
             && !self.format.document_usage.busy
+            && !self.format.parameter_hints.busy
             && self.host_authority_is_current(&receipt.host, window, cx)
     }
 
@@ -2927,6 +2939,14 @@ impl CalculationPadView {
                     cx,
                 );
             }
+            ConfigMenuAction::ParameterHints(enabled) => {
+                self.save_parameter_hints(
+                    receipt,
+                    multi_launcher::settings::CalculationPadParameterHints { enabled },
+                    window,
+                    cx,
+                );
+            }
             ConfigMenuAction::OutputWatches(visible) => {
                 self.watches.set_visible(visible);
                 cx.notify();
@@ -2948,6 +2968,7 @@ impl CalculationPadView {
         }
         self.load_source_display_if_missing(cx);
         self.load_document_usage_if_missing(cx);
+        self.load_parameter_hints_if_missing(cx);
         let Some(host) = self.host_authority_receipt() else {
             return false;
         };
@@ -2960,6 +2981,7 @@ impl CalculationPadView {
         let evaluation = session.shared_evaluation();
         let source_display = self.format.source_display();
         let document_usage = self.format.document_usage_display();
+        let parameter_hints = self.format.parameter_hints_display();
         let number_format_precision = evaluation
             .iter()
             .flat_map(|evaluation| evaluation.lines.iter())
@@ -3000,18 +3022,22 @@ impl CalculationPadView {
             source_display: source_display.clone(),
             document_usage_revision: self.format.document_usage.revision,
             document_usage,
+            parameter_hints_revision: self.format.parameter_hints.revision,
+            parameter_hints,
             serial: self.config_menu_serial,
         };
         let enabled = !self.transition_pending
             && pending.is_none()
             && !self.format.busy
             && !self.format.document_usage.busy
+            && !self.format.parameter_hints.busy
             && !self.pending_copy
             && !self.admission.is_fenced();
         let calculation_enabled = enabled && options.is_some();
         let source_display_enabled = source_display.is_some()
             && !self.format.source_display.loading
             && !self.format.source_display.busy
+            && !self.format.parameter_hints.busy
             && !self.format.source_display.uncertain
             && !self.format.source_display.conflicted
             && pending.is_none()
@@ -3026,9 +3052,27 @@ impl CalculationPadView {
         let document_usage_enabled = self.format.document_usage.baseline.is_some()
             && !self.format.document_usage.loading
             && !self.format.document_usage.busy
+            && !self.format.parameter_hints.busy
             && !self.format.document_usage.uncertain
             && !self.format.document_usage.conflicted;
         let document_usage_status = self.format.document_usage.status.clone();
+        let parameter_hints_enabled = self.format.parameter_hints.baseline.is_some()
+            && !self.format.parameter_hints.loading
+            && !self.format.parameter_hints.busy
+            && !self.format.parameter_hints.uncertain
+            && !self.format.parameter_hints.conflicted
+            && pending.is_none()
+            && !self.transition_pending
+            && !self.pending_copy
+            && !self.admission.is_fenced();
+        let parameter_hints_status = self.format.parameter_hints.status.clone();
+        let parameter_hints_unavailable = parameter_hints_status.clone().unwrap_or_else(|| {
+            if self.format.parameter_hints.loading {
+                "Loading Parameter hints…".into()
+            } else {
+                "Parameter hints unavailable".into()
+            }
+        });
         let output_watches_visible = self.watches.visible();
         let document_usage_unavailable = document_usage_status.clone().unwrap_or_else(|| {
             if self.format.document_usage.loading {
@@ -3209,6 +3253,32 @@ impl CalculationPadView {
                 } else {
                     menu.item(PopupMenuItem::new(source_display_unavailable).disabled(true))
                 }
+            });
+            let parameter_hints_selected = selected_in_root.clone();
+            menu = menu.submenu("Editor options", window, cx, move |menu, _, _| {
+                let mut menu = if let Some(hints) = parameter_hints {
+                    let selected = parameter_hints_selected.clone();
+                    menu.item(
+                        PopupMenuItem::new("Parameter hints")
+                            .checked(hints.enabled)
+                            .disabled(!parameter_hints_enabled)
+                            .on_click(move |_, _, _| {
+                                selected.set(Some(ConfigMenuAction::ParameterHints(!hints.enabled)));
+                            }),
+                    )
+                } else {
+                    menu.item(
+                        PopupMenuItem::new(parameter_hints_unavailable.clone()).disabled(true),
+                    )
+                };
+                if parameter_hints.is_some()
+                    && (parameter_hints_status.is_some() || !parameter_hints_enabled)
+                {
+                    menu = menu.item(
+                        PopupMenuItem::new(parameter_hints_unavailable.clone()).disabled(true),
+                    );
+                }
+                menu
             });
             menu
         });
@@ -3632,16 +3702,39 @@ impl CalculationPadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_copy
-            || self.document_panel != DocumentPanel::Closed
-            || !copy_target_format_is_current(self, target)
-            || !self.current(window, cx)
-            || !copy_target_is_current(self.session.as_ref(), target, basis)
-        {
+        let is_watch_copy = matches!(target, CopyTarget::OutputWatch { .. });
+        if is_watch_copy {
+            self.watches.clear_copy_feedback();
+        }
+        let rejection = if self.pending_copy {
+            Some("Another clipboard action is active.")
+        } else if self.document_panel != DocumentPanel::Closed {
+            Some("Finish the open document panel before copying.")
+        } else if !copy_target_format_is_current(self, target) {
+            Some("Result format is not current.")
+        } else if !self.current(window, cx) {
+            Some("Calculation Pad is no longer active.")
+        } else if !copy_target_is_current(self.session.as_ref(), target, basis) {
+            Some("Watch value is no longer current.")
+        } else {
+            None
+        };
+        if let Some(rejection) = rejection {
+            if is_watch_copy {
+                self.watches.set_copy_feedback(rejection, true);
+                cx.notify();
+            }
             return;
         }
         let Some(host_authority) = self.host_authority_receipt() else {
-            self.message = Some("Calculation Pad's native window could not be verified for Copy.".into());
+            if is_watch_copy {
+                self.watches.set_copy_feedback(
+                    "Calculation Pad's native window could not be verified for Copy.",
+                    true,
+                );
+            } else {
+                self.message = Some("Calculation Pad's native window could not be verified for Copy.".into());
+            }
             cx.notify();
             return;
         };
@@ -3662,12 +3755,27 @@ impl CalculationPadView {
             }
         };
         let Some(text) = text else {
+            if is_watch_copy {
+                self.watches
+                    .set_copy_feedback("Formatted watch value is unavailable.", true);
+                cx.notify();
+            }
             return;
         };
         let Some(root) = self.root.upgrade() else {
+            if is_watch_copy {
+                self.watches
+                    .set_copy_feedback("Calculation Pad is no longer active.", true);
+                cx.notify();
+            }
             return;
         };
         let Some(permit) = self.admission.admit() else {
+            if is_watch_copy {
+                self.watches
+                    .set_copy_feedback("Another Calculation Pad operation is active.", true);
+                cx.notify();
+            }
             return;
         };
         let focus = self.editor.focus_handle(cx);
@@ -3714,7 +3822,12 @@ impl CalculationPadView {
             true
         });
         if !allowed {
-            self.message = Some("Another clipboard action is active.".into());
+            if is_watch_copy {
+                self.watches
+                    .set_copy_feedback("Another clipboard action is active.", true);
+            } else {
+                self.message = Some("Another clipboard action is active.".into());
+            }
             cx.notify();
             return;
         }
@@ -3749,7 +3862,13 @@ impl CalculationPadView {
                 || !copy_target_format_is_current(view, target) {
                 view.pending_copy = false; view.copy_lease = None; view.focus_guard = None; view.active_guard = None;
                 let _ = weak_root.update(cx, |root, cx| settle_copy_effect(root, &lease, cx));
-                view.message = Some("Copy was superseded; try again.".into()); view.settle_format_wait(cx); cx.notify(); return;
+                if matches!(target, CopyTarget::OutputWatch { .. }) {
+                    view.watches
+                        .set_copy_feedback("Copy was superseded; try again.", true);
+                } else {
+                    view.message = Some("Copy was superseded; try again.".into());
+                }
+                view.settle_format_wait(cx); cx.notify(); return;
             }
         let task = cx.background_executor().spawn(async move {
             let current = || {
@@ -3786,10 +3905,17 @@ impl CalculationPadView {
                     && lease.load(Ordering::Acquire)
                     && copy_target_format_is_current(view, target)
                 {
-                    view.message = Some(match result {
-                        Ok(()) => "Copied to clipboard.".into(),
-                        Err(error) => error,
-                    });
+                    match (target, result) {
+                        (CopyTarget::OutputWatch { .. }, Ok(())) => {
+                            view.watches
+                                .set_copy_feedback("Copied to the clipboard.", false);
+                        }
+                        (CopyTarget::OutputWatch { .. }, Err(error)) => {
+                            view.watches.set_copy_feedback(error, true);
+                        }
+                        (_, Ok(())) => view.message = Some("Copied to clipboard.".into()),
+                        (_, Err(error)) => view.message = Some(error),
+                    }
                 }
                 cx.notify();
             });
@@ -4850,9 +4976,9 @@ impl Render for CalculationPadView {
             .as_ref()
             .is_some_and(|result| Some(result.basis) != basis);
         self.watches.reset_for_document(document_incarnation, window, cx);
-        let output_watches_panel = if !document_panel_open && self.watches.visible() {
+        let output_watches_panel = if self.watches.visible() {
             if let (Some(snapshot), Some(host)) = (session.output_watches(), watch_host_authority) {
-                let watches_enabled = self.open && !controls_pending && !self.pending_copy
+                let watches_enabled = self.open && !controls_pending && !document_panel_open && !self.pending_copy
                     && !self.admission.is_fenced();
                 let formatted_copy_enabled = !self.format.busy && !self.format.uncertain
                     && !self.format.dirty() && self.format.baseline.is_some();
@@ -4862,7 +4988,7 @@ impl Render for CalculationPadView {
                     self.format.revision,
                     watches_enabled,
                     formatted_copy_enabled,
-                    watches::Receipt::new(host, watch_pad_focus, self.presentation_epoch, document_revision),
+                    watches::Receipt::new(host, watch_pad_focus.clone(), self.presentation_epoch, document_revision),
                     window,
                     cx,
                 ))
@@ -5020,6 +5146,50 @@ impl Render for CalculationPadView {
             panel = panel.child(self.render_document_decision(receipt, cx));
         }
         if !document_panel_open && let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
+        let parameter_hint = if self
+            .format
+            .parameter_hints_display()
+            .is_some_and(|preferences| preferences.enabled)
+            && !self.format.parameter_hints.uncertain
+            && !self.format.parameter_hints.conflicted
+            && self.open
+            && !parent_controls_pending
+            && self.document_transition_receipt().is_none()
+            && self.config_menu.is_none()
+            && self.result_menu.is_none()
+            && watch_pad_focus.is_focused(window)
+            && window.is_window_active()
+            && !window.has_active_dialog(cx)
+            && self.current(window, cx)
+        {
+            let caret = {
+                let editor = self.editor.read(cx);
+                let selection = editor.selected_range();
+                if editor.is_selection_reversed() {
+                    selection.start
+                } else {
+                    selection.end
+                }
+            };
+            let composing = self.editor.read(cx).has_active_composition();
+            if !composing {
+                let source = self.editor.read(cx).value().to_string();
+                calculation_pad::parameter_hint_at(&source, caret).map(|hint| {
+                    match hint.parameter {
+                        Some(parameter) => format!("{}  ·  {parameter}", hint.signature),
+                        None => format!(
+                            "{}  ·  argument {}",
+                            hint.signature,
+                            hint.argument.saturating_add(1),
+                        ),
+                    }
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let source = div()
             .flex()
             .flex_col()
@@ -5033,7 +5203,15 @@ impl Render for CalculationPadView {
                     .text_size(mono_font_size)
                     .readonly(parent_controls_pending)
                     .aria_label("Calculation Pad source"),
-            );
+            )
+            .children(parameter_hint.map(|text| {
+                Label::new(text)
+                    .id("calculation-pad-parameter-hint")
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .w_full()
+                    .min_w_0()
+            }));
         let mut results = div()
             .id("calculation-pad-results-pane")
             .flex()
@@ -5225,6 +5403,7 @@ impl RootWindow {
                     if view.open {
                         view.load_source_display_if_missing(cx);
                         view.load_document_usage_if_missing(cx);
+                        view.load_parameter_hints_if_missing(cx);
                     }
                 });
             });

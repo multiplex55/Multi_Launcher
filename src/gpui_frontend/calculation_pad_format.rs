@@ -4,6 +4,8 @@ use multi_launcher::settings::{
     CalculationPadDisplayPreferences, CalculationPadDocumentUsage,
     CalculationPadDocumentUsageError, CalculationPadDocumentUsageSnapshot,
     CalculationPadFormatError, CalculationPadFormatSnapshot, CalculationPadResultFormat,
+    CalculationPadParameterHints, CalculationPadParameterHintsError,
+    CalculationPadParameterHintsSnapshot,
     CalculationPadSourceDisplay,
     CalculationPadSourceDisplayError, CalculationPadSourceDisplaySnapshot,
 };
@@ -25,6 +27,7 @@ pub(super) struct FormatOwner {
     _precision_slider_subscription: Subscription,
     pub source_display: SourceDisplayOwner,
     pub document_usage: DocumentUsageOwner,
+    pub parameter_hints: ParameterHintsOwner,
 }
 
 pub(super) struct SourceDisplayOwner {
@@ -44,6 +47,20 @@ pub(super) struct SourceDisplayOwner {
 pub(super) struct DocumentUsageOwner {
     pub baseline: Option<CalculationPadDocumentUsageSnapshot>,
     pub pending: Option<CalculationPadDocumentUsage>,
+    pub loading: bool,
+    pub busy: bool,
+    pub uncertain: bool,
+    pub conflicted: bool,
+    pub revision: u64,
+    pub status: Option<String>,
+    pub lease: Option<Arc<AtomicBool>>,
+    pub blur: Option<Subscription>,
+    pub activation: Option<Subscription>,
+}
+
+pub(super) struct ParameterHintsOwner {
+    pub baseline: Option<CalculationPadParameterHintsSnapshot>,
+    pub pending: Option<CalculationPadParameterHints>,
     pub loading: bool,
     pub busy: bool,
     pub uncertain: bool,
@@ -123,6 +140,19 @@ impl FormatOwner {
                 blur: None,
                 activation: None,
             },
+            parameter_hints: ParameterHintsOwner {
+                baseline: None,
+                pending: None,
+                loading: false,
+                busy: false,
+                uncertain: false,
+                conflicted: false,
+                revision: 0,
+                status: None,
+                lease: None,
+                blur: None,
+                activation: None,
+            },
         }
     }
 }
@@ -152,6 +182,9 @@ impl FormatOwner {
             display.line_numbers = source.line_numbers;
             display.word_wrap = source.word_wrap;
         }
+        if let Some(hints) = self.parameter_hints.display() {
+            display.parameter_hints = hints.enabled;
+        }
         display
     }
     pub fn source_display(&self) -> Option<CalculationPadSourceDisplay> {
@@ -164,6 +197,13 @@ impl FormatOwner {
                 .map(|snapshot| CalculationPadDocumentUsage::from(snapshot.display))
         })
     }
+    pub fn parameter_hints_display(&self) -> Option<CalculationPadParameterHints> {
+        self.parameter_hints.display().or_else(|| {
+            self.baseline
+                .as_ref()
+                .map(|snapshot| CalculationPadParameterHints::from(snapshot.display))
+        })
+    }
     pub fn revoke(&self) {
         if let Some(lease) = &self.lease {
             lease.store(false, Ordering::Release);
@@ -172,6 +212,9 @@ impl FormatOwner {
             lease.store(false, Ordering::Release);
         }
         if let Some(lease) = &self.document_usage.lease {
+            lease.store(false, Ordering::Release);
+        }
+        if let Some(lease) = &self.parameter_hints.lease {
             lease.store(false, Ordering::Release);
         }
     }
@@ -195,6 +238,13 @@ impl FormatOwner {
         self.document_usage.blur = None;
         self.document_usage.activation = None;
     }
+
+    fn settle_parameter_hints(&mut self) {
+        self.parameter_hints.busy = false;
+        self.parameter_hints.lease = None;
+        self.parameter_hints.blur = None;
+        self.parameter_hints.activation = None;
+    }
 }
 
 impl SourceDisplayOwner {
@@ -205,6 +255,13 @@ impl SourceDisplayOwner {
 
 impl DocumentUsageOwner {
     pub fn display(&self) -> Option<CalculationPadDocumentUsage> {
+        self.pending
+            .or_else(|| self.baseline.as_ref().map(|snapshot| snapshot.display))
+    }
+}
+
+impl ParameterHintsOwner {
+    pub fn display(&self) -> Option<CalculationPadParameterHints> {
         self.pending
             .or_else(|| self.baseline.as_ref().map(|snapshot| snapshot.display))
     }
@@ -635,6 +692,311 @@ impl CalculationPadView {
                     },
                 );
             }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn save_parameter_hints(
+        &mut self,
+        receipt: &super::ConfigMenuReceipt,
+        desired: CalculationPadParameterHints,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = &self.format.parameter_hints;
+        if !self.config_menu_action_is_current(receipt, window, cx)
+            || owner.revision != receipt.parameter_hints_revision
+            || owner.display() != receipt.parameter_hints
+            || owner.loading
+            || owner.busy
+            || owner.uncertain
+            || owner.conflicted
+        {
+            return;
+        }
+        let Some(baseline) = owner.baseline.clone() else {
+            self.load_parameter_hints(cx);
+            return;
+        };
+        if baseline.display == desired {
+            self.editor.focus_handle(cx).focus(window, cx);
+            return;
+        }
+        let Some(host_authority) = self.host_authority_receipt() else {
+            self.format.parameter_hints.status = Some(
+                "Calculation Pad's native window could not be verified for Parameter hints.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        if !host_authority.matches_view(self)
+            || !self.host_authority_is_current(&host_authority, window, cx)
+        {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let (permit, workers, path) = {
+            let root = root.read(cx);
+            let Some(permit) = root.restart_admission.admit() else {
+                return;
+            };
+            (
+                permit,
+                root.settings_save_workers.clone(),
+                root.settings_path.clone(),
+            )
+        };
+
+        self.format.parameter_hints.pending = Some(desired);
+        self.format.parameter_hints.revision =
+            self.format.parameter_hints.revision.wrapping_add(1).max(1);
+        let revision = self.format.parameter_hints.revision;
+        self.format.parameter_hints.busy = true;
+        self.format.parameter_hints.status = Some("Saving Parameter hints…".into());
+        self.editor.focus_handle(cx).focus(window, cx);
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        self.format.parameter_hints.blur = Some(cx.on_focus_out(
+            &self.focus,
+            window,
+            move |_, _, _, _| blur.store(false, Ordering::Release),
+        ));
+        let active = lease.clone();
+        self.format.parameter_hints.activation = Some(cx.observe_window_activation(
+            window,
+            move |_, window, _| {
+                if !window.is_window_active() {
+                    active.store(false, Ordering::Release);
+                }
+            },
+        ));
+        self.format.parameter_hints.lease = Some(lease.clone());
+        let mount = self.mount.clone();
+        let worker_mount = mount.clone();
+        let visibility = self.visibility.clone();
+        let admission = self.admission.clone();
+        let worker_host_authority = host_authority.clone();
+        let worker_lease = lease.clone();
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            worker_mount.is_current()
+                && worker_lease.load(Ordering::Acquire)
+                && !admission.is_fenced()
+                && worker_host_authority.worker_current(&visibility, &admission)
+        });
+        let (receiver, token) = match workers.begin_calculation_pad_parameter_hints_save(
+            path,
+            baseline.clone(),
+            desired,
+            current,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                self.format.parameter_hints.pending = None;
+                self.format.settle_parameter_hints();
+                self.format.parameter_hints.status = Some(error.clone());
+                self.settle_format_wait(cx);
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { receiver.recv() });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let result = task.await;
+            workers.acknowledge_boolean_preference_save(token.id());
+            let _ = weak.update(cx, |view, cx| {
+                if !mount.is_current() || !mount.matches(&view.mount) {
+                    return;
+                }
+                let owns_operation = {
+                    let owner = &view.format.parameter_hints;
+                    owner.busy
+                        && owner.revision == revision
+                        && owner.baseline.as_ref() == Some(&baseline)
+                        && owner
+                            .lease
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &lease))
+                };
+                if !owns_operation {
+                    return;
+                }
+                view.format.settle_parameter_hints();
+                let mut reload = false;
+                {
+                    let owner = &mut view.format.parameter_hints;
+                    match result {
+                        Ok(Ok(ack)) if ack.snapshot.display == desired => {
+                            owner.baseline = Some(ack.snapshot);
+                            owner.pending = None;
+                            owner.uncertain = false;
+                            owner.conflicted = false;
+                            owner.status = None;
+                        }
+                        Ok(Ok(_)) => {
+                            owner.pending = None;
+                            owner.uncertain = true;
+                            owner.status = Some(
+                                "Parameter hints were saved but could not be verified; reloading the checked value.".into(),
+                            );
+                            reload = true;
+                        }
+                        Ok(Err(CalculationPadParameterHintsError::CommittedUnverified(error))) => {
+                            owner.pending = None;
+                            owner.uncertain = true;
+                            owner.status = Some(format!(
+                                "Parameter hints may have been saved: {error}. Reloading the checked value."
+                            ));
+                            reload = true;
+                        }
+                        Ok(Err(CalculationPadParameterHintsError::Conflict)) => {
+                            owner.pending = None;
+                            owner.conflicted = true;
+                            owner.status = Some(
+                                "Parameter hints changed elsewhere; refreshing the checked value.".into(),
+                            );
+                            reload = true;
+                        }
+                        Ok(Err(CalculationPadParameterHintsError::Canceled)) => {
+                            owner.pending = None;
+                            owner.status = None;
+                        }
+                        Ok(Err(error)) => {
+                            owner.pending = None;
+                            owner.status = Some(error.to_string());
+                        }
+                        Err(error) => {
+                            owner.pending = None;
+                            owner.uncertain = true;
+                            owner.status = Some(format!(
+                                "Parameter hints save acknowledgement is uncertain: {error}. Reloading the checked value."
+                            ));
+                            reload = true;
+                        }
+                    }
+                    owner.revision = owner.revision.wrapping_add(1).max(1);
+                }
+                view.settle_format_wait(cx);
+                cx.notify();
+                if reload && view.open && !view.transition_pending {
+                    view.load_parameter_hints(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn load_parameter_hints_if_missing(&mut self, cx: &mut Context<Self>) {
+        if self.format.parameter_hints.baseline.is_none()
+            || self.format.parameter_hints.conflicted
+            || self.format.parameter_hints.uncertain
+        {
+            self.load_parameter_hints(cx);
+        }
+    }
+
+    pub(super) fn load_parameter_hints(&mut self, cx: &mut Context<Self>) {
+        if self.format.parameter_hints.loading
+            || self.format.parameter_hints.busy
+            || self.pending_copy
+            || self.transition_pending
+            || !self.open
+            || self
+                .session
+                .as_ref()
+                .is_none_or(|session| session.pending_transition().is_some())
+        {
+            return;
+        }
+        let Some(host_authority) = self.host_authority_receipt() else {
+            self.format.parameter_hints.status = Some(
+                "Calculation Pad's native window could not be verified for Parameter hints.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let (receiver, permit) = {
+            let root = root.read(cx);
+            let Some(permit) = root.restart_admission.admit() else {
+                return;
+            };
+            match root
+                .settings_save_workers
+                .begin_calculation_pad_parameter_hints_read(root.settings_path.clone())
+            {
+                Ok(receiver) => (receiver, permit),
+                Err(error) => {
+                    self.format.parameter_hints.status = Some(error);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        self.format.parameter_hints.loading = true;
+        self.format.parameter_hints.status = Some("Reading Parameter hints…".into());
+        let mount = self.mount.clone();
+        let revision = self.format.parameter_hints.revision;
+        let presentation_epoch = self.presentation_epoch;
+        let visibility = self.visibility.clone();
+        let admission = self.admission.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { receiver.recv() });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                if !mount.is_current()
+                    || !mount.matches(&view.mount)
+                    || !view.format.parameter_hints.loading
+                    || view.format.parameter_hints.revision != revision
+                {
+                    return;
+                }
+                let presentation_is_current = view.open
+                    && !view.transition_pending
+                    && view.presentation_epoch == presentation_epoch;
+                let host_is_current = host_authority.matches_view(view)
+                    && host_authority.worker_current(&visibility, &admission)
+                    && view.host.window_id() == host_authority.host;
+                let owner = &mut view.format.parameter_hints;
+                owner.loading = false;
+                if !presentation_is_current || !host_is_current {
+                    owner.revision = owner.revision.wrapping_add(1).max(1);
+                    owner.status = Some(
+                        "Parameter hints read was superseded; retry from Config Menu.".into(),
+                    );
+                    view.settle_format_wait(cx);
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        owner.baseline = Some(snapshot);
+                        owner.pending = None;
+                        owner.uncertain = false;
+                        owner.conflicted = false;
+                        owner.status = None;
+                    }
+                    Ok(Err(error)) => owner.status = Some(error.to_string()),
+                    Err(error) => {
+                        owner.status = Some(format!("Parameter hints read failed: {error}"));
+                    }
+                }
+                owner.revision = owner.revision.wrapping_add(1).max(1);
+                view.settle_format_wait(cx);
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();

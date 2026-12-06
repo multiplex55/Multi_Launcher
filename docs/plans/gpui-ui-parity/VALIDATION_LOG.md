@@ -2319,3 +2319,7 @@ Locked Windows artifact `EC513B6B01641AB6A2EE9848C93FC389AFA67358ABCBE6840A8E469
 ## Calculation Pad shared Parameter hints
 
 Windows Nextest run `6e44bcdb-6ecf-454e-bee8-313c56d9d7b0` passed all nine selected library cases. The checks cover nested calls and comments, the stock editor wrapper, field-scoped preference writes, stale or ambiguous raw baselines, and the reused Document Usage setting in both settings representations. The two existing stock completion checks for callback insertion and authored function scope also passed. [Stock hint reference](evidence/visual/calculation-pad/README.md#stock-parameter-hints)
+
+## Paired Parameter hints and Watch placement reconciliation
+
+The grouped frontend run `de3acd41-1f01-434c-b158-297fa4f124c9` passed all 21 selected launcher cases. Native Windows candidate `238543ECD026CBD0522CB54E3213724F46F34DB19F2FCE389632633C62950C98` verified caret-only changes, comment and focus suppression, Pop Out/Dock and checked preference restart and stock readback. Watch Copy feedback stayed below the card and a disabled remove target left the Save As Name focus and canonical rows intact. The final locked build `E4E0C4776CA2DB3A3192EC4A9E0A751E06CC62023126B02DED0E76C452079E11` wrapped the same authored signature under Source in both modes at full size and in a compact attached GPUI Pad. [Hints](evidence/visual/calculation-pad/README.md#paired-parameter-hints) · [Watch reconciliation](evidence/visual/calculation-pad/README.md#paired-output-watches)
