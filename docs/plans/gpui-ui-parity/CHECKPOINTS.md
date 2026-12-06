@@ -2111,7 +2111,7 @@ Pending or uncertain membership excludes the affected provider before stock Sear
 
 Locked `fast-dev` library and launcher check passed in 1m 37s. Independent source review found no blocker in provider membership, the Google exception or launch provenance. Grouped link took 5m 37s. Nextest run `178cacbd-7cce-4d38-9502-5ea5080c99cc` passed 10 of 10 in 3.078 s with 9543 skips.
 
-P0.14 remains Stage 2 and the previously verified P0.15 web searching stays Stage 3. Paired 1516 × 937 replay remains open with owned no-directory profiles and both Paste Sequence shortcuts disabled. Verify Wikipedia disable and re-enable, Google cached shortcut removal and explicit Search gating, and egui readback. Keep dynamic membership and active service owner changes tracked. Continue P0.10 MultiManager Workspace and Bindings file paths while essential native replay is paused.
+P0.14 remains Stage 2 and the previously verified P0.15 web searching stays Stage 3. Paired 1516 × 937 replay verified Wikipedia disable and restoration, immediate GPUI removal of the bare Google shortcut, explicit Search gating and stock readback of GPUI writes. The stock live session kept its cached bare Google row. The stock save-conflict observation and remaining Plugin Editor layout differences are recorded in the [paired evidence](evidence/visual/plugin-editor/README.md#checked-web-membership-and-explicit-google-search). Keep dynamic membership and active service owner changes tracked. Continue P0.10 MultiManager Workspace and Bindings file paths while essential native replay is paused.
 
 ### P0.10 checked MultiManager source paths
 
