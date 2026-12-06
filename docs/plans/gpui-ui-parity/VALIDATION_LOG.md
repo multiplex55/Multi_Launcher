@@ -2315,3 +2315,7 @@ The locked build at `EE3C3C3AB3000C5511AAD46ED292B647B7AD3E8AAD1C85FF53ECBCCEA43
 ## Calculation Pad paired Output Watches frontend
 
 Locked Windows artifact `EC513B6B01641AB6A2EE9848C93FC389AFA67358ABCBE6840A8E4692FDEC4F46` and Nextest run `3b240a3a-7ec6-41ff-834b-c4680d135f9f` passed all 21 selected launcher cases. Matched native replay covered pin, validation, move/remove, stale and current Manual results, actual clipboard payloads, Save Copy and exact canonical source and watch readback. GPUI native Pop Out/Dock retained the pending Name, watch order and results. [Paired screenshots and remaining geometry](evidence/visual/calculation-pad/README.md#paired-output-watches)
+
+## Calculation Pad shared Parameter hints
+
+Windows Nextest run `6e44bcdb-6ecf-454e-bee8-313c56d9d7b0` passed all nine selected library cases. The checks cover nested calls and comments, the stock editor wrapper, field-scoped preference writes, stale or ambiguous raw baselines, and the reused Document Usage setting in both settings representations. The two existing stock completion checks for callback insertion and authored function scope also passed. [Stock hint reference](evidence/visual/calculation-pad/README.md#stock-parameter-hints)

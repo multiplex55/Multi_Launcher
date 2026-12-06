@@ -32,6 +32,8 @@ pub use store::{
     MultiManagerDiagnostics, MultiManagerPaths, MultiManagerPathsSnapshot, MultiManagerPathsAcknowledgement, MultiManagerPathsError,
     CalculationPadDocumentUsage, CalculationPadDocumentUsageAcknowledgement,
     CalculationPadDocumentUsageError, CalculationPadDocumentUsageSnapshot,
+    CalculationPadParameterHints, CalculationPadParameterHintsAcknowledgement,
+    CalculationPadParameterHintsError, CalculationPadParameterHintsSnapshot,
     CalculationPadFormatAcknowledgement, CalculationPadFormatError, CalculationPadFormatSnapshot,
     CalculationPadResultFormat, CalculationPadSourceDisplay,
     CalculationPadSourceDisplayAcknowledgement, CalculationPadSourceDisplayError,

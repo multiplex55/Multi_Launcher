@@ -393,72 +393,13 @@ pub(super) struct CallHint {
 }
 
 pub(super) fn call_hint(source: &str, caret: usize) -> Option<CallHint> {
-    let prefix = source.get(..caret)?;
-    let analysis = crate::calculation_pad::SourceAnalysis::new(prefix);
-    if analysis.protected.iter().any(|span| span.kind == crate::calculation_pad::ProtectedKind::Comment && span.range.end == caret) {
-        return None;
-    }
-    let last = analysis.rows.len().checked_sub(1)?;
-    let row = &analysis.rows[analysis.rows[last].owner.unwrap_or(last)];
-    let line = row.text.as_str();
-    let scope = crate::calculation_pad::editor_function_scope(source, caret);
-    if scope.in_declaration_header { return None; }
-    let mut stack: Vec<(Option<(String, Option<Vec<String>>, bool)>, usize)> = Vec::new();
-    let mut protected_spans = analysis.protected.iter().peekable();
-    for (index, ch) in line.char_indices() {
-        let protected = row.offsets.get(index).and_then(|offset| *offset).is_some_and(|offset| {
-            while protected_spans.peek().is_some_and(|span| span.range.end <= offset) {
-                protected_spans.next();
-            }
-            protected_spans.peek().is_some_and(|span| span.range.contains(&offset))
-        });
-        if protected {
-            continue;
-        }
-        match ch {
-            '(' => {
-                let before = line[..index].trim_end();
-                let start = before
-                    .char_indices()
-                    .rev()
-                    .find_map(|(pos, c)| {
-                        (!(c.is_alphanumeric() || c == '_')).then_some(pos + c.len_utf8())
-                    })
-                    .unwrap_or(0);
-                let name = &before[start..];
-                let user = scope.declarations.iter().find(|function| function.valid && function.line < scope.owner_line && function.name == name);
-                let signature = user.map(|function| (format!("{}({})", function.name, function.parameters.join(", ")), Some(function.parameters.clone()), false))
-                    .or_else(|| crate::calculation_pad::function_signature_help(name).map(|signature| (signature.to_owned(), None, crate::calculation_pad::is_vector_callback(name))));
-                stack.push((signature, 0));
-            }
-            '[' => stack.push((None, 0)),
-            ')' | ']' => {
-                stack.pop();
-            }
-            ',' => {
-                if let Some((_, index)) = stack.last_mut() {
-                    *index += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    stack
-        .into_iter()
-        .rev()
-        .find_map(|(signature, argument)| signature.map(|(signature, parameters, callback)| {
-            let parameter = if let Some(parameters) = parameters {
-                parameters.get(argument).cloned()
-            } else if callback && argument >= 2 {
-                Some("extra_args...".into())
-            } else {
-                let overload = if argument > 0 { signature.rsplit("  ·  ").next().unwrap_or(&signature) } else { signature.as_str() };
-                overload.split_once('(').and_then(|(_, rest)| rest.split_once(')'))
-                    .and_then(|(parameters, _)| parameters.split(',').nth(argument))
-                    .map(|parameter| parameter.trim().trim_matches(['[', ']']).trim().to_owned())
-            };
-            CallHint { signature, argument, parameter, callback }
-        }))
+    let hint = crate::calculation_pad::parameter_hint_at(source, caret)?;
+    Some(CallHint {
+        signature: hint.signature,
+        argument: hint.argument,
+        parameter: hint.parameter,
+        callback: hint.callback,
+    })
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
