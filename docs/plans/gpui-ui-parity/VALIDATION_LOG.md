@@ -2299,3 +2299,7 @@ Locked Windows artifact SHA-256 `B987E1D6DFD0A1EEB00A11D18EB3C92EFBC3E99B0C36339
 Native Windows replay used the stable launcher SHA-256 `D5EFB71C2CBC4FC014BCF2D9F08D7D4C1429EAF47BB12605B8C57CA1CF84B5DE` and an owned disposable profile. The expanded editor scrolled to the full refusal. The collapsed editor showed the refusal below Search. Escape from the expanded editor cleared the warning, preserved the configured alpha path pair and allowed a fresh `mm` to open **Owned Path alpha**. All four workspace and bindings fixture hashes matched the paired replay. [Native captures](evidence/visual/multi-manager-settings/README.md#dirty-path-feedback)
 
 Grouped Windows Nextest run `46099d6a-62ca-487c-940d-0b4051ae5909` passed all 26 selected cases, including the three MultiManager path checks and the Pad document session checks.
+
+## Calculation Pad Document Usage shared state
+
+Windows Nextest run `2b23bebd-7cf1-4a1f-bd91-4e9311ed55cf` passed all six selected settings and source checks. They covered scoped preference writes, stale write rejection, merge behavior, positional settings and exact physical row counting for CRLF, UTF-8 and terminal newlines. Run `46099d6a-62ca-487c-940d-0b4051ae5909` also passed the two session cases for basis-matched counters and a profile reduction that preserves the source while reporting admission failure. Native acceptance of the GPUI disclosure remains open.

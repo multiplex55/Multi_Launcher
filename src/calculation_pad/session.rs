@@ -3,13 +3,17 @@
 use super::document::{
     CalculationDocument, CalculationEvaluation, CalculationValue, DocumentDiagnostic, EditError, FinalBinding, LineOutcome,
 };
-use super::limits::{ABSOLUTE_BYTES as MAX_DOCUMENT_BYTES, ABSOLUTE_LINES as MAX_SOURCE_LINES, physical_rows};
+use super::limits::{
+    CalculationPadUsageLimitDetails, SourceLimits,
+    ABSOLUTE_BYTES as MAX_DOCUMENT_BYTES, ABSOLUTE_LINES as MAX_SOURCE_LINES,
+    physical_rows, profile_limits, usage_limit_details,
+};
 use super::inspector::{
     DocumentIncarnation, InspectorInsertRequest, InspectorSourceOrigin, InspectorSourceSnapshot,
 };
 use super::persistence::{
     DocumentId, LineId, LoadedDocument, PadDocumentStore, PadDocumentSummary, PadStoreError,
-    StoredDocument, PadViewMetadata, DocumentOptions,
+    StoredDocument, PadViewMetadata, DocumentOptions, DocumentProfile,
 };
 use super::{IntegerMode, IntegerWidth, TypedInteger};
 use super::worker::{EvaluationStamp, EvaluationWorker, Request as EvaluationRequest};
@@ -41,6 +45,27 @@ pub struct SessionEvaluation {
     pub(crate) final_bindings: Arc<HashMap<String, FinalBinding>>,
     pub diagnostic: Option<DocumentDiagnostic>,
     pub usage: Option<super::document::EvaluationUsage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvaluationCounterAvailability {
+    /// No cached evaluation matches the session's current source and options.
+    AwaitingCurrentEvaluation,
+    /// The current evaluation exists, but admission prevented usage counters.
+    CurrentEvaluationWithoutUsage,
+    /// Counters from the evaluation matching the current session basis.
+    Available(super::document::EvaluationUsage),
+}
+
+/// Source capacity and the latest basis-matched evaluation counters for a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalculationPadUsageSnapshot {
+    pub profile: DocumentProfile,
+    pub source_bytes: usize,
+    pub physical_rows: usize,
+    pub profile_limits: SourceLimits,
+    pub counter_availability: EvaluationCounterAvailability,
+    pub limit_details: CalculationPadUsageLimitDetails,
 }
 
 pub(super) fn project_evaluation(
@@ -1019,6 +1044,31 @@ impl CalculationPadSession {
 
     pub fn document_options(&self) -> Option<DocumentOptions> {
         self.current.as_ref().map(|document| document.options)
+    }
+
+    /// Return source capacity and only evaluation counters for the current basis.
+    pub fn document_usage(&self) -> Option<CalculationPadUsageSnapshot> {
+        let current = self.current.as_ref()?;
+        let profile = current.options.profile;
+        let evaluation = current
+            .cached_evaluation
+            .as_deref()
+            .filter(|evaluation| Some(evaluation.basis) == self.evaluation_stamp());
+        let counter_availability = match evaluation {
+            None => EvaluationCounterAvailability::AwaitingCurrentEvaluation,
+            Some(evaluation) => match evaluation.usage {
+                Some(usage) => EvaluationCounterAvailability::Available(usage),
+                None => EvaluationCounterAvailability::CurrentEvaluationWithoutUsage,
+            },
+        };
+        Some(CalculationPadUsageSnapshot {
+            profile,
+            source_bytes: current.source.len(),
+            physical_rows: current.line_ids.len(),
+            profile_limits: profile_limits(profile),
+            counter_availability,
+            limit_details: usage_limit_details(MAX_UNDO_BYTES, MAX_UNDO_ENTRIES),
+        })
     }
 
     pub fn set_document_options(&mut self, options: DocumentOptions) -> Result<bool, SessionError> {
@@ -2953,14 +3003,26 @@ mod tests {
     fn usage_counters_belong_to_current_evaluation_basis() {
         let (_dir, _root, mut session) = fixture();
         session.set_document_options(super::DocumentOptions { calculation: super::super::CalculationPolicy::Manual, profile: super::super::DocumentProfile::Standard }).unwrap();
-        session.replace_source("for i in range(3):\n  x = i + 1").unwrap();
+        let source = "for i in range(3):\n  x = i + 1";
+        session.replace_source(source).unwrap();
+        let before = session.document_usage().unwrap();
+        assert_eq!(before.profile, super::super::DocumentProfile::Standard);
+        assert_eq!(before.source_bytes, source.len());
+        assert_eq!(before.physical_rows, 2);
+        assert_eq!(before.profile_limits, super::super::profile_limits(before.profile));
+        assert_eq!(before.counter_availability, super::EvaluationCounterAvailability::AwaitingCurrentEvaluation);
         session.request_calculate();
         let first = session.displayed_evaluation().unwrap();
         let usage = first.usage.unwrap();
         assert_eq!(usage.loop_iterations, 3);
         assert!(usage.work_units > 0);
+        let current = session.document_usage().unwrap();
+        assert_eq!(current.counter_availability, super::EvaluationCounterAvailability::Available(usage));
+        assert_eq!(current.limit_details.max_work_units, super::super::MAX_WORK);
+        assert_eq!(current.limit_details.max_loop_iterations, super::super::MAX_LOOP_ITERATIONS);
         session.replace_source("1").unwrap();
         assert_ne!(Some(first.basis), session.evaluation_basis());
+        assert_eq!(session.document_usage().unwrap().counter_availability, super::EvaluationCounterAvailability::AwaitingCurrentEvaluation);
         assert!(session.evaluation_with_source().is_none());
     }
 
@@ -2977,6 +3039,11 @@ mod tests {
         let result = session.displayed_evaluation().unwrap();
         assert!(matches!(&result.diagnostic, Some(super::DocumentDiagnostic::TooManyLines { .. })));
         assert_eq!(result.usage, None);
+        let usage = session.document_usage().unwrap();
+        assert_eq!(usage.profile, super::super::DocumentProfile::Standard);
+        assert_eq!(usage.physical_rows, 257);
+        assert_eq!(usage.profile_limits.lines, super::super::limits::STANDARD_LINES);
+        assert_eq!(usage.counter_availability, super::EvaluationCounterAvailability::CurrentEvaluationWithoutUsage);
         session.replace_source("1").unwrap();
         assert_eq!(session.source(), Some("1"));
     }

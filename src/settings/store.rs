@@ -21,6 +21,8 @@ pub(crate) use multi_manager_paths::with_checked_multi_manager_sources;
 #[path = "calculation_pad_format.rs"]
 mod calculation_pad_format;
 pub use calculation_pad_format::{
+    CalculationPadDocumentUsage, CalculationPadDocumentUsageAcknowledgement,
+    CalculationPadDocumentUsageError, CalculationPadDocumentUsageSnapshot,
     CalculationPadFormatAcknowledgement, CalculationPadFormatError, CalculationPadFormatSnapshot,
     CalculationPadResultFormat, CalculationPadSourceDisplay,
     CalculationPadSourceDisplayAcknowledgement, CalculationPadSourceDisplayError,

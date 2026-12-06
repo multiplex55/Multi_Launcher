@@ -46,6 +46,20 @@ impl From<CalculationPadDisplayPreferences> for CalculationPadSourceDisplay {
     }
 }
 
+/// Whether the Calculation Pad View menu shows document resource usage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalculationPadDocumentUsage {
+    pub show_document_usage: bool,
+}
+
+impl From<CalculationPadDisplayPreferences> for CalculationPadDocumentUsage {
+    fn from(value: CalculationPadDisplayPreferences) -> Self {
+        Self {
+            show_document_usage: value.show_document_usage,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalculationPadFormatSnapshot {
     pub display: CalculationPadDisplayPreferences,
@@ -115,7 +129,17 @@ pub struct CalculationPadSourceDisplaySnapshot {
     positional: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalculationPadDocumentUsageSnapshot {
+    pub display: CalculationPadDocumentUsage,
+    path: PathBuf,
+    raw: Option<String>,
+    owned: Option<Option<String>>,
+    positional: bool,
+}
+
 const SOURCE_DISPLAY_KEYS: [&str; 2] = ["line_numbers", "word_wrap"];
+const DOCUMENT_USAGE_KEY: &str = "show_document_usage";
 
 fn same_source_display_baseline(
     expected: &CalculationPadSourceDisplaySnapshot,
@@ -131,9 +155,29 @@ fn same_source_display_baseline(
         }
 }
 
+fn same_document_usage_baseline(
+    expected: &CalculationPadDocumentUsageSnapshot,
+    actual: &CalculationPadDocumentUsageSnapshot,
+) -> bool {
+    expected.path == actual.path
+        && expected.positional == actual.positional
+        && expected.display == actual.display
+        && match (&expected.owned, &actual.owned) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => expected.raw == actual.raw,
+            _ => false,
+        }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalculationPadSourceDisplayAcknowledgement {
     pub snapshot: CalculationPadSourceDisplaySnapshot,
+    pub persisted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalculationPadDocumentUsageAcknowledgement {
+    pub snapshot: CalculationPadDocumentUsageSnapshot,
     pub persisted: bool,
 }
 
@@ -163,6 +207,34 @@ impl std::fmt::Display for CalculationPadSourceDisplayError {
 
 impl std::error::Error for CalculationPadSourceDisplayError {}
 
+#[derive(Debug)]
+pub enum CalculationPadDocumentUsageError {
+    Canceled,
+    Conflict,
+    Store(String),
+    CommittedUnverified(String),
+}
+
+impl std::fmt::Display for CalculationPadDocumentUsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Canceled => {
+                f.write_str("Calculation Pad document usage visibility save was canceled")
+            }
+            Self::Conflict => f.write_str(
+                "Calculation Pad document usage visibility changed; reload before saving",
+            ),
+            Self::Store(error) => f.write_str(error),
+            Self::CommittedUnverified(error) => write!(
+                f,
+                "Calculation Pad document usage visibility was saved but could not be verified: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CalculationPadDocumentUsageError {}
+
 enum Root {
     Object(RawSettingsObject),
     Positional(Vec<Box<serde_json::value::RawValue>>),
@@ -188,6 +260,17 @@ impl From<CheckedCommitError> for CalculationPadFormatError {
 }
 
 impl From<CheckedCommitError> for CalculationPadSourceDisplayError {
+    fn from(error: CheckedCommitError) -> Self {
+        match error {
+            CheckedCommitError::Canceled => Self::Canceled,
+            CheckedCommitError::Conflict => Self::Conflict,
+            CheckedCommitError::Store(error) => Self::Store(error),
+            CheckedCommitError::CommittedUnverified(error) => Self::CommittedUnverified(error),
+        }
+    }
+}
+
+impl From<CheckedCommitError> for CalculationPadDocumentUsageError {
     fn from(error: CheckedCommitError) -> Self {
         match error {
             CheckedCommitError::Canceled => Self::Canceled,
@@ -383,6 +466,39 @@ fn inspect_source_display(
     ))
 }
 
+fn inspect_document_usage(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    root: &Root,
+) -> anyhow::Result<(
+    CalculationPadDocumentUsageSnapshot,
+    usize,
+    Vec<(String, Box<serde_json::value::RawValue>)>,
+)> {
+    let (format_snapshot, position, fields) = inspect(path, bytes, root)?;
+    let owned = match &format_snapshot.raw {
+        None => Some(None),
+        Some(raw) => super::omni_preferences::unique_object(raw)
+            .ok()
+            .map(|object| {
+                object
+                    .get(DOCUMENT_USAGE_KEY)
+                    .map(|value| value.get().to_owned())
+            }),
+    };
+    Ok((
+        CalculationPadDocumentUsageSnapshot {
+            display: CalculationPadDocumentUsage::from(format_snapshot.display),
+            path: format_snapshot.path,
+            raw: format_snapshot.raw,
+            owned,
+            positional: format_snapshot.positional,
+        },
+        position,
+        fields,
+    ))
+}
+
 impl Settings {
     pub fn calculation_pad_format_snapshot(
         path: impl AsRef<Path>,
@@ -428,6 +544,29 @@ impl Settings {
         save_source_display(path.as_ref(), baseline, desired, None, current)
     }
 
+    pub fn calculation_pad_document_usage_snapshot(
+        path: impl AsRef<Path>,
+    ) -> Result<CalculationPadDocumentUsageSnapshot, CalculationPadDocumentUsageError> {
+        let path = path.as_ref();
+        let _guard = transaction_guard();
+        let bytes = source(path)
+            .map_err(|e| CalculationPadDocumentUsageError::Store(e.to_string()))?;
+        let root = parse_root(bytes.as_deref())
+            .map_err(|e| CalculationPadDocumentUsageError::Store(e.to_string()))?;
+        inspect_document_usage(path, bytes.as_deref(), &root)
+            .map(|value| value.0)
+            .map_err(|e| CalculationPadDocumentUsageError::Store(e.to_string()))
+    }
+
+    pub fn save_calculation_pad_document_usage_checked(
+        path: impl AsRef<Path>,
+        baseline: &CalculationPadDocumentUsageSnapshot,
+        desired: CalculationPadDocumentUsage,
+        current: impl Fn() -> bool,
+    ) -> Result<CalculationPadDocumentUsageAcknowledgement, CalculationPadDocumentUsageError> {
+        save_document_usage(path.as_ref(), baseline, desired, None, current)
+    }
+
     pub(crate) fn save_calculation_pad_source_display_cancellable(
         path: &Path,
         baseline: &CalculationPadSourceDisplaySnapshot,
@@ -439,6 +578,19 @@ impl Settings {
             return Err(CalculationPadSourceDisplayError::Canceled);
         }
         save_source_display(path, baseline, desired, Some(token), current)
+    }
+
+    pub(crate) fn save_calculation_pad_document_usage_cancellable(
+        path: &Path,
+        baseline: &CalculationPadDocumentUsageSnapshot,
+        desired: CalculationPadDocumentUsage,
+        token: &SettingsBooleanSaveToken,
+        current: impl Fn() -> bool,
+    ) -> Result<CalculationPadDocumentUsageAcknowledgement, CalculationPadDocumentUsageError> {
+        if !token.mark_waiting_for_settings() {
+            return Err(CalculationPadDocumentUsageError::Canceled);
+        }
+        save_document_usage(path, baseline, desired, Some(token), current)
     }
 
     pub(crate) fn save_calculation_pad_format_cancellable(
@@ -617,6 +769,80 @@ fn save_source_display(
     )
     .map_err(CalculationPadSourceDisplayError::from)?;
     Ok(CalculationPadSourceDisplayAcknowledgement {
+        snapshot: expected,
+        persisted: true,
+    })
+}
+
+fn save_document_usage(
+    path: &Path,
+    baseline: &CalculationPadDocumentUsageSnapshot,
+    desired: CalculationPadDocumentUsage,
+    token: Option<&SettingsBooleanSaveToken>,
+    current: impl Fn() -> bool,
+) -> Result<CalculationPadDocumentUsageAcknowledgement, CalculationPadDocumentUsageError> {
+    let _guard = transaction_guard();
+    let active = || current() && !token.is_some_and(SettingsBooleanSaveToken::is_canceled);
+    if !active() {
+        return Err(CalculationPadDocumentUsageError::Canceled);
+    }
+    let bytes = source(path)
+        .map_err(|error| CalculationPadDocumentUsageError::Store(error.to_string()))?;
+    let mut root = parse_root(bytes.as_deref())
+        .map_err(|error| CalculationPadDocumentUsageError::Store(error.to_string()))?;
+    let (actual, position, fields) = inspect_document_usage(path, bytes.as_deref(), &root)
+        .map_err(|error| CalculationPadDocumentUsageError::Store(error.to_string()))?;
+    if !same_document_usage_baseline(baseline, &actual) {
+        return Err(CalculationPadDocumentUsageError::Conflict);
+    }
+    if actual.display == desired {
+        if !active() {
+            return Err(CalculationPadDocumentUsageError::Canceled);
+        }
+        if source(path).ok().as_ref() != Some(&bytes) {
+            return Err(CalculationPadDocumentUsageError::Conflict);
+        }
+        return Ok(CalculationPadDocumentUsageAcknowledgement {
+            snapshot: actual,
+            persisted: false,
+        });
+    }
+
+    let mut group = match &actual.raw {
+        None => RawSettingsObject::new(),
+        Some(raw) => super::omni_preferences::unique_object(raw).map_err(|error| {
+            CalculationPadDocumentUsageError::Store(format!(
+                "Calculation Pad display must be an unambiguous object: {error}"
+            ))
+        })?,
+    };
+    group.insert(
+        DOCUMENT_USAGE_KEY.into(),
+        serde_json::value::to_raw_value(&desired.show_document_usage)
+            .map_err(|error| CalculationPadDocumentUsageError::Store(error.to_string()))?,
+    );
+    let group = serde_json::value::to_raw_value(&group)
+        .map_err(|error| CalculationPadDocumentUsageError::Store(error.to_string()))?;
+    let candidate = serialize_display_group(&mut root, position, &fields, group)
+        .map_err(|error| CalculationPadDocumentUsageError::Store(error.to_string()))?;
+    let (expected, _, _) = inspect_document_usage(path, Some(&candidate), &root)
+        .map_err(|error| CalculationPadDocumentUsageError::Store(error.to_string()))?;
+    if expected.display != desired {
+        return Err(CalculationPadDocumentUsageError::Store(
+            "Calculation Pad document usage visibility failed round trip".into(),
+        ));
+    }
+
+    commit_checked_candidate(
+        path,
+        &bytes,
+        &candidate,
+        token,
+        active,
+        "Calculation Pad document usage visibility save superseded",
+    )
+    .map_err(CalculationPadDocumentUsageError::from)?;
+    Ok(CalculationPadDocumentUsageAcknowledgement {
         snapshot: expected,
         persisted: true,
     })
@@ -812,6 +1038,157 @@ mod tests {
             word_wrap: baseline.display.word_wrap,
         };
         let acknowledgement = Settings::save_calculation_pad_source_display_checked(
+            &path,
+            &baseline,
+            desired,
+            || true,
+        )
+        .unwrap();
+        assert!(acknowledgement.persisted);
+        assert_eq!(acknowledgement.snapshot.display, desired);
+
+        let result: Vec<Box<serde_json::value::RawValue>> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(result.len(), original.len());
+        for (index, (actual, expected)) in result.iter().zip(&original).enumerate() {
+            if index != position {
+                assert_eq!(actual.get(), expected.get(), "unowned position {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn document_usage_save_merges_other_display_and_opaque_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"unknown":{"large":123456789012345678901234567890},"calculation_pad_display":{"show_document_usage":true,"line_numbers":true,"word_wrap":false,"number_mode":"Auto","completion":true,"parameter_hints":true,"opaque":{"duplicate":1,"duplicate":2}}}"#,
+        )
+        .unwrap();
+        let baseline = Settings::calculation_pad_document_usage_snapshot(&path).unwrap();
+        std::fs::write(
+            &path,
+            br#"{"unknown":{"large":123456789012345678901234567890,"later":true},"calculation_pad_display":{"show_document_usage":true,"line_numbers":false,"word_wrap":true,"number_mode":"Fixed","completion":false,"parameter_hints":false,"opaque":{"duplicate":1,"duplicate":2},"editor_extension":{"mode":"compact"}}}"#,
+        )
+        .unwrap();
+
+        let desired = CalculationPadDocumentUsage {
+            show_document_usage: false,
+        };
+        let acknowledgement = Settings::save_calculation_pad_document_usage_checked(
+            &path,
+            &baseline,
+            desired,
+            || true,
+        )
+        .unwrap();
+        assert!(acknowledgement.persisted);
+        assert_eq!(acknowledgement.snapshot.display, desired);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("123456789012345678901234567890"));
+        assert!(text.contains(r#""later":true"#));
+        assert!(text.contains(r#""line_numbers":false"#));
+        assert!(text.contains(r#""word_wrap":true"#));
+        assert!(text.contains(r#""number_mode":"Fixed""#));
+        assert!(text.contains(r#""completion":false"#));
+        assert!(text.contains(r#""parameter_hints":false"#));
+        assert!(text.contains(r#""editor_extension":{"mode":"compact"}"#));
+        assert!(text.contains(r#""duplicate":1,"duplicate":2"#));
+        assert!(text.contains(r#""show_document_usage":false"#));
+    }
+
+    #[test]
+    fn document_usage_save_rejects_stale_owned_value_and_honors_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"calculation_pad_display":{"show_document_usage":true,"line_numbers":true}}"#,
+        )
+        .unwrap();
+        let baseline = Settings::calculation_pad_document_usage_snapshot(&path).unwrap();
+        let competitor =
+            br#"{"calculation_pad_display":{"show_document_usage":false,"line_numbers":false}}"#;
+        std::fs::write(&path, competitor).unwrap();
+        assert!(matches!(
+            Settings::save_calculation_pad_document_usage_checked(
+                &path,
+                &baseline,
+                CalculationPadDocumentUsage {
+                    show_document_usage: true,
+                },
+                || true,
+            ),
+            Err(CalculationPadDocumentUsageError::Conflict)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), competitor);
+
+        let baseline = Settings::calculation_pad_document_usage_snapshot(&path).unwrap();
+        assert!(matches!(
+            Settings::save_calculation_pad_document_usage_checked(
+                &path,
+                &baseline,
+                CalculationPadDocumentUsage {
+                    show_document_usage: true,
+                },
+                || false,
+            ),
+            Err(CalculationPadDocumentUsageError::Canceled)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), competitor);
+    }
+
+    #[test]
+    fn ambiguous_document_usage_baseline_compares_raw_group_before_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"calculation_pad_display":{"show_document_usage":false,"show_document_usage":false}}"#,
+        )
+        .unwrap();
+        let baseline = Settings::calculation_pad_document_usage_snapshot(&path).unwrap();
+        assert!(!baseline.display.show_document_usage);
+
+        let competitor = br#"{"calculation_pad_display":{"show_document_usage":false,"show_document_usage":false,"legacy_extension":true}}"#;
+        std::fs::write(&path, competitor).unwrap();
+        let result = Settings::save_calculation_pad_document_usage_checked(
+            &path,
+            &baseline,
+            CalculationPadDocumentUsage {
+                show_document_usage: false,
+            },
+            || true,
+        );
+        assert!(matches!(
+            result,
+            Err(CalculationPadDocumentUsageError::Conflict)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), competitor);
+    }
+
+    #[test]
+    fn positional_document_usage_save_preserves_every_other_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.show_inline_errors = false;
+        let fields = super::super::omni_preferences::ordered_fields(&settings).unwrap();
+        let position = fields
+            .iter()
+            .position(|(name, _)| name == "calculation_pad_display")
+            .unwrap();
+        let original: Vec<_> = fields.iter().map(|(_, value)| value.clone()).collect();
+        let bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let baseline = Settings::calculation_pad_document_usage_snapshot(&path).unwrap();
+
+        let desired = CalculationPadDocumentUsage {
+            show_document_usage: !baseline.display.show_document_usage,
+        };
+        let acknowledgement = Settings::save_calculation_pad_document_usage_checked(
             &path,
             &baseline,
             desired,

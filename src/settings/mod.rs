@@ -30,6 +30,8 @@ pub use store::{
     SettingsBooleanSaveRequest, SettingsBooleanSaveToken,
     StatelessPlugin, PluginMembershipSnapshot, PluginMembershipRequest, PluginMembershipError, PluginMembershipAcknowledgement,
     MultiManagerDiagnostics, MultiManagerPaths, MultiManagerPathsSnapshot, MultiManagerPathsAcknowledgement, MultiManagerPathsError,
+    CalculationPadDocumentUsage, CalculationPadDocumentUsageAcknowledgement,
+    CalculationPadDocumentUsageError, CalculationPadDocumentUsageSnapshot,
     CalculationPadFormatAcknowledgement, CalculationPadFormatError, CalculationPadFormatSnapshot,
     CalculationPadResultFormat, CalculationPadSourceDisplay,
     CalculationPadSourceDisplayAcknowledgement, CalculationPadSourceDisplayError,

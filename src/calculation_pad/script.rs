@@ -7,6 +7,9 @@ use std::sync::Arc;
 pub(crate) const MAX_SEQUENCE_ELEMENTS: usize = 1024;
 pub(crate) const MAX_WORK: usize = 50_000;
 pub(crate) const MAX_VECTOR_COMPONENT_WORK: usize = 4_194_304;
+pub(crate) const MAX_USER_FUNCTION_DEFINITIONS: usize = 64;
+pub(crate) const MAX_USER_FUNCTION_PARAMETERS: usize = 16;
+pub(crate) const MAX_USER_FUNCTION_CALL_DEPTH: usize = 16;
 
 pub(super) fn validate_source(source: &str) -> Result<usize, DiagnosticKind> {
     let mut stack = Vec::new();
@@ -409,7 +412,7 @@ pub(super) fn declaration_header(source: &str) -> Option<Result<DeclarationHeade
     Some((|| {
         let close = matching(after_name, 0)?;
         let parameters = split_arguments(&after_name[1..close])?;
-        if parameters.len() > 16 { return Err(error("function exceeds the 16-parameter limit")); }
+        if parameters.len() > MAX_USER_FUNCTION_PARAMETERS { return Err(error("function exceeds the 16-parameter limit")); }
         let mut result: Vec<DeclarationParameter> = Vec::with_capacity(parameters.len());
         let args_start = source.len() - after_name.len() + 1;
         let mut search_start = args_start;
@@ -460,7 +463,7 @@ pub(super) fn build_functions(analysis: &syntax::SourceAnalysis) -> (UserFunctio
             if row.text.len() != row.text.trim_start().len() {
                 return Err(error("function declarations must be top-level"));
             }
-            if functions.len() >= 64 { return Err(error("document exceeds the 64-function limit")); }
+            if functions.len() >= MAX_USER_FUNCTION_DEFINITIONS { return Err(error("document exceeds the 64-function limit")); }
             let new_collection_name = ["sort", "sort_desc", "unique", "map", "filter", "count_if", "find_indices",
                 "cumsum", "cumprod", "diff", "percent_changes", "rolling_sum", "rolling_average", "rolling_min", "rolling_max",
                 "quantile", "percentile", "variance_population", "variance_sample", "stdev_sample",
@@ -1676,7 +1679,7 @@ fn record_definition(line: usize, work: &mut WorkBudget) {
 }
 
 fn invoke_user(function: &UserFunction, arguments: Vec<CalculationValue>, work: &mut WorkBudget) -> Result<CalculationValue, DiagnosticKind> {
-    if work.call_depth >= 16 { return Err(error("function call depth exceeds 16")); }
+    if work.call_depth >= MAX_USER_FUNCTION_CALL_DEPTH { return Err(error("function call depth exceeds 16")); }
     work.charge(1)?;
     work.call_depth += 1;
     record_definition(function.line, work);

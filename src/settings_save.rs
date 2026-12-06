@@ -1140,6 +1140,82 @@ impl SettingsSaveWorkerRegistry {
         Ok((receiver, token))
     }
 
+    pub fn begin_calculation_pad_document_usage_read(
+        &self,
+        settings_path: String,
+    ) -> Result<
+        Receiver<
+            Result<
+                crate::settings::CalculationPadDocumentUsageSnapshot,
+                crate::settings::CalculationPadDocumentUsageError,
+            >,
+        >,
+        String,
+    > {
+        let (sender, receiver) = mpsc::channel();
+        self.spawn(move || {
+            let _ = sender.send(Settings::calculation_pad_document_usage_snapshot(&settings_path));
+        })
+        .map_err(|error| {
+            format!("could not start the Calculation Pad document usage reader: {error}")
+        })?;
+        Ok(receiver)
+    }
+
+    pub fn begin_calculation_pad_document_usage_save(
+        &self,
+        settings_path: String,
+        baseline: crate::settings::CalculationPadDocumentUsageSnapshot,
+        desired: crate::settings::CalculationPadDocumentUsage,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<
+        (
+            Receiver<
+                Result<
+                    crate::settings::CalculationPadDocumentUsageAcknowledgement,
+                    crate::settings::CalculationPadDocumentUsageError,
+                >,
+            >,
+            SettingsBooleanSaveToken,
+        ),
+        String,
+    > {
+        let token = self.reserve_preference_token()?;
+        let (sender, receiver) = mpsc::channel();
+        let registry = self.clone();
+        let worker_token = token.clone();
+        if let Err(error) = self.spawn(move || {
+            let result = Settings::save_calculation_pad_document_usage_cancellable(
+                std::path::Path::new(&settings_path),
+                &baseline,
+                desired,
+                &worker_token,
+                || current(),
+            );
+            let failure = result
+                .as_ref()
+                .err()
+                .filter(|error| {
+                    !matches!(
+                        error,
+                        crate::settings::CalculationPadDocumentUsageError::Canceled
+                    )
+                })
+                .map(ToString::to_string);
+            registry.complete_preference_token(worker_token.id(), failure);
+            let _ = sender.send(result);
+        }) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .boolean_preference_pending.remove(&token.id());
+            return Err(format!(
+                "could not start the Calculation Pad document usage writer: {error}"
+            ));
+        }
+        Ok((receiver, token))
+    }
+
     pub fn begin_multi_manager_paths_save(
         &self, settings_path: String, baseline: crate::settings::MultiManagerPathsSnapshot,
         desired: crate::settings::MultiManagerPaths, current: Arc<dyn Fn() -> bool + Send + Sync>,
