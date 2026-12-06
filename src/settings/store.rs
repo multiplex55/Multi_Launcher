@@ -22,7 +22,9 @@ pub(crate) use multi_manager_paths::with_checked_multi_manager_sources;
 mod calculation_pad_format;
 pub use calculation_pad_format::{
     CalculationPadFormatAcknowledgement, CalculationPadFormatError, CalculationPadFormatSnapshot,
-    CalculationPadResultFormat,
+    CalculationPadResultFormat, CalculationPadSourceDisplay,
+    CalculationPadSourceDisplayAcknowledgement, CalculationPadSourceDisplayError,
+    CalculationPadSourceDisplaySnapshot,
 };
 
 use super::Settings;

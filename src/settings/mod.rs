@@ -31,7 +31,9 @@ pub use store::{
     StatelessPlugin, PluginMembershipSnapshot, PluginMembershipRequest, PluginMembershipError, PluginMembershipAcknowledgement,
     MultiManagerDiagnostics, MultiManagerPaths, MultiManagerPathsSnapshot, MultiManagerPathsAcknowledgement, MultiManagerPathsError,
     CalculationPadFormatAcknowledgement, CalculationPadFormatError, CalculationPadFormatSnapshot,
-    CalculationPadResultFormat,
+    CalculationPadResultFormat, CalculationPadSourceDisplay,
+    CalculationPadSourceDisplayAcknowledgement, CalculationPadSourceDisplayError,
+    CalculationPadSourceDisplaySnapshot,
 };
 pub use utility_dialog_sizes::{
     AppliedWindowSize, NativeWindowGeometry, ObservedWindowSize, PreferredWindowSize,
