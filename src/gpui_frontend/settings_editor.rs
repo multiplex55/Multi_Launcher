@@ -13,7 +13,11 @@ pub(super) const FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
 };
 pub(super) const FLOATING_WIDTH: f32 = 640.0;
 const SETTINGS_RESIZE_HANDLE_SIZE: f32 = 26.0;
-const SETTINGS_TITLE_HEIGHT: f32 = 36.0;
+const SETTINGS_TITLE_HEIGHT: f32 = 43.0;
+const SETTINGS_COMPACT_TITLE: PreferredWindowSize = PreferredWindowSize {
+    width: 149.0,
+    height: SETTINGS_TITLE_HEIGHT,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SettingsOpenOrigin {
@@ -1120,6 +1124,7 @@ impl RenderOnce for SettingsEditorPanel {
             .pl(px(footer_padding))
             .pr(px(footer_padding + resize_clearance))
             .py_1()
+            .when_some(search_save_status, |footer, status| footer.child(status))
             .child(
                 div().flex().items_center().gap_2()
                 .when_some(search_save, |row, save| row.child(save))
@@ -1174,7 +1179,6 @@ impl RenderOnce for SettingsEditorPanel {
                 )
                 .when(self.attached, |row| row.child(popout_button)),
             )
-            .when_some(search_save_status, |footer, status| footer.child(status))
             .children(self.restart_status.map(|status| {
                 div().id("settings-restart-status").max_h(px(88.0)).overflow_y_scroll()
                     .child(Label::new(status))
@@ -1209,12 +1213,11 @@ pub(super) fn render_attached_frame(
     let workspace_origin = root.root_scroll.bounds().origin;
     let workspace = &mut root.floating_workspace;
     let preferred = workspace.preferred_size(FLOATING_KEY, default_size(available));
-    let fitted = workspace.fitted_rect(FLOATING_KEY, preferred, available)?;
-    let fitted = if collapsed {
-        fitted.fit_title_only(SETTINGS_TITLE_HEIGHT, available)
-    } else {
-        fitted
-    };
+    let fitted = workspace.fit_client_window_with_compact_title(
+        FLOATING_KEY,
+        preferred,
+        collapsed.then_some(SETTINGS_COMPACT_TITLE),
+    )?;
     let title_capture = workspace.reserve_capture(FLOATING_KEY, mount, floating_workspace::PointerKind::Move)?;
     let resize_capture = workspace.reserve_capture(FLOATING_KEY, mount, floating_workspace::PointerKind::Resize)?;
     Some(AttachedFrame { root: cx.weak_entity(), mount, fitted, workspace_origin, collapsed, title_capture, resize_capture, metrics, palette }
@@ -1340,7 +1343,12 @@ fn floating_frame(
         .h(px(SETTINGS_TITLE_HEIGHT))
         .px(px(metrics.panel_padding))
         .gap_2()
-        .bg(appearance::to_hsla(palette.panel_surface))
+        .when(collapsed, |title| title.px(px(4.0)).gap_1())
+        .bg(appearance::to_hsla(if focused {
+            palette.control_active_fill
+        } else {
+            palette.panel_surface
+        }))
         .text_color(appearance::to_hsla(palette.primary_text))
         .child(collapse_button)
         .child(
