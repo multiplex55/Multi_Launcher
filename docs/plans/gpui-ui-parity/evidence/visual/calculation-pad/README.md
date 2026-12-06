@@ -132,3 +132,18 @@ On the same artifact, the empty Pad disabled Fixed decimal, Scientific, precisio
 Stock restart restored Fixed decimal, 12 places, Group digits and Percent for scalars. Clicking the precision track directly changed the value to 6 and closed the popup. With six places and percent enabled, the first row's right-click menu copied `0.333333` via Copy and `33.333333%` via Copy formatted, verified by pasting each value into the disposable source editor. [Restart](egui/dec06-format-restart.jpg) · [Result menu](egui/dec06-format-copy-menu.jpg) · [Canonical](egui/dec06-format-copy-canonical.jpg) · [Formatted](egui/dec06-format-copy-formatted.jpg)
 
 The GPUI comparison on the same artifact still used an inline panel below the editor with separate Apply and Reload actions. In that panel, a Fixed decimal draft survived toggling Word wrap through Config. The source-display write persisted Word wrap without saving the pending Number format value. Apply then wrote Fixed at two places and preserved Word wrap. [Existing GPUI panel](gpui/dec06-format-old-panel.jpg) · [Draft after Source display save](gpui/dec06-format-draft-source-toggle.jpg) · [Both preferences after Apply](gpui/dec06-format-after-source-apply.jpg)
+
+### Paired Number format submenu
+
+The locked Windows artifact SHA-256 `3F635A201178EF3809A795154E0E12A4E4A40F9BB12A7D25AB07013C44CF028D` used identical starting settings, the same dark 1516 × 937 launcher geometry and the same four-line source. GPUI now opens Number format as a submenu. Both disabled precision and scalar-percent controls on an empty Pad. Selecting Fixed decimal applied immediately and closed each menu. Dragging to 14 kept each submenu open and produced the same displayed scalar and unit output. GPUI's canonical Settings file showed 14 while the menu was still open. Clicking the track at six places closed each menu. Group digits and Percent for scalars then produced the same displayed output, including the unchanged unit treatment for metres.
+
+- Empty [egui](egui/dec06-format-final-empty.jpg) · [GPUI](gpui/dec06-format-final-empty.jpg)
+- Fixed [egui](egui/dec06-format-final-fixed.jpg) · [GPUI](gpui/dec06-format-final-fixed.jpg)
+- Drag to 14 [egui](egui/dec06-format-final-drag.jpg) · [GPUI](gpui/dec06-format-final-drag.jpg)
+- Grouping and six-place percent [egui](egui/dec06-format-final-percent.jpg) · [GPUI](gpui/dec06-format-final-percent.jpg)
+
+GPUI's result menu copied `0.333333` and `33.333333%` through the separate actions, matching the stock scratch paste evidence. Keyboard Down and Right reached the submenu. A fresh launch showed the final saved Fixed, 10-place, grouping and percent choices. [Right-click menu](gpui/dec06-format-final-copy-menu.jpg) · [Canonical](gpui/dec06-format-final-copy-canonical.jpg) · [Formatted](gpui/dec06-format-final-copy-formatted.jpg) · [Keyboard](gpui/dec06-format-final-keyboard.jpg) · [Restart](gpui/dec06-format-final-restart.jpg)
+
+Changing the disposable profile's saved precision from six to seven while the menu was open made the next Scientific write report a conflict. Discard restored the accepted display and left Reload visible. Reload adopted the external seven-place Fixed value and cleared the recovery panel. [Conflict](gpui/dec06-format-final-conflict.jpg) · [After Discard](gpui/dec06-format-final-conflict-discard.jpg) · [Reloaded](gpui/dec06-format-final-conflict-reloaded.jpg)
+
+The corrected Windows Nextest run `dd4d0146-1a65-4977-b973-b6cf295317a4` passed all 32 selected tests. Slider-only keyboard stepping was not established. The slider styling, check and selected indicators, menu sizes and remaining stock Config groups still require reconciliation.

@@ -5,6 +5,7 @@ use multi_launcher::settings::{
     CalculationPadResultFormat, CalculationPadSourceDisplay,
     CalculationPadSourceDisplayError, CalculationPadSourceDisplaySnapshot,
 };
+use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
 pub(super) struct FormatOwner {
     pub baseline: Option<CalculationPadFormatSnapshot>,
@@ -17,7 +18,9 @@ pub(super) struct FormatOwner {
     pub lease: Option<Arc<AtomicBool>>,
     pub blur: Option<Subscription>,
     pub activation: Option<Subscription>,
-    pub focus: [FocusHandle; 10],
+    pub focus: [FocusHandle; 11],
+    pub precision_slider: Entity<SliderState>,
+    _precision_slider_subscription: Subscription,
     pub source_display: SourceDisplayOwner,
 }
 
@@ -36,6 +39,26 @@ pub(super) struct SourceDisplayOwner {
 }
 impl FormatOwner {
     pub fn new(cx: &mut Context<CalculationPadView>) -> Self {
+        let precision_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(15.0)
+                .step(1.0)
+                .default_value(2.0)
+        });
+        let precision_slider_subscription = cx.subscribe(
+            &precision_slider,
+            |view, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(SliderValue::Single(value)) => {
+                    view.preview_format_precision(*value, cx);
+                }
+                SliderEvent::Release(SliderValue::Single(_)) => {
+                    view.schedule_format_precision_release(cx);
+                }
+                SliderEvent::Change(SliderValue::Range(_, _))
+                | SliderEvent::Release(SliderValue::Range(_, _)) => {}
+            },
+        );
         Self {
             baseline: None,
             draft: None,
@@ -48,6 +71,8 @@ impl FormatOwner {
             blur: None,
             activation: None,
             focus: std::array::from_fn(|_| cx.focus_handle()),
+            precision_slider,
+            _precision_slider_subscription: precision_slider_subscription,
             source_display: SourceDisplayOwner {
                 baseline: None,
                 pending: None,
@@ -79,6 +104,13 @@ impl FormatOwner {
             .map_or_else(CalculationPadDisplayPreferences::default, |snapshot| {
                 snapshot.display
             });
+        if let Some(draft) = self.draft {
+            display.number_mode = draft.number_mode;
+            display.exact_mode = draft.exact_mode;
+            display.decimal_places = draft.decimal_places;
+            display.group_digits = draft.group_digits;
+            display.percent = draft.percent;
+        }
         if let Some(source) = self.source_display.display() {
             display.line_numbers = source.line_numbers;
             display.word_wrap = source.word_wrap;
@@ -582,6 +614,22 @@ impl CalculationPadView {
         .detach();
     }
     pub(super) fn save_format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        self.save_format_with_focus(self.focus.clone(), None, window, cx);
+    }
+
+    pub(super) fn save_format_with_focus(
+        &mut self,
+        focus: FocusHandle,
+        menu_receipt: Option<ConfigMenuReceipt>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let authority_is_current = if let Some(receipt) = menu_receipt.as_ref() {
+            self.format_menu_popup_is_current(receipt, window, cx)
+        } else {
+            self.current(window, cx)
+        };
         if self.document_panel != DocumentPanel::Closed
             || self.format.busy
             || self.format.uncertain
@@ -592,7 +640,11 @@ impl CalculationPadView {
                 .session
                 .as_ref()
                 .is_none_or(|s| s.pending_transition().is_some())
-            || !self.current(window, cx)
+            || !authority_is_current
+            || !focus.is_focused(window)
+            || menu_receipt
+                .as_ref()
+                .is_some_and(|receipt| !self.format_menu_receipt_matches(receipt, window))
         {
             return;
         }
@@ -621,10 +673,9 @@ impl CalculationPadView {
                 root.settings_path.clone(),
             )
         };
-        self.focus.focus(window, cx);
         let lease = Arc::new(AtomicBool::new(true));
         let flag = lease.clone();
-        self.format.blur = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
+        self.format.blur = Some(cx.on_focus_out(&focus, window, move |_, _, _, _| {
             flag.store(false, Ordering::Release)
         }));
         let flag = lease.clone();
@@ -640,10 +691,18 @@ impl CalculationPadView {
         let visibility = self.visibility.clone();
         let worker_host_authority = host_authority.clone();
         let admission = self.admission.clone();
-        let focus = self.focus.clone();
+        let menu_receipt = menu_receipt.clone();
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, app| {
             let _ = weak.update(app, |view, cx| {
+                let authority_is_current = if let Some(receipt) = menu_receipt.as_ref() {
+                    host_authority.matches_view(view)
+                        && view.format_menu_popup_is_current(receipt, window, cx)
+                } else {
+                    view.current(window, cx)
+                        && host_authority.matches_view(view)
+                        && view.host_authority_is_current(&host_authority, window, cx)
+                };
                 if !mount.is_current() || !mount.matches(&view.mount) {
                     return;
                 }
@@ -653,12 +712,17 @@ impl CalculationPadView {
                     || view.format.draft != Some(draft)
                     || !lease.load(Ordering::Acquire)
                     || !focus.is_focused(window)
-                    || !view.current(window, cx)
-                    || !host_authority.matches_view(view)
-                    || !view.host_authority_is_current(&host_authority, window, cx)
+                    || !authority_is_current
+                    || menu_receipt
+                        .as_ref()
+                        .is_some_and(|receipt| !view.format_menu_receipt_matches(receipt, window))
                 {
                     view.format.settle();
                     view.format.status = Some("Format save was superseded; try again.".into());
+                    if let Some(receipt) = menu_receipt.as_ref() {
+                        receipt.format_revision_guard
+                            .set(view.format.revision.wrapping_add(1).max(1));
+                    }
                     view.settle_format_wait(cx);
                     cx.notify();
                     return;
@@ -683,6 +747,10 @@ impl CalculationPadView {
                     Err(error) => {
                         view.format.settle();
                         view.format.status = Some(error);
+                        if let Some(receipt) = menu_receipt.as_ref() {
+                            receipt.format_revision_guard
+                                .set(view.format.revision.wrapping_add(1).max(1));
+                        }
                         view.settle_format_wait(cx);
                         cx.notify();
                         return;
@@ -707,6 +775,7 @@ impl CalculationPadView {
                         }
                         let previous_display = view.format.display();
                         let mut source_display_changed = false;
+                        let mut menu_commit_succeeded = false;
                         view.format.settle();
                         match result {
                             Ok(Ok(ack))
@@ -719,7 +788,8 @@ impl CalculationPadView {
                                 view.format.baseline = Some(ack.snapshot);
                                 view.format.draft = Some(draft);
                                 view.format.revision = view.format.revision.wrapping_add(1).max(1);
-                                view.format.status = Some("Result format applied.".into());
+                                view.format.status = None;
+                                menu_commit_succeeded = true;
                             }
                             Ok(Err(CalculationPadFormatError::CommittedUnverified(error))) => {
                                 view.format.uncertain = true;
@@ -738,6 +808,15 @@ impl CalculationPadView {
                                         .into(),
                                 );
                             }
+                        }
+                        if let Some(receipt) = menu_receipt.as_ref() {
+                            let revision = view.format.revision;
+                            let next_revision = if menu_commit_succeeded {
+                                revision
+                            } else {
+                                revision.wrapping_add(1).max(1)
+                            };
+                            receipt.format_revision_guard.set(next_revision);
                         }
                         view.settle_format_wait(cx);
                         cx.notify();
@@ -802,12 +881,11 @@ mod tests {
 }
 
 #[derive(Clone, Copy)]
-enum Change {
+pub(super) enum Change {
     Number(multi_launcher::settings::CalculationPadNumberMode),
     Exact(multi_launcher::settings::CalculationPadExactMode),
-    Precision(i8),
-    Group,
-    Percent,
+    Group(bool),
+    Percent(bool),
 }
 fn format_receipt_current(
     issued: u64,
@@ -828,6 +906,201 @@ fn format_action_current(
     issued == current && !busy && !uncertain && !pending_copy && session_ready
 }
 impl CalculationPadView {
+    fn format_menu_preview_is_current(&self, receipt: &ConfigMenuReceipt) -> bool {
+        self.open
+            && !self.transition_pending
+            && !self.admission.is_fenced()
+            && !self.pending_copy
+            && self.document_panel == DocumentPanel::Closed
+            && self.config_menu_serial == receipt.serial
+            && self.config_menu.as_ref().is_some_and(|menu| {
+                menu.receipt.serial == receipt.serial
+                    && Rc::ptr_eq(&menu.receipt.format_revision_guard, &receipt.format_revision_guard)
+            })
+            && self.mount.is_current()
+            && receipt.mount.is_current()
+            && receipt.mount.matches(&self.mount)
+            && receipt.host.matches_view(self)
+            && receipt.presentation_epoch == self.presentation_epoch
+            && receipt.document_revision == self.document_revision
+            && self.session.as_ref().and_then(|session| session.evaluation_basis()) == receipt.basis
+            && self.session.as_ref().and_then(|session| session.pending_transition()) == receipt.pending
+            && self.session.as_ref().and_then(|session| session.document_options()) == receipt.options
+            && receipt.format_revision_guard.get() == self.format.revision
+            && !self.format.busy
+            && !self.format.uncertain
+            && !self.format.conflicted
+    }
+
+    fn format_menu_interaction_is_current(
+        &self,
+        receipt: &ConfigMenuReceipt,
+        window: &Window,
+    ) -> bool {
+        self.config_menu_receipt_matches(receipt, window)
+            && self.config_menu.as_ref().is_some_and(|menu| {
+                menu.receipt.serial == receipt.serial
+                    && Rc::ptr_eq(&menu.receipt.format_revision_guard, &receipt.format_revision_guard)
+            })
+    }
+
+    fn format_menu_receipt_matches(
+        &self,
+        receipt: &ConfigMenuReceipt,
+        window: &Window,
+    ) -> bool {
+        self.format_menu_interaction_is_current(receipt, window)
+    }
+
+    fn format_menu_popup_is_current(
+        &self,
+        receipt: &ConfigMenuReceipt,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if !self.format_menu_receipt_matches(receipt, window)
+            || window.has_active_dialog(cx)
+            || !receipt.host.worker_current(&self.visibility, &self.admission)
+        {
+            return false;
+        }
+        let Some(menu) = self.config_menu.as_ref() else {
+            return false;
+        };
+        window.focused(cx).is_some_and(|focus| {
+            focus == menu.focus
+                || menu.focus.contains(&focus, window)
+                || self.format.focus[10].is_focused(window)
+        })
+    }
+
+    pub(super) fn preview_format_precision(&mut self, value: f32, cx: &mut Context<Self>) {
+        let Some(receipt) = self.config_menu.as_ref().map(|menu| menu.receipt.clone()) else {
+            return;
+        };
+        if !self.format_menu_preview_is_current(&receipt) {
+            return;
+        }
+        if let Some(menu) = &self.config_menu {
+            if let Ok(mut gesture) = menu.precision_gesture.try_borrow_mut()
+                && gesture.pressed_at.is_some()
+            {
+                gesture.changed = true;
+            }
+        }
+        let Some(mut draft) = self.format.draft else {
+            return;
+        };
+        let decimal_places = value.round().clamp(0.0, 15.0) as u8;
+        if draft.decimal_places == decimal_places {
+            return;
+        }
+        draft.decimal_places = decimal_places;
+        self.format.draft = Some(draft);
+        self.format.revision = self.format.revision.wrapping_add(1).max(1);
+        receipt.format_revision_guard.set(self.format.revision);
+        self.format.status = None;
+        cx.notify();
+    }
+
+    pub(super) fn schedule_format_precision_release(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.config_menu.as_ref() else {
+            return;
+        };
+        let receipt = menu.receipt.clone();
+        let pointer_release = menu
+            .precision_gesture
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut gesture| gesture.release.take());
+        let close_after_release = pointer_release.is_some_and(|release| !release.dragged);
+        let host = self.host;
+        cx.spawn(async move |weak, cx| {
+            let _ = host.update(cx, |_, window, app| {
+                let _ = weak.update(app, |view, cx| {
+                    view.finish_format_precision_release(
+                        &receipt,
+                        close_after_release,
+                        window,
+                        cx,
+                    );
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn close_format_menu_after_slider_click(
+        &mut self,
+        serial: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(receipt) = self
+            .config_menu
+            .as_ref()
+            .filter(|menu| menu.receipt.serial == serial)
+            .map(|menu| menu.receipt.clone())
+        else {
+            return;
+        };
+        if !self.format_menu_popup_is_current(&receipt, window, cx) {
+            return;
+        }
+        self.defer_format_menu_close(receipt, window, cx);
+    }
+
+    fn finish_format_precision_release(
+        &mut self,
+        receipt: &ConfigMenuReceipt,
+        close_after_release: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.format_menu_popup_is_current(receipt, window, cx) {
+            return;
+        }
+        if close_after_release {
+            self.defer_format_menu_close(receipt.clone(), window, cx);
+            return;
+        }
+        if !self.format.dirty() {
+            return;
+        }
+        let focus = self.format.focus[10].clone();
+        focus.focus(window, cx);
+        if focus.is_focused(window) {
+            self.save_format_with_focus(focus, Some(receipt.clone()), window, cx);
+        }
+    }
+
+    fn defer_format_menu_close(
+        &mut self,
+        receipt: ConfigMenuReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.config_menu.as_ref() else {
+            return;
+        };
+        let selection = menu.selection.clone();
+        let focus = menu.focus.clone();
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |window, app| {
+            let should_close = weak.update(app, |view, cx| {
+                if !view.format_menu_popup_is_current(&receipt, window, cx) {
+                    return false;
+                }
+                selection.set(view.format.dirty().then_some(ConfigMenuAction::CommitFormat));
+                true
+            }).unwrap_or(false);
+            if should_close {
+                focus.focus(window, app);
+                focus.dispatch_action(&gpui_kit::base::actions::Cancel, window, app);
+            }
+        });
+    }
+
     fn change_format(
         &mut self,
         change: Change,
@@ -881,12 +1154,8 @@ impl CalculationPadView {
                 draft.number_mode = value
             }
             Change::Exact(value) => draft.exact_mode = value,
-            Change::Precision(delta) if precision && draft.number_mode != Number::Auto => {
-                draft.decimal_places =
-                    (i16::from(draft.decimal_places) + i16::from(delta)).clamp(0, 15) as u8
-            }
-            Change::Group => draft.group_digits = !draft.group_digits,
-            Change::Percent if percent => draft.percent = !draft.percent,
+            Change::Group(value) => draft.group_digits = value,
+            Change::Percent(value) if percent => draft.percent = value,
             _ => return,
         }
         if self.format.draft != Some(draft) {
@@ -896,128 +1165,69 @@ impl CalculationPadView {
             cx.notify();
         }
     }
+
+    pub(super) fn apply_format_menu_change(
+        &mut self,
+        change: Change,
+        receipt: &ConfigMenuReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config_menu_action_is_current(receipt, window, cx) {
+            return;
+        }
+        let revision = receipt.format_revision_guard.get();
+        self.change_format(change, revision, receipt.basis, window, cx);
+        if self.format.dirty() {
+            self.save_format(window, cx);
+        }
+    }
+
+    pub(super) fn commit_pending_format(
+        &mut self,
+        receipt: &ConfigMenuReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config_menu_action_is_current(receipt, window, cx) && self.format.dirty() {
+            self.save_format(window, cx);
+        }
+    }
     pub(super) fn format_panel(
         &self,
         basis: Option<EvaluationBasis>,
-        precision: bool,
-        percent: bool,
         document_pending: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use multi_launcher::settings::{
-            CalculationPadExactMode as Exact, CalculationPadNumberMode as Number,
-        };
         let mut panel = div()
             .flex()
             .flex_col()
             .gap_1()
             .child(Label::new("Number format"));
-        if let Some(draft) = self.format.draft {
+        if let Some(status) = &self.format.status {
+            panel = panel.child(Label::new(status.clone()));
+        }
+        if self.format.dirty() {
             let revision = self.format.revision;
-            let disabled =
-                self.format.busy || self.format.uncertain || document_pending || self.pending_copy;
-            let mut buttons = div().flex().flex_wrap().gap_1();
-            for (index, (label, change, selected, enabled)) in [
-                (
-                    "Auto",
-                    Change::Number(Number::Auto),
-                    draft.number_mode == Number::Auto,
-                    true,
-                ),
-                (
-                    "Fixed decimal",
-                    Change::Number(Number::Fixed),
-                    draft.number_mode == Number::Fixed,
-                    precision,
-                ),
-                (
-                    "Scientific",
-                    Change::Number(Number::Scientific),
-                    draft.number_mode == Number::Scientific,
-                    precision,
-                ),
-                (
-                    "Exact",
-                    Change::Exact(Exact::Exact),
-                    draft.exact_mode == Exact::Exact,
-                    true,
-                ),
-                (
-                    "Decimal",
-                    Change::Exact(Exact::Decimal),
-                    draft.exact_mode == Exact::Decimal,
-                    true,
-                ),
-                (
-                    "Mixed number",
-                    Change::Exact(Exact::MixedNumber),
-                    draft.exact_mode == Exact::MixedNumber,
-                    true,
-                ),
-                (
-                    "−",
-                    Change::Precision(-1),
-                    false,
-                    precision && draft.number_mode != Number::Auto && draft.decimal_places > 0,
-                ),
-                (
-                    "+",
-                    Change::Precision(1),
-                    false,
-                    precision && draft.number_mode != Number::Auto && draft.decimal_places < 15,
-                ),
-                ("Group digits", Change::Group, draft.group_digits, true),
-                (
-                    "Percent for scalars",
-                    Change::Percent,
-                    draft.percent,
-                    percent,
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let text = if selected {
-                    format!("✓ {label}")
-                } else {
-                    label.to_owned()
-                };
-                buttons = buttons.child(
-                    Button::new(SharedString::from(format!(
-                        "pad-format-{label}-{revision}-{:?}",
-                        basis
-                    )))
-                    .track_focus(&self.format.focus[index])
-                    .tab_stop(true)
-                    .label(text)
-                    .disabled(disabled || self.format.conflicted || !enabled)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.change_format(change, revision, basis, window, cx)
-                    })),
-                );
-            }
-            panel = panel.child(buttons).child(Label::new(format!(
-                "Decimal places: {}",
-                draft.decimal_places
-            )));
             let mount = self.mount.clone();
-            let cancel_mount = self.mount.clone();
+            let discard_mount = self.mount.clone();
             panel = panel.child(
                 div()
                     .flex()
                     .gap_2()
                     .child(
-                        Button::new(SharedString::from(format!(
-                            "pad-format-apply-{revision}-{:?}",
-                            basis
-                        )))
-                        .label("Apply format")
-                        .disabled(disabled || self.format.conflicted || !self.format.dirty())
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
+                        Button::new(SharedString::from(format!("pad-format-retry-{revision}")))
+                            .label("Retry format save")
+                            .disabled(
+                                self.format.busy
+                                    || self.format.uncertain
+                                    || self.format.conflicted
+                                    || document_pending
+                                    || self.pending_copy,
+                            )
+                            .on_click(cx.listener(move |view, _, window, cx| {
                                 if mount.is_current()
                                     && mount.matches(&view.mount)
-                                    && !view.format.conflicted
                                     && format_action_current(
                                         revision,
                                         view.format.revision,
@@ -1028,28 +1238,26 @@ impl CalculationPadView {
                                             session.pending_transition().is_none()
                                         }),
                                     )
-                                    && view
-                                        .session
-                                        .as_ref()
-                                        .and_then(|session| session.evaluation_basis())
-                                        == basis
+                                    && !view.format.conflicted
+                                    && view.session.as_ref().and_then(|session| session.evaluation_basis()) == basis
+                                    && view.current(window, cx)
                                 {
                                     view.save_format(window, cx);
                                 }
-                            },
-                        )),
+                            })),
                     )
                     .child(
-                        Button::new(SharedString::from(format!(
-                            "pad-format-discard-{revision}-{:?}",
-                            basis
-                        )))
-                        .label("Discard format changes")
-                        .disabled(disabled || !self.format.dirty())
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                if cancel_mount.is_current()
-                                    && cancel_mount.matches(&view.mount)
+                        Button::new(SharedString::from(format!("pad-format-discard-{revision}")))
+                            .label("Discard pending format")
+                            .disabled(
+                                self.format.busy
+                                    || self.format.uncertain
+                                    || document_pending
+                                    || self.pending_copy,
+                            )
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if discard_mount.is_current()
+                                    && discard_mount.matches(&view.mount)
                                     && format_action_current(
                                         revision,
                                         view.format.revision,
@@ -1060,35 +1268,28 @@ impl CalculationPadView {
                                             session.pending_transition().is_none()
                                         }),
                                     )
-                                    && view
-                                        .session
-                                        .as_ref()
-                                        .and_then(|session| session.evaluation_basis())
-                                        == basis
+                                    && view.session.as_ref().and_then(|session| session.evaluation_basis()) == basis
                                     && view.current(window, cx)
                                 {
                                     if let Some(snapshot) = &view.format.baseline {
                                         view.format.draft = Some(snapshot.display.into());
-                                        view.format.revision =
-                                            view.format.revision.wrapping_add(1).max(1);
+                                        if !view.format.conflicted {
+                                            view.format.status = None;
+                                        }
+                                        view.format.revision = view.format.revision.wrapping_add(1).max(1);
                                         view.settle_format_wait(cx);
                                         cx.notify();
                                     }
                                 }
-                            },
-                        )),
+                            })),
                     ),
             );
-        }
-        if let Some(status) = &self.format.status {
-            panel = panel.child(Label::new(status.clone()));
-        }
-        if !self.format.uncertain {
+        } else if !self.format.uncertain {
             let revision = self.format.revision;
             let mount = self.mount.clone();
             panel = panel.child(
                 Button::new(SharedString::from(format!("pad-format-reload-{revision}")))
-                    .label("Reload format")
+                    .label("Reload result format")
                     .disabled(
                         self.format.busy
                             || self.format.dirty()

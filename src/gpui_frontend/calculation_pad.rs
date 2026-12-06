@@ -3,6 +3,7 @@ use super::*;
 use gpui_kit::EntityInputHandler;
 use gpui_kit::base::input::TextDecoration;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::slider::{Slider, SliderValue};
 #[path = "calculation_pad_find.rs"]
 mod find;
 #[path = "calculation_pad_format.rs"]
@@ -45,7 +46,7 @@ struct PreparedPresentation {
     resize_focus: FocusHandle,
     result_context_focus: FocusHandle,
     result_focus: HashMap<LineId, FocusHandle>,
-    format_focus: [FocusHandle; 10],
+    format_focus: [FocusHandle; 11],
 }
 
 #[derive(Clone)]
@@ -201,7 +202,8 @@ enum ConfigMenuAction {
     Manual,
     Standard,
     Extended,
-    NumberFormat,
+    Format(format::Change),
+    CommitFormat,
     LineNumbers(bool),
     WordWrap(bool),
 }
@@ -222,7 +224,7 @@ struct ConfigMenuReceipt {
     basis: Option<EvaluationBasis>,
     options: Option<DocumentOptions>,
     pending: Option<calculation_pad::PendingTransition>,
-    format_revision: u64,
+    format_revision_guard: Rc<Cell<u64>>,
     source_display_revision: u64,
     source_display: Option<multi_launcher::settings::CalculationPadSourceDisplay>,
     serial: u64,
@@ -233,7 +235,131 @@ struct ConfigMenu {
     receipt: ConfigMenuReceipt,
     menu: Entity<PopupMenu>,
     focus: FocusHandle,
+    selection: Rc<Cell<Option<ConfigMenuAction>>>,
+    precision_gesture: Rc<RefCell<PrecisionSliderGesture>>,
     _dismiss: Subscription,
+}
+
+#[derive(Default)]
+struct PrecisionSliderGesture {
+    pressed_at: Option<Point<Pixels>>,
+    moved: bool,
+    changed: bool,
+    release: Option<PrecisionSliderRelease>,
+}
+
+#[derive(Clone, Copy)]
+struct PrecisionSliderRelease {
+    dragged: bool,
+}
+
+fn precision_slider_menu_item(
+    view: WeakEntity<CalculationPadView>,
+    slider: Entity<gpui_kit::component::slider::SliderState>,
+    focus: FocusHandle,
+    gesture: Rc<RefCell<PrecisionSliderGesture>>,
+    enabled: bool,
+    serial: u64,
+) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, app| {
+        let render_view = view.clone();
+        let current_enabled = enabled
+            && render_view.upgrade().is_some_and(|view| {
+                let view = view.read(app);
+                !view.format.busy
+                    && !view.format.uncertain
+                    && !view.format.conflicted
+                    && !view.pending_copy
+                    && !view.transition_pending
+                    && !view.admission.is_fenced()
+            });
+        let displayed = slider.read(app).value().end().round() as u8;
+        let event_gesture = gesture.clone();
+        let event_view = view.clone();
+        let event_slider = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, window, _| {
+                let down_gesture = event_gesture.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, _| {
+                    if current_enabled
+                        && phase == DispatchPhase::Capture
+                        && event.button == MouseButton::Left
+                        && bounds.contains(&event.position)
+                        && let Ok(mut gesture) = down_gesture.try_borrow_mut()
+                    {
+                        gesture.pressed_at = Some(event.position);
+                        gesture.moved = false;
+                        gesture.changed = false;
+                        gesture.release = None;
+                    }
+                });
+
+                let move_gesture = event_gesture.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, _| {
+                    if phase != DispatchPhase::Capture
+                        || event.pressed_button != Some(MouseButton::Left)
+                    {
+                        return;
+                    }
+                    if let Ok(mut gesture) = move_gesture.try_borrow_mut()
+                        && let Some(origin) = gesture.pressed_at
+                    {
+                        let dx = f32::from(event.position.x - origin.x);
+                        let dy = f32::from(event.position.y - origin.y);
+                        gesture.moved |= dx.hypot(dy) >= 2.0;
+                    }
+                });
+
+                let up_gesture = event_gesture.clone();
+                let view = event_view.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
+                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let close_without_slider_event = if let Ok(mut gesture) = up_gesture.try_borrow_mut() {
+                        if gesture.pressed_at.take().is_none() {
+                            false
+                        } else {
+                            let changed = gesture.changed;
+                            let dragged = gesture.moved;
+                            gesture.release = changed.then_some(PrecisionSliderRelease { dragged });
+                            !changed && !dragged
+                        }
+                    } else {
+                        false
+                    };
+                    if close_without_slider_event {
+                        let _ = view.update(app, |view, cx| {
+                            view.close_format_menu_after_slider_click(serial, window, cx);
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        div()
+            .flex()
+            .items_center()
+            .gap_x_2()
+            .text_color(app.theme().foreground)
+            .child(
+                div()
+                    .relative()
+                    .track_focus(&focus)
+                    .child(
+                        Slider::new(&slider)
+                            .accessibility_label("Decimal places")
+                            .disabled(!current_enabled)
+                            .w(px(104.0)),
+                    )
+                    .child(event_slider),
+            )
+            .child(Label::new(displayed.to_string()))
+            .child(Label::new("Decimal places"))
+    })
+    .disabled(true)
 }
 
 fn copy_payload(
@@ -588,7 +714,6 @@ pub(super) struct CalculationPadView {
     document_panel_revision: u64,
     escape_handled_frame: bool,
     document_decision_focus: [FocusHandle; 3],
-    number_format_open: bool,
     config_focus: FocusHandle,
     config_menu_serial: u64,
     config_menu: Option<ConfigMenu>,
@@ -739,7 +864,6 @@ impl CalculationPadView {
             document_panel_revision: 0,
             escape_handled_frame: false,
             document_decision_focus: std::array::from_fn(|_| cx.focus_handle()),
-            number_format_open: false,
             config_focus: cx.focus_handle(),
             config_menu_serial: 0,
             config_menu: None,
@@ -1813,7 +1937,6 @@ impl CalculationPadView {
         if close_settled {
             self.open = false;
             self.set_document_panel(DocumentPanel::Closed);
-            self.number_format_open = false;
             self.config_menu = None;
             self.result_context = None;
             self.result_menu = None;
@@ -2479,7 +2602,7 @@ impl CalculationPadView {
             && self.session.as_ref().and_then(|session| session.evaluation_basis()) == receipt.basis
             && self.session.as_ref().and_then(|session| session.pending_transition()) == receipt.pending
             && self.session.as_ref().and_then(|session| session.document_options()) == receipt.options
-            && self.format.revision == receipt.format_revision
+            && receipt.format_revision_guard.get() == self.format.revision
             && self.document_panel == DocumentPanel::Closed
     }
 
@@ -2493,6 +2616,7 @@ impl CalculationPadView {
             && self.config_focus.is_focused(window)
             && self.config_menu_receipt_matches(receipt, window)
             && self.current(window, cx)
+            && !self.format.busy
             && self.host_authority_is_current(&receipt.host, window, cx)
     }
 
@@ -2597,9 +2721,11 @@ impl CalculationPadView {
                 }
                 self.set_config_document_options(receipt, options, window, cx);
             }
-            ConfigMenuAction::NumberFormat => {
-                self.number_format_open = !self.number_format_open;
-                cx.notify();
+            ConfigMenuAction::Format(change) => {
+                self.apply_format_menu_change(change, receipt, window, cx);
+            }
+            ConfigMenuAction::CommitFormat => {
+                self.commit_pending_format(receipt, window, cx);
             }
             ConfigMenuAction::LineNumbers(enabled) => {
                 let Some(display) = receipt.source_display.as_ref() else {
@@ -2648,14 +2774,41 @@ impl CalculationPadView {
         let Some(host) = self.host_authority_receipt() else {
             return false;
         };
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.session.as_mut() else {
             return false;
         };
         let options = session.document_options();
         let pending = session.pending_transition();
         let basis = session.evaluation_basis();
+        let evaluation = session.shared_evaluation();
         let source_display = self.format.source_display();
+        let number_format_precision = evaluation
+            .iter()
+            .flat_map(|evaluation| evaluation.lines.iter())
+            .filter_map(|row| match &row.outcome {
+                LineOutcome::Value(value) => Some(value),
+                _ => None,
+            })
+            .any(calculation_pad::result_format::supports_precision);
+        let number_format_percent = evaluation
+            .iter()
+            .flat_map(|evaluation| evaluation.lines.iter())
+            .filter_map(|row| match &row.outcome {
+                LineOutcome::Value(value) => Some(value),
+                _ => None,
+            })
+            .any(calculation_pad::result_format::supports_percent);
+        let format_draft = self.format.draft;
+        if let Some(draft) = format_draft {
+            self.format.precision_slider.update(cx, |slider, cx| {
+                let value = SliderValue::Single(f32::from(draft.decimal_places));
+                if slider.value() != value {
+                    slider.set_value(f32::from(draft.decimal_places), window, cx);
+                }
+            });
+        }
         self.config_menu_serial = self.config_menu_serial.wrapping_add(1).max(1);
+        let format_revision_guard = Rc::new(Cell::new(self.format.revision));
         let receipt = ConfigMenuReceipt {
             mount: self.mount.clone(),
             host,
@@ -2664,7 +2817,7 @@ impl CalculationPadView {
             basis,
             pending,
             options,
-            format_revision: self.format.revision,
+            format_revision_guard,
             source_display_revision: self.format.source_display.revision,
             source_display: source_display.clone(),
             serial: self.config_menu_serial,
@@ -2690,10 +2843,19 @@ impl CalculationPadView {
             "Source display unavailable"
         };
         let selected = Rc::new(Cell::new(None));
+        let precision_gesture = Rc::new(RefCell::new(PrecisionSliderGesture::default()));
         let config_focus = self.config_focus.clone();
         let selected_in_root = selected.clone();
         let calculation = options;
-        let number_format_visible = self.number_format_open || self.format.busy || self.format.dirty();
+        let number_format_enabled = enabled
+            && format_draft.is_some()
+            && !self.format.uncertain
+            && !self.format.conflicted;
+        let number_format_slider = self.format.precision_slider.clone();
+        let number_format_slider_focus = self.format.focus[10].clone();
+        let number_format_gesture = precision_gesture.clone();
+        let number_format_view = cx.entity().downgrade();
+        let number_format_serial = receipt.serial;
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             let document_selected = selected_in_root.clone();
             let calculation_selected = selected_in_root.clone();
@@ -2717,6 +2879,14 @@ impl CalculationPadView {
                     .checked(checked)
                     .disabled(!source_display_enabled)
                     .on_click(move |_, _, _| selected.set(Some(action)))
+            };
+            let number_selected = selected_in_root.clone();
+            let number_item = move |label: &'static str, action: format::Change, checked: bool, available: bool| {
+                let selected = number_selected.clone();
+                PopupMenuItem::new(label)
+                    .checked(checked)
+                    .disabled(!number_format_enabled || !available)
+                    .on_click(move |_, _, _| selected.set(Some(ConfigMenuAction::Format(action))))
             };
             let menu = menu.action_context(config_focus.clone())
                 .submenu("Document", window, cx, move |menu, _, _| {
@@ -2759,13 +2929,34 @@ impl CalculationPadView {
                         ));
                     menu
                 });
-            let selected = selected_in_root;
-            menu.item(
-                PopupMenuItem::new("Number format")
-                    .checked(number_format_visible)
-                    .on_click(move |_, _, _| selected.set(Some(ConfigMenuAction::NumberFormat))),
-            )
-            .submenu("Source display", window, cx, move |menu, _, _| {
+            let mut menu = menu.submenu("Number format", window, cx, move |menu, _, _| {
+                use multi_launcher::settings::{
+                    CalculationPadExactMode as Exact,
+                    CalculationPadNumberMode as Number,
+                };
+                let Some(draft) = format_draft else {
+                    return menu.item(PopupMenuItem::new("Result format unavailable").disabled(true));
+                };
+                menu.item(PopupMenuItem::label("Exact values"))
+                    .item(number_item("Exact", format::Change::Exact(Exact::Exact), draft.exact_mode == Exact::Exact, true))
+                    .item(number_item("Decimal", format::Change::Exact(Exact::Decimal), draft.exact_mode == Exact::Decimal, true))
+                    .item(number_item("Mixed number", format::Change::Exact(Exact::MixedNumber), draft.exact_mode == Exact::MixedNumber, true))
+                    .separator()
+                    .item(number_item("Auto", format::Change::Number(Number::Auto), draft.number_mode == Number::Auto, true))
+                    .item(number_item("Fixed decimal", format::Change::Number(Number::Fixed), draft.number_mode == Number::Fixed, number_format_precision))
+                    .item(number_item("Scientific", format::Change::Number(Number::Scientific), draft.number_mode == Number::Scientific, number_format_precision))
+                    .item(precision_slider_menu_item(
+                        number_format_view.clone(),
+                        number_format_slider.clone(),
+                        number_format_slider_focus.clone(),
+                        number_format_gesture.clone(),
+                        number_format_enabled && number_format_precision,
+                        number_format_serial,
+                    ))
+                    .item(number_item("Group digits", format::Change::Group(!draft.group_digits), draft.group_digits, true))
+                    .item(number_item("Percent for scalars", format::Change::Percent(!draft.percent), draft.percent, number_format_percent))
+            });
+            menu = menu.submenu("Source display", window, cx, move |menu, _, _| {
                 if let Some(display) = source_display {
                     menu.item(source_display_item(
                         "Line numbers",
@@ -2780,7 +2971,8 @@ impl CalculationPadView {
                 } else {
                     menu.item(PopupMenuItem::new(source_display_unavailable).disabled(true))
                 }
-            })
+            });
+            menu
         });
         let menu_focus = menu.focus_handle(cx);
         let weak = cx.entity().downgrade();
@@ -2841,6 +3033,8 @@ impl CalculationPadView {
             receipt,
             menu,
             focus: menu_focus.clone(),
+            selection: selected,
+            precision_gesture,
             _dismiss: dismiss,
         });
         menu_focus.focus(window, cx);
@@ -2933,7 +3127,11 @@ impl CalculationPadView {
             (
                 "Copy formatted",
                 ResultMenuAction::Copy(CopyTarget::FormattedLine { line, revision: format_revision }),
-                copy && !self.format.busy && !self.format.uncertain && self.format.baseline.is_some(),
+                copy
+                    && !self.format.busy
+                    && !self.format.uncertain
+                    && !self.format.dirty()
+                    && self.format.baseline.is_some(),
             ),
         ];
         let chosen = Rc::new(Cell::new(None));
@@ -3143,7 +3341,10 @@ impl CalculationPadView {
         if self.pending_copy
             || self.document_panel != DocumentPanel::Closed
             || (matches!(target, CopyTarget::FormattedLine { .. })
-                && (self.format.busy || self.format.uncertain || self.format.baseline.is_none()))
+                && (self.format.busy
+                    || self.format.uncertain
+                    || self.format.dirty()
+                    || self.format.baseline.is_none()))
             || !self.current(window, cx)
             || !copy_basis_is_current(self.session.as_ref(), basis)
         {
@@ -3253,7 +3454,7 @@ impl CalculationPadView {
                 || !host_authority.matches_view(view)
                 || !view.host_authority_is_current(&host_authority, window, cx)
                 || !copy_basis_is_current(view.session.as_ref(), basis)
-                || matches!(target, CopyTarget::FormattedLine { revision, .. } if view.format.uncertain || view.format.busy || revision != view.format.revision) {
+                || matches!(target, CopyTarget::FormattedLine { revision, .. } if view.format.uncertain || view.format.busy || view.format.dirty() || revision != view.format.revision) {
                 view.pending_copy = false; view.copy_lease = None; view.focus_guard = None; view.active_guard = None;
                 let _ = weak_root.update(cx, |root, cx| settle_copy_effect(root, &lease, cx));
                 view.message = Some("Copy was superseded; try again.".into()); view.settle_format_wait(cx); cx.notify(); return;
@@ -3291,7 +3492,7 @@ impl CalculationPadView {
                     && mount.matches(&view.mount)
                     && view.session.as_ref().and_then(|session| session.evaluation_basis()) == Some(basis)
                     && lease.load(Ordering::Acquire)
-                    && !matches!(target, CopyTarget::FormattedLine { revision, .. } if view.format.uncertain || revision != view.format.revision)
+                    && !matches!(target, CopyTarget::FormattedLine { revision, .. } if view.format.uncertain || view.format.dirty() || revision != view.format.revision)
                 {
                     view.message = Some(match result {
                         Ok(()) => "Copied to clipboard.".into(),
@@ -4106,9 +4307,6 @@ impl Render for CalculationPadView {
         let displayed = session.displayed_evaluation();
         let current_result = session.shared_evaluation();
         let current_evaluation = current_result.is_some();
-        let values = || current_result.iter().flat_map(|result| result.lines.iter()).filter_map(|row| if let LineOutcome::Value(value) = &row.outcome { Some(value) } else { None });
-        let has_precision = values().any(calculation_pad::result_format::supports_precision);
-        let has_percent = values().any(calculation_pad::result_format::supports_percent);
         let status = match session.evaluation_status() {
             calculation_pad::EvaluationStatus::Ready => "Ready".to_owned(),
             calculation_pad::EvaluationStatus::Pending => "Calculating…".to_owned(),
@@ -4295,8 +4493,14 @@ impl Render for CalculationPadView {
         let results = self.render_results(results, displayed, cx);
         panel = panel.child(div().flex().gap_3().w_full().child(source).child(results));
         panel = panel.child(self.render_controls(basis, policy, parent_controls_pending, current_evaluation, pending, document_revision, cx));
-        if self.number_format_open || self.format.busy || self.format.dirty() {
-            panel = panel.child(self.format_panel(basis, has_precision, has_percent, parent_controls_pending, cx));
+        if self.config_menu.is_none()
+            && !self.format.busy
+            && (self.format.dirty()
+                || self.format.uncertain
+                || self.format.conflicted
+                || self.format.status.is_some())
+        {
+            panel = panel.child(self.format_panel(basis, parent_controls_pending, cx));
         }
         panel = panel.children(self.render_result_menu(window, cx));
         panel = panel.children(self.render_config_menu(window, cx));
