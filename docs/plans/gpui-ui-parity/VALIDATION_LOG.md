@@ -2311,3 +2311,7 @@ The paired density candidate `EE3C3C3AB3000C5511AAD46ED292B647B7AD3E8AAD1C85FF53
 ## Calculation Pad Output Watches shared state
 
 The locked build at `EE3C3C3AB3000C5511AAD46ED292B647B7AD3E8AAD1C85FF53ECBCCEA4301753` and Windows Nextest run `87f50d15-3114-4a23-8888-a89265d48614` passed all 25 selected cases. The four session cases cover typed watch ordering and identity, stale and retired copy rejection, the last failed assignment, and rename Undo after removal and repin. Stock reopened the canonical document with its saved watch order and a hidden panel. [Stock native evidence](evidence/visual/calculation-pad/README.md#stock-output-watches)
+
+## Calculation Pad paired Output Watches frontend
+
+Locked Windows artifact `EC513B6B01641AB6A2EE9848C93FC389AFA67358ABCBE6840A8E4692FDEC4F46` and Nextest run `3b240a3a-7ec6-41ff-834b-c4680d135f9f` passed all 21 selected launcher cases. Matched native replay covered pin, validation, move/remove, stale and current Manual results, actual clipboard payloads, Save Copy and exact canonical source and watch readback. GPUI native Pop Out/Dock retained the pending Name, watch order and results. [Paired screenshots and remaining geometry](evidence/visual/calculation-pad/README.md#paired-output-watches)

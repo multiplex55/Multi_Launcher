@@ -11,6 +11,8 @@ use gpui_kit::component::slider::SliderValue;
 mod find;
 #[path = "calculation_pad_format.rs"]
 mod format;
+#[path = "calculation_pad_watches.rs"]
+mod watches;
 use multi_launcher::calculation_pad::{
     self, CalculationPadSession, CalculationPolicy, DocumentOptions, DocumentProfile,
     EvaluationBasis, LineId, LineOutcome, SyntaxKind, syntax_spans,
@@ -44,6 +46,7 @@ struct PreparedPresentation {
     find: find::PreparedInputs,
     save_name: Entity<InputState>,
     save_name_receipt: Option<InputTransferReceipt>,
+    watches_name: watches::PreparedNameInput,
     transfer_state: bool,
     focus: FocusHandle,
     resize_focus: FocusHandle,
@@ -179,6 +182,7 @@ enum CopyTarget {
     CanonicalAll,
     CanonicalLine(LineId),
     FormattedLine { line: LineId, revision: u64 },
+    OutputWatch { id: calculation_pad::OutputWatchId, expected_basis: EvaluationBasis, formatted: bool, format_revision: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -210,6 +214,7 @@ enum ConfigMenuAction {
     LineNumbers(bool),
     WordWrap(bool),
     DocumentUsage(bool),
+    OutputWatches(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,6 +483,7 @@ fn copy_payload(
                 _ => value.canonical_result(),
             }
         }
+        CopyTarget::OutputWatch { .. } => None,
     }
 }
 
@@ -743,6 +749,29 @@ fn copy_basis_is_current(session: Option<&CalculationPadSession>, basis: Evaluat
     session.is_some_and(|session| session.pending_transition().is_none() && session.evaluation_basis() == Some(basis))
 }
 
+fn copy_target_is_current(session: Option<&CalculationPadSession>, target: CopyTarget, basis: EvaluationBasis) -> bool {
+    match target {
+        CopyTarget::OutputWatch { id, expected_basis, .. } => expected_basis == basis
+            && session.is_some_and(|session| session.output_watch_value_for_copy(id, expected_basis).is_ok()),
+        _ => copy_basis_is_current(session, basis),
+    }
+}
+
+fn copy_target_format_revision(target: CopyTarget) -> Option<u64> {
+    match target {
+        CopyTarget::FormattedLine { revision, .. } => Some(revision),
+        CopyTarget::OutputWatch { formatted: true, format_revision, .. } => Some(format_revision),
+        CopyTarget::CanonicalAll | CopyTarget::CanonicalLine(_) | CopyTarget::OutputWatch { formatted: false, .. } => None,
+    }
+}
+
+fn copy_target_format_is_current(view: &CalculationPadView, target: CopyTarget) -> bool {
+    copy_target_format_revision(target).is_none_or(|revision| {
+        !view.format.busy && !view.format.uncertain && !view.format.dirty()
+            && view.format.baseline.is_some() && revision == view.format.revision
+    })
+}
+
 fn navigation_source_is_current(session: Option<&CalculationPadSession>, basis: EvaluationBasis, editor: &str, composing: bool) -> bool {
     !composing && session.is_some_and(|session| session.pending_transition().is_none()
         && session.evaluation_basis() == Some(basis) && session.source() == Some(editor))
@@ -812,6 +841,7 @@ pub(super) struct CalculationPadView {
     results_scroll: ScrollHandle,
     documents_scroll: ScrollHandle,
     find: find::FindOwner,
+    watches: watches::OutputWatches,
     format: format::FormatOwner,
     document_usage_expanded: bool,
     document_panel: DocumentPanel,
@@ -918,6 +948,7 @@ impl CalculationPadView {
         let save_name = cx.new(|cx| InputState::new(window, cx).placeholder("Saved Pad name"));
         let subscription = Self::subscribe_editor_changes(&editor, window, cx);
         let find = find::FindOwner::new(window, cx);
+        let watches = watches::OutputWatches::new(window, cx);
         let wake = Arc::new(HashWakeSignal::default());
         let notify = wake.clone();
         session.enable_background_evaluation(move || notify.notify());
@@ -963,6 +994,7 @@ impl CalculationPadView {
             results_scroll: ScrollHandle::new(),
             documents_scroll: ScrollHandle::new(),
             find,
+            watches,
             format,
             document_usage_expanded: false,
             document_panel: DocumentPanel::Closed,
@@ -1574,6 +1606,7 @@ impl CalculationPadView {
                 .preflight_transfer_to(&save_name.read(cx))
                 .map_err(transfer_error_feedback)?)
         } else { None };
+        let watches_name = self.watches.prepare_name_input(target_window, transfer_state, cx)?;
         let editor_subscription = Self::subscribe_editor_changes(&editor, target_window, cx);
         self.pending_presentation = Some(PreparedPresentation {
             receipt,
@@ -1585,6 +1618,7 @@ impl CalculationPadView {
             find,
             save_name,
             save_name_receipt,
+            watches_name,
             transfer_state,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
@@ -1737,11 +1771,16 @@ impl CalculationPadView {
         {
             return Err("Calculation Pad transition was superseded before its checked host switch.".into());
         }
+        let watches_name_transfer = self.watches.validate_name_input_transfer(
+            &mut prepared.watches_name,
+            prepared.transfer_state,
+            cx,
+        )?;
         if prepared.transfer_state {
             let Some((query_receipt, replacement_receipt, goto_receipt)) = prepared.find.transfer_receipts.take() else {
                 return Err("Calculation Pad destination contains incomplete Find editor receipts.".into());
             };
-            // Validate all five pairs before moving any native history.
+            // Validate every editor pair before moving any native history.
             let Some(editor_receipt) = prepared.editor_receipt.take() else {
                 return Err("Calculation Pad destination contains an incomplete source editor receipt.".into());
             };
@@ -1763,6 +1802,9 @@ impl CalculationPadView {
             let save_name_transfer = self.save_name.read(cx)
                 .validate_transfer_to(&prepared.save_name.read(cx), save_name_receipt)
                 .map_err(transfer_error_feedback)?;
+            let Some(watches_name_transfer) = watches_name_transfer else {
+                return Err("Calculation Pad destination contains an incomplete Output Watch input receipt.".into());
+            };
 
             let source = self.editor.clone();
             let destination = prepared.editor.clone();
@@ -1789,6 +1831,11 @@ impl CalculationPadView {
             source.update(cx, |source, cx| destination.update(cx, |destination, cx| {
                 destination.apply_prevalidated_transfer_from(source, save_name_transfer, cx)
             })).map_err(transfer_error_feedback)?;
+            self.watches.apply_name_input_transfer(
+                &prepared.watches_name,
+                watches_name_transfer,
+                cx,
+            )?;
         } else if prepared.editor_receipt.is_some()
             || prepared.find.transfer_receipts.is_some()
             || prepared.save_name_receipt.is_some()
@@ -1801,6 +1848,7 @@ impl CalculationPadView {
         self._editor_subscription = prepared.editor_subscription;
         self.find.install_inputs(prepared.find);
         self.save_name = prepared.save_name;
+        self.watches.install_name_input(prepared.watches_name);
         self.focus = prepared.focus;
         self.resize_focus = prepared.resize_focus;
         self.result_context_focus = prepared.result_context_focus;
@@ -2879,6 +2927,10 @@ impl CalculationPadView {
                     cx,
                 );
             }
+            ConfigMenuAction::OutputWatches(visible) => {
+                self.watches.set_visible(visible);
+                cx.notify();
+            }
         }
     }
 
@@ -2977,6 +3029,7 @@ impl CalculationPadView {
             && !self.format.document_usage.uncertain
             && !self.format.document_usage.conflicted;
         let document_usage_status = self.format.document_usage.status.clone();
+        let output_watches_visible = self.watches.visible();
         let document_usage_unavailable = document_usage_status.clone().unwrap_or_else(|| {
             if self.format.document_usage.loading {
                 "Loading Document usage…".into()
@@ -3075,10 +3128,22 @@ impl CalculationPadView {
                     menu
                 });
             let document_usage_selected = selected_in_root.clone();
+            let output_watches_selected = selected_in_root.clone();
             menu = menu.submenu("View", window, cx, move |menu, _, _| {
+                let selected = output_watches_selected.clone();
+                let mut menu = menu.item(
+                    PopupMenuItem::new("Output watches")
+                        .checked(output_watches_visible)
+                        .disabled(!enabled)
+                        .on_click(move |_, _, _| {
+                            selected.set(Some(ConfigMenuAction::OutputWatches(
+                                !output_watches_visible,
+                            )));
+                        }),
+                );
                 if let Some(usage) = document_usage {
                     let selected = document_usage_selected.clone();
-                    let mut menu = menu.item(
+                    menu = menu.item(
                         PopupMenuItem::new("Document usage")
                             .checked(usage.show_document_usage)
                             .disabled(!document_usage_enabled)
@@ -3543,6 +3608,23 @@ impl CalculationPadView {
         cx.notify();
         true
     }
+    fn copy_output_watch(
+        &mut self,
+        id: calculation_pad::OutputWatchId,
+        expected_basis: EvaluationBasis,
+        formatted: bool,
+        format_revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy(
+            CopyTarget::OutputWatch { id, expected_basis, formatted, format_revision },
+            expected_basis,
+            window,
+            cx,
+        );
+    }
+
     fn copy(
         &mut self,
         target: CopyTarget,
@@ -3552,13 +3634,9 @@ impl CalculationPadView {
     ) {
         if self.pending_copy
             || self.document_panel != DocumentPanel::Closed
-            || (matches!(target, CopyTarget::FormattedLine { .. })
-                && (self.format.busy
-                    || self.format.uncertain
-                    || self.format.dirty()
-                    || self.format.baseline.is_none()))
+            || !copy_target_format_is_current(self, target)
             || !self.current(window, cx)
-            || !copy_basis_is_current(self.session.as_ref(), basis)
+            || !copy_target_is_current(self.session.as_ref(), target, basis)
         {
             return;
         }
@@ -3567,20 +3645,22 @@ impl CalculationPadView {
             cx.notify();
             return;
         };
-        let Some(evaluation) = self
-            .session
-            .as_mut()
-            .and_then(|session| session.shared_evaluation())
-        else {
-            return;
+        let text = match target {
+            CopyTarget::OutputWatch { id, expected_basis, formatted, .. } => {
+                let Some(value) = self.session.as_ref().and_then(|session| {
+                    session.output_watch_value_for_copy(id, expected_basis).ok()
+                }) else { return; };
+                if formatted {
+                    calculation_pad::result_format::display(value, self.format.display())
+                } else {
+                    value.canonical_result()
+                }
+            }
+            _ => {
+                let Some(evaluation) = self.session.as_mut().and_then(|session| session.shared_evaluation()) else { return; };
+                copy_payload(&evaluation, target, self.format.revision, self.format.uncertain, self.format.display())
+            }
         };
-        let text = copy_payload(
-            &evaluation,
-            target,
-            self.format.revision,
-            self.format.uncertain,
-            self.format.display(),
-        );
         let Some(text) = text else {
             return;
         };
@@ -3665,8 +3745,8 @@ impl CalculationPadView {
                 || !lease.load(Ordering::Acquire) || !focus.is_focused(window) || !view.current(window, cx)
                 || !host_authority.matches_view(view)
                 || !view.host_authority_is_current(&host_authority, window, cx)
-                || !copy_basis_is_current(view.session.as_ref(), basis)
-                || matches!(target, CopyTarget::FormattedLine { revision, .. } if view.format.uncertain || view.format.busy || view.format.dirty() || revision != view.format.revision) {
+                || !copy_target_is_current(view.session.as_ref(), target, basis)
+                || !copy_target_format_is_current(view, target) {
                 view.pending_copy = false; view.copy_lease = None; view.focus_guard = None; view.active_guard = None;
                 let _ = weak_root.update(cx, |root, cx| settle_copy_effect(root, &lease, cx));
                 view.message = Some("Copy was superseded; try again.".into()); view.settle_format_wait(cx); cx.notify(); return;
@@ -3702,9 +3782,9 @@ impl CalculationPadView {
                 }
                 if mount.is_current()
                     && mount.matches(&view.mount)
-                    && view.session.as_ref().and_then(|session| session.evaluation_basis()) == Some(basis)
+                    && copy_target_is_current(view.session.as_ref(), target, basis)
                     && lease.load(Ordering::Acquire)
-                    && !matches!(target, CopyTarget::FormattedLine { revision, .. } if view.format.uncertain || view.format.dirty() || revision != view.format.revision)
+                    && copy_target_format_is_current(view, target)
                 {
                     view.message = Some(match result {
                         Ok(()) => "Copied to clipboard.".into(),
@@ -4717,6 +4797,8 @@ impl CalculationPadView {
 }
 impl Render for CalculationPadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let watch_host_authority = self.host_authority_receipt();
+        let watch_pad_focus = self.editor.focus_handle(cx);
         let current_source_colors = SourceSyntaxColors::current(cx);
         if self.source_colors != current_source_colors {
             // Decorations store concrete theme colors; only rebuild spans after a palette change.
@@ -4740,6 +4822,7 @@ impl Render for CalculationPadView {
                 .child(Label::new("Working with the saved Pad…")).into_any_element();
         };
         session.advance_automatic();
+        let document_incarnation = session.document_incarnation();
         let basis = session.evaluation_basis();
         let displayed = session.displayed_evaluation();
         let current_result = session.shared_evaluation();
@@ -4766,6 +4849,25 @@ impl Render for CalculationPadView {
         let stale = displayed
             .as_ref()
             .is_some_and(|result| Some(result.basis) != basis);
+        self.watches.reset_for_document(document_incarnation, window, cx);
+        let output_watches_panel = if !document_panel_open && self.watches.visible() {
+            if let (Some(snapshot), Some(host)) = (session.output_watches(), watch_host_authority) {
+                let watches_enabled = self.open && !controls_pending && !self.pending_copy
+                    && !self.admission.is_fenced();
+                let formatted_copy_enabled = !self.format.busy && !self.format.uncertain
+                    && !self.format.dirty() && self.format.baseline.is_some();
+                Some(self.watches.render(
+                    snapshot,
+                    self.format.display(),
+                    self.format.revision,
+                    watches_enabled,
+                    formatted_copy_enabled,
+                    watches::Receipt::new(host, watch_pad_focus, self.presentation_epoch, document_revision),
+                    window,
+                    cx,
+                ))
+            } else { None }
+        } else { None };
         let mut panel = div()
             .id("calculation-pad")
             .key_context("CalculationPad")
@@ -4904,6 +5006,9 @@ impl Render for CalculationPadView {
             && let Some(usage) = document_usage_snapshot
         {
             panel = panel.child(self.render_document_usage(usage, cx));
+        }
+        if let Some(output_watches_panel) = output_watches_panel {
+            panel = panel.child(output_watches_panel);
         }
         if let Some(receipt) = self.document_panel_receipt() {
             panel = panel.child(self.render_documents(
