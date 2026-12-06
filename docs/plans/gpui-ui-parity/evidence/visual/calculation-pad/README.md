@@ -156,3 +156,9 @@ Artifact SHA-256 `3F635A201178EF3809A795154E0E12A4E4A40F9BB12A7D25AB07013C44CF02
 
 - [View menu](egui/dec06-usage-menu.jpg) · [Collapsed usage](egui/dec06-usage-collapsed.jpg) · [Empty details](egui/dec06-usage-expanded-empty.jpg)
 - [Manual before Calculate](egui/dec06-usage-crlf-uncalculated.jpg) · [After Calculate](egui/dec06-usage-crlf-calculated.jpg) · [Extended with stale result](egui/dec06-usage-extended-stale.jpg)
+
+### Stock Output watches
+
+On SHA-256 `D5EFB71C2CBC4FC014BCF2D9F08D7D4C1429EAF47BB12605B8C57CA1CF84B5DE`, View → Output watches opened an intrinsic-width panel above the Source divider in the 900 × 650 attached Pad. The empty panel measured about 156 × 66 pixels at (26, 130). With Fixed six places and percent formatting, pinning `theta`, `missing`, and `error` showed a formatted scalar with both Copy actions, a muted Missing state, and the red diagnostic from the last assignment. Invalid and duplicate names remained in the field and added no rows. Moving `missing` up and removing `error` changed the watch order while preserving the source and result rows. [View menu](egui/dec06-watches-menu.jpg) · [Empty panel](egui/dec06-watches-empty.jpg) · [Watch states](egui/dec06-watches-values.jpg) · [Reordered](egui/dec06-watches-reordered.jpg)
+
+The source was `theta = 1 / 3`, `removed = 5`, `error = 7`, `error = 1 / 0` on separate lines. Appending `theta = 2 / 3` in Manual mode showed Outdated results, retained `33.333333%`, and disabled both Copy actions. Calculate updated the value to `66.666667%`. Save Copy persisted the five LF-delimited lines, Manual mode, and watch order `missing`, `theta` in the disposable document. [Outdated](egui/dec06-watches-stale.jpg) · [Calculated](egui/dec06-watches-recalculated.jpg) · [Saved](egui/dec06-watches-saved.jpg)
