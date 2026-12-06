@@ -79,3 +79,33 @@ The locked launcher SHA-256 was `DC59AAC066B4FB875F274B52A51BCB5CFF6E761486CCD81
 - Dirty Pop Out preserved line numbers, colors and the changed result of 16. Dock followed by Undo restored the exact final line and result 9. [GPUI Pop Out](gpui/dec05-pad-source-popout.jpg) · [GPUI Dock and Undo](gpui/dec05-pad-source-docked-undo.jpg)
 
 GPUI uses the shared syntax classifications with the current frontend palette. Monospace glyph size, background, gutter styling, and pane height still differ from the stock captures. Source display menu authoring remains open. The added vendored gutter unit test belongs to the standalone crate and was outside this launcher replay.
+
+### Stock Config Menu reference
+
+The stock replay used SHA-256 `DC59AAC066B4FB875F274B52A51BCB5CFF6E761486CCD816A65EC80E323D35E6` and the disposable CRLF profile. Config Menu opened a compact popup under the title strip. Document exposed New, Open, Save, and Save As. Calculation exposed Automatic and Manual followed by Standard document and Extended document. [Document](egui/dec05-pad-config-document.jpg) · [Calculation](egui/dec05-pad-config-calculation.jpg)
+
+Manual and Extended made the untitled draft dirty. Save As showed a compact name field with Save Copy and Cancel. Open reached the saved list directly, and opening its document from the dirty draft offered Save, Discard, and Keep Editing. Discard loaded the original 82-line Manual document without calculating. [Save As](egui/dec05-pad-config-save-as.jpg) · [Open chooser](egui/dec05-pad-config-open.jpg) · [Dirty decision](egui/dec05-pad-config-open-dirty.jpg) · [Loaded document](egui/dec05-pad-config-open-loaded.jpg)
+
+The same run captured the remaining submenu inventory for the subsequent Config work. [Tools](egui/dec05-pad-config-tools.jpg) · [View](egui/dec05-pad-config-view.jpg) · [Number format](egui/dec05-pad-config-format.jpg) · [Editor options](egui/dec05-pad-config-editor.jpg) · [Source display](egui/dec05-pad-source-options.jpg)
+
+Stock Save Copy wrote the named disposable document with exact source `7 + 5`, Manual calculation, and Extended profile. The seeded CRLF document remained byte-identical. [Saved stock copy](egui/dec05-pad-config-save-copy.jpg)
+
+### Initial GPUI Config Menu replay
+
+On the locked build at SHA-256 `5513C7B8D55DD150BE919004871AAD3C1785D335FAE59E806CB63A2F5D4F12D4`, Down and Right entered Document and Escape dismissed the popup. Manual and Extended applied from the submenu. Save As accepted direct typing on open and required Save Copy. The resulting fixture matched the stock name, source and options. Open loaded the original CRLF document with Manual mode and no calculation. Dirty New allowed Cancel to retain the draft and Discard to start an empty Pad. The 19 focused launcher tests passed with the corrected Windows runner.
+
+The first replay showed the inline chooser below the editor, where a tall source hid its rows, and the chooser persisted after selection. The corrected build below moved both document panels above the source.
+
+### Paired compact document panels
+
+The matched locked artifact SHA-256 `B987E1D6DFD0A1EEB00A11D18EB3C92EFBC3E99B0C36339BE91712A4175D335C` ran both frontends at 1516 × 937 with identical disposable seed profiles. The Pad occupied the same attached 900 × 650 frame in both. The GPUI menu now starts at the lower-left of its button. Save As and Open sit above Source and Results with widths close to stock. Save As accepted typing without a field click. Explicit Save Copy wrote the same `Config menu parity` title, exact `7 + 5` source, Manual calculation and Extended profile in both frontends. Selecting the original CRLF document retired each chooser and left the seed bytes unchanged.
+
+- Calculation submenu [egui](egui/dec05-pad-final-calculation.jpg) · [GPUI](gpui/dec05-pad-final-calculation.jpg)
+- Document submenu [egui](egui/dec05-pad-final-document.jpg) · [GPUI](gpui/dec05-pad-final-document.jpg)
+- Save As [egui](egui/dec05-pad-final-save-as.jpg) · [GPUI](gpui/dec05-pad-final-save-as.jpg)
+- Open chooser [egui](egui/dec05-pad-final-open.jpg) · [GPUI](gpui/dec05-pad-final-open.jpg)
+- Loaded CRLF document [egui](egui/dec05-pad-final-loaded.jpg) · [GPUI](gpui/dec05-pad-final-loaded.jpg)
+
+Down and Right entered Document on the popped-out GPUI Pad, Escape dismissed the popup, and Dock retained the open CRLF document. [Native submenu](gpui/dec05-pad-final-popout-menu.jpg) · [Docked document](gpui/dec05-pad-final-docked.jpg)
+
+Escape closed stock Save As and kept the draft. The GPUI name field kept focus and its panel stayed open. Parent shortcut ownership while a document panel is active also requires correction. GPUI truncates the final bytes label on the stock CRLF fixture. Menu width, row height, selection color, and editor and result presentation still differ. [Stock after Escape](egui/dec05-pad-final-save-as-escape.jpg) · [GPUI after Escape](gpui/dec05-pad-final-save-as-escape.jpg)

@@ -8,8 +8,8 @@ mod find;
 #[path = "calculation_pad_format.rs"]
 mod format;
 use multi_launcher::calculation_pad::{
-    self, CalculationPadSession, CalculationPolicy, EvaluationBasis, LineId, LineOutcome,
-    SyntaxKind, syntax_spans,
+    self, CalculationPadSession, CalculationPolicy, DocumentOptions, DocumentProfile,
+    EvaluationBasis, LineId, LineOutcome, SyntaxKind, syntax_spans,
 };
 use multi_launcher::plugin::Plugin;
 
@@ -191,6 +191,47 @@ struct ResultMenu {
     _dismiss: Subscription,
 }
 
+#[derive(Clone, Copy)]
+enum ConfigMenuAction {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Automatic,
+    Manual,
+    Standard,
+    Extended,
+    NumberFormat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocumentPanel {
+    Closed,
+    Chooser,
+    SaveAs,
+}
+
+#[derive(Clone)]
+struct ConfigMenuReceipt {
+    mount: utility_mount::MountReceipt,
+    host: HostAuthorityReceipt,
+    presentation_epoch: u64,
+    document_revision: u64,
+    basis: Option<EvaluationBasis>,
+    pending: Option<calculation_pad::PendingTransition>,
+    options: Option<DocumentOptions>,
+    format_revision: u64,
+    serial: u64,
+}
+
+struct ConfigMenu {
+    bounds: Bounds<Pixels>,
+    receipt: ConfigMenuReceipt,
+    menu: Entity<PopupMenu>,
+    focus: FocusHandle,
+    _dismiss: Subscription,
+}
+
 fn copy_payload(
     evaluation: &calculation_pad::SessionEvaluation,
     target: CopyTarget,
@@ -292,6 +333,8 @@ struct DocumentLoanResult {
     was_dirty: bool,
     save_transition: bool,
     close_command: bool,
+    save_as_accepted: bool,
+    open_accepted: bool,
 }
 
 struct DocumentPresentationReceipt {
@@ -519,9 +562,14 @@ pub(super) struct CalculationPadView {
     attached_collapsed: bool,
     attached_title_focus: FocusHandle,
     results_scroll: ScrollHandle,
+    documents_scroll: ScrollHandle,
     find: find::FindOwner,
     format: format::FormatOwner,
-    config_open: bool,
+    document_panel: DocumentPanel,
+    number_format_open: bool,
+    config_focus: FocusHandle,
+    config_menu_serial: u64,
+    config_menu: Option<ConfigMenu>,
     _editor_subscription: Subscription,
     session: Option<CalculationPadSession>,
     documents: Vec<calculation_pad::PadDocumentSummary>,
@@ -662,9 +710,14 @@ impl CalculationPadView {
             attached_collapsed: false,
             attached_title_focus: cx.focus_handle(),
             results_scroll: ScrollHandle::new(),
+            documents_scroll: ScrollHandle::new(),
             find,
             format,
-            config_open: false,
+            document_panel: DocumentPanel::Closed,
+            number_format_open: false,
+            config_focus: cx.focus_handle(),
+            config_menu_serial: 0,
+            config_menu: None,
             _editor_subscription: subscription,
             session: Some(session),
             documents: Vec::new(),
@@ -1628,7 +1681,10 @@ impl CalculationPadView {
             was_dirty,
             save_transition,
             close_command,
+            save_as_accepted,
+            open_accepted,
         } = loan;
+        let save_as_completed = save_as_accepted;
         let needs_name = matches!(&result, Err(calculation_pad::SessionError::SaveAsRequired));
         let partial_save = save_transition
             && was_dirty
@@ -1645,7 +1701,7 @@ impl CalculationPadView {
                 "Saved the current Pad, but could not complete the requested action: {error}"
             )),
             Err(_) if needs_name => Some(
-                "Enter a name in Save As, then choose Save As to continue.".into(),
+                "Enter a name in Save As, then choose Save Copy to continue.".into(),
             ),
             Err(error) => Some(error.to_string()),
             Ok(()) => None,
@@ -1670,10 +1726,21 @@ impl CalculationPadView {
         if let Some(documents) = documents {
             self.documents = documents;
         }
+        if needs_name {
+            self.document_panel = DocumentPanel::SaveAs;
+        }
+        if open_accepted {
+            self.document_panel = DocumentPanel::Closed;
+        }
+        if save_as_completed {
+            self.document_panel = DocumentPanel::Closed;
+        }
         self.message = message;
         if close_settled {
             self.open = false;
-            self.config_open = false;
+            self.document_panel = DocumentPanel::Closed;
+            self.number_format_open = false;
+            self.config_menu = None;
             self.result_context = None;
             self.result_menu = None;
             self.result_focus.clear();
@@ -1770,6 +1837,8 @@ impl CalculationPadView {
                 && worker_lease.load(Ordering::Acquire)
                 && worker_host_authority.worker_current(&visibility, &admission);
             let mut documents = None;
+            let mut open_accepted = false;
+            let mut save_as_accepted = false;
             let result = if !current() {
                 Err(calculation_pad::SessionError::Store(calculation_pad::PadStoreError::Revoked))
             } else {
@@ -1779,9 +1848,16 @@ impl CalculationPadView {
                         documents = Some(list); Ok(())
                     }),
                     DocumentCommand::New => session.request_new_if(&current).map(|_| ()),
-                    DocumentCommand::Open(id) => session.request_open_if(id, &current).map(|_| ()),
+                    DocumentCommand::Open(id) => session.request_open_if(id, &current).map(|outcome| {
+                        open_accepted = matches!(
+                            outcome,
+                            calculation_pad::TransitionOutcome::Applied
+                                | calculation_pad::TransitionOutcome::DecisionRequired
+                        );
+                    }),
                     DocumentCommand::Save => session.save_if(&current),
                     DocumentCommand::SaveAs(name) => session.save_as_if(&name, &current).and_then(|_| {
+                        save_as_accepted = true;
                         if current() {
                             let refreshed = session.list_saved_documents();
                             if current() {
@@ -1796,12 +1872,12 @@ impl CalculationPadView {
                     DocumentCommand::Resolve(decision) => session.resolve_pending_if(decision, &current).map(|_| ()),
                 }
             };
-            (session, documents, result, permit)
+            (session, documents, result, open_accepted, save_as_accepted, permit)
         });
         let root = self.root.clone();
         let entity_id = cx.entity_id();
         cx.spawn(async move |weak, cx| {
-            let (session, documents, result, _permit) = task.await;
+            let (session, documents, result, open_accepted, save_as_accepted, _permit) = task.await;
             let Some(view) = weak.upgrade() else { return; };
             let loan = DocumentLoanResult {
                 receipt: receipt.clone(),
@@ -1812,6 +1888,8 @@ impl CalculationPadView {
                 was_dirty,
                 save_transition,
                 close_command,
+                save_as_accepted,
+                open_accepted,
             };
             let Some(presentation) = view.update(cx, |view, _| view.restore_document_loan(loan)) else {
                 return;
@@ -2100,6 +2178,369 @@ impl CalculationPadView {
                 }
             });
         });
+    }
+
+    fn config_menu_host_is_current(
+        &self,
+        receipt: &ConfigMenuReceipt,
+        window: &Window,
+    ) -> bool {
+        self.open
+            && !self.transition_pending
+            && !self.attached_collapsed
+            && self.host.window_id() == window.window_handle().window_id()
+            && window.is_window_active()
+            && self.mount.is_current()
+            && receipt.mount.is_current()
+            && receipt.mount.matches(&self.mount)
+            && receipt.host.matches_view(self)
+            && receipt.presentation_epoch == self.presentation_epoch
+    }
+
+    fn config_menu_receipt_matches(
+        &self,
+        receipt: &ConfigMenuReceipt,
+        window: &Window,
+    ) -> bool {
+        self.config_menu_host_is_current(receipt, window)
+            && !self.admission.is_fenced()
+            && !self.pending_copy
+            && receipt.document_revision == self.document_revision
+            && self.session.as_ref().and_then(|session| session.evaluation_basis()) == receipt.basis
+            && self.session.as_ref().and_then(|session| session.pending_transition()) == receipt.pending
+            && self.session.as_ref().and_then(|session| session.document_options()) == receipt.options
+            && self.format.revision == receipt.format_revision
+    }
+
+    fn config_menu_action_is_current(
+        &self,
+        receipt: &ConfigMenuReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.config_menu_serial == receipt.serial
+            && self.config_focus.is_focused(window)
+            && self.config_menu_receipt_matches(receipt, window)
+            && self.current(window, cx)
+            && self.host_authority_is_current(&receipt.host, window, cx)
+    }
+
+    fn set_config_document_options(
+        &mut self,
+        receipt: &ConfigMenuReceipt,
+        options: DocumentOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config_menu_action_is_current(receipt, window, cx) {
+            return;
+        }
+        let Some(_permit) = self.admission.admit() else {
+            return;
+        };
+        if !self.config_menu_action_is_current(receipt, window, cx) {
+            return;
+        }
+        self.revoke_copy();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        match session.set_document_options(options) {
+            Ok(_) => {
+                session.advance_automatic();
+                self.message = None;
+            }
+            Err(error) => self.message = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn dispatch_config_action(
+        &mut self,
+        action: ConfigMenuAction,
+        receipt: &ConfigMenuReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config_menu_action_is_current(receipt, window, cx) {
+            return;
+        }
+        match action {
+            ConfigMenuAction::New => self.document_command(
+                DocumentCommand::New,
+                receipt.basis,
+                receipt.pending,
+                receipt.document_revision,
+                window,
+                cx,
+            ),
+            ConfigMenuAction::Open => {
+                self.document_panel = DocumentPanel::Chooser;
+                self.document_command(
+                    DocumentCommand::List,
+                    receipt.basis,
+                    receipt.pending,
+                    receipt.document_revision,
+                    window,
+                    cx,
+                );
+            }
+            ConfigMenuAction::Save => self.document_command(
+                DocumentCommand::Save,
+                receipt.basis,
+                receipt.pending,
+                receipt.document_revision,
+                window,
+                cx,
+            ),
+            ConfigMenuAction::SaveAs => {
+                self.document_panel = DocumentPanel::SaveAs;
+                self.save_name.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }
+            ConfigMenuAction::Automatic
+            | ConfigMenuAction::Manual
+            | ConfigMenuAction::Standard
+            | ConfigMenuAction::Extended => {
+                let Some(mut options) = receipt.options else {
+                    return;
+                };
+                match action {
+                    ConfigMenuAction::Automatic => {
+                        options.calculation = CalculationPolicy::Automatic;
+                    }
+                    ConfigMenuAction::Manual => {
+                        options.calculation = CalculationPolicy::Manual;
+                    }
+                    ConfigMenuAction::Standard => {
+                        options.profile = DocumentProfile::Standard;
+                    }
+                    ConfigMenuAction::Extended => {
+                        options.profile = DocumentProfile::Extended;
+                    }
+                    _ => return,
+                }
+                self.set_config_document_options(receipt, options, window, cx);
+            }
+            ConfigMenuAction::NumberFormat => {
+                self.number_format_open = !self.number_format_open;
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_config_menu(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.config_menu.is_some() || !self.current(window, cx) {
+            return false;
+        }
+        let Some(host) = self.host_authority_receipt() else {
+            return false;
+        };
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        let options = session.document_options();
+        let pending = session.pending_transition();
+        let basis = session.evaluation_basis();
+        self.config_menu_serial = self.config_menu_serial.wrapping_add(1).max(1);
+        let receipt = ConfigMenuReceipt {
+            mount: self.mount.clone(),
+            host,
+            presentation_epoch: self.presentation_epoch,
+            document_revision: self.document_revision,
+            basis,
+            pending,
+            options,
+            format_revision: self.format.revision,
+            serial: self.config_menu_serial,
+        };
+        let enabled = !self.transition_pending
+            && pending.is_none()
+            && !self.format.busy
+            && !self.pending_copy
+            && !self.admission.is_fenced();
+        let calculation_enabled = enabled && options.is_some();
+        let selected = Rc::new(Cell::new(None));
+        let config_focus = self.config_focus.clone();
+        let selected_in_root = selected.clone();
+        let calculation = options;
+        let number_format_visible = self.number_format_open || self.format.busy || self.format.dirty();
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+            let document_selected = selected_in_root.clone();
+            let calculation_selected = selected_in_root.clone();
+            let document = move |label: &'static str, action: ConfigMenuAction| {
+                let selected = document_selected.clone();
+                PopupMenuItem::new(label).disabled(!enabled).on_click(move |_, _, _| {
+                    selected.set(Some(action));
+                })
+            };
+            let calculation_item = move |label: &'static str, action: ConfigMenuAction, checked: bool| {
+                let selected = calculation_selected.clone();
+                PopupMenuItem::new(label)
+                    .checked(checked)
+                    .disabled(!calculation_enabled)
+                    .on_click(move |_, _, _| selected.set(Some(action)))
+            };
+            let menu = menu.action_context(config_focus.clone())
+                .submenu("Document", window, cx, move |menu, _, _| {
+                    menu.item(document("New", ConfigMenuAction::New))
+                        .item(document("Open", ConfigMenuAction::Open))
+                        .item(document("Save", ConfigMenuAction::Save))
+                        .item(document("Save As…", ConfigMenuAction::SaveAs))
+                })
+                .submenu("Calculation", window, cx, move |menu, _, _| {
+                    let mut menu = menu
+                        .item(calculation_item(
+                            "Automatic",
+                            ConfigMenuAction::Automatic,
+                            calculation.is_some_and(|options| {
+                                options.calculation == CalculationPolicy::Automatic
+                            }),
+                        ))
+                        .item(calculation_item(
+                            "Manual",
+                            ConfigMenuAction::Manual,
+                            calculation.is_some_and(|options| {
+                                options.calculation == CalculationPolicy::Manual
+                            }),
+                        ))
+                        .separator();
+                    menu = menu
+                        .item(calculation_item(
+                            "Standard document",
+                            ConfigMenuAction::Standard,
+                            calculation.is_some_and(|options| {
+                                options.profile == DocumentProfile::Standard
+                            }),
+                        ))
+                        .item(calculation_item(
+                            "Extended document",
+                            ConfigMenuAction::Extended,
+                            calculation.is_some_and(|options| {
+                                options.profile == DocumentProfile::Extended
+                            }),
+                        ));
+                    menu
+                });
+            let selected = selected_in_root;
+            menu.item(
+                PopupMenuItem::new("Number format")
+                    .checked(number_format_visible)
+                    .on_click(move |_, _, _| selected.set(Some(ConfigMenuAction::NumberFormat))),
+            )
+        });
+        let menu_focus = menu.focus_handle(cx);
+        let weak = cx.entity().downgrade();
+        let dismiss_receipt = receipt.clone();
+        let dismiss_focus = self.config_focus.clone();
+        let dismiss_menu_focus = menu_focus.clone();
+        let dismiss_selected = selected.clone();
+        let dismiss = window.subscribe(&menu, cx, move |dismissed, _: &DismissEvent, window, cx| {
+            let _ = weak.update(cx, |view, cx| {
+                if !view.config_menu.as_ref().is_some_and(|open| {
+                    open.menu == dismissed && open.receipt.serial == dismiss_receipt.serial
+                }) {
+                    return;
+                }
+                view.config_menu = None;
+                let action = dismiss_selected.take();
+                let receipt = dismiss_receipt.clone();
+                let return_focus = dismiss_focus.clone();
+                let menu_focus = dismiss_menu_focus.clone();
+                let weak = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.config_menu_serial != receipt.serial
+                            || !view.config_menu_host_is_current(&receipt, window)
+                            || !window.focused(cx).is_none_or(|focus| {
+                                focus == return_focus || menu_focus.contains(&focus, window)
+                            })
+                        {
+                            return;
+                        }
+                        return_focus.focus(window, cx);
+                        if !return_focus.is_focused(window) || !view.config_menu_receipt_matches(&receipt, window) {
+                            return;
+                        }
+                        let Some(action) = action else { return; };
+                        let receipt = receipt.clone();
+                        let return_focus = return_focus.clone();
+                        let weak = cx.entity().downgrade();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                if !return_focus.is_focused(window)
+                                    || !view.config_menu_action_is_current(&receipt, window, cx)
+                                {
+                                    return;
+                                }
+                                view.dispatch_config_action(action, &receipt, window, cx);
+                                cx.notify();
+                            });
+                        });
+                        cx.notify();
+                    });
+                });
+                cx.notify();
+            });
+        });
+        self.config_menu = Some(ConfigMenu {
+            bounds,
+            receipt,
+            menu,
+            focus: menu_focus.clone(),
+            _dismiss: dismiss,
+        });
+        menu_focus.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn render_config_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let receipt = self.config_menu.as_ref()?.receipt.clone();
+        if !self.config_menu_receipt_matches(&receipt, window) {
+            let can_restore = self.config_menu_host_is_current(&receipt, window);
+            let stale = self.config_menu.take()?;
+            if can_restore {
+                let weak = cx.entity().downgrade();
+                let return_focus = self.config_focus.clone();
+                let menu_focus = stale.focus;
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.config_menu_serial != receipt.serial
+                            || !view.config_menu_host_is_current(&receipt, window)
+                            || !window.focused(cx).is_none_or(|focus| {
+                                focus == return_focus || menu_focus.contains(&focus, window)
+                            })
+                        {
+                            return;
+                        }
+                        return_focus.focus(window, cx);
+                    });
+                });
+            }
+            return None;
+        }
+        let menu = self.config_menu.as_ref()?;
+        Some(
+            deferred(
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .attach(menu.bounds, Anchor::BottomLeft)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(menu.menu.clone()),
+            )
+            .with_priority(gpui_kit::base::POPUP_PRIORITY)
+            .into_any_element(),
+        )
     }
 
     fn open_result_menu(
@@ -2948,33 +3389,182 @@ impl CalculationPadView {
         document_revision: u64,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut documents = div().flex().flex_col().gap_2().child(Label::new("Saved Pads"));
-        let mut document_controls = div().flex().gap_2();
-        for (label, command) in [("Refresh", DocumentCommand::List), ("New", DocumentCommand::New), ("Save", DocumentCommand::Save)] {
-            let receipt = self.mount.clone();
-            document_controls = document_controls.child(Button::new(SharedString::from(format!("pad-doc-{label}")))
-                .label(label).disabled(controls_pending || self.format.busy).on_click(cx.listener(move |view, _, window, cx| {
-                    if receipt.is_current() { view.document_command(command.clone(), basis, pending, document_revision, window, cx); }
-                })));
-        }
-        let save_receipt = self.mount.clone();
-        documents = documents.child(document_controls)
-            .child(Input::new(&self.save_name).aria_label("Saved Pad name").readonly(self.format.busy || self.transition_pending))
-            .child(Button::new("pad-save-as").label("Save As").disabled(self.format.busy || controls_pending).on_click(cx.listener(move |view, _, window, cx| {
-                if save_receipt.is_current() {
-                    let name = view.save_name.read(cx).value().to_string();
-                    view.document_command(DocumentCommand::SaveAs(name), basis, pending, document_revision, window, cx);
+        let width = match self.document_panel {
+            DocumentPanel::Chooser => 320.0,
+            DocumentPanel::SaveAs => 560.0,
+            DocumentPanel::Closed => 0.0,
+        };
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .max_w(px(width))
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .p_2();
+
+        match self.document_panel {
+            DocumentPanel::Chooser => {
+                let refresh_receipt = self.mount.clone();
+                let hide_receipt = self.mount.clone();
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(Label::new("Saved Calculation Pads")),
+                        )
+                        .child(
+                            Button::new("pad-doc-refresh")
+                                .label("Refresh")
+                                .small()
+                                .disabled(controls_pending || self.format.busy)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if refresh_receipt.is_current()
+                                        && view.document_panel == DocumentPanel::Chooser
+                                    {
+                                        view.document_command(
+                                            DocumentCommand::List,
+                                            basis,
+                                            pending,
+                                            document_revision,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("pad-doc-hide")
+                                .label("Hide")
+                                .small()
+                                .disabled(self.transition_pending)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if hide_receipt.is_current()
+                                        && view.document_panel == DocumentPanel::Chooser
+                                        && view.current(window, cx)
+                                    {
+                                        view.document_panel = DocumentPanel::Closed;
+                                        view.message = None;
+                                        view.editor.focus_handle(cx).focus(window, cx);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                );
+                if self.documents.is_empty() {
+                    panel = panel.child(Label::new("No saved pads yet."));
+                } else {
+                    let mut rows = div()
+                        .id("calculation-pad-saved-documents")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .max_h(px(160.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.documents_scroll);
+                    for document in &self.documents {
+                        let id = document.id;
+                        let receipt = self.mount.clone();
+                        let row = format!(
+                            "{}  ·  {} lines  ·  {} bytes",
+                            document.name, document.line_count, document.source_bytes
+                        );
+                        rows = rows.child(
+                            Button::new(SharedString::from(format!("pad-open-{id}")))
+                                .label(row)
+                                .small()
+                                .disabled(controls_pending || self.format.busy)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if receipt.is_current()
+                                        && view.document_panel == DocumentPanel::Chooser
+                                    {
+                                        view.document_command(
+                                            DocumentCommand::Open(id),
+                                            basis,
+                                            pending,
+                                            document_revision,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        );
+                    }
+                    panel = panel.child(rows);
                 }
-            })));
-        for document in &self.documents {
-            let id = document.id;
-            let receipt = self.mount.clone();
-            documents = documents.child(Button::new(SharedString::from(format!("pad-open-{id}")))
-                .label(format!("Open {}", document.name)).disabled(controls_pending || self.format.busy).on_click(cx.listener(move |view, _, window, cx| {
-                    if receipt.is_current() { view.document_command(DocumentCommand::Open(id), basis, pending, document_revision, window, cx); }
-                })));
+            }
+            DocumentPanel::SaveAs => {
+                panel = panel.child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(Label::new("Save Calculation Pad As")),
+                );
+                let save_receipt = self.mount.clone();
+                let cancel_receipt = self.mount.clone();
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(Label::new("Document name"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(120.0))
+                                .child(
+                                    Input::new(&self.save_name)
+                                        .aria_label("Document name")
+                                        .readonly(self.format.busy || self.transition_pending),
+                                ),
+                        )
+                        .child(
+                            Button::new("pad-save-copy")
+                                .label("Save Copy")
+                                .disabled(self.format.busy || self.transition_pending)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if save_receipt.is_current()
+                                        && view.document_panel == DocumentPanel::SaveAs
+                                    {
+                                        let name = view.save_name.read(cx).value().to_string();
+                                        view.document_command(
+                                            DocumentCommand::SaveAs(name),
+                                            basis,
+                                            pending,
+                                            document_revision,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("pad-save-copy-cancel")
+                                .label("Cancel")
+                                .disabled(self.transition_pending)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if cancel_receipt.is_current()
+                                        && view.document_panel == DocumentPanel::SaveAs
+                                        && view.current(window, cx)
+                                    {
+                                        view.document_panel = DocumentPanel::Closed;
+                                        view.message = None;
+                                        view.editor.focus_handle(cx).focus(window, cx);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                );
+            }
+            DocumentPanel::Closed => {}
         }
-        documents
+        panel
     }
 
     #[inline(never)]
@@ -3159,6 +3749,8 @@ impl Render for CalculationPadView {
         let pending = session.pending_transition();
         let host_transition_pending = self.transition_pending;
         let controls_pending = pending.is_some() || host_transition_pending;
+        let document_panel_open = self.document_panel != DocumentPanel::Closed;
+        let parent_controls_pending = controls_pending || document_panel_open;
         let document_revision = self.document_revision;
         let name = session.current_name().unwrap_or("Untitled").to_owned();
         let dirty = session.is_dirty();
@@ -3226,37 +3818,59 @@ impl Render for CalculationPadView {
             calculation_pad_host::Presentation::Popout => "Pop Out",
         };
         let config_mount = self.mount.clone();
-        let config_open = self.config_open;
+        let config_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+        let measure_config_bounds = config_bounds.clone();
         let toolbar = div().flex().flex_wrap().items_center().gap_2()
             .child(
-                Button::new("calculation-pad-config")
-                    .label(if config_open { "Hide Config" } else { "Config Menu" })
-                    .disabled(host_transition_pending)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if config_mount.is_current()
-                            && config_mount.matches(&view.mount)
-                            && view.current(window, cx)
-                            && !view.transition_pending
-                        {
-                            view.config_open = !view.config_open;
-                            cx.notify();
-                        }
-                    })),
+                div()
+                    .relative()
+                    .child(
+                        canvas(
+                            move |bounds, _, _| measure_config_bounds.set(Some(bounds)),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        Button::new("calculation-pad-config")
+                            .label("Config Menu")
+                            .track_focus(&self.config_focus)
+                            .tab_stop(true)
+                            .disabled(host_transition_pending || pending.is_some() || document_panel_open)
+                            .on_click(cx.listener(move |view, _: &gpui::ClickEvent, window, cx| {
+                                if config_mount.is_current()
+                                    && config_mount.matches(&view.mount)
+                                    && view.current(window, cx)
+                                    && !view.transition_pending
+                                    && let Some(bounds) = config_bounds.get()
+                                {
+                                    view.open_config_menu(bounds, window, cx);
+                                }
+                            })),
+                    ),
             )
             .child(Label::new(format!("{name}{}", if dirty { " · Unsaved" } else { "" })))
             .child(
                 Button::new("calculation-pad-change-window")
                     .label(target_label)
-                    .disabled(host_transition_pending)
+                    .disabled(host_transition_pending || pending.is_some() || document_panel_open)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.request_transition(target_presentation, window, cx);
                     })),
             );
         panel = panel.child(toolbar);
-        if let Some(decision) = pending {
-            panel = panel.child(self.render_document_decision(basis, decision, document_revision, cx));
+        if let Some(message) = &self.message {
+            panel = panel.child(Label::new(message.clone()));
         }
-        if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
+        if self.document_panel == DocumentPanel::SaveAs {
+            panel = panel.child(self.render_documents(basis, pending, controls_pending, document_revision, cx));
+        } else if let Some(decision) = pending {
+            panel = panel.child(self.render_document_decision(basis, decision, document_revision, cx));
+        } else if self.document_panel == DocumentPanel::Chooser {
+            panel = panel.child(self.render_documents(basis, pending, controls_pending, document_revision, cx));
+        }
+        if !document_panel_open && let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
         let source = div()
             .flex()
             .flex_col()
@@ -3268,7 +3882,7 @@ impl Render for CalculationPadView {
                 Textarea::new(&self.editor)
                     .font_family(mono_font_family)
                     .text_size(mono_font_size)
-                    .readonly(controls_pending)
+                    .readonly(parent_controls_pending)
                     .aria_label("Calculation Pad source"),
             );
         let mut results = div()
@@ -3285,17 +3899,12 @@ impl Render for CalculationPadView {
         }
         let results = self.render_results(results, displayed, cx);
         panel = panel.child(div().flex().gap_3().w_full().child(source).child(results));
-        panel = panel.child(self.render_controls(basis, policy, controls_pending, current_evaluation, pending, document_revision, cx));
-        if config_open || self.format.busy || self.format.dirty() {
-            panel = panel.child(self.format_panel(basis, has_precision, has_percent, controls_pending, cx));
-        }
-        if config_open {
-            panel = panel.child(self.render_documents(basis, pending, controls_pending, document_revision, cx));
-        }
-        if let Some(message) = &self.message {
-            panel = panel.child(Label::new(message.clone()));
+        panel = panel.child(self.render_controls(basis, policy, parent_controls_pending, current_evaluation, pending, document_revision, cx));
+        if self.number_format_open || self.format.busy || self.format.dirty() {
+            panel = panel.child(self.format_panel(basis, has_precision, has_percent, parent_controls_pending, cx));
         }
         panel = panel.children(self.render_result_menu(window, cx));
+        panel = panel.children(self.render_config_menu(window, cx));
         panel.into_any_element()
     }
 }
