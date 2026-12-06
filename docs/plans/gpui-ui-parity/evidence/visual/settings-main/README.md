@@ -102,4 +102,11 @@ On December 5, 2026 both frontends ran from the same stable executable (SHA-256 
 - [egui after Save](egui/dec05-placement-follow-saved.jpg)
 - [GPUI after Save](gpui/dec05-placement-follow-saved.jpg)
 
-The paired Save and Cancel results agree. The screenshots show different Settings placement, header controls, and Save button sizing. Stock egui opened a disposable copy of the GPUI-saved profile and showed Follow mouse checked with Use static position disabled. Its launcher initially opened with the title bar above the visible area, so the Windows system menu was used to reach Settings. The next checked reveal remains open. See the [egui readback](egui/dec05-placement-gpui-readback.jpg).
+The paired Save and Cancel results agree. The screenshots show different Settings placement, header controls, and Save button sizing. Stock egui opened a disposable copy of the GPUI-saved profile and showed Follow mouse checked with Use static position disabled. Its launcher initially opened with the title bar above the visible area, so the Windows system menu was used to reach Settings. See the [egui readback](egui/dec05-placement-gpui-readback.jpg).
+
+### Static placement on the next checked reveal
+
+The GPUI build at SHA-256 `5513C7B8D55DD150BE919004871AAD3C1785D335FAE59E806CB63A2F5D4F12D4` saved X 220, Y 180, W 1000 and H 660 from native Settings. The visible launcher stayed at (37, 30), 1516 × 937. Window Switch to the owned synthetic fixture hid the launcher and left native Settings visible. Dock returned the launcher at (227, 180), 1002 × 692 in the same capture coordinates. The changes in origin and size matched the persisted rectangle deltas. Settings was reachable at the reduced launcher size. This replay covered GPUI's checked Dock route. Follow mouse placement on the next reveal and a paired stock static-reveal comparison remain open.
+
+- [Before Switch](gpui/dec05-placement-before-switch.jpg)
+- [After Dock](gpui/dec05-placement-after-checked-reveal.jpg)
