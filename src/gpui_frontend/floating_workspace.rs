@@ -138,6 +138,15 @@ impl FittedFloatingRect {
         self
     }
 
+    fn fit_compact_title(mut self, title: PreferredWindowSize, viewport: AppliedWindowSize) -> Self {
+        self.fitted = fit_rect(FloatingRect {
+            width: title.width,
+            height: title.height,
+            ..self.requested
+        }, viewport);
+        self
+    }
+
     pub fn drag_visible_size(mut self) -> Self {
         self.requested.width = self.fitted.width;
         self.requested.height = self.fitted.height;
@@ -198,6 +207,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::QuickNotes(_)
                 | FloatingWindowKey::MultiManager
                 | FloatingWindowKey::MultiManagerPaths
+                | FloatingWindowKey::CalculationPad
                 | FloatingWindowKey::TodoView
         )
     }
@@ -211,6 +221,25 @@ impl FloatingWorkspace {
         key: FloatingWindowKey,
         preferred: PreferredWindowSize,
         collapsed_title_height: Option<f32>,
+    ) -> Option<FittedFloatingRect> {
+        self.fit_client_window_rect(key, preferred, collapsed_title_height, None)
+    }
+
+    pub fn fit_client_window_with_compact_title(
+        &mut self,
+        key: FloatingWindowKey,
+        preferred: PreferredWindowSize,
+        title: Option<PreferredWindowSize>,
+    ) -> Option<FittedFloatingRect> {
+        self.fit_client_window_rect(key, preferred, None, title)
+    }
+
+    fn fit_client_window_rect(
+        &mut self,
+        key: FloatingWindowKey,
+        preferred: PreferredWindowSize,
+        collapsed_title_height: Option<f32>,
+        compact_title: Option<PreferredWindowSize>,
     ) -> Option<FittedFloatingRect> {
         let available = self.client_viewport_for(key)?;
         let index = self.window_index(key)?;
@@ -227,6 +256,8 @@ impl FloatingWorkspace {
         let mut geometry = self.fitted_rect(key, preferred, available)?;
         if let Some(height) = collapsed_title_height {
             geometry = geometry.fit_title_only(height, available);
+        } else if let Some(title) = compact_title {
+            geometry = geometry.fit_compact_title(title, available);
         }
         self.windows[index].client_rect = Some(geometry.fitted);
         Some(geometry)
@@ -932,6 +963,31 @@ mod tests {
         let paint = docked.relative_to(origin);
         assert_eq!(paint.fitted.y, -24.0);
         assert_eq!(paint.requested, docked.requested);
+    }
+
+    #[test]
+    fn collapsed_pad_retains_requested_extent_when_dragged_and_expanded() {
+        let viewport = AppliedWindowSize { width: 1516.0, height: 937.0 };
+        let expanded = PreferredWindowSize { width: 900.0, height: 650.0 };
+        let title = PreferredWindowSize { width: 207.0, height: 42.0 };
+        let key = CALCULATION_PAD_WINDOW;
+        let mut workspace = FloatingWorkspace::default();
+        workspace.set_client_viewport(viewport);
+        workspace.mount(key, mount(1));
+        let first = workspace.fit_client_window(key, expanded, None).unwrap();
+        let collapsed = workspace.fit_client_window_with_compact_title(key, expanded, Some(title)).unwrap();
+        assert_eq!(collapsed.requested, first.requested);
+        assert_eq!((collapsed.fitted.x, collapsed.fitted.y), (first.fitted.x, first.fitted.y));
+        assert_eq!((collapsed.fitted.width, collapsed.fitted.height), (title.width, title.height));
+
+        let drag = workspace.reserve_capture(key, mount(1), PointerKind::Move).unwrap();
+        assert!(workspace.begin_capture(drag, 20.0, 24.0, collapsed.drag_visible_size()));
+        assert!(workspace.update_move(drag, 100.0, 144.0, viewport));
+        assert!(workspace.finish_capture(drag));
+
+        let reopened = workspace.fit_client_window(key, expanded, None).unwrap();
+        assert_eq!((reopened.requested.x, reopened.requested.y), (96.0, 136.0));
+        assert_eq!((reopened.requested.width, reopened.requested.height), (expanded.width, expanded.height));
     }
 
     #[test]

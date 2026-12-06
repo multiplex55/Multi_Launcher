@@ -113,6 +113,11 @@ pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSiz
     width: 900.0,
     height: 650.0,
 };
+const ATTACHED_TITLE_HEIGHT: f32 = 42.0;
+const ATTACHED_COMPACT_TITLE: PreferredWindowSize = PreferredWindowSize {
+    width: 207.0,
+    height: ATTACHED_TITLE_HEIGHT,
+};
 pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 420.0,
     height: 300.0,
@@ -409,6 +414,20 @@ fn result_context_current(context: Option<(EvaluationBasis, LineId, u64, u64)>, 
     context == Some((basis, line, revision, serial))
 }
 
+fn result_menu_keyboard_anchor(
+    row: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+    scroll_offset: Point<Pixels>,
+) -> Option<Point<Pixels>> {
+    // ScrollHandle reports child bounds before this tracker's own scroll offset.
+    let row = row + scroll_offset;
+    if !row.intersects(&viewport) {
+        return None;
+    }
+    let visible = row.intersect(&viewport);
+    Some(point(visible.left(), visible.bottom()))
+}
+
 pub(super) fn current_provider(
     query: &str,
     action: &Action,
@@ -449,6 +468,8 @@ pub(super) struct CalculationPadView {
     mount: utility_mount::MountReceipt,
     editor: Entity<TextareaState>,
     floating_body_scroll: ScrollHandle,
+    attached_collapsed: bool,
+    attached_title_focus: FocusHandle,
     results_scroll: ScrollHandle,
     find: find::FindOwner,
     format: format::FormatOwner,
@@ -566,6 +587,8 @@ impl CalculationPadView {
             mount,
             editor,
             floating_body_scroll: ScrollHandle::new(),
+            attached_collapsed: false,
+            attached_title_focus: cx.focus_handle(),
             results_scroll: ScrollHandle::new(),
             find,
             format: format::FormatOwner::new(cx),
@@ -792,6 +815,7 @@ impl CalculationPadView {
         self.host = host;
         self.native = native;
         self.presentation = calculation_pad_host::Presentation::Attached;
+        self.attached_collapsed = false;
         self.presentation_epoch = self.presentation_epoch.wrapping_add(1).max(1);
         self.transition_guard.fetch_add(1, Ordering::AcqRel);
         self.transition_pending = false;
@@ -833,15 +857,25 @@ impl CalculationPadView {
     }
 
     pub(super) fn owns_floating_focus(&self, window: &Window, cx: &App) -> bool {
-        self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)
+        self.focus.contains_focused(window, cx)
+            || self.resize_focus.is_focused(window)
+            || self.attached_title_focus.is_focused(window)
     }
 
     pub(super) fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.focus_handle(cx).focus(window, cx);
+        if self.attached_collapsed {
+            self.attached_title_focus.focus(window, cx);
+        } else {
+            self.editor.focus_handle(cx).focus(window, cx);
+        }
     }
 
     pub(super) fn focus_resize_handle(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.resize_focus.focus(window, cx);
+        if self.attached_collapsed {
+            self.attached_title_focus.focus(window, cx);
+        } else {
+            self.resize_focus.focus(window, cx);
+        }
     }
 
     pub(super) fn ensure_floating_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1399,6 +1433,43 @@ impl CalculationPadView {
             || self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
     }
 
+    fn attached_collapse_disabled(&self) -> bool {
+        self.transition_pending
+            || self.session.as_ref().is_none_or(|session| session.pending_transition().is_some())
+    }
+
+    fn toggle_attached_collapse(
+        &mut self,
+        mount: floating_workspace::MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.attached_collapse_disabled()
+            || !self.floating_mount_is_current(mount)
+            || !self.current(window, cx)
+            || self.editor.update(cx, |editor, cx| editor.marked_text_range(window, cx).is_some())
+        {
+            return;
+        }
+        self.attached_collapsed = !self.attached_collapsed;
+        self.attached_title_focus.focus(window, cx);
+        if !self.attached_collapsed {
+            let pad = cx.entity().downgrade();
+            window.on_next_frame(move |window, app| {
+                let _ = pad.update(app, |view, cx| {
+                    if !view.attached_collapsed
+                        && view.floating_mount_is_current(mount)
+                        && view.attached_title_focus.is_focused(window)
+                        && view.current(window, cx)
+                    {
+                        view.focus_content(window, cx);
+                    }
+                });
+            });
+        }
+        cx.notify();
+    }
+
     pub(super) fn close_from_floating_frame(
         &mut self,
         mount: floating_workspace::MountIdentity,
@@ -1413,6 +1484,20 @@ impl CalculationPadView {
                 )
             })
         {
+            return;
+        }
+        if self.attached_collapsed {
+            self.attached_collapsed = false;
+            self.attached_title_focus.focus(window, cx);
+            let pad = cx.entity().downgrade();
+            window.on_next_frame(move |window, app| {
+                let _ = pad.update(app, |view, cx| {
+                    if !view.attached_collapsed && view.attached_title_focus.is_focused(window) {
+                        view.close_from_floating_frame(mount, window, cx);
+                    }
+                });
+            });
+            cx.notify();
             return;
         }
         let Some(session) = self.session.as_ref() else { return; };
@@ -2418,17 +2503,13 @@ impl AttachedFrame {
         {
             return None;
         }
-        let available = root
-            .root_body_viewport
-            .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
-        let fitted = root.floating_workspace.fitted_rect(
+        let collapsed = view.read(cx).attached_collapsed;
+        let fitted = root.floating_workspace.fit_client_window_with_compact_title(
             floating_workspace::CALCULATION_PAD_WINDOW,
-            root.floating_workspace.preferred_size(
-                floating_workspace::CALCULATION_PAD_WINDOW,
-                FLOATING_DEFAULT_SIZE,
-            ),
-            available,
+            FLOATING_DEFAULT_SIZE,
+            collapsed.then_some(ATTACHED_COMPACT_TITLE),
         )?;
+        let workspace_origin = root.root_scroll.bounds().origin;
         let resize_focus = view.read(cx).resize_focus_handle();
         let close_disabled = view.read(cx).close_button_disabled();
         let body_scroll = view.read(cx).floating_body_scroll_handle();
@@ -2442,7 +2523,7 @@ impl AttachedFrame {
         let title_payload = FloatingWorkspacePointerPayload {
             capture: title_capture,
             resize: None,
-            geometry: fitted,
+            geometry: if collapsed { fitted.drag_visible_size() } else { fitted },
         };
         let title_mouse_down = title_payload.clone();
         let title_drag = title_payload;
@@ -2468,10 +2549,8 @@ impl AttachedFrame {
             .flex_1()
             .min_w(px(0.0))
             .items_center()
-            .h(px(36.0))
-            .px(px(metrics.panel_padding))
-            .bg(appearance::to_hsla(palette.panel_surface))
-            .text_color(appearance::to_hsla(palette.primary_text))
+            .justify_center()
+            .h_full()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |root, event: &MouseDownEvent, window, cx| {
@@ -2486,9 +2565,31 @@ impl AttachedFrame {
             )
             .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
             .child(Label::new("Calculation Pad").text_size(px(metrics.heading_text_size)));
+        let pad_to_toggle = view.clone();
+        let collapse_button = Button::new("calculation-pad-floating-collapse")
+            .label(if collapsed { "▶" } else { "▼" })
+            .accessibility_label(if collapsed { "Expand Calculation Pad" } else { "Collapse Calculation Pad" })
+            .small()
+            .ghost()
+            .w(px(28.0))
+            .px_0()
+            .track_focus(&view.read(cx).attached_title_focus)
+            .tab_stop(true)
+            .disabled(view.read(cx).attached_collapse_disabled())
+            .on_click(cx.listener(move |_, _, window, cx| {
+                let pad = pad_to_toggle.clone();
+                window.defer(cx, move |window, app| {
+                    let _ = pad.update(app, |view, cx| view.toggle_attached_collapse(mount, window, cx));
+                });
+            }));
         let pad_to_close = view.clone();
         let close_button = Button::new("calculation-pad-floating-close")
-            .label("Close")
+            .label("×")
+            .accessibility_label("Close Calculation Pad")
+            .small()
+            .ghost()
+            .w(px(28.0))
+            .px_0()
             .disabled(close_disabled)
             .on_click(cx.listener(move |_, _, window, cx| {
                 let pad = pad_to_close.clone();
@@ -2498,14 +2599,20 @@ impl AttachedFrame {
                     });
                 });
             }));
+        let focused = view.read(cx).owns_floating_focus(window, cx);
         let title_bar = div()
             .id("calculation-pad-floating-titlebar")
+            .role(Role::Group)
+            .aria_label("Calculation Pad title bar")
             .flex()
             .flex_shrink_0()
             .items_center()
             .w_full()
-            .h(px(36.0))
-            .bg(appearance::to_hsla(palette.panel_surface))
+            .h(px(ATTACHED_TITLE_HEIGHT))
+            .px(px(metrics.panel_padding))
+            .bg(appearance::to_hsla(if focused { palette.control_active_fill } else { palette.panel_surface }))
+            .text_color(appearance::to_hsla(palette.primary_text))
+            .child(collapse_button)
             .child(title_drag_region)
             .child(close_button);
         let key = floating_workspace::CALCULATION_PAD_WINDOW;
@@ -2583,12 +2690,11 @@ impl AttachedFrame {
                 }
             }))
             .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
-        let focused = view.read(cx).owns_floating_focus(window, cx);
         let frame = floating_workspace::floating_frame(
             SharedString::from("calculation-pad-floating-frame"),
             SharedString::from("Calculation Pad floating window"),
-            fitted,
-            appearance::to_hsla(palette.panel_surface),
+            fitted.relative_to(workspace_origin),
+            appearance::to_hsla(palette.window_surface),
             appearance::to_hsla(if focused {
                 palette.focus
             } else {
@@ -2604,7 +2710,7 @@ impl AttachedFrame {
                 .min_h(px(0.0))
                 .min_w(px(0.0))
                 .overflow_hidden()
-                .child(
+                .when(!collapsed, |body| body.child(
                     div()
                         .id("calculation-pad-floating-scroll")
                         .flex()
@@ -2615,8 +2721,7 @@ impl AttachedFrame {
                         .overflow_y_scroll()
                         .track_scroll(&body_scroll)
                         .child(view.clone()),
-                )
-                .child(resize_handle),
+                ).child(resize_handle)),
         )
         .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
             root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
@@ -2886,13 +2991,14 @@ impl CalculationPadView {
                         {
                             return;
                         }
-                        let Some(bounds) = view.results_scroll.bounds_for_item(position)
-                            .filter(|bounds| bounds.intersects(&view.results_scroll.bounds()))
+                        let Some(anchor) = view.results_scroll.bounds_for_item(position)
+                            .and_then(|bounds| result_menu_keyboard_anchor(
+                                bounds, view.results_scroll.bounds(), view.results_scroll.offset(),
+                            ))
                         else {
                             return;
                         };
-                        let position = point(bounds.left(), bounds.bottom());
-                        if view.open_result_menu(basis, id, &key_mount, revision, position, true, window, cx) {
+                        if view.open_result_menu(basis, id, &key_mount, revision, anchor, true, window, cx) {
                             window.prevent_default();
                             cx.stop_propagation();
                         }
@@ -3198,7 +3304,7 @@ impl RootWindow {
             if was_closed {
                 view.reopen_attached(root_window, root_native, window, cx);
             } else {
-                view.editor.focus_handle(cx).focus(window, cx);
+                view.focus_content(window, cx);
             }
             cx.notify();
         });
@@ -3279,6 +3385,27 @@ mod tests {
         copy_basis_is_current, copy_payload, current_provider, document_receipt_current,
         transition_format_allowed, transition_work_is_clear,
     };
+
+    #[test]
+    fn result_menu_keyboard_anchor_uses_visible_scrolled_row() {
+        use super::{Bounds, point, px, result_menu_keyboard_anchor};
+
+        let viewport = Bounds::from_corners(point(px(40.), px(100.)), point(px(440.), px(400.)));
+        let row = Bounds::from_corners(point(px(34.), px(1000.)), point(px(460.), px(1042.)));
+
+        assert_eq!(
+            result_menu_keyboard_anchor(row, viewport, point(px(0.), px(-800.))),
+            Some(point(px(40.), px(242.))),
+        );
+        assert_eq!(
+            result_menu_keyboard_anchor(row, viewport, point(px(0.), px(-600.))),
+            None,
+        );
+        assert_eq!(
+            result_menu_keyboard_anchor(row, viewport, point(px(0.), px(-620.))),
+            Some(point(px(40.), px(400.))),
+        );
+    }
 
     #[test]
     fn source_navigation_rejects_stale_basis_queued_edit_and_composition() {
