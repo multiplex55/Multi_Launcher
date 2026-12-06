@@ -94,3 +94,12 @@ The locked December 1, 2026 GPUI candidate over `9d268d293` (SHA-256 `AB1398ED2C
 Checked Window Switch to an owned Character Map window hid the launcher. The [462 × 392 native confirmation](gpui/restart-footer-native-compact.jpg) opened inside the exact Settings HWND and left the launcher hidden. Cancel left that host live. A fresh dirty weight of 1.29 was refused with footer guidance while the only visible GPUI HWND remained Settings and the persisted weight stayed 1.2. Restoring 1.2 and confirming retired the old Settings and launcher. Exactly one stock egui process opened the same profile and showed Fuzzy weight 1.2 in the remembered native presentation. Character Map stayed open throughout the handoff. GPUI logged an active-status notification and an invalid HWND event during retirement. The Windows replay confirmed normal transition and readback. The stock reverse action is in the [matched compact footer](egui/restart-footer-native-compact.jpg).
 
 Nextest run `46af0af8-5db5-4bd0-8ea1-0b6fd1f56f73` passed exact restart approval and cancellation, stale deferred-worker refusal, and admitted native retirement within the six selected tests.
+
+## Follow mouse save and cancel
+
+On December 5, 2026 both frontends ran from the same stable executable (SHA-256 `DC59AAC066B4FB875F274B52A51BCB5CFF6E761486CCD816A65EC80E323D35E6`), with identical disposable starting settings and both Paste Sequences shortcuts disabled. In each docked Settings panel, typing **follow mouse** and pressing Enter exposed the placement controls. Checking Follow mouse cleared Use static position and hid its coordinate fields. Save left the launcher at (37, 30), 1516 × 937. Both profiles persisted Follow mouse enabled, static placement disabled, and null static position and size. Cancel after reversing Follow mouse in the draft preserved those saved values.
+
+- [egui after Save](egui/dec05-placement-follow-saved.jpg)
+- [GPUI after Save](gpui/dec05-placement-follow-saved.jpg)
+
+The paired Save and Cancel results agree. The screenshots show different Settings placement, header controls, and Save button sizing. The next checked reveal and cross-frontend readback of this fixture remain open.
