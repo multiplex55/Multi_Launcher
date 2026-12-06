@@ -1,11 +1,15 @@
 //! Retained checked MultiManager source-path editor.
 use super::*;
+use super::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
+use gpui_kit::component::input::{NumberInput, NumberInputEvent, StepAction};
 use multi_launcher::settings::{
     MultiManagerDiagnostics, MultiManagerPaths, MultiManagerPathsError, MultiManagerPathsSnapshot,
 };
 
 pub(super) const WAIT: &str = "Save or Cancel MultiManager settings before closing.";
 const TITLE_HEIGHT: f32 = 42.0;
+const MIN_HOTKEY_POLL_MS: u64 = 10;
+const MAX_HOTKEY_POLL_MS: u64 = 5000;
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::MultiManagerPaths;
 pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -25,6 +29,35 @@ fn can_retire_for_workspace(
     dirty: bool,
 ) -> bool {
     !open || (!load_scheduled && !pending && !uncertain && !dirty)
+}
+
+fn hotkey_poll_readout(value: u64) -> u64 {
+    value.clamp(MIN_HOTKEY_POLL_MS, MAX_HOTKEY_POLL_MS)
+}
+
+fn parse_hotkey_poll_value(value: &str) -> Option<u64> {
+    value
+        .trim()
+        .parse::<i128>()
+        .ok()
+        .map(|value| {
+            value
+                .clamp(
+                    i128::from(MIN_HOTKEY_POLL_MS),
+                    i128::from(MAX_HOTKEY_POLL_MS),
+                ) as u64
+        })
+}
+
+fn hotkey_poll_value_for_save(value: &str, baseline: u64, edited: bool) -> Option<u64> {
+    if !edited {
+        return Some(hotkey_poll_readout(baseline));
+    }
+    parse_hotkey_poll_value(value)
+}
+
+fn hotkey_poll_is_dirty(value: &str, baseline: u64, edited: bool) -> bool {
+    edited && hotkey_poll_value_for_save(value, baseline, true) != Some(baseline)
 }
 
 pub(super) struct PathsView {
@@ -58,6 +91,8 @@ pub(super) struct PathsView {
     workspace: Entity<InputState>,
     bindings: Entity<InputState>,
     hotkey_poll: Entity<InputState>,
+    hotkey_poll_edited: bool,
+    hotkey_poll_drag: Option<NumberDrag>,
     _subscriptions: Vec<Subscription>,
     baseline: Option<MultiManagerPathsSnapshot>,
     status: Option<String>,
@@ -79,17 +114,62 @@ impl PathsView {
         let workspace = cx.new(|cx| InputState::new(window, cx).placeholder("Workspaces path"));
         let bindings = cx.new(|cx| InputState::new(window, cx).placeholder("Bindings path"));
         let hotkey_poll = cx.new(|cx| InputState::new(window, cx));
-        let subscriptions = [&workspace, &bindings, &hotkey_poll]
+        let mut subscriptions: Vec<_> = [&workspace, &bindings, &hotkey_poll]
             .into_iter()
             .map(|input| {
-                cx.subscribe(input, |view: &mut Self, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        view.revision = view.revision.wrapping_add(1);
-                        cx.notify();
+                let is_poll_input = input == &hotkey_poll;
+                cx.subscribe_in(input, window, move |view: &mut Self, source, event: &InputEvent, window, cx| {
+                    match event {
+                        InputEvent::Change => {
+                            if is_poll_input {
+                                view.hotkey_poll_edited = true;
+                                view.status = None;
+                            }
+                            view.revision = view.revision.wrapping_add(1);
+                            cx.notify();
+                        }
+                        InputEvent::PressEnter { .. } if is_poll_input => {
+                            if !view.hotkey_poll_control_current(source, window)
+                                || !view.hotkey_poll_editable(window, cx)
+                            {
+                                return;
+                            }
+                            match parse_hotkey_poll_value(&source.read(cx).value()) {
+                                Some(value) => {
+                                    view.status = None;
+                                    view.set_hotkey_poll(source, value, window, cx);
+                                }
+                                None => {
+                                    view.status = Some("Hotkey poll interval must be a number.".into());
+                                }
+                            }
+                            view.focus.focus(window, cx);
+                            cx.notify();
+                        }
+                        _ => {}
                     }
                 })
             })
             .collect();
+        let hotkey_poll = hotkey_poll.clone();
+        let poll_steps = cx.subscribe_in(&hotkey_poll, window, |view: &mut Self, source, event: &NumberInputEvent, window, cx| {
+            let NumberInputEvent::Step(step) = event;
+            if !view.hotkey_poll_control_current(source, window)
+                || !view.hotkey_poll_editable(window, cx)
+            {
+                return;
+            }
+            let current = parse_hotkey_poll_value(&source.read(cx).value())
+                .unwrap_or_else(|| view.baseline.as_ref()
+                    .map(|baseline| hotkey_poll_readout(baseline.hotkey_poll_ms))
+                    .unwrap_or(MIN_HOTKEY_POLL_MS));
+            let next = match step {
+                StepAction::Increment => current.saturating_add(1),
+                StepAction::Decrement => current.saturating_sub(1),
+            }.clamp(MIN_HOTKEY_POLL_MS, MAX_HOTKEY_POLL_MS);
+            view.set_hotkey_poll(source, next, window, cx);
+        });
+        subscriptions.push(poll_steps);
         Self {
             open: true,
             pending: false,
@@ -121,6 +201,8 @@ impl PathsView {
             workspace,
             bindings,
             hotkey_poll,
+            hotkey_poll_edited: false,
+            hotkey_poll_drag: None,
             _subscriptions: subscriptions,
             baseline: None,
             status: None,
@@ -146,7 +228,11 @@ impl PathsView {
                 || baseline.save_on_exit != self.save_on_exit
                 || baseline.hide_launcher_before_toggle != self.hide_launcher_before_toggle
                 || baseline.diagnostics != self.diagnostics
-                || self.hotkey_poll_value(cx) != Some(baseline.hotkey_poll_ms)
+                || hotkey_poll_is_dirty(
+                    &self.hotkey_poll.read(cx).value(),
+                    baseline.hotkey_poll_ms,
+                    self.hotkey_poll_edited,
+                )
         })
     }
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
@@ -165,10 +251,12 @@ impl PathsView {
         }
         self.open = false;
         self.load_scheduled = false;
+        self.hotkey_poll_drag = None;
         self.owner.retire();
         true
     }
     pub(super) fn revoke(&mut self) {
+        self.hotkey_poll_drag = None;
         if let Some(lease) = &self.lease {
             lease.store(false, Ordering::Release);
         }
@@ -363,8 +451,10 @@ impl PathsView {
                         view.hide_launcher_before_toggle = snapshot.hide_launcher_before_toggle;
                         view.diagnostics = snapshot.diagnostics;
                         view.hotkey_poll.update(cx, |input, cx| {
-                            input.set_value(snapshot.hotkey_poll_ms.to_string(), window, cx);
+                            input.set_value(hotkey_poll_readout(snapshot.hotkey_poll_ms).to_string(), window, cx);
                         });
+                        view.hotkey_poll_edited = false;
+                        view.hotkey_poll_drag = None;
                         view.revision = view.revision.wrapping_add(1);
                         view.baseline = Some(snapshot);
                         view.status = None;
@@ -428,6 +518,7 @@ impl PathsView {
         let entity = cx.entity_id();
         self.open = false;
         self.load_scheduled = false;
+        self.hotkey_poll_drag = None;
         self.owner.retire();
         self.clear_wait(cx);
         let root = self.root.clone();
@@ -491,10 +582,6 @@ impl PathsView {
         }
         true
     }
-    fn hotkey_poll_value(&self, cx: &App) -> Option<u64> {
-        self.hotkey_poll.read(cx).value().trim().parse().ok()
-    }
-
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending || self.uncertain || !self.current(window, cx) {
             return;
@@ -503,6 +590,20 @@ impl PathsView {
             return;
         };
         self.body_scroll.scroll_to_bottom();
+        let Some(hotkey_poll_ms) = hotkey_poll_value_for_save(
+            &self.hotkey_poll.read(cx).value(),
+            baseline.hotkey_poll_ms,
+            self.hotkey_poll_edited,
+        ) else {
+            self.status = Some("Hotkey poll interval must be a number.".into());
+            cx.notify();
+            return;
+        };
+        if self.hotkey_poll_edited {
+            let value = hotkey_poll_ms.to_string();
+            self.hotkey_poll
+                .update(cx, |input, cx| input.set_value(value, window, cx));
+        }
         let desired = self.draft(cx);
         let auto_reconnect_on_load = self.auto_reconnect_on_load;
         let ignore_launcher_capture = self.ignore_launcher_capture;
@@ -511,13 +612,6 @@ impl PathsView {
         let save_on_exit = self.save_on_exit;
         let hide_launcher_before_toggle = self.hide_launcher_before_toggle;
         let diagnostics = self.diagnostics;
-        let Some(hotkey_poll_ms) = self.hotkey_poll_value(cx)
-            .filter(|value| *value == baseline.hotkey_poll_ms || (10..=5000).contains(value))
-        else {
-            self.status = Some("Hotkey poll interval must be 10–5000 ms.".into());
-            cx.notify();
-            return;
-        };
         let paths_changed = baseline.paths != desired;
         let Some(root) = self.root.upgrade() else {
             return;
@@ -570,7 +664,28 @@ impl PathsView {
         let host = self.host;
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, cx| { let _ = weak.update(cx, |view, cx| {
-            let allowed = view.pending && view.attempt == attempt && mount.is_current() && mount.matches(&view.mount) && view.baseline.as_ref() == Some(&baseline) && view.draft(cx) == desired && view.auto_reconnect_on_load == auto_reconnect_on_load && view.ignore_launcher_capture == ignore_launcher_capture && view.runtime_enabled == runtime_enabled && view.auto_save == auto_save && view.save_on_exit == save_on_exit && view.hide_launcher_before_toggle == hide_launcher_before_toggle && view.diagnostics == diagnostics && view.hotkey_poll_value(cx) == Some(hotkey_poll_ms) && lease.load(Ordering::Acquire) && focus.is_focused(window) && view.current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == revision;
+            let allowed = view.pending
+                && view.attempt == attempt
+                && mount.is_current()
+                && mount.matches(&view.mount)
+                && view.baseline.as_ref() == Some(&baseline)
+                && view.draft(cx) == desired
+                && view.auto_reconnect_on_load == auto_reconnect_on_load
+                && view.ignore_launcher_capture == ignore_launcher_capture
+                && view.runtime_enabled == runtime_enabled
+                && view.auto_save == auto_save
+                && view.save_on_exit == save_on_exit
+                && view.hide_launcher_before_toggle == hide_launcher_before_toggle
+                && view.diagnostics == diagnostics
+                && hotkey_poll_value_for_save(
+                    &view.hotkey_poll.read(cx).value(),
+                    baseline.hotkey_poll_ms,
+                    view.hotkey_poll_edited,
+                ) == Some(hotkey_poll_ms)
+                && lease.load(Ordering::Acquire)
+                && focus.is_focused(window)
+                && view.current(window, cx)
+                && view.visibility.request_revision.load(Ordering::Acquire) == revision;
             if !allowed { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some("Save was superseded; try again.".into()); view.clear_wait(cx); cx.notify(); return; }
             let worker_mount = mount.clone(); let worker_lease = lease.clone(); let worker_visibility = visibility.clone();
             let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || worker_mount.is_current() && worker_lease.load(Ordering::Acquire) && !admission.is_fenced() && current_foreground_identity() == Some(native.identity) && json_utility::native_host_current(&worker_visibility, revision, Some(native), false));
@@ -603,7 +718,7 @@ impl PathsView {
                                 root.configure_multi_manager_hotkeys();
                                 cx.notify(); true
                             }).unwrap_or(false);
-                            if adopted { view.baseline = Some(ack.snapshot); view.revision = view.revision.wrapping_add(1); view.status = Some("MultiManager settings saved.".into()); } else { view.uncertain = true; view.status = Some("Settings saved; close and relaunch to apply them.".into()); }
+                            if adopted { view.baseline = Some(ack.snapshot); view.hotkey_poll_edited = false; view.revision = view.revision.wrapping_add(1); view.status = Some("MultiManager settings saved.".into()); } else { view.uncertain = true; view.status = Some("Settings saved; close and relaunch to apply them.".into()); }
                         }
                         Ok(Err(MultiManagerPathsError::CommittedUnverified(error))) => { view.uncertain = true; view.status = Some(format!("MultiManager settings may have been saved: {error}. Cancel and relaunch.")); }
                         Ok(Err(error)) => view.status = Some(error.to_string()),
@@ -748,6 +863,152 @@ impl PathsView {
         }
     }
 
+    fn hotkey_poll_control_current(&self, input: &Entity<InputState>, window: &Window) -> bool {
+        self.hotkey_poll == *input && self.host.window_id() == window.window_handle().window_id()
+    }
+
+    fn hotkey_poll_editable(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        !self.pending
+            && !self.uncertain
+            && self.baseline.is_some()
+            && self.current(window, cx)
+    }
+
+    fn set_hotkey_poll(
+        &mut self,
+        input: &Entity<InputState>,
+        value: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.hotkey_poll_control_current(input, window) || !self.hotkey_poll_editable(window, cx) {
+            return;
+        }
+        let value = value.clamp(MIN_HOTKEY_POLL_MS, MAX_HOTKEY_POLL_MS);
+        let next = value.to_string();
+        if input.read(cx).value() != next {
+            self.hotkey_poll_edited = true;
+            self.status = None;
+            self.revision = self.revision.wrapping_add(1);
+            input.update(cx, |input, cx| input.set_value(next, window, cx));
+            cx.notify();
+        }
+    }
+
+    #[inline(never)]
+    fn render_hotkey_poll(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let input = self.hotkey_poll.clone();
+        let owner = cx.entity().downgrade();
+        let press_owner = owner.clone();
+        let motion_owner = owner.clone();
+        let release_owner = owner;
+        let press_input = input.clone();
+        let motion_input = input.clone();
+        let release_input = input.clone();
+        let mount = self.mount.clone();
+        let motion_mount = mount.clone();
+        let release_mount = mount.clone();
+        let capture = number_drag_area(
+            move |event, window, app| {
+                let _ = press_owner.update(app, |view, cx| {
+                    if !mount.is_current()
+                        || !mount.matches(&view.mount)
+                        || !view.hotkey_poll_control_current(&press_input, window)
+                        || !view.hotkey_poll_editable(window, cx)
+                        || press_input.focus_handle(cx).is_focused(window)
+                    {
+                        return;
+                    }
+                    let value = press_input.read(cx).value().trim().parse::<u64>()
+                        .ok()
+                        .or_else(|| view.baseline.as_ref().map(|baseline| {
+                            hotkey_poll_readout(baseline.hotkey_poll_ms)
+                        }))
+                        .unwrap_or(MIN_HOTKEY_POLL_MS);
+                    view.hotkey_poll_drag = Some(NumberDrag::new(
+                        event.position,
+                        value as f64,
+                        1.0,
+                        Precision::Whole,
+                        MIN_HOTKEY_POLL_MS as f64..=MAX_HOTKEY_POLL_MS as f64,
+                    ));
+                    window.prevent_default();
+                    cx.stop_propagation();
+                });
+            },
+            move |event, inside, window, app| {
+                let _ = motion_owner.update(app, |view, cx| {
+                    if !view.hotkey_poll_control_current(&motion_input, window) {
+                        return;
+                    }
+                    let admitted = event.pressed_button == Some(MouseButton::Left)
+                        && motion_mount.is_current()
+                        && motion_mount.matches(&view.mount)
+                        && view.hotkey_poll_editable(window, cx);
+                    if !admitted {
+                        view.hotkey_poll_drag = None;
+                        return;
+                    }
+                    let value = view.hotkey_poll_drag.as_mut().and_then(|drag| {
+                        drag.update(
+                            event.position,
+                            inside,
+                            event.modifiers.shift,
+                            window.scale_factor(),
+                        )
+                    });
+                    if let Some(value) = value {
+                        view.set_hotkey_poll(&motion_input, value as u64, window, cx);
+                    }
+                });
+            },
+            move |event, inside, window, app| {
+                let _ = release_owner.update(app, |view, cx| {
+                    if !view.hotkey_poll_control_current(&release_input, window)
+                        || !release_mount.is_current()
+                        || !release_mount.matches(&view.mount)
+                    {
+                        return;
+                    }
+                    let Some(drag) = view.hotkey_poll_drag.take() else {
+                        return;
+                    };
+                    if !view.hotkey_poll_editable(window, cx) {
+                        return;
+                    }
+                    if drag.is_click(event.position, inside) {
+                        release_input.focus_handle(cx).focus(window, cx);
+                        release_input.update(cx, |input, cx| input.select_all(window, cx));
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                });
+            },
+        );
+        let focused = input.focus_handle(cx).is_focused(window);
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(Label::new("Hotkey poll interval").text_size(px(13.0)))
+            .child(
+                div()
+                    .relative()
+                    .w(px(72.0))
+                    .h(px(28.0))
+                    .child(
+                        NumberInput::new(&input)
+                            .small()
+                            .stepper(false)
+                            .h(px(28.0))
+                            .disabled(self.pending || self.uncertain || self.baseline.is_none())
+                            .when(!focused, |input| input.suffix(Label::new("ms")))
+                            .accessibility_label("Hotkey poll interval in milliseconds"),
+                    )
+                    .child(capture),
+            )
+    }
+
     fn save_preference(
         &self,
         id: &'static str,
@@ -820,20 +1081,7 @@ impl PathsView {
             .child(self.save_preference("mm-developer-debugging", "Developer debugging",
                 self.diagnostics.developer_debugging,
                 |view, checked, _| view.diagnostics.developer_debugging = checked, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .child(Label::new("Hotkey poll interval").text_size(px(13.0)))
-                    .child(div().w(px(54.0)).child(
-                        Input::new(&self.hotkey_poll).small()
-                            .aria_label("Hotkey poll interval in milliseconds")
-                            .readonly(self.pending || self.uncertain || self.baseline.is_none()),
-                    ))
-                    .child(Label::new("ms").text_size(px(13.0))),
-            )
+            .child(self.render_hotkey_poll(window, cx))
             .child(
                 Checkbox::new(SharedString::from(format!("mm-auto-reconnect-{:?}-{revision}", cx.entity_id())))
                     .checked(checked)
@@ -1239,7 +1487,10 @@ fn floating_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::can_retire_for_workspace;
+    use super::{
+        can_retire_for_workspace, hotkey_poll_is_dirty, hotkey_poll_readout,
+        hotkey_poll_value_for_save,
+    };
 
     #[test]
     fn workspace_admission_rejects_scheduled_load_pending_dirty_or_uncertain_paths() {
@@ -1249,5 +1500,25 @@ mod tests {
         assert!(!can_retire_for_workspace(true, false, false, false, true));
         assert!(!can_retire_for_workspace(true, false, true, false, false));
         assert!(!can_retire_for_workspace(true, false, false, true, false));
+    }
+
+    #[test]
+    fn explicit_save_clamps_an_untouched_legacy_interval_without_marking_it_dirty() {
+        assert_eq!(hotkey_poll_readout(1), 10);
+        assert_eq!(hotkey_poll_readout(250), 250);
+        assert_eq!(hotkey_poll_readout(6000), 5000);
+        assert_eq!(hotkey_poll_value_for_save("10", 1, false), Some(10));
+        assert!(!hotkey_poll_is_dirty("10", 1, false));
+    }
+
+    #[test]
+    fn intentional_poll_interval_edits_clamp_and_validate() {
+        assert_eq!(hotkey_poll_value_for_save("-1", 250, true), Some(10));
+        assert_eq!(hotkey_poll_value_for_save("+250", 250, true), Some(250));
+        assert_eq!(hotkey_poll_value_for_save("1", 250, true), Some(10));
+        assert_eq!(hotkey_poll_value_for_save("250", 250, true), Some(250));
+        assert_eq!(hotkey_poll_value_for_save("6000", 250, true), Some(5000));
+        assert_eq!(hotkey_poll_value_for_save("pending", 250, true), None);
+        assert!(hotkey_poll_is_dirty("pending", 250, true));
     }
 }

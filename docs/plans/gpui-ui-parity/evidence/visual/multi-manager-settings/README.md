@@ -92,3 +92,17 @@ The stable launcher (SHA-256 `D61E9EF642A190EFBE81AAF5BF2EBF4EE38F06808D8EDE6428
 After closing Settings, 24 short Computer Use chords per frontend left the last-hotkey indicator at none in both. This replay measures host status and does not include a bound movable fixture. Positive native activation before Save stays open pending supported input that can hold the entire chord across a poll. The older held-chord evidence remains applicable to saved runtime enablement. [egui status](egui/dec05-live-hotkey-status.jpg) · [GPUI status](gpui/dec05-live-hotkey-status.jpg)
 
 The shared fixture seeded 1 ms to probe the controller timing. Egui displayed the stock 10 ms minimum, while GPUI displayed the persisted 1 ms even though its poller clamps to the valid runtime range. The stock numeric control also supports drag and places the unit inside the control. These are separate Settings parity gaps.
+
+### Stock poll interval reference
+
+The stock compact control displays the number and ms suffix together. One click entered text editing and selected the bare number. Enter accepted 250 and a 40-pixel controller drag produced 260. Ordinary wheel input scrolled to Save. The disposable settings file kept Enabled false and stored 260, and reopening the same profile showed 260 ms. [Selected editor](egui/dec05-poll-edit.jpg) · [Drag result](egui/dec05-poll-drag.jpg) · [Relaunch readback](egui/dec05-poll-readback.jpg)
+
+### GPUI poll interval replay
+
+Configured planner, implementer and reviewer roles delivered the bounded Settings control change. The locked candidate SHA-256 was `2162AD4BA5357C20132474A522B050A273DDCAB4E342E46334301D781A9B7214`. All five targeted Windows Nextest cases passed. The reference captures above remain applicable to the unchanged stock implementation.
+
+On Windows, GPUI click selected the bare value, Up stepped 249 to 250, and Enter returned to the millisecond readout. A horizontal drag reached 260, and wheel scrolling reached Save. Settings were byte-identical to the seed before Save. Explicit Save changed only the poll interval in the parsed settings, kept the workspace and bindings files byte-identical, and stock egui on the same artifact read 260 from the GPUI-saved file. [GPUI editor](gpui/dec05-poll-edit.jpg) · [Enter result](gpui/dec05-poll-enter.jpg) · [Drag result](gpui/dec05-poll-drag.jpg) · [Saved Settings](gpui/dec05-poll-saved.jpg) · [egui readback](egui/dec05-poll-gpui-readback.jpg)
+
+Both modes display legacy 1 ms as 10 ms and serialize 10 ms on explicit Save alongside a change to Show force recapture prompt. The stock serializer also writes two existing false defaults explicitly, while GPUI preserves their omission. [GPUI legacy Save](gpui/dec05-poll-legacy.jpg)
+
+The field widths and vertical placement differ, and the same nominal controller drag produced a different delta in the two frontends. Shift precision and positive live hotkey activation before Save remain open.
