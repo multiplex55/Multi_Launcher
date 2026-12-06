@@ -2201,6 +2201,13 @@ impl CalculationPadView {
             return false;
         }
 
+        if transition_is_revealed
+            && self.message.as_deref()
+                == Some("Enter a name in Save As, then choose Save Copy to continue.")
+        {
+            self.message = None;
+        }
+
         self.set_document_panel(DocumentPanel::Closed);
         self.result_context = None;
         self.result_menu = None;
@@ -3814,43 +3821,21 @@ impl CalculationPadView {
                     for document in &self.documents {
                         let id = document.id;
                         let open_receipt = receipt.clone();
+                        let row = format!(
+                            "{} · {} lines · {} bytes",
+                            document.name,
+                            document.line_count, document.source_bytes
+                        );
                         let accessible_row = format!(
                             "{}, {} lines, {} bytes",
                             document.name, document.line_count, document.source_bytes
                         );
-                        let name = document.name.clone();
-                        let metadata = format!(
-                            "{} lines · {} bytes",
-                            document.line_count, document.source_bytes
-                        );
                         rows = rows.child(
                             Button::new(SharedString::from(format!("pad-open-{id}")))
+                                .label(row)
                                 .accessibility_label(accessible_row)
                                 .small()
                                 .ghost()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .flex()
-                                        .flex_col()
-                                        .items_start()
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .min_w(px(0.0))
-                                                .text_ellipsis()
-                                                .child(name),
-                                        )
-                                        .child(
-                                            Label::new(metadata)
-                                                .w_full()
-                                                .min_w(px(0.0))
-                                                .text_size(px(11.0))
-                                                .text_color(cx.theme().muted_foreground)
-                                                .whitespace_normal(),
-                                        ),
-                                )
                                 .disabled(controls_pending || self.format.busy)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     if view.document_panel_receipt_is_current(
