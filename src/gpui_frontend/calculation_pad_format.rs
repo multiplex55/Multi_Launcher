@@ -2,7 +2,8 @@
 use super::*;
 use multi_launcher::settings::{
     CalculationPadDisplayPreferences, CalculationPadFormatError, CalculationPadFormatSnapshot,
-    CalculationPadResultFormat,
+    CalculationPadResultFormat, CalculationPadSourceDisplay,
+    CalculationPadSourceDisplayError, CalculationPadSourceDisplaySnapshot,
 };
 
 pub(super) struct FormatOwner {
@@ -17,6 +18,21 @@ pub(super) struct FormatOwner {
     pub blur: Option<Subscription>,
     pub activation: Option<Subscription>,
     pub focus: [FocusHandle; 10],
+    pub source_display: SourceDisplayOwner,
+}
+
+pub(super) struct SourceDisplayOwner {
+    pub baseline: Option<CalculationPadSourceDisplaySnapshot>,
+    pub pending: Option<CalculationPadSourceDisplay>,
+    pub loading: bool,
+    pub busy: bool,
+    pub uncertain: bool,
+    pub conflicted: bool,
+    pub revision: u64,
+    pub status: Option<String>,
+    pub lease: Option<Arc<AtomicBool>>,
+    pub blur: Option<Subscription>,
+    pub activation: Option<Subscription>,
 }
 impl FormatOwner {
     pub fn new(cx: &mut Context<CalculationPadView>) -> Self {
@@ -32,6 +48,19 @@ impl FormatOwner {
             blur: None,
             activation: None,
             focus: std::array::from_fn(|_| cx.focus_handle()),
+            source_display: SourceDisplayOwner {
+                baseline: None,
+                pending: None,
+                loading: false,
+                busy: false,
+                uncertain: false,
+                conflicted: false,
+                revision: 0,
+                status: None,
+                lease: None,
+                blur: None,
+                activation: None,
+            },
         }
     }
 }
@@ -45,14 +74,25 @@ impl FormatOwner {
             })
     }
     pub fn display(&self) -> CalculationPadDisplayPreferences {
-        self.baseline
+        let mut display = self.baseline
             .as_ref()
             .map_or_else(CalculationPadDisplayPreferences::default, |snapshot| {
                 snapshot.display
-            })
+            });
+        if let Some(source) = self.source_display.display() {
+            display.line_numbers = source.line_numbers;
+            display.word_wrap = source.word_wrap;
+        }
+        display
+    }
+    pub fn source_display(&self) -> Option<CalculationPadSourceDisplay> {
+        self.source_display.display()
     }
     pub fn revoke(&self) {
         if let Some(lease) = &self.lease {
+            lease.store(false, Ordering::Release);
+        }
+        if let Some(lease) = &self.source_display.lease {
             lease.store(false, Ordering::Release);
         }
     }
@@ -61,6 +101,19 @@ impl FormatOwner {
         self.lease = None;
         self.blur = None;
         self.activation = None;
+    }
+
+    fn settle_source_display(&mut self) {
+        self.source_display.busy = false;
+        self.source_display.lease = None;
+        self.source_display.blur = None;
+        self.source_display.activation = None;
+    }
+}
+
+impl SourceDisplayOwner {
+    pub fn display(&self) -> Option<CalculationPadSourceDisplay> {
+        self.pending.or_else(|| self.baseline.as_ref().map(|snapshot| snapshot.display))
     }
 }
 impl CalculationPadView {
@@ -150,6 +203,369 @@ impl CalculationPadView {
         .detach();
         cx.notify();
     }
+
+    pub(super) fn load_source_display_if_missing(&mut self, cx: &mut Context<Self>) {
+        if self.format.source_display.baseline.is_none()
+            || self.format.source_display.conflicted
+        {
+            self.load_source_display(cx);
+        }
+    }
+
+    pub(super) fn load_source_display(&mut self, cx: &mut Context<Self>) {
+        if self.format.source_display.loading
+            || self.format.source_display.busy
+            || self.format.source_display.uncertain
+            || self.pending_copy
+            || self.transition_pending
+            || !self.open
+            || self.session.as_ref().is_none_or(|session| session.pending_transition().is_some())
+        {
+            return;
+        }
+        let Some(host_authority) = self.host_authority_receipt() else {
+            self.format.source_display.status = Some(
+                "Calculation Pad's native window could not be verified for Source display.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let (receiver, permit) = {
+            let root = root.read(cx);
+            let Some(permit) = root.restart_admission.admit() else {
+                return;
+            };
+            match root
+                .settings_save_workers
+                .begin_calculation_pad_source_display_read(root.settings_path.clone())
+            {
+                Ok(receiver) => (receiver, permit),
+                Err(error) => {
+                    self.format.source_display.status = Some(error);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        self.format.source_display.loading = true;
+        self.format.source_display.status = Some("Reading Source display…".into());
+        let mount = self.mount.clone();
+        let revision = self.format.source_display.revision;
+        let presentation_epoch = self.presentation_epoch;
+        let task = cx
+            .background_executor()
+            .spawn(async move { receiver.recv() });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let applied = weak.update(cx, |view, cx| {
+                if !mount.is_current()
+                    || !mount.matches(&view.mount)
+                    || !view.format.source_display.loading
+                    || view.format.source_display.revision != revision
+                {
+                    return None;
+                }
+                view.format.source_display.loading = false;
+                if !view.open
+                    || view.transition_pending
+                    || view.presentation_epoch != presentation_epoch
+                    || !host_authority.matches_view(view)
+                    || view.host.window_id() != host_authority.host
+                {
+                    view.format.source_display.revision =
+                        view.format.source_display.revision.wrapping_add(1).max(1);
+                    view.format.source_display.status = Some(
+                        "Source display read was superseded; retry from Config Menu.".into(),
+                    );
+                    view.settle_format_wait(cx);
+                    cx.notify();
+                    return None;
+                }
+                let previous_display = view.format.display();
+                let changed = match result {
+                    Ok(Ok(snapshot)) => {
+                        view.format.source_display.baseline = Some(snapshot);
+                        view.format.source_display.pending = None;
+                        view.format.source_display.uncertain = false;
+                        view.format.source_display.conflicted = false;
+                        view.format.source_display.status = None;
+                        let current = view.format.display();
+                        previous_display.line_numbers != current.line_numbers
+                            || previous_display.word_wrap != current.word_wrap
+                    }
+                    Ok(Err(error)) => {
+                        view.format.source_display.status = Some(error.to_string());
+                        view.format.source_display.conflicted =
+                            view.format.source_display.baseline.is_some();
+                        false
+                    }
+                    Err(error) => {
+                        view.format.source_display.status =
+                            Some(format!("Source display read failed: {error}"));
+                        view.format.source_display.conflicted =
+                            view.format.source_display.baseline.is_some();
+                        false
+                    }
+                };
+                view.format.source_display.revision =
+                    view.format.source_display.revision.wrapping_add(1).max(1);
+                let source_revision = view.format.source_display.revision;
+                view.settle_format_wait(cx);
+                cx.notify();
+                changed.then_some((view.host, previous_display, source_revision))
+            });
+            if let Ok(Some((host, previous_display, revision))) = applied
+                && let Some(view_entity) = weak.upgrade()
+            {
+                let current_mount = mount.clone();
+                let current_host_authority = host_authority.clone();
+                let _ = update_kit_window_content(host, &view_entity, cx, |view, window, cx| {
+                    if current_mount.is_current()
+                        && current_mount.matches(&view.mount)
+                        && view.open
+                        && !view.transition_pending
+                        && view.presentation_epoch == presentation_epoch
+                        && view.format.source_display.revision == revision
+                        && current_host_authority.matches_view(view)
+                        && window.window_handle().window_id() == current_host_authority.host
+                    {
+                        view.apply_source_display_change(previous_display, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn save_source_display(
+        &mut self,
+        receipt: &super::ConfigMenuReceipt,
+        desired: CalculationPadSourceDisplay,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config_menu_action_is_current(receipt, window, cx)
+            || self.format.source_display.revision != receipt.source_display_revision
+            || self.format.source_display.loading
+            || self.format.source_display.busy
+            || self.format.source_display.uncertain
+            || self.format.source_display.conflicted
+        {
+            return;
+        }
+        let Some(baseline) = self.format.source_display.baseline.clone() else {
+            self.load_source_display(cx);
+            return;
+        };
+        if baseline.display == desired {
+            self.editor.focus_handle(cx).focus(window, cx);
+            return;
+        }
+        let Some(host_authority) = self.host_authority_receipt() else {
+            self.format.source_display.status = Some(
+                "Calculation Pad's native window could not be verified for Source display.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        if !host_authority.matches_view(self)
+            || !self.host_authority_is_current(&host_authority, window, cx)
+        {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let (permit, workers, path) = {
+            let root = root.read(cx);
+            let Some(permit) = root.restart_admission.admit() else {
+                return;
+            };
+            (
+                permit,
+                root.settings_save_workers.clone(),
+                root.settings_path.clone(),
+            )
+        };
+
+        let previous_display = self.format.display();
+        self.format.source_display.pending = Some(desired);
+        self.format.source_display.revision =
+            self.format.source_display.revision.wrapping_add(1).max(1);
+        let revision = self.format.source_display.revision;
+        self.format.source_display.busy = true;
+        self.format.source_display.status = Some("Saving Source display…".into());
+        self.editor.focus_handle(cx).focus(window, cx);
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        self.format.source_display.blur = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
+            blur.store(false, Ordering::Release)
+        }));
+        let active = lease.clone();
+        self.format.source_display.activation = Some(cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() {
+                active.store(false, Ordering::Release);
+            }
+        }));
+        self.format.source_display.lease = Some(lease.clone());
+        self.apply_source_display_change(previous_display, window, cx);
+
+        let mount = self.mount.clone();
+        let worker_mount = mount.clone();
+        let visibility = self.visibility.clone();
+        let admission = self.admission.clone();
+        let worker_host_authority = host_authority.clone();
+        let worker_lease = lease.clone();
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            worker_mount.is_current()
+                && worker_lease.load(Ordering::Acquire)
+                && !admission.is_fenced()
+                && worker_host_authority.worker_current(&visibility, &admission)
+        });
+        let (receiver, token) = match workers.begin_calculation_pad_source_display_save(
+            path,
+            baseline.clone(),
+            desired,
+            current,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                let current_display = self.format.display();
+                self.format.source_display.pending = None;
+                self.format.settle_source_display();
+                self.format.source_display.status = Some(error.clone());
+                self.message = Some(error);
+                self.apply_source_display_change(current_display, window, cx);
+                self.settle_format_wait(cx);
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { receiver.recv() });
+        let presentation_epoch = receipt.presentation_epoch;
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            workers.acknowledge_boolean_preference_save(token.id());
+            let settled = weak.update(cx, |view, cx| {
+                if !mount.is_current() || !mount.matches(&view.mount) {
+                    return None;
+                }
+                let source = &view.format.source_display;
+                let owns_operation = source.busy
+                    && source.revision == revision
+                    && source.baseline.as_ref() == Some(&baseline)
+                    && source.lease.as_ref().is_some_and(|current| Arc::ptr_eq(current, &lease));
+                if !owns_operation {
+                    return None;
+                }
+                let previous = view.format.display();
+                view.format.settle_source_display();
+                let mut reload = false;
+                match result {
+                    Ok(Ok(ack)) if ack.snapshot.display == desired => {
+                        view.format.source_display.baseline = Some(ack.snapshot);
+                        view.format.source_display.pending = None;
+                        view.format.source_display.uncertain = false;
+                        view.format.source_display.conflicted = false;
+                        view.format.source_display.status = None;
+                    }
+                    Ok(Ok(_)) => {
+                        view.format.source_display.pending = None;
+                        view.format.source_display.uncertain = true;
+                        view.format.source_display.status = Some(
+                            "Source display was saved but its acknowledgement did not match. Close Multi Launcher and manually relaunch.".into(),
+                        );
+                        view.message = view.format.source_display.status.clone();
+                    }
+                    Ok(Err(CalculationPadSourceDisplayError::CommittedUnverified(error))) => {
+                        view.format.source_display.uncertain = true;
+                        view.format.source_display.status = Some(format!(
+                            "Source display may have been saved: {error}. Close Multi Launcher and manually relaunch."
+                        ));
+                        view.message = view.format.source_display.status.clone();
+                    }
+                    Ok(Err(CalculationPadSourceDisplayError::Conflict)) => {
+                        view.format.source_display.pending = None;
+                        view.format.source_display.conflicted = true;
+                        view.format.source_display.status = Some(
+                            "Source display settings changed; refreshing the checked values.".into(),
+                        );
+                        view.message = view.format.source_display.status.clone();
+                        reload = true;
+                    }
+                    Ok(Err(CalculationPadSourceDisplayError::Canceled)) => {
+                        view.format.source_display.pending = None;
+                        view.format.source_display.status = None;
+                    }
+                    Ok(Err(error)) => {
+                        view.format.source_display.pending = None;
+                        view.format.source_display.status = Some(error.to_string());
+                        view.message = view.format.source_display.status.clone();
+                    }
+                    Err(error) => {
+                        view.format.source_display.pending = None;
+                        view.format.source_display.status = Some(format!(
+                            "Source display save failed: {error}"
+                        ));
+                        view.message = view.format.source_display.status.clone();
+                    }
+                }
+                view.format.source_display.revision =
+                    view.format.source_display.revision.wrapping_add(1).max(1);
+                let current = view.format.display();
+                let display_changed = previous.line_numbers != current.line_numbers
+                    || previous.word_wrap != current.word_wrap;
+                let host = view.host;
+                let current_mount = view.mount.clone();
+                let source_revision = view.format.source_display.revision;
+                view.settle_format_wait(cx);
+                cx.notify();
+                Some((
+                    host,
+                    previous,
+                    current_mount,
+                    source_revision,
+                    display_changed,
+                    reload,
+                ))
+            });
+            if let Ok(Some((host, previous, current_mount, source_revision, display_changed, reload))) = settled
+                && let Some(view_entity) = weak.upgrade()
+            {
+                let current_host_authority = host_authority.clone();
+                let _ = update_kit_window_content(host, &view_entity, cx, |view, window, cx| {
+                    if !current_mount.is_current()
+                        || !current_mount.matches(&view.mount)
+                        || !view.open
+                        || view.transition_pending
+                        || view.presentation_epoch != presentation_epoch
+                        || view.format.source_display.revision != source_revision
+                        || !current_host_authority.matches_view(view)
+                        || window.window_handle().window_id() != current_host_authority.host
+                    {
+                        return;
+                    }
+                    if display_changed {
+                        view.apply_source_display_change(previous, window, cx);
+                    }
+                    if reload {
+                        view.load_source_display(cx);
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn settle_format_wait(&self, cx: &mut Context<Self>) {
         if self.blocks_close() {
             return;
@@ -166,7 +582,8 @@ impl CalculationPadView {
         .detach();
     }
     pub(super) fn save_format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.format.busy
+        if self.document_panel != DocumentPanel::Closed
+            || self.format.busy
             || self.format.uncertain
             || self.format.conflicted
             || self.pending_copy

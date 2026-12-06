@@ -109,3 +109,16 @@ The matched locked artifact SHA-256 `B987E1D6DFD0A1EEB00A11D18EB3C92EFBC3E99B0C3
 Down and Right entered Document on the popped-out GPUI Pad, Escape dismissed the popup, and Dock retained the open CRLF document. [Native submenu](gpui/dec05-pad-final-popout-menu.jpg) · [Docked document](gpui/dec05-pad-final-docked.jpg)
 
 Escape closed stock Save As and kept the draft. The GPUI name field kept focus and its panel stayed open. Parent shortcut ownership while a document panel is active also requires correction. GPUI truncates the final bytes label on the stock CRLF fixture. Menu width, row height, selection color, and editor and result presentation still differ. [Stock after Escape](egui/dec05-pad-final-save-as-escape.jpg) · [GPUI after Escape](gpui/dec05-pad-final-save-as-escape.jpg)
+
+### Source display controls and document keyboard ownership
+
+On the matched locked artifact SHA-256 `87479F99B95B926ECE5BF1698A59D5B04B2443BC2C20390C3B054F3397DFB4AF`, both frontends used the same 42-term expression followed by `7 + 5`. Word wrap reflowed the long physical line and Line numbers removed the gutter. Both actions closed the popup and retained the dirty draft and results 4200 and 12. GPUI retained the view and draft through Pop Out and Dock. Both modes saved Line numbers off and Word wrap on after discarding their draft, with all other Calculation Pad display settings equal and the CRLF document byte-identical. GPUI restart and stock egui reading a copy of the GPUI profile restored those checks.
+
+- Source display menu [egui](egui/dec06-display-menu.jpg) · [GPUI](gpui/dec06-display-menu.jpg)
+- Wrap with physical line numbers [egui](egui/dec06-display-wrap.jpg) · [GPUI](gpui/dec06-display-wrap.jpg)
+- Wrap with numbers off [egui](egui/dec06-display-no-lines.jpg) · [GPUI](gpui/dec06-display-no-lines.jpg) · [After GPUI Dock](gpui/dec06-display-docked.jpg)
+- [GPUI after restart](gpui/dec06-display-restart.jpg) · [Stock reading GPUI settings](egui/dec06-display-readback.jpg)
+
+Escape dismissed the painted GPUI Save As panel. While Open was on screen, Ctrl+G and Ctrl+Z did not open Go or alter the source. Choosing the CRLF document from the dirty draft and selecting Save opened a focused naming field that accepted input without a click. The next Escape returned to the pending decision, and a fresh Escape kept the original draft. The compact row's stacked name and metadata still clip vertically, and the naming guidance briefly persists after dismissing the nested panel. [Chooser and shortcuts](gpui/dec06-display-open-fence.jpg) · [Dirty name field](gpui/dec06-display-dirty-name.jpg) · [Draft retained](gpui/dec06-display-dirty-escape.jpg)
+
+Focused launcher Nextest run `bebade13-b9cb-42d1-b6b1-929267ec7cca` passed 40 selected Pad, Find, Settings and placement tests with exit status 0. Menu width, typography and wrap breakpoints remain visibly different.
