@@ -1160,7 +1160,7 @@ impl SearchSettings {
     }
 
     fn render_shared_save(&self, cx: &Context<Self>) -> impl IntoElement {
-        let mut bar = div().id("settings-search-launcher-save-bar").flex().flex_col().gap_2()
+        let mut bar = div().id("settings-search-launcher-save-bar").flex().items_center()
             .when(self.draft.is_none(), |bar| bar.track_focus(&self.focus));
         if self.draft.is_some() {
             bar = bar.child(
@@ -1168,18 +1168,35 @@ impl SearchSettings {
                     .label(if self.pending.is_some() {
                         "Saving…"
                     } else {
-                        "Save Search and Launcher Settings"
+                        "Save"
                     })
+                    .accessibility_label("Save Search and Launcher Settings")
+                    .small()
                     .disabled(self.busy())
                     .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
             );
-        } else if self.reading {
-            bar = bar.child(Label::new("Reading Search and Launcher settings…"));
-        }
-        if let Some(status) = &self.status {
-            bar = bar.child(Label::new(status.clone()).id("settings-search-status"));
         }
         bar
+    }
+
+    fn render_shared_save_status(&self) -> AnyElement {
+        if !self.reading && self.status.is_none() {
+            return Empty.into_any_element();
+        }
+        let mut row = div()
+            .id("settings-search-save-acknowledgement")
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .min_w(px(0.0))
+            .max_w_full();
+        if self.reading {
+            row = row.child(Label::new("Reading Search and Launcher settings…"));
+        }
+        if let Some(status) = &self.status {
+            row = row.child(Label::new(status.clone()).id("settings-search-status"));
+        }
+        row.into_any_element()
     }
 }
 
@@ -1209,6 +1226,18 @@ impl RenderOnce for SharedSettingsSave {
             owner.sync_pending_controls(window, cx);
             owner.render_shared_save(cx).into_any_element()
         })
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct SharedSettingsSaveStatus {
+    pub owner: Entity<SearchSettings>,
+}
+
+impl RenderOnce for SharedSettingsSaveStatus {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.owner
+            .update(app, |owner, _| owner.render_shared_save_status())
     }
 }
 impl RootWindow {

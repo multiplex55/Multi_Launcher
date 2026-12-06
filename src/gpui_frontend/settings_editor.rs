@@ -13,6 +13,7 @@ pub(super) const FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
 };
 pub(super) const FLOATING_WIDTH: f32 = 640.0;
 const SETTINGS_RESIZE_HANDLE_SIZE: f32 = 26.0;
+const SETTINGS_TITLE_HEIGHT: f32 = 36.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SettingsOpenOrigin {
@@ -297,6 +298,7 @@ pub(super) struct SettingsEditorState {
     pub open: bool,
     pub status: Option<String>,
     pub restart_status: Option<String>,
+    attached_collapsed: bool,
     owner: utility_mount::MountOwner,
     mount: Option<utility_mount::MountReceipt>,
     presentation: Option<SettingsPresentation>,
@@ -350,6 +352,7 @@ impl SettingsEditorState {
         self.open = false;
         self.status = None;
         self.restart_status = None;
+        self.attached_collapsed = false;
         self.owner.retire();
         self.mount = None;
         self.presentation = None;
@@ -369,6 +372,18 @@ impl SettingsEditorState {
 
     pub(super) fn section_expanded(&self, section: MainSection) -> bool {
         self.disclosure.expanded[section.index()]
+    }
+
+    pub(super) fn attached_collapsed(&self) -> bool {
+        self.attached_collapsed
+    }
+
+    pub(super) fn set_attached_collapsed(&mut self, collapsed: bool) -> bool {
+        if self.attached_collapsed == collapsed {
+            return false;
+        }
+        self.attached_collapsed = collapsed;
+        true
     }
 
     pub(super) fn disclosure_revision(&self) -> u64 {
@@ -802,6 +817,7 @@ impl RenderOnce for SettingsEditorPanel {
         let visibility_revision = self.visibility_revision;
         let cancel_root = self.root.clone();
         let restart_root = self.root.clone();
+        let popout_root = self.root.clone();
         let cancel_mount = mount;
         let scroll = self.scroll.clone();
         let line_height = px(self.metrics.line_height);
@@ -839,6 +855,12 @@ impl RenderOnce for SettingsEditorPanel {
         let playback_save = self.disclosure.expanded[MainSection::PasteSequences.index()]
             .then(|| self.actions.clone()).flatten()
             .map(|owner| settings_actions::PastePlaybackSave { owner });
+        let search_save = self.search.as_ref().map(|owner| {
+            settings_search::SharedSettingsSave { owner: owner.clone() }
+        });
+        let search_save_status = self.search.as_ref().map(|owner| {
+            settings_search::SharedSettingsSaveStatus { owner: owner.clone() }
+        });
         let notes = self.actions.as_ref().map(|owner| settings_actions::NotesSettings { owner: owner.clone() }.into_any_element());
         let bodies = [
             self.hotkey.map(IntoElement::into_any_element),
@@ -859,9 +881,6 @@ impl RenderOnce for SettingsEditorPanel {
             let focus = self.section_focus[section.index()].clone();
             let return_focus = focus.clone();
             let label = section.label();
-            let shared_save = (section == MainSection::SearchResults).then(|| {
-                self.search.as_ref().map(|owner| settings_search::SharedSettingsSave { owner: owner.clone() })
-            }).flatten();
             Some(div().id(("settings-section", section.index())).flex().flex_col()
                 .child(div().flex().child(
                     Button::new(("settings-section-heading", section.index())).small().ghost()
@@ -882,7 +901,7 @@ impl RenderOnce for SettingsEditorPanel {
                         }),
                 ))
                 .when(expanded, |section| section.child(body))
-                .when_some(shared_save, |section, save| section.child(save)))
+            )
         });
         let content = div();
         let content = if let Some(reveal) = self.playback_reveal {
@@ -1083,6 +1102,13 @@ impl RenderOnce for SettingsEditorPanel {
             );
         let footer_padding = self.metrics.panel_padding;
         let resize_clearance = if self.attached { SETTINGS_RESIZE_HANDLE_SIZE } else { 0.0 };
+        let popout_button = Button::new("settings-floating-popout")
+            .label("Pop Out")
+            .small()
+            .disabled(self.busy)
+            .on_click(move |_, window, app| {
+                let _ = popout_root.update(app, |root, cx| root.start_settings_popout(window, cx));
+            });
         let footer = div()
             .id("settings-editor-footer")
             .flex()
@@ -1096,6 +1122,7 @@ impl RenderOnce for SettingsEditorPanel {
             .py_1()
             .child(
                 div().flex().items_center().gap_2()
+                .when_some(search_save, |row, save| row.child(save))
                 .when_some(playback_save, |row, save| row.child(save))
                 .child(
                     Button::new("settings-restart-in-egui")
@@ -1144,8 +1171,10 @@ impl RenderOnce for SettingsEditorPanel {
                                 window.remove_window();
                             }
                         }),
-                ),
+                )
+                .when(self.attached, |row| row.child(popout_button)),
             )
+            .when_some(search_save_status, |footer, status| footer.child(status))
             .children(self.restart_status.map(|status| {
                 div().id("settings-restart-status").max_h(px(88.0)).overflow_y_scroll()
                     .child(Label::new(status))
@@ -1166,6 +1195,7 @@ impl RenderOnce for SettingsEditorPanel {
 pub(super) fn render_attached_frame(
     root: &mut RootWindow,
     mount: floating_workspace::MountIdentity,
+    available: AppliedWindowSize,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
     cx: &mut Context<RootWindow>,
@@ -1175,14 +1205,19 @@ pub(super) fn render_attached_frame(
     {
         return None;
     }
-    let available = root.root_body_viewport
-        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let collapsed = root.settings_editor.attached_collapsed();
+    let workspace_origin = root.root_scroll.bounds().origin;
     let workspace = &mut root.floating_workspace;
     let preferred = workspace.preferred_size(FLOATING_KEY, default_size(available));
     let fitted = workspace.fitted_rect(FLOATING_KEY, preferred, available)?;
+    let fitted = if collapsed {
+        fitted.fit_title_only(SETTINGS_TITLE_HEIGHT, available)
+    } else {
+        fitted
+    };
     let title_capture = workspace.reserve_capture(FLOATING_KEY, mount, floating_workspace::PointerKind::Move)?;
     let resize_capture = workspace.reserve_capture(FLOATING_KEY, mount, floating_workspace::PointerKind::Resize)?;
-    Some(AttachedFrame { root: cx.weak_entity(), mount, fitted, title_capture, resize_capture, metrics, palette }
+    Some(AttachedFrame { root: cx.weak_entity(), mount, fitted, workspace_origin, collapsed, title_capture, resize_capture, metrics, palette }
         .into_any_element())
 }
 
@@ -1191,6 +1226,8 @@ struct AttachedFrame {
     root: WeakEntity<RootWindow>,
     mount: floating_workspace::MountIdentity,
     fitted: floating_workspace::FittedFloatingRect,
+    workspace_origin: Point<Pixels>,
+    collapsed: bool,
     title_capture: floating_workspace::PointerCapturePayload,
     resize_capture: floating_workspace::PointerCapturePayload,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
@@ -1214,7 +1251,8 @@ impl RenderOnce for AttachedFrame {
                 || root.settings_host.transition_pending()
                 || root.settings_host.recovery_pending();
             Some(floating_frame(
-                FLOATING_KEY, self.mount, self.fitted, self.title_capture, self.resize_capture,
+                FLOATING_KEY, self.mount, self.fitted, self.workspace_origin, self.collapsed,
+                self.title_capture, self.resize_capture,
                 root.settings_owner_focus_handle.clone(), root.settings_close_focus_handle.clone(),
                 root.settings_resize_focus_handle.clone(), busy, panel, self.palette, self.metrics, window, cx,
             ))
@@ -1227,6 +1265,8 @@ fn floating_frame(
     key: floating_workspace::FloatingWindowKey,
     mount: floating_workspace::MountIdentity,
     fitted: floating_workspace::FittedFloatingRect,
+    workspace_origin: Point<Pixels>,
+    collapsed: bool,
     title_capture: floating_workspace::PointerCapturePayload,
     resize_capture: floating_workspace::PointerCapturePayload,
     pane_focus: FocusHandle,
@@ -1242,7 +1282,7 @@ fn floating_frame(
     let title_payload = FloatingWorkspacePointerPayload {
         capture: title_capture,
         resize: None,
-        geometry: fitted,
+        geometry: if collapsed { fitted.drag_visible_size() } else { fitted },
     };
     let title_mouse_down = title_payload.clone();
     let title_drag = title_payload;
@@ -1255,7 +1295,12 @@ fn floating_frame(
     let resize_drag = resize_payload;
     let focused = owns_focus(&pane_focus, &close_focus, &resize_focus, window, cx);
     let close_button = Button::new("settings-floating-close")
-        .label("Close")
+        .label("×")
+        .accessibility_label("Close Settings")
+        .small()
+        .ghost()
+        .w(px(28.0))
+        .px_0()
         .disabled(busy)
         .track_focus(&close_focus)
         .tab_index(0)
@@ -1266,11 +1311,23 @@ fn floating_frame(
                 root.cancel_settings_editor(window, cx, true);
             }
         }));
-    let popout_button = Button::new("settings-floating-popout")
-        .label("Pop Out")
-        .disabled(busy)
-        .on_click(cx.listener(|root, _, window, cx| {
-            root.start_settings_popout(window, cx);
+    let collapse_button = Button::new("settings-floating-collapse")
+        .label(if collapsed { "▸" } else { "▾" })
+        .accessibility_label(if collapsed { "Expand Settings" } else { "Collapse Settings" })
+        .small()
+        .ghost()
+        .w(px(28.0))
+        .px_0()
+        .on_click(cx.listener(move |root, _, window, cx| {
+            if root.settings_attached_frame_mode(mount)
+                && root.floating_workspace.is_mounted(key, mount)
+            {
+                let currently_collapsed = root.settings_editor.attached_collapsed();
+                if root.settings_editor.set_attached_collapsed(!currently_collapsed) {
+                    window.refresh();
+                    cx.notify();
+                }
+            }
         }));
     let title_bar = div()
         .id("settings-floating-titlebar")
@@ -1280,11 +1337,12 @@ fn floating_frame(
         .flex_shrink_0()
         .items_center()
         .w_full()
-        .h(px(36.0))
+        .h(px(SETTINGS_TITLE_HEIGHT))
         .px(px(metrics.panel_padding))
         .gap_2()
         .bg(appearance::to_hsla(palette.panel_surface))
         .text_color(appearance::to_hsla(palette.primary_text))
+        .child(collapse_button)
         .child(
             div()
                 .id("settings-floating-drag-region")
@@ -1294,6 +1352,7 @@ fn floating_frame(
                 .flex_1()
                 .h_full()
                 .items_center()
+                .justify_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |root, event: &MouseDownEvent, window, cx| {
@@ -1309,7 +1368,6 @@ fn floating_frame(
                 .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
                 .child(Label::new("Settings").text_size(px(metrics.heading_text_size))),
         )
-        .child(popout_button)
         .child(close_button);
     let resize_handle = div()
         .id("settings-floating-resize-handle")
@@ -1352,10 +1410,19 @@ fn floating_frame(
             }
         }))
         .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
+    let body = div()
+        .id("settings-floating-content")
+        .relative()
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .when(!collapsed, |body| body.child(content).child(resize_handle));
     floating_workspace::floating_frame(
         SharedString::from("settings-floating-frame"),
         "Settings floating window",
-        fitted,
+        fitted.relative_to(workspace_origin),
         appearance::to_hsla(palette.panel_surface),
         appearance::to_hsla(if focused {
             palette.focus
@@ -1364,16 +1431,7 @@ fn floating_frame(
         }),
         metrics.corner_radius,
         title_bar,
-        div()
-            .id("settings-floating-content")
-            .relative()
-            .flex()
-            .flex_1()
-            .min_h(px(0.0))
-            .min_w(px(0.0))
-            .overflow_hidden()
-            .child(content)
-            .child(resize_handle),
+        body,
     )
     .track_focus(&pane_focus)
     .key_context("SettingsEditor")

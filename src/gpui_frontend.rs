@@ -7199,7 +7199,9 @@ impl RootWindow {
             )),
             floating_workspace::FloatingWindowKey::Settings => {
                 let available = self
-                    .root_body_viewport
+                    .floating_workspace
+                    .client_viewport_for(key)
+                    .or(self.root_body_viewport)
                     .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
                 Some((
                     settings_editor::FLOATING_MIN_SIZE,
@@ -10440,7 +10442,11 @@ impl RootWindow {
         }
         let mount = self.settings_editor.attach(host_window, native);
         self.settings_editor.status = None;
-        self.floating_workspace.mount_at_initial_position(settings_editor::FLOATING_KEY, mount, initial_position);
+        self.floating_workspace.mount_at_initial_position(
+            settings_editor::FLOATING_KEY,
+            mount,
+            initial_position.or(Some((16.0, 16.0))),
+        );
         panel_stack::promote(&mut self.panel_stack, Panel::Settings);
         if origin == SettingsOpenOrigin::Menu && self.settings_menu_open { self.root_menu_action_routed_focus = true; }
         self.settings_return_focus = Some(return_focus);
@@ -16167,7 +16173,17 @@ impl Render for RootWindow {
             regex_pin_focus_handle: self.regex_pin_focus_handle.clone(),
         };
         let floating_settings_frame = floating_settings_mount.and_then(|mount| {
-            settings_editor::render_attached_frame(self, mount, metrics, palette, cx)
+            settings_editor::render_attached_frame(
+                self,
+                mount,
+                AppliedWindowSize {
+                    width: viewport.width.as_f32(),
+                    height: viewport.height.as_f32(),
+                },
+                metrics,
+                palette,
+                cx,
+            )
         });
         let (floating_app_editor_frame, floating_app_editor_form_frame) =
             self.app_editor_attached_frames(cx, metrics, palette);

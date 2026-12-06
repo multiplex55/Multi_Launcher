@@ -119,3 +119,15 @@ The paired artifact SHA-256 `B987E1D6DFD0A1EEB00A11D18EB3C92EFBC3E99B0C36339BE91
 
 - [Stock reveal](egui/dec05-placement-follow-revealed.jpg)
 - [GPUI reveal](gpui/dec05-placement-follow-revealed.jpg)
+
+### Compact attached frame and footer
+
+Both frontends used the locked artifact SHA-256 `87479F99B95B926ECE5BF1698A59D5B04B2443BC2C20390C3B054F3397DFB4AF` with identical starting settings and a 1002 × 692 launcher. After Dock, both expanded Settings frames began at screenshot (17, 47) and measured 640 × 360. GPUI now places the compact Save at the left and Pop Out at the right of the footer controls. Searching for Follow mouse scrolled to the appropriate controls. Save wrote the same normalization in both profiles and left the launcher visible at the same location. GPUI Pop Out and Dock retained the checked state. Resizing at the bottom-right grip kept Save, Cancel, Pop Out and the acknowledgement reachable at minimum width. Cancel after reversing the option preserved the saved values.
+
+- Expanded frame [egui](egui/dec06-chrome-open.jpg) · [GPUI](gpui/dec06-chrome-open.jpg)
+- Follow mouse saved [egui](egui/dec06-chrome-save.jpg) · [GPUI](gpui/dec06-chrome-save.jpg)
+- [GPUI after Dock](gpui/dec06-chrome-dock.jpg) · [Minimum width](gpui/dec06-chrome-minimum.jpg)
+
+Stock collapses to about 149 × 43. GPUI still keeps full width and a shorter title row. The GPUI Save acknowledgement currently takes a line below the controls and moves them upward. Search instructions, title strip and body density also differ. [Collapsed egui](egui/dec06-chrome-collapsed.jpg) · [Collapsed GPUI](gpui/dec06-chrome-collapsed.jpg)
+
+The grouped focused launcher Nextest run `bebade13-b9cb-42d1-b6b1-929267ec7cca` completed with exit status 0 and 40 selected tests passed, including the Settings mount, geometry, disclosure, checked Save and placement tests.

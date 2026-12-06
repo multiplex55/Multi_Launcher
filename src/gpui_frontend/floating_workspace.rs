@@ -208,6 +208,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::MultiManager
                 | FloatingWindowKey::MultiManagerPaths
                 | FloatingWindowKey::CalculationPad
+                | FloatingWindowKey::Settings
                 | FloatingWindowKey::TodoView
         )
     }
@@ -948,6 +949,7 @@ mod tests {
         let second = workspace.fit_client_window(browse, preferred, None).unwrap();
         assert_eq!((second.fitted.x, second.fitted.y), (16.0, 352.0));
         assert_eq!(workspace.mounted_order(), vec![note, browse]);
+        assert_eq!(workspace.client_viewport_for(FloatingWindowKey::Settings), Some(viewport));
         assert!(workspace.client_viewport_for(HASH_GENERATOR_WINDOW).is_none());
 
         let drag = workspace.reserve_capture(note, mount(1), PointerKind::Move).unwrap();
