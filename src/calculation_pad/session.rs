@@ -13,7 +13,7 @@ use super::inspector::{
 };
 use super::persistence::{
     DocumentId, LineId, LoadedDocument, PadDocumentStore, PadDocumentSummary, PadStoreError,
-    StoredDocument, PadViewMetadata, DocumentOptions, DocumentProfile,
+    StoredDocument, PadViewMetadata, DocumentOptions, DocumentProfile, MAX_WATCHES,
 };
 use super::{IntegerMode, IntegerWidth, TypedInteger};
 use super::worker::{EvaluationStamp, EvaluationWorker, Request as EvaluationRequest};
@@ -67,6 +67,108 @@ pub struct CalculationPadUsageSnapshot {
     pub counter_availability: EvaluationCounterAvailability,
     pub limit_details: CalculationPadUsageLimitDetails,
 }
+
+/// Stable identity for one pinned Output Watch in the active document incarnation.
+///
+/// The serial is deliberately opaque: callers must retain the value returned by a
+/// projection instead of reconstructing identities from row positions or names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OutputWatchId {
+    incarnation: DocumentIncarnation,
+    serial: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputWatchMove {
+    Up,
+    Down,
+}
+
+/// A borrowed Output Watch row. `outcome` may refer to the latest displayed
+/// evaluation, which can be older than the active source.
+#[derive(Clone, Copy, Debug)]
+pub struct OutputWatchRow<'a> {
+    pub id: OutputWatchId,
+    pub name: &'a str,
+    pub outcome: Option<&'a LineOutcome>,
+}
+
+/// Read-only Output Watch presentation over the retained rows and cached results.
+#[derive(Debug)]
+pub struct OutputWatchSnapshot<'a> {
+    /// Basis of the evaluation currently displayed in the rows, if any.
+    pub displayed_basis: Option<super::EvaluationBasis>,
+    /// Basis of the active source and options, if a document is open.
+    pub current_basis: Option<super::EvaluationBasis>,
+    /// Exact basis accepted by `output_watch_value_for_copy`; absent for stale
+    /// results or while a document transition is pending.
+    pub copy_basis: Option<super::EvaluationBasis>,
+    pub status: EvaluationStatus,
+    /// Diagnostic attached to the displayed evaluation, if present.
+    pub diagnostic: Option<&'a DocumentDiagnostic>,
+    pub rows: Vec<OutputWatchRow<'a>>,
+}
+
+#[derive(Debug)]
+pub enum OutputWatchEditError {
+    Session(SessionError),
+    InvalidName,
+    DuplicateName,
+    LimitReached,
+    StaleWatch,
+    MetadataRejected(&'static str),
+}
+
+impl std::fmt::Display for OutputWatchEditError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Session(error) => std::fmt::Display::fmt(error, formatter),
+            Self::InvalidName => formatter.write_str("Enter a valid watch name."),
+            Self::DuplicateName => formatter.write_str("That name is already watched."),
+            Self::LimitReached => write!(formatter, "A document can have at most {MAX_WATCHES} watches."),
+            Self::StaleWatch => formatter.write_str("This watch changed; refresh the Output Watches view."),
+            Self::MetadataRejected(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for OutputWatchEditError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Session(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<SessionError> for OutputWatchEditError {
+    fn from(error: SessionError) -> Self {
+        Self::Session(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputWatchCopyError {
+    NoDocument,
+    PendingTransition,
+    StaleWatch,
+    StaleEvaluation,
+    UnavailableValue,
+}
+
+impl std::fmt::Display for OutputWatchCopyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::NoDocument => "No document is open.",
+            Self::PendingTransition => "Resolve the pending document transition first.",
+            Self::StaleWatch => "This watch is no longer available.",
+            Self::StaleEvaluation => "The displayed result is no longer current.",
+            Self::UnavailableValue => "This watch has no copyable value.",
+        })
+    }
+}
+
+impl std::error::Error for OutputWatchCopyError {}
 
 pub(super) fn project_evaluation(
     evaluation: CalculationEvaluation<'_>,
@@ -1069,6 +1171,161 @@ impl CalculationPadSession {
             counter_availability,
             limit_details: usage_limit_details(MAX_UNDO_BYTES, MAX_UNDO_ENTRIES),
         })
+    }
+
+    /// Project the ordered watches and their latest displayed bindings without
+    /// triggering an evaluation or cloning result values.
+    pub fn output_watches(&self) -> Option<OutputWatchSnapshot<'_>> {
+        let current = self.current.as_ref()?;
+        let displayed = current.cached_evaluation.as_deref();
+        let displayed_basis = displayed.map(|evaluation| evaluation.basis);
+        let current_basis = self.evaluation_stamp();
+        let rows = current
+            .view
+            .watches
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let serial = *current.watch_ids.get(index)?;
+                let outcome = displayed
+                    .and_then(|evaluation| evaluation.final_bindings.get(name))
+                    .map(|binding| &binding.outcome);
+                Some(OutputWatchRow {
+                    id: OutputWatchId {
+                        incarnation: current.incarnation,
+                        serial,
+                    },
+                    name,
+                    outcome,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(OutputWatchSnapshot {
+            displayed_basis,
+            current_basis,
+            copy_basis: self.output_watch_copy_basis(),
+            status: self.evaluation_status(),
+            diagnostic: displayed.and_then(|evaluation| evaluation.diagnostic.as_ref()),
+            rows,
+        })
+    }
+
+    /// Pin a watch name after applying the stock assignment-name canonicalization.
+    pub fn pin_output_watch(&mut self, input: &str) -> Result<OutputWatchId, OutputWatchEditError> {
+        self.ensure_editable()?;
+        let name = super::document::watch_name(input).ok_or(OutputWatchEditError::InvalidName)?;
+        let current = self.current.as_ref().ok_or(SessionError::NoActiveDocument)?;
+        if current.view.watches.contains(&name) {
+            return Err(OutputWatchEditError::DuplicateName);
+        }
+        if current.view.watches.len() >= MAX_WATCHES {
+            return Err(OutputWatchEditError::LimitReached);
+        }
+        let mut view = current.view.clone();
+        view.watches.push(name);
+        self.set_view_metadata(view).map_err(OutputWatchEditError::MetadataRejected)?;
+        let current = self.current.as_ref().ok_or(SessionError::NoActiveDocument)?;
+        let serial = *current
+            .watch_ids
+            .last()
+            .ok_or(OutputWatchEditError::MetadataRejected(
+                "Watch identity was not created.",
+            ))?;
+        Ok(OutputWatchId {
+            incarnation: current.incarnation,
+            serial,
+        })
+    }
+
+    /// Remove one watch only while its opaque identity still belongs to this document.
+    pub fn remove_output_watch(&mut self, id: OutputWatchId) -> Result<(), OutputWatchEditError> {
+        self.ensure_editable()?;
+        let index = self.output_watch_index(id)?;
+        let current = self.current.as_ref().ok_or(SessionError::NoActiveDocument)?;
+        let mut view = current.view.clone();
+        view.watches.remove(index);
+        self.set_view_metadata(view).map_err(OutputWatchEditError::MetadataRejected)
+    }
+
+    /// Move one watch by a row while preserving its stable identity and other view metadata.
+    pub fn move_output_watch(
+        &mut self,
+        id: OutputWatchId,
+        direction: OutputWatchMove,
+    ) -> Result<bool, OutputWatchEditError> {
+        self.ensure_editable()?;
+        let index = self.output_watch_index(id)?;
+        let current = self.current.as_ref().ok_or(SessionError::NoActiveDocument)?;
+        let target = match direction {
+            OutputWatchMove::Up => index.checked_sub(1),
+            OutputWatchMove::Down => (index + 1 < current.view.watches.len()).then_some(index + 1),
+        };
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        let mut view = current.view.clone();
+        view.watches.swap(index, target);
+        self.set_view_metadata(view).map_err(OutputWatchEditError::MetadataRejected)?;
+        Ok(true)
+    }
+
+    /// Resolve a watch value only for the exact evaluation basis supplied by its
+    /// presentation. Stale displayed results remain readable in the projection
+    /// but can never be copied through this method.
+    pub fn output_watch_value_for_copy(
+        &self,
+        id: OutputWatchId,
+        expected_basis: super::EvaluationBasis,
+    ) -> Result<&CalculationValue, OutputWatchCopyError> {
+        if self.pending.is_some() {
+            return Err(OutputWatchCopyError::PendingTransition);
+        }
+        let current = self.current.as_ref().ok_or(OutputWatchCopyError::NoDocument)?;
+        let index = self.output_watch_index(id).map_err(|error| match error {
+            OutputWatchEditError::Session(SessionError::NoActiveDocument) => OutputWatchCopyError::NoDocument,
+            _ => OutputWatchCopyError::StaleWatch,
+        })?;
+        if self.output_watch_copy_basis() != Some(expected_basis) {
+            return Err(OutputWatchCopyError::StaleEvaluation);
+        }
+        let name = current.view.watches.get(index).ok_or(OutputWatchCopyError::StaleWatch)?;
+        let evaluation = current
+            .cached_evaluation
+            .as_deref()
+            .ok_or(OutputWatchCopyError::StaleEvaluation)?;
+        let binding = evaluation
+            .final_bindings
+            .get(name)
+            .ok_or(OutputWatchCopyError::UnavailableValue)?;
+        match &binding.outcome {
+            LineOutcome::Value(value) => Ok(value),
+            _ => Err(OutputWatchCopyError::UnavailableValue),
+        }
+    }
+
+    fn output_watch_copy_basis(&self) -> Option<super::EvaluationBasis> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let basis = self.evaluation_stamp()?;
+        self.current
+            .as_ref()?
+            .cached_evaluation
+            .as_ref()
+            .is_some_and(|evaluation| evaluation.basis == basis)
+            .then_some(basis)
+    }
+
+    fn output_watch_index(&self, id: OutputWatchId) -> Result<usize, OutputWatchEditError> {
+        let current = self.current.as_ref().ok_or(SessionError::NoActiveDocument)?;
+        if id.incarnation != current.incarnation {
+            return Err(OutputWatchEditError::StaleWatch);
+        }
+        current
+            .watch_ids
+            .iter()
+            .position(|serial| *serial == id.serial)
+            .ok_or(OutputWatchEditError::StaleWatch)
     }
 
     pub fn set_document_options(&mut self, options: DocumentOptions) -> Result<bool, SessionError> {
@@ -3112,6 +3369,65 @@ mod tests {
         assert!(matches!(&evaluation.final_bindings["x"].outcome, LineOutcome::Value(CalculationValue::Scalar(value)) if *value == 5.0));
         assert!(matches!(&evaluation.final_bindings["broken"].outcome, LineOutcome::Error(_)));
         assert!(!evaluation.final_bindings.contains_key("missing"));
+    }
+
+    #[test]
+    fn output_watch_operations_preserve_typed_identity_and_order() {
+        let (_dir, _root, mut session) = fixture();
+        session.replace_source("x = 2\ny = 3").unwrap();
+        session.evaluation().unwrap();
+        let basis = session.evaluation_basis().unwrap();
+
+        let x = session.pin_output_watch(" x ").unwrap();
+        let y = session.pin_output_watch("y").unwrap();
+        assert!(matches!(session.pin_output_watch("x"), Err(super::OutputWatchEditError::DuplicateName)));
+        assert!(matches!(session.pin_output_watch("not valid"), Err(super::OutputWatchEditError::InvalidName)));
+        assert!(matches!(session.output_watch_value_for_copy(x, basis), Ok(CalculationValue::Scalar(value)) if *value == 2.0));
+
+        assert!(session.move_output_watch(y, super::OutputWatchMove::Up).unwrap());
+        let projection = session.output_watches().unwrap();
+        assert_eq!(projection.rows.iter().map(|row| row.name).collect::<Vec<_>>(), ["y", "x"]);
+        assert_eq!(projection.rows.iter().map(|row| row.id).collect::<Vec<_>>(), [y, x]);
+        assert_eq!(projection.copy_basis, Some(basis));
+
+        session.remove_output_watch(y).unwrap();
+        let repinned_y = session.pin_output_watch("y").unwrap();
+        assert_ne!(repinned_y, y);
+        assert_eq!(session.evaluation_basis(), Some(basis));
+        assert_eq!(session.source(), Some("x = 2\ny = 3"));
+    }
+
+    #[test]
+    fn output_watch_copy_rejects_stale_results_and_retired_tokens() {
+        let (_dir, _root, mut session) = fixture();
+        session.set_document_options(super::DocumentOptions {
+            calculation: super::super::CalculationPolicy::Manual,
+            profile: super::super::DocumentProfile::Standard,
+        }).unwrap();
+        session.replace_source("x = 2").unwrap();
+        session.request_calculate();
+        assert_eq!(session.evaluation_status(), super::EvaluationStatus::Ready);
+        let watch = session.pin_output_watch("x").unwrap();
+        let original = session.output_watches().unwrap();
+        let original_basis = original.displayed_basis.unwrap();
+        assert_eq!(original.copy_basis, Some(original_basis));
+        assert!(matches!(session.output_watch_value_for_copy(watch, original_basis), Ok(CalculationValue::Scalar(value)) if *value == 2.0));
+
+        session.replace_source("x = 3").unwrap();
+        let stale = session.output_watches().unwrap();
+        assert_eq!(stale.displayed_basis, Some(original_basis));
+        assert_ne!(stale.displayed_basis, stale.current_basis);
+        assert_eq!(stale.copy_basis, None);
+        assert!(matches!(stale.rows[0].outcome, Some(LineOutcome::Value(CalculationValue::Scalar(value))) if *value == 2.0));
+        assert_eq!(session.output_watch_value_for_copy(watch, original_basis), Err(super::OutputWatchCopyError::StaleEvaluation));
+
+        session.request_calculate();
+        let current_basis = session.output_watches().unwrap().copy_basis.unwrap();
+        session.remove_output_watch(watch).unwrap();
+        let repinned = session.pin_output_watch("x").unwrap();
+        assert_ne!(repinned, watch);
+        assert_eq!(session.output_watch_value_for_copy(watch, current_basis), Err(super::OutputWatchCopyError::StaleWatch));
+        assert!(matches!(session.output_watch_value_for_copy(repinned, current_basis), Ok(CalculationValue::Scalar(value)) if *value == 3.0));
     }
 
     #[test]

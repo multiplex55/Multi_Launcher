@@ -93,5 +93,6 @@ pub use persistence::{
 pub use session::{
     CalculationPadSession, CalculationPadUsageSnapshot, EvaluationCounterAvailability,
     EvaluationStatus, InspectorInsertError, PendingTransition, SessionError, SessionEvaluation,
-    SessionLineResult, TransitionDecision, TransitionOutcome,
+    SessionLineResult, OutputWatchCopyError, OutputWatchEditError, OutputWatchId,
+    OutputWatchMove, OutputWatchRow, OutputWatchSnapshot, TransitionDecision, TransitionOutcome,
 };
