@@ -106,3 +106,11 @@ On Windows, GPUI click selected the bare value, Up stepped 249 to 250, and Enter
 Both modes display legacy 1 ms as 10 ms and serialize 10 ms on explicit Save alongside a change to Show force recapture prompt. The stock serializer also writes two existing false defaults explicitly, while GPUI preserves their omission. [GPUI legacy Save](gpui/dec05-poll-legacy.jpg)
 
 The field widths and vertical placement differ, and the same nominal controller drag produced a different delta in the two frontends. Shift precision and positive live hotkey activation before Save remain open.
+
+### Settings heading and interval sizing
+
+The delegated GPUI Settings revision adds a compact subtitle and aligns the poll field at x153. At 5000 ms GPUI is about 70 pixels wide and stock about 69, both 28 high. The GPUI control center is about 3 pixels above stock. Both use a 340 × 420 attached panel in a 1516 × 937 root. The stock reference SHA-256 was `2162AD4BA5357C20132474A522B050A273DDCAB4E342E46334301D781A9B7214`. The GPUI candidate was `64C0730AD2E9E68A4612509E3A737B296DC6B9339C323E98CDC8A28B69B4B423`. [egui at 5000 ms](egui/dec05-spacing-max.jpg) · [GPUI at 5000 ms](gpui/dec05-spacing-max.jpg)
+
+Both modes stepped Down to 4999. A wheel over the field scrolled each form without changing the interval. GPUI drag clamped at 5000, and typing 260 narrowed the readout before the reachable Save committed that value. The parsed profiles differed only in the saved interval, and all five targeted Windows Nextest cases passed. [egui wheel](egui/dec05-spacing-wheel.jpg) · [GPUI wheel](gpui/dec05-spacing-wheel.jpg) · [GPUI at 260 ms](gpui/dec05-spacing-typical.jpg)
+
+GPUI qualifies the stock subtitle because path and poll changes still require Save. Scroll distance, spacing between a few rows and default focus styling differ. Positive live activation and the shared toast and notification-inbox items stay open.

@@ -1,6 +1,7 @@
 //! Retained checked MultiManager source-path editor.
 use super::*;
 use super::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{NumberInput, NumberInputEvent, StepAction};
 use multi_launcher::settings::{
     MultiManagerDiagnostics, MultiManagerPaths, MultiManagerPathsError, MultiManagerPathsSnapshot,
@@ -898,6 +899,8 @@ impl PathsView {
     #[inline(never)]
     fn render_hotkey_poll(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let input = self.hotkey_poll.clone();
+        let poll_digits = input.read(cx).value().trim().len().clamp(2, 4);
+        let poll_width = px(62.0 + poll_digits.saturating_sub(3) as f32 * 8.0);
         let owner = cx.entity().downgrade();
         let press_owner = owner.clone();
         let motion_owner = owner.clone();
@@ -989,12 +992,12 @@ impl PathsView {
         div()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(15.0))
             .child(Label::new("Hotkey poll interval").text_size(px(13.0)))
             .child(
                 div()
                     .relative()
-                    .w(px(72.0))
+                    .w(poll_width)
                     .h(px(28.0))
                     .child(
                         NumberInput::new(&input)
@@ -1056,7 +1059,17 @@ impl PathsView {
             .gap_2()
             .w_full()
             .p_2()
-            .child(Label::new("Settings").text_size(px(16.0)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(Label::new("Settings").text_size(px(16.0)))
+                    .child(
+                        Label::new("Some changes apply immediately.")
+                            .text_size(px(12.0))
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            )
             .children(self.status.as_ref().filter(|_| self.baseline.is_none()).cloned().map(Label::new))
             .child(self.runtime_preference(cx))
             .child(Label::new("Workspace file path").text_size(px(13.0)))
