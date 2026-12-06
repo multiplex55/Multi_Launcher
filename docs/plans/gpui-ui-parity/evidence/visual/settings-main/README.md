@@ -137,3 +137,11 @@ The follow-up GPUI artifact at SHA-256 `03018BE6C1A8252600955BC0583AA8368D3500F0
 ### Stock placement Snapshot
 
 The locked artifact at SHA-256 `03018BE6C1A8252600955BC0583AA8368D3500F0DB8C8B23DA8E94676FBBF7D9` started at capture (37, 30), 1002 × 692. The Windows title bar was dragged 70 px right and 80 px down. At capture (107, 110), the static draft still displayed X 30, Y 30, W 1000, H 660. Snapshot changed it to X 100, Y 110, W 1000, H 660 without moving the launcher. Cancel preserved the original persisted tuple. The captured surface differs from the settings coordinates by the native frame and client-area measurements. [Before Snapshot](egui/dec06-placement-before-snapshot.jpg) · [After Snapshot](egui/dec06-placement-after-snapshot.jpg)
+
+GPUI artifact SHA-256 `8BF7063C83C7673875C07A788B39FA1A280AAF3557DC2BA37087DAA918ED3462` repeated the same native title-bar drag and copied the exact stock tuple (100, 110, 1000, 660). Snapshot left both the captured launcher geometry and the persisted tuple unchanged. After Pop Out, a second launcher drag moved its capture to (137, 130), 1002 × 692. Snapshot from the separate 642 × 485 Settings window sampled the launcher and displayed (130, 130, 1000, 660). The checked Save wrote that tuple and Dock kept the launcher in place. Stock egui opened a copy of the saved profile at the same captured rectangle and read the four values in Settings.
+
+- [GPUI before Snapshot](gpui/dec06-placement-before-snapshot.jpg) · [After Snapshot](gpui/dec06-placement-after-snapshot.jpg)
+- [Native Settings Snapshot](gpui/dec06-placement-native-snapshot.jpg) · [Explicit Save](gpui/dec06-placement-native-snapshot-saved.jpg)
+- [Stock readback](egui/dec06-placement-native-snapshot-readback.jpg)
+
+Nextest run `b2686c83-46fe-44a8-9a4a-0ee55c887c19` passed all three selected tests for logical conversion, the shared geometry row and the checked placement write. The actual replay used one display. Fractional DPI conversion passed the focused test, and mixed-DPI native acceptance remains open.

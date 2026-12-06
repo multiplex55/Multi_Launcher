@@ -209,6 +209,33 @@ fn resolve_coordinate(text: &str, fallback: i32, enabled: bool) -> Result<i32, &
 fn displayed_static(follow_mouse: bool, static_enabled: bool) -> bool {
     !follow_mouse && static_enabled
 }
+
+fn static_geometry_snapshot(metrics: NativeWindowMetrics) -> Option<[i32; 4]> {
+    let scale = metrics.scale_factor;
+    if !scale.is_finite()
+        || scale <= 0.0
+        || !metrics.outer.is_valid()
+        || metrics.client_width <= 0
+        || metrics.client_height <= 0
+    {
+        return None;
+    }
+    let to_logical = |physical: i32| {
+        let logical = f64::from(physical) / f64::from(scale);
+        (logical.is_finite()
+            && logical >= f64::from(i32::MIN)
+            && logical <= f64::from(i32::MAX))
+        .then_some(logical as i32)
+    };
+    let geometry = [
+        to_logical(metrics.outer.left)?,
+        to_logical(metrics.outer.top)?,
+        to_logical(metrics.client_width)?,
+        to_logical(metrics.client_height)?,
+    ];
+    (geometry[2] > 0 && geometry[3] > 0).then_some(geometry)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct RestartDraft {
     baseline: Option<Values>,
@@ -1122,6 +1149,8 @@ impl SearchSettings {
                             )),
                     ),
                     SettingRow::NumberGroup(fields) => {
+                        let snapshot_root = cx.weak_entity();
+                        let snapshot_mount = self.mount.clone();
                         let mut group = div()
                             .id("settings-static-geometry-row")
                             .flex()
@@ -1148,6 +1177,21 @@ impl SearchSettings {
                                     ),
                             );
                         }
+                        group = group.child(
+                            Button::new("launcher-static-snapshot")
+                                .label("Snapshot")
+                                .accessibility_label("Snapshot launcher position and size")
+                                .small()
+                                .disabled(busy)
+                                .on_click(move |_, window, app| {
+                                    let mount = snapshot_mount.clone();
+                                    let _ = snapshot_root.update(app, |view, cx| {
+                                        if mount.is_current() && mount.matches(&view.mount) {
+                                            view.snapshot_static_geometry(window, cx);
+                                        }
+                                    });
+                                }),
+                        );
                         panel.child(group)
                     }
                     SettingRow::Checkbox(_, field, label) => panel.child(
@@ -1157,6 +1201,129 @@ impl SearchSettings {
             }
         }
         panel
+    }
+
+    fn snapshot_static_geometry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_pending_controls(window, cx);
+        if self.busy()
+            || !self.mount.is_current()
+            || self
+                .draft
+                .as_ref()
+                .is_none_or(|draft| draft.follow_mouse || !draft.static_enabled)
+        {
+            return;
+        }
+
+        let section = cx.entity_id();
+        let window_id = window.window_handle().window_id();
+        if window.has_active_dialog(cx) || !window.is_window_active() {
+            return;
+        }
+        let Some(root_entity) = self.root.upgrade() else {
+            return;
+        };
+        let (native, receipt) = {
+            let root = root_entity.read(cx);
+            let current_section = root
+                .settings_search
+                .as_ref()
+                .is_some_and(|view| view.entity_id() == section);
+            if !current_section
+                || !root.settings_section_present(settings_editor::MainSection::LauncherWindow)
+                || !root
+                    .settings_editor
+                    .section_expanded(settings_editor::MainSection::LauncherWindow)
+                || !root.settings_interaction_current(window, cx)
+                || root.restart_admission.is_fenced()
+            {
+                return;
+            }
+            let Some(receipt) = root.capture_settings_operation(
+                section,
+                self.mount.clone(),
+                self.attempt,
+                window_id,
+                cx,
+            ) else {
+                return;
+            };
+            if !root.settings_operation_visible_current(
+                &receipt,
+                section,
+                &self.mount,
+                self.attempt,
+                window_id,
+                cx,
+            ) {
+                return;
+            }
+            let Some(native) = root.native_window else {
+                self.status = Some("Launcher window geometry is unavailable.".into());
+                cx.notify();
+                return;
+            };
+            (native, receipt)
+        };
+
+        let metrics = match checked_geometry_target(native)
+            .ok_or_else(|| "the launcher HWND could not be checked".to_owned())
+            .and_then(|target| native_window_metrics(target, 1.0))
+        {
+            Ok(Some(metrics)) => metrics,
+            Ok(None) => {
+                self.status = Some("Launcher window geometry is unavailable.".into());
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.status = Some(format!("Could not snapshot launcher geometry: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(geometry) = static_geometry_snapshot(metrics) else {
+            self.status = Some("Launcher window geometry is invalid.".into());
+            cx.notify();
+            return;
+        };
+
+        let still_current = !window.has_active_dialog(cx)
+            && window.is_window_active()
+            && self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                root.settings_search
+                    .as_ref()
+                    .is_some_and(|view| view.entity_id() == section)
+                    && root
+                        .settings_editor
+                        .section_expanded(settings_editor::MainSection::LauncherWindow)
+                    && root.settings_interaction_current(window, cx)
+                    && root.settings_operation_visible_current(
+                        &receipt,
+                        section,
+                        &self.mount,
+                        self.attempt,
+                        window_id,
+                        cx,
+                    )
+            });
+        if !still_current
+            || !self.mount.is_current()
+            || self.busy()
+            || self
+                .draft
+                .as_ref()
+                .is_none_or(|draft| draft.follow_mouse || !draft.static_enabled)
+        {
+            return;
+        }
+
+        for (input, value) in self.inputs[4..].iter().zip(geometry) {
+            input.update(cx, |input, cx| input.set_value(value.to_string(), window, cx));
+        }
+        self.status = None;
+        cx.notify();
     }
 
     fn render_shared_save(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1311,6 +1478,29 @@ mod tests {
         assert_eq!(
             rendered_settings_rows(Projection::Search, false, true).filter(|row| matches!(row, SettingRow::NumberGroup(_))).count(),
             0,
+        );
+    }
+
+    #[test]
+    fn snapshot_uses_outer_origin_and_inner_size_in_logical_units() {
+        let metrics = super::super::NativeWindowMetrics {
+            outer: super::super::NativeWindowRect {
+                left: 125,
+                top: 137,
+                right: 1378,
+                bottom: 1002,
+            },
+            client_width: 1250,
+            client_height: 825,
+            scale_factor: 1.25,
+        };
+        assert_eq!(super::static_geometry_snapshot(metrics), Some([100, 109, 1000, 660]));
+        assert_eq!(
+            super::static_geometry_snapshot(super::super::NativeWindowMetrics {
+                scale_factor: 0.0,
+                ..metrics
+            }),
+            None,
         );
     }
 
