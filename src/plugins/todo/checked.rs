@@ -516,6 +516,59 @@ impl CheckedTodoOwner {
         Ok(next)
     }
 
+    /// Append once under the current admission, keeping existing raw rows intact.
+    pub fn append(
+        &self,
+        text: String,
+        tags: &str,
+        priority: u8,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<()> {
+        let _operation = self.operation_gate.lock()
+            .map_err(|_| anyhow::anyhow!("Todo operation unavailable"))?;
+        let _permit = crate::common::repair_watch::require_path_read(&self.path)?;
+        let _transaction = todo_transaction_guard();
+        let valid = || self.active.load(Ordering::Acquire) && current();
+        anyhow::ensure!(valid(), "Todo creation is no longer current");
+        anyhow::ensure!(!text.trim().is_empty(), "New Todo cannot be blank");
+        let source = self.read_source()?;
+        let mut raw: Vec<Box<RawValue>> = match source.as_deref() {
+            Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => serde_json::from_slice(bytes)?,
+            _ => Vec::new(),
+        };
+        // Validate the existing list without reserializing its rows or opaque fields.
+        let mut entries: Vec<TodoEntry> = raw.iter()
+            .map(|row| serde_json::from_str(row.get()))
+            .collect::<Result<_, _>>()?;
+        let tags = tags.split(',').map(str::trim).filter(|tag| !tag.is_empty())
+            .map(str::to_owned).collect();
+        let entry = new_todo_entry(text, priority, tags, Vec::new());
+        raw.push(RawValue::from_string(serde_json::to_string(&entry)?)?);
+        entries.push(entry);
+        let bytes = serde_json::to_vec_pretty(&raw)?;
+        let writable = raw.iter().map(|row| row_writable(row)).collect::<Vec<_>>();
+        crate::common::atomic_file::save_atomic_if(&self.path, &bytes, || {
+            valid() && self.read_source().is_ok_and(|actual| actual == source)
+        })?;
+        if valid() && self.read_source().is_ok_and(|actual| actual.as_ref() == Some(&bytes)) {
+            self.seen_loaded.store(true, Ordering::Release);
+            let mut state = self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.actionable || state.source.as_deref() != Some(&bytes) {
+                *state = Arc::new(CheckedTodoSnapshot {
+                    entries: Arc::from(entries),
+                    generation: state.generation.wrapping_add(1).max(1),
+                    status: None,
+                    actionable: true,
+                    source: Some(Arc::new(bytes)),
+                    writable: Arc::from(writable),
+                });
+                drop(state);
+                (self.wake)();
+            }
+        }
+        Ok(())
+    }
+
     /// Reread the exact source and recheck the selected preimage at the durable rename boundary.
     pub fn toggle(
         &self,
@@ -927,5 +980,45 @@ mod tests {
             raw[1].get(),
             r#"{"id":"b","text":"Two","done":false,"opaque":1,"opaque":2}"#
         );
+    }
+
+    #[test]
+    fn checked_quick_add_rechecks_admission_and_preserves_raw_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TODO_FILE);
+        let sibling = r#"{"id":"work","text":"Work","done":true,"unknown":{"x": [1, 2]}}"#;
+        let original = format!("[{sibling}]");
+        std::fs::write(&path, &original).unwrap();
+        let owner = fixture(path.clone());
+        owner.refresh();
+        let before = owner.snapshot();
+
+        let attempts = std::cell::Cell::new(0);
+        assert!(owner.append("Stale".into(), "", 0, || {
+            let attempt = attempts.get();
+            attempts.set(attempt + 1);
+            attempt == 0
+        }).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(Arc::ptr_eq(&before, &owner.snapshot()));
+
+        owner.append(" Café launch review ".into(), "Home, Review, ", 4, || true).unwrap();
+        let after = owner.snapshot();
+        assert_eq!(after.generation, before.generation + 1);
+        assert_eq!(after.entries.len(), 2);
+        let added = &after.entries[1];
+        assert!(!added.id.is_empty());
+        assert_ne!(added.id, "work");
+        assert_eq!(added.text, " Café launch review ");
+        assert_eq!(added.priority, 4);
+        assert_eq!(added.tags, ["Home", "Review"]);
+        assert!(!added.done);
+        let raw: Vec<Box<RawValue>> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw[0].get(), sibling);
+        owner.refresh();
+        assert!(Arc::ptr_eq(&after, &owner.snapshot()));
+        owner.shutdown();
+        assert!(owner.append("Retired".into(), "", 0, || true).is_err());
+        assert_eq!(serde_json::from_slice::<Vec<TodoEntry>>(&std::fs::read(&path).unwrap()).unwrap().len(), 2);
     }
 }

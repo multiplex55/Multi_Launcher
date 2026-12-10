@@ -95,6 +95,7 @@ mod timer_view;
 mod timer_host;
 mod timer_finished;
 mod todo_view;
+mod todo_quick_add;
 mod calendar_view;
 mod calendar_results;
 mod dashboard;
@@ -2834,6 +2835,8 @@ struct RootWindow {
     timer_popup: Option<utility_mount::UtilityPopup>,
     timer_retiring: Vec<RetiringHashWindow>,
     todo_view: Option<Entity<todo_view::TodoView>>,
+    todo_quick_add: Option<Entity<todo_quick_add::TodoQuickAdd>>,
+    todo_quick_add_mount: utility_mount::MountOwner,
     todo_popup: Option<utility_mount::UtilityPopup>,
     todo_retiring: Vec<RetiringHashWindow>,
     todo_owner: Arc<Mutex<Option<Result<Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, String>>>>,
@@ -6046,6 +6049,8 @@ impl RootWindow {
                     .file_lock_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 todo_view::FLOATING_KEY => self
                     .todo_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                todo_quick_add::FLOATING_KEY => self
+                    .todo_quick_add.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 duplicate_finder::FLOATING_KEY => self
                     .duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 #[cfg(windows)]
@@ -6418,6 +6423,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
                     }
                 }
+                todo_quick_add::FLOATING_KEY => {
+                    if let Some(view) = &self.todo_quick_add {
+                        view.update(cx, |view, cx| view.focus_pointer(floating_workspace::PointerKind::Move, window, cx));
+                    }
+                }
                 duplicate_finder::FLOATING_KEY => {
                     if let Some(view) = &self.duplicate_finder_view {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -6519,6 +6529,7 @@ impl RootWindow {
                 | diagram_studio::FLOATING_KEY
                 | file_lock::FLOATING_KEY
                 | todo_view::FLOATING_KEY
+                | todo_quick_add::FLOATING_KEY
                 | duplicate_finder::FLOATING_KEY
                 | mkmacro::FLOATING_KEY
                 | legacy_macros::KEY
@@ -6666,6 +6677,11 @@ impl RootWindow {
             todo_view::FLOATING_KEY => {
                 if let Some(view) = &self.todo_view {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            todo_quick_add::FLOATING_KEY => {
+                if let Some(view) = &self.todo_quick_add {
+                    view.update(cx, |view, cx| view.focus_pointer(floating_workspace::PointerKind::Move, window, cx));
                 }
             }
             duplicate_finder::FLOATING_KEY => {
@@ -7001,6 +7017,11 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
+            todo_quick_add::FLOATING_KEY => {
+                if let Some(view) = &self.todo_quick_add {
+                    view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
+                }
+            }
             duplicate_finder::FLOATING_KEY => {
                 if let Some(view) = &self.duplicate_finder_view {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
@@ -7145,6 +7166,11 @@ impl RootWindow {
     ) -> Option<(PreferredWindowSize, PreferredWindowSize, PreferredWindowSize)> {
         match key {
             todo_view::FLOATING_KEY => None,
+            todo_quick_add::FLOATING_KEY => Some((
+                todo_quick_add::MIN_SIZE,
+                note_editor::FLOATING_MAX_SIZE,
+                self.floating_workspace.preferred_size(key, todo_quick_add::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::QuickNotes(_) => Some((
                 quick_notes::FLOATING_MIN_SIZE,
                 note_editor::FLOATING_MAX_SIZE,
@@ -7405,6 +7431,8 @@ impl RootWindow {
         }
         let resize_focused = match key {
             todo_view::FLOATING_KEY => false,
+            todo_quick_add::FLOATING_KEY => self.todo_quick_add.as_ref()
+                .is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::NotePrint(id) => self.note_print_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::NoteForm(id) => self.note_form_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
@@ -7702,6 +7730,7 @@ impl RootWindow {
             | diagram_studio::FLOATING_KEY
             | file_lock::FLOATING_KEY
             | todo_view::FLOATING_KEY
+            | todo_quick_add::FLOATING_KEY
             | duplicate_finder::FLOATING_KEY
             | mkmacro::FLOATING_KEY
             | legacy_macros::KEY
@@ -7860,6 +7889,11 @@ impl RootWindow {
             Some(todo_view::FLOATING_KEY) => {
                 if let Some(view) = &self.todo_view {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            Some(todo_quick_add::FLOATING_KEY) => {
+                if let Some(view) = &self.todo_quick_add {
+                    view.update(cx, |view, cx| view.focus_pointer(floating_workspace::PointerKind::Move, window, cx));
                 }
             }
             Some(duplicate_finder::FLOATING_KEY) => {
@@ -8608,7 +8642,9 @@ impl RootWindow {
             return Err("Finish the Mouse Gesture Settings operation before restarting.".into());
         }
         if self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(folder_size::WAIT.into()); }
-        if self.todo_view.as_ref().is_some_and(|view| view.read(cx).busy) { return Err(todo_view::WAIT.into()); }
+        if self.todo_view.as_ref().is_some_and(|view| view.read(cx).busy)
+            || self.todo_quick_add.as_ref().is_some_and(|view| view.read(cx).pending())
+        { return Err(todo_view::WAIT.into()); }
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(file_lock::WAIT.into()); }
         if self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(duplicate_finder::WAIT.into()); }
         #[cfg(windows)]
@@ -10002,6 +10038,7 @@ impl RootWindow {
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.todo_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.todo_quick_add.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.zip_extractor_owns_focus(window, cx)
             || self.downloads_triage_owns_focus(window, cx)
@@ -15533,6 +15570,7 @@ impl RootWindow {
         if self.file_lock_retiring.iter().any(|window| window.native_window.is_none()) || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FileLock); }
         if self.todo_retiring.iter().any(|window| window.native_window.is_none())
             || self.todo_view.as_ref().is_some_and(|view| view.read(cx).host_close_blocked())
+            || self.todo_quick_add.as_ref().is_some_and(|view| view.read(cx).pending())
         { return Some(RootCloseBlocker::TodoView); }
         if self.folder_size_retiring.iter().any(|window| window.native_window.is_none())
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FolderSize); }
@@ -16817,6 +16855,7 @@ impl Render for RootWindow {
             || floating_diagram_studio.is_some()
             || floating_file_lock.is_some()
             || floating_todo.is_some()
+            || self.todo_quick_add.is_some()
             || floating_duplicate_finder.is_some()
             || zip_has_frame
             || floating_mkmacro_frame.is_some()
@@ -17038,6 +17077,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == todo_view::FLOATING_KEY && let Some(frame) = floating_todo.take() {
                 workspace = workspace.child(frame);
+            } else if key == todo_quick_add::FLOATING_KEY {
+                workspace = workspace.child(todo_quick_add::AttachedFrame {
+                    root: cx.weak_entity(), metrics, palette,
+                });
             } else if key == duplicate_finder::FLOATING_KEY && let Some(frame) = floating_duplicate_finder.take() {
                 workspace = workspace.child(frame);
             } else if key == mkmacro::FLOATING_KEY
@@ -19922,6 +19965,8 @@ pub(crate) fn run_foundation_window(
                 timer_popup: None,
                 timer_retiring: Vec::new(),
                 todo_view: None,
+                todo_quick_add: None,
+                todo_quick_add_mount: utility_mount::MountOwner::default(),
                 todo_popup: None,
                 todo_retiring: Vec::new(),
                 todo_owner: todo_slot_for_root.clone(),

@@ -36,6 +36,7 @@ pub(super) enum FloatingWindowKey {
     TempfileAlias,
     Timer,
     TodoView,
+    TodoQuickAdd,
     MouseGestures,
     MouseGestureSettings,
     DashboardEditor,
@@ -212,6 +213,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::PluginEditor
                 | FloatingWindowKey::MouseGestureSettings
                 | FloatingWindowKey::TodoView
+                | FloatingWindowKey::TodoQuickAdd
         )
     }
 

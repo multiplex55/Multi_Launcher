@@ -536,17 +536,26 @@ pub fn append_todo(
     let tags = tags.to_vec();
     let refs = refs.to_vec();
     update_todos(path, move |todos| {
-        todos.push(TodoEntry {
-            id: next_todo_id(),
-            text,
-            done: false,
-            priority,
-            tags,
-            entity_refs: refs,
-        });
+        todos.push(new_todo_entry(text, priority, tags, refs));
         Ok(true)
     })?;
     Ok(())
+}
+
+fn new_todo_entry(
+    text: String,
+    priority: u8,
+    tags: Vec<String>,
+    entity_refs: Vec<EntityRef>,
+) -> TodoEntry {
+    TodoEntry {
+        id: next_todo_id(),
+        text,
+        done: false,
+        priority,
+        tags,
+        entity_refs,
+    }
 }
 
 /// Atomically record a deterministic task from one Inbox fact.

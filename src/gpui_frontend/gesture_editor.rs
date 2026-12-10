@@ -1711,6 +1711,7 @@ fn floating_owner_has_focus(
         diagram_studio::FLOATING_KEY => root.diagram_studio_focus_is_active(window, cx),
         file_lock::FLOATING_KEY => root.file_lock_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         todo_view::FLOATING_KEY => root.todo_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
+        todo_quick_add::FLOATING_KEY => root.todo_quick_add.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         duplicate_finder::FLOATING_KEY => root.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         diff_view::KEY => root.diff_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         unused_note_assets::KEY => root.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),

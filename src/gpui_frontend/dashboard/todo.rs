@@ -580,6 +580,17 @@ impl RootWindow {
     }
 }
 
+impl Source {
+    pub(in crate::gpui_frontend) fn todo_quick_add_slot_current(
+        &self,
+        origin: &todo_quick_add::Origin,
+    ) -> bool {
+        self.snapshot().is_some_and(|snapshot| {
+            current_slot(&snapshot, origin.generation, &origin.slot)
+        })
+    }
+}
+
 #[inline(never)]
 fn todo_filters(
     origin: &Origin,
@@ -745,16 +756,19 @@ fn todo_summary(
                     if !window.has_active_dialog(cx)
                         && root.todo_card_current(&open_origin, window, cx)
                         && let Some(permit) = root.restart_admission.admit()
-                        && root
-                            .apply_query_set_outcome(
-                                CommandOutcome::query(query.clone()),
-                                permit,
-                                window,
-                                cx,
-                            )
-                            .is_ok()
                     {
-                        root.open_todo_view(window, cx);
+                        root.open_todo_quick_add(
+                            todo_quick_add::Origin {
+                                slot: open_origin.slot.clone(),
+                                generation: open_origin.generation,
+                                epoch: open_origin.epoch,
+                                revision: open_origin.revision,
+                            },
+                            query.clone(),
+                            permit,
+                            window,
+                            cx,
+                        );
                     }
                 })),
         )
