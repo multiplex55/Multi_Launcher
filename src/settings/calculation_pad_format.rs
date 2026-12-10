@@ -37,6 +37,29 @@ pub struct CalculationPadSourceDisplay {
     pub word_wrap: bool,
 }
 
+/// The source-pane split whose saved ratio is being edited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalculationPadSplitAxis {
+    Wide,
+    Stacked,
+}
+
+impl CalculationPadSplitAxis {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Wide => "wide_source_ratio",
+            Self::Stacked => "stacked_source_ratio",
+        }
+    }
+
+    fn ratio(self, display: CalculationPadDisplayPreferences) -> f32 {
+        match self {
+            Self::Wide => display.wide_source_ratio,
+            Self::Stacked => display.stacked_source_ratio,
+        }
+    }
+}
+
 impl From<CalculationPadDisplayPreferences> for CalculationPadSourceDisplay {
     fn from(value: CalculationPadDisplayPreferences) -> Self {
         Self {
@@ -171,6 +194,17 @@ pub struct CalculationPadSourceDisplaySnapshot {
     positional: bool,
 }
 
+/// Checked baseline for one Calculation Pad source-pane split ratio.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalculationPadSplitSnapshot {
+    pub axis: CalculationPadSplitAxis,
+    pub ratio: f32,
+    path: PathBuf,
+    raw: Option<String>,
+    owned: Option<Option<String>>,
+    positional: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct CalculationPadDisplayBooleanSnapshot {
     value: bool,
@@ -261,6 +295,21 @@ fn same_source_display_baseline(
         }
 }
 
+fn same_split_baseline(
+    expected: &CalculationPadSplitSnapshot,
+    actual: &CalculationPadSplitSnapshot,
+) -> bool {
+    expected.path == actual.path
+        && expected.axis == actual.axis
+        && expected.positional == actual.positional
+        && expected.ratio == actual.ratio
+        && match (&expected.owned, &actual.owned) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => expected.raw == actual.raw,
+            _ => false,
+        }
+}
+
 fn same_display_boolean_baseline(
     expected: &CalculationPadDisplayBooleanSnapshot,
     actual: &CalculationPadDisplayBooleanSnapshot,
@@ -278,6 +327,12 @@ fn same_display_boolean_baseline(
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalculationPadSourceDisplayAcknowledgement {
     pub snapshot: CalculationPadSourceDisplaySnapshot,
+    pub persisted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalculationPadSplitAcknowledgement {
+    pub snapshot: CalculationPadSplitSnapshot,
     pub persisted: bool,
 }
 
@@ -330,6 +385,34 @@ impl std::fmt::Display for CalculationPadSourceDisplayError {
 }
 
 impl std::error::Error for CalculationPadSourceDisplayError {}
+
+#[derive(Debug)]
+pub enum CalculationPadSplitError {
+    Canceled,
+    Conflict,
+    InvalidRatio,
+    Store(String),
+    CommittedUnverified(String),
+}
+
+impl std::fmt::Display for CalculationPadSplitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Canceled => f.write_str("Calculation Pad split ratio save was canceled"),
+            Self::Conflict => {
+                f.write_str("Calculation Pad split ratio changed; reload before saving")
+            }
+            Self::InvalidRatio => f.write_str("Calculation Pad split ratio is outside its valid range"),
+            Self::Store(error) => f.write_str(error),
+            Self::CommittedUnverified(error) => write!(
+                f,
+                "Calculation Pad split ratio was saved but could not be verified: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CalculationPadSplitError {}
 
 #[derive(Debug)]
 pub enum CalculationPadDocumentUsageError {
@@ -483,6 +566,17 @@ impl From<CheckedCommitError> for CalculationPadFormatError {
 }
 
 impl From<CheckedCommitError> for CalculationPadSourceDisplayError {
+    fn from(error: CheckedCommitError) -> Self {
+        match error {
+            CheckedCommitError::Canceled => Self::Canceled,
+            CheckedCommitError::Conflict => Self::Conflict,
+            CheckedCommitError::Store(error) => Self::Store(error),
+            CheckedCommitError::CommittedUnverified(error) => Self::CommittedUnverified(error),
+        }
+    }
+}
+
+impl From<CheckedCommitError> for CalculationPadSplitError {
     fn from(error: CheckedCommitError) -> Self {
         match error {
             CheckedCommitError::Canceled => Self::Canceled,
@@ -724,6 +818,41 @@ fn inspect_source_display(
     ))
 }
 
+fn inspect_split(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    root: &Root,
+    axis: CalculationPadSplitAxis,
+) -> anyhow::Result<(
+    CalculationPadSplitSnapshot,
+    usize,
+    Vec<(String, Box<serde_json::value::RawValue>)>,
+)> {
+    let (format_snapshot, position, fields) = inspect(path, bytes, root)?;
+    let owned = match &format_snapshot.raw {
+        None => Some(None),
+        Some(raw) => super::omni_preferences::unique_object(raw)
+            .ok()
+            .map(|object| {
+                object
+                    .get(axis.key())
+                    .map(|value| value.get().to_owned())
+            }),
+    };
+    Ok((
+        CalculationPadSplitSnapshot {
+            axis,
+            ratio: axis.ratio(format_snapshot.display),
+            path: format_snapshot.path,
+            raw: format_snapshot.raw,
+            owned,
+            positional: format_snapshot.positional,
+        },
+        position,
+        fields,
+    ))
+}
+
 fn inspect_display_boolean(
     path: &Path,
     bytes: Option<&[u8]>,
@@ -907,6 +1036,29 @@ impl Settings {
         save_source_display(path.as_ref(), baseline, desired, None, current)
     }
 
+    pub fn calculation_pad_split_snapshot(
+        path: impl AsRef<Path>,
+        axis: CalculationPadSplitAxis,
+    ) -> Result<CalculationPadSplitSnapshot, CalculationPadSplitError> {
+        let path = path.as_ref();
+        let _guard = transaction_guard();
+        let bytes = source(path).map_err(|error| CalculationPadSplitError::Store(error.to_string()))?;
+        let root = parse_root(bytes.as_deref())
+            .map_err(|error| CalculationPadSplitError::Store(error.to_string()))?;
+        inspect_split(path, bytes.as_deref(), &root, axis)
+            .map(|value| value.0)
+            .map_err(|error| CalculationPadSplitError::Store(error.to_string()))
+    }
+
+    pub fn save_calculation_pad_split_checked(
+        path: impl AsRef<Path>,
+        baseline: &CalculationPadSplitSnapshot,
+        desired_ratio: f32,
+        current: impl Fn() -> bool,
+    ) -> Result<CalculationPadSplitAcknowledgement, CalculationPadSplitError> {
+        save_split(path.as_ref(), baseline, desired_ratio, None, current)
+    }
+
     pub fn calculation_pad_document_usage_snapshot(
         path: impl AsRef<Path>,
     ) -> Result<CalculationPadDocumentUsageSnapshot, CalculationPadDocumentUsageError> {
@@ -1017,6 +1169,19 @@ impl Settings {
             return Err(CalculationPadSourceDisplayError::Canceled);
         }
         save_source_display(path, baseline, desired, Some(token), current)
+    }
+
+    pub(crate) fn save_calculation_pad_split_cancellable(
+        path: &Path,
+        baseline: &CalculationPadSplitSnapshot,
+        desired_ratio: f32,
+        token: &SettingsBooleanSaveToken,
+        current: impl Fn() -> bool,
+    ) -> Result<CalculationPadSplitAcknowledgement, CalculationPadSplitError> {
+        if !token.mark_waiting_for_settings() {
+            return Err(CalculationPadSplitError::Canceled);
+        }
+        save_split(path, baseline, desired_ratio, Some(token), current)
     }
 
     pub(crate) fn save_calculation_pad_document_usage_cancellable(
@@ -1250,6 +1415,79 @@ fn save_source_display(
     )
     .map_err(CalculationPadSourceDisplayError::from)?;
     Ok(CalculationPadSourceDisplayAcknowledgement {
+        snapshot: expected,
+        persisted: true,
+    })
+}
+
+fn save_split(
+    path: &Path,
+    baseline: &CalculationPadSplitSnapshot,
+    desired_ratio: f32,
+    token: Option<&SettingsBooleanSaveToken>,
+    current: impl Fn() -> bool,
+) -> Result<CalculationPadSplitAcknowledgement, CalculationPadSplitError> {
+    let _guard = transaction_guard();
+    let active = || current() && !token.is_some_and(SettingsBooleanSaveToken::is_canceled);
+    if !active() {
+        return Err(CalculationPadSplitError::Canceled);
+    }
+    let bytes = source(path).map_err(|error| CalculationPadSplitError::Store(error.to_string()))?;
+    let mut root = parse_root(bytes.as_deref())
+        .map_err(|error| CalculationPadSplitError::Store(error.to_string()))?;
+    let (actual, position, fields) =
+        inspect_split(path, bytes.as_deref(), &root, baseline.axis)
+            .map_err(|error| CalculationPadSplitError::Store(error.to_string()))?;
+    if !same_split_baseline(baseline, &actual) {
+        return Err(CalculationPadSplitError::Conflict);
+    }
+    if actual.ratio == desired_ratio {
+        if !active() {
+            return Err(CalculationPadSplitError::Canceled);
+        }
+        if source(path).ok().as_ref() != Some(&bytes) {
+            return Err(CalculationPadSplitError::Conflict);
+        }
+        return Ok(CalculationPadSplitAcknowledgement {
+            snapshot: actual,
+            persisted: false,
+        });
+    }
+
+    // Round trip through the settings model below so its stock range/default
+    // sanitization remains the authority for both split axes.
+    let desired_value = serde_json::value::to_raw_value(&desired_ratio)
+        .map_err(|_| CalculationPadSplitError::InvalidRatio)?;
+    let mut group = match &actual.raw {
+        None => RawSettingsObject::new(),
+        Some(raw) => super::omni_preferences::unique_object(raw).map_err(|error| {
+            CalculationPadSplitError::Store(format!(
+                "Calculation Pad display must be an unambiguous object: {error}"
+            ))
+        })?,
+    };
+    group.insert(actual.axis.key().into(), desired_value);
+    let group = serde_json::value::to_raw_value(&group)
+        .map_err(|error| CalculationPadSplitError::Store(error.to_string()))?;
+    let candidate = serialize_display_group(&mut root, position, &fields, group)
+        .map_err(|error| CalculationPadSplitError::Store(error.to_string()))?;
+    let (expected, _, _) =
+        inspect_split(path, Some(&candidate), &root, actual.axis)
+            .map_err(|error| CalculationPadSplitError::Store(error.to_string()))?;
+    if expected.ratio != desired_ratio {
+        return Err(CalculationPadSplitError::InvalidRatio);
+    }
+
+    commit_checked_candidate(
+        path,
+        &bytes,
+        &candidate,
+        token,
+        active,
+        "Calculation Pad split ratio save superseded",
+    )
+    .map_err(CalculationPadSplitError::from)?;
+    Ok(CalculationPadSplitAcknowledgement {
         snapshot: expected,
         persisted: true,
     })
@@ -1548,6 +1786,85 @@ mod tests {
                 assert_eq!(actual.get(), expected.get(), "unowned position {index}");
             }
         }
+    }
+
+    #[test]
+    fn split_ratio_save_merges_sibling_axis_and_unrelated_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"foreign":{"keep":123456789012345678901234567890},"calculation_pad_display":{"wide_source_ratio":0.5,"stacked_source_ratio":0.48,"number_mode":"Auto","line_numbers":true,"opaque":{"duplicate":1,"duplicate":2}}}"#,
+        )
+        .unwrap();
+        let baseline =
+            Settings::calculation_pad_split_snapshot(&path, CalculationPadSplitAxis::Wide)
+                .unwrap();
+        assert_eq!(baseline.ratio, 0.5);
+
+        // A newer stacked-axis/editor change must survive the wide-axis release.
+        std::fs::write(
+            &path,
+            br#"{"foreign":{"keep":123456789012345678901234567890,"later":true},"calculation_pad_display":{"wide_source_ratio":0.5,"stacked_source_ratio":0.4,"number_mode":"Fixed","line_numbers":false,"word_wrap":true,"opaque":{"duplicate":1,"duplicate":2},"extension":{"keep":"yes"}}}"#,
+        )
+        .unwrap();
+
+        let acknowledgement =
+            Settings::save_calculation_pad_split_checked(&path, &baseline, 0.625, || true)
+                .unwrap();
+        assert!(acknowledgement.persisted);
+        assert_eq!(acknowledgement.snapshot.axis, CalculationPadSplitAxis::Wide);
+        assert_eq!(acknowledgement.snapshot.ratio, 0.625);
+        let stacked =
+            Settings::calculation_pad_split_snapshot(&path, CalculationPadSplitAxis::Stacked)
+                .unwrap();
+        assert!((stacked.ratio - 0.4).abs() < f32::EPSILON);
+
+        let saved_bytes = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            Settings::save_calculation_pad_split_checked(
+                &path,
+                &acknowledgement.snapshot,
+                0.99,
+                || true,
+            ),
+            Err(CalculationPadSplitError::InvalidRatio)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), saved_bytes);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("123456789012345678901234567890"));
+        assert!(text.contains(r#""later":true"#));
+        assert!(text.contains(r#""number_mode":"Fixed""#));
+        assert!(text.contains(r#""line_numbers":false"#));
+        assert!(text.contains(r#""word_wrap":true"#));
+        assert!(text.contains(r#""extension":{"keep":"yes"}"#));
+        assert!(text.contains(r#""duplicate":1,"duplicate":2"#));
+    }
+
+    #[test]
+    fn split_ratio_save_rejects_a_stale_exact_owned_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"calculation_pad_display":{"wide_source_ratio":0.500,"stacked_source_ratio":0.48}}"#,
+        )
+        .unwrap();
+        let baseline =
+            Settings::calculation_pad_split_snapshot(&path, CalculationPadSplitAxis::Wide)
+                .unwrap();
+        assert_eq!(baseline.ratio, 0.5);
+
+        // This is numerically the same value, but it is not the exact owned
+        // field baseline that the user began editing.
+        let competitor = br#"{"calculation_pad_display":{"wide_source_ratio":0.5,"stacked_source_ratio":0.48}}"#;
+        std::fs::write(&path, competitor).unwrap();
+        assert!(matches!(
+            Settings::save_calculation_pad_split_checked(&path, &baseline, 0.625, || true),
+            Err(CalculationPadSplitError::Conflict)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), competitor);
     }
 
     #[test]

@@ -2357,3 +2357,7 @@ The locked Windows launcher `05A34468DC8597B93403897CB955F20B6789B9A4F65799E7EE8
 ## Consolidated Calculation Pad toolkit checks
 
 Standalone Windows Nextest run `5bc7cdb9-349b-4bd3-83e5-677ff248ae63` passed paste and IME coverage and exposed two failures when Undo attempted to restore over-limit source from history. The corrected logic bypasses the edit limit during history replay. The isolated retry `5f2ac18e-4b32-45fe-8784-84457ea8c432` passed all four selected cases for Unicode limits, paste and IME, exact selection and Undo across rehost, and an opaque opt-in line number gutter. Paired launcher acceptance is separate and remains open.
+
+## Consolidated Calculation Pad initial layout checks
+
+The Windows candidate `71FC418C9B698DDDD174237CC13AB27988E831949E72521827E94A84501A18E1` built successfully. Nextest run `71336bf9-1bc8-4bf4-a0b4-60deeb2863d2` passed all 30 selected library and frontend checks, including checked ratio merge/conflict and the wide/stacked geometry rules. Native paired replay verified both divider axes, Copy all and Manual Calculate. GPUI Configure remained usable in the short scrolled Pad, and the stock caps and newline handling were observable in Windows. The 13-line native Source case exposed clipping and scroll discrepancies, so layout acceptance stays open through a corrective replay. [Initial layout replay](evidence/visual/calculation-pad/README.md#consolidated-pad-initial-layout-replay)

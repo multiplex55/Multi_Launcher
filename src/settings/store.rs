@@ -31,6 +31,8 @@ pub use calculation_pad_format::{
     CalculationPadAutoCloseDelimiters, CalculationPadAutoCloseDelimitersAcknowledgement,
     CalculationPadAutoCloseDelimitersError, CalculationPadAutoCloseDelimitersSnapshot,
     CalculationPadResultFormat, CalculationPadSourceDisplay,
+    CalculationPadSplitAxis, CalculationPadSplitAcknowledgement, CalculationPadSplitError,
+    CalculationPadSplitSnapshot,
     CalculationPadSourceDisplayAcknowledgement, CalculationPadSourceDisplayError,
     CalculationPadSourceDisplaySnapshot,
 };

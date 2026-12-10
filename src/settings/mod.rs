@@ -40,6 +40,8 @@ pub use store::{
     CalculationPadAutoCloseDelimitersError, CalculationPadAutoCloseDelimitersSnapshot,
     CalculationPadFormatAcknowledgement, CalculationPadFormatError, CalculationPadFormatSnapshot,
     CalculationPadResultFormat, CalculationPadSourceDisplay,
+    CalculationPadSplitAxis, CalculationPadSplitAcknowledgement, CalculationPadSplitError,
+    CalculationPadSplitSnapshot,
     CalculationPadSourceDisplayAcknowledgement, CalculationPadSourceDisplayError,
     CalculationPadSourceDisplaySnapshot,
 };
