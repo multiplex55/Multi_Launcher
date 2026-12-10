@@ -239,6 +239,8 @@ The attached egui Pad on `EC750DF7215FBC82ECCDA20B8C0E296F0F019EB98C61CA4F70C6C9
 
 Configure opened an inline settings form below the selected row. Saving label `Amount`, suffix `units`, bounds 0–10, step 1, and Step buttons changed the input presentation. The plus button drafted 3 and left the source and results intact. Reset restored the draft to 2. [Configure](egui/dec10-inputs-config.jpg) · [Step draft](egui/dec10-inputs-step-draft.jpg) · [Reset](egui/dec10-inputs-reset.jpg)
 
+A stock slider configured for steps of 1 over 0–10 drafted 7 while Source stayed at 2. Apply produced `x = 7 # keep` and results 7/21. Save Copy produced the disposable format-v4 document `Editable Inputs Slider Reference`, SHA-256 `81BCA56D701C554C541ED8F12D34BA132EC76F9B9D172B7BF9F5F497232D4CC3`, with stable line IDs 1 and 2 and input 1 storing `Amount`, `units`, the bounds and slider control. [Slider draft](egui/dec10-inputs-slider-draft.jpg) · [Saved slider](egui/dec10-inputs-slider-saved.jpg)
+
 ### Stock wide and stacked Source and Results
 
 Stock launcher `EC750DF7215FBC82ECCDA20B8C0E296F0F019EB98C61CA4F70C6C98F116845EE` showed `sqrt(9)` at the default 900 × 650 attached geometry in the 1516 × 937 dark fixture. Dragging the vertical divider right saved the wide Source ratio near 0.59. Resizing the same Pad to approximately 593 × 493 stacked Source above Results, with a horizontal divider and the same draft and result. The stacked ratio was still 0.48 after the attempted horizontal drag, so stacked ratio changes remain open for further replay. [Default](egui/dec10-pad-geometry-default.jpg) · [Wide divider](egui/dec10-pad-geometry-wide-drag.jpg) · [Stacked](egui/dec10-pad-geometry-stacked.jpg)
