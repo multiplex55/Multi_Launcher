@@ -21,6 +21,7 @@
 //! reachable.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{Div, Entity, Stateful, Window};
@@ -78,6 +79,16 @@ impl MultiLineMode for EditorMode {}
 /// during an edit. Adding a field an editor renders belongs here and leaves
 /// the engine's callbacks alone.
 pub trait InputExtras: Default + 'static {
+    /// A replacement proposed for an authenticated typed character.
+    fn typed_character_edit(
+        &self,
+        _text: &Rope,
+        _selection: Range<usize>,
+        _typed: char,
+    ) -> Option<TypedCharacterEdit> {
+        None
+    }
+
     /// Whether this input opts into line numbers outside code-editor mode.
     fn show_line_numbers(&self) -> bool {
         false
@@ -393,9 +404,46 @@ impl InputModeKind for TextareaMode {
 pub struct TextareaExtras {
     pub(crate) line_numbers: bool,
     pub(crate) decorations: Vec<TextDecoration>,
+    pub(crate) typed_character_handler: Option<TypedCharacterHandler>,
+}
+
+/// An opt-in textarea edit for one committed character.
+///
+/// Offsets are UTF-8 byte positions. A replacement must match the current
+/// selection, and its caret must be inside the inserted text on a character
+/// boundary. Caret-only proposals require an empty selection.
+pub enum TypedCharacterEdit {
+    Replace {
+        range: Range<usize>,
+        replacement: String,
+        caret: usize,
+    },
+    MoveCaret {
+        caret: usize,
+    },
+}
+
+type TypedCharacterCallback = dyn Fn(&Rope, Range<usize>, char) -> Option<TypedCharacterEdit>;
+
+pub(crate) struct TypedCharacterHandler {
+    pub(crate) is_typed_commit: fn(char) -> bool,
+    pub(crate) propose: Box<TypedCharacterCallback>,
 }
 
 impl InputExtras for TextareaExtras {
+    fn typed_character_edit(
+        &self,
+        text: &Rope,
+        selection: Range<usize>,
+        typed: char,
+    ) -> Option<TypedCharacterEdit> {
+        let handler = self.typed_character_handler.as_ref()?;
+        if !(handler.is_typed_commit)(typed) {
+            return None;
+        }
+        (handler.propose)(text, selection, typed)
+    }
+
     fn show_line_numbers(&self) -> bool {
         self.line_numbers
     }

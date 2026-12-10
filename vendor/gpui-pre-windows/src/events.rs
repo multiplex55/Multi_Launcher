@@ -32,6 +32,28 @@ pub struct NativeKeydownReceipt {
 
 std::thread_local! {
     static CURRENT_NATIVE_KEYDOWN_RECEIPT: Cell<Option<NativeKeydownReceipt>> = const { Cell::new(None) };
+    static DISPATCHING_TYPED_CHARACTER: Cell<Option<char>> = const { Cell::new(None) };
+}
+
+struct TypedCharacterScope(Option<char>);
+
+impl Drop for TypedCharacterScope {
+    fn drop(&mut self) {
+        DISPATCHING_TYPED_CHARACTER.with(|current| current.set(self.0));
+    }
+}
+
+fn with_typed_character<R>(typed: Option<char>, deliver: impl FnOnce() -> R) -> R {
+    let previous = DISPATCHING_TYPED_CHARACTER.with(|current| current.replace(typed));
+    let _scope = TypedCharacterScope(previous);
+    deliver()
+}
+
+/// Consume the character receipt for the synchronous native text commit.
+///
+/// Clipboard, IME, and programmatic replacements do not supply a receipt.
+pub fn take_dispatching_typed_character(typed: char) -> bool {
+    DISPATCHING_TYPED_CHARACTER.with(|current| current.take() == Some(typed))
 }
 
 struct NativeKeydownReceiptScope(Option<NativeKeydownReceipt>);
@@ -183,9 +205,17 @@ impl WindowsWindowInner {
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
-            WM_CHAR => self.handle_char_msg(wparam),
+            WM_CHAR => self.handle_char_msg(wparam, true),
+            WM_IME_CHAR => {
+                // Decode the Unicode input here so DefWindowProc cannot
+                // forward it back through the WM_CHAR typing path.
+                self.handle_char_msg(wparam, false);
+                Some(0)
+            }
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
-            WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+            WM_IME_COMPOSITION => {
+                with_typed_character(None, || self.handle_ime_composition(handle, lparam))
+            }
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
@@ -516,10 +546,15 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
+    fn handle_char_msg(&self, wparam: WPARAM, typed: bool) -> Option<isize> {
         let input = self.parse_char_message(wparam)?;
         self.with_input_handler(|input_handler| {
-            input_handler.replace_text_in_range(None, &input);
+            let receipt = if typed {
+                input.chars().next()
+            } else {
+                None
+            };
+            with_typed_character(receipt, || input_handler.replace_text_in_range(None, &input));
         });
 
         Some(0)
@@ -1887,7 +1922,8 @@ fn notify_frame_changed(handle: HWND) {
 #[cfg(test)]
 mod native_keydown_receipt_tests {
     use super::{
-        NativeKeydownReceipt, take_current_native_keydown_receipt, with_native_keydown_receipt,
+        NativeKeydownReceipt, take_current_native_keydown_receipt, take_dispatching_typed_character,
+        with_native_keydown_receipt, with_typed_character,
     };
     use gpui::Modifiers;
 
@@ -1920,5 +1956,21 @@ mod native_keydown_receipt_tests {
             assert_eq!(take_current_native_keydown_receipt(), Some(receipt(11)));
         });
         assert_eq!(take_current_native_keydown_receipt(), None);
+    }
+
+    #[test]
+    fn typed_character_receipt_is_matching_consumable_and_masked_by_ime() {
+        with_typed_character(Some('('), || {
+            with_typed_character(None, || {
+                assert!(!take_dispatching_typed_character('('));
+            });
+            assert!(take_dispatching_typed_character('('));
+            assert!(!take_dispatching_typed_character('('));
+        });
+        with_typed_character(Some('['), || {
+            assert!(!take_dispatching_typed_character('('));
+            assert!(!take_dispatching_typed_character('['));
+        });
+        assert!(!take_dispatching_typed_character('('));
     }
 }

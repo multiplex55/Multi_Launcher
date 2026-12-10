@@ -37,3 +37,9 @@ Calculation Pad opts its retained Textarea into the existing line-number
 gutter. The opt-in uses physical line numbers and the shared wrapped-row
 layout, scrolling, and hit testing. Other textareas keep their original
 default, and CodeEditor keeps its existing gutter sizing.
+
+The optional Textarea typed-character hook accepts a host-supplied provenance
+check and a UTF-8 byte edit proposal. Matching replacement proposals use the
+existing atomic history path. Caret-only proposals move the selection without
+publishing a text edit. Textareas without the hook retain their existing input
+path.

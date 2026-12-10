@@ -2335,3 +2335,7 @@ The locked launcher `FD4477301456AC850AF2E2AAF2C23510252740FC08B7E9A038CFD1DB394
 ## Calculation Pad shared Auto-close delimiters
 
 Windows Nextest run `7eab9160-8fbb-4380-b8d6-8246a775943a` passed all 13 selected cases. The corrected runner covered UTF-8 selection wrapping, caret-only closer skips, the absolute source-byte limit, stock editor behavior, default-off checked saves, sibling preservation and adjacent Completions regressions. [Stock Auto-close cases](evidence/visual/calculation-pad/README.md#stock-auto-close-delimiters)
+
+## Paired Calculation Pad Auto-close delimiters
+
+The stable Windows launcher `F6944D5271010105123E842071EA23B04317B278BB23673443A08B98993088F7` built successfully. Nextest run `5b9d7520-bcbd-4a79-be9c-a60ccd142163` passed all 24 selected frontend cases, including the new typed proposal mapping and existing completion, focus, document and rehost regressions. Matched Windows replay verified typed pair, caret-only skip and single Undo, literal paste, visible-completion suppression, native Pop Out and Dock, and checked setting readback in both directions. Native IME and alternate keyboard layouts were unavailable on the US English test desktop. [Paired evidence](evidence/visual/calculation-pad/README.md#paired-auto-close-delimiters)

@@ -38,7 +38,9 @@ pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
-pub use events::{NativeKeydownReceipt, take_current_native_keydown_receipt};
+pub use events::{
+    NativeKeydownReceipt, take_current_native_keydown_receipt, take_dispatching_typed_character,
+};
 pub use platform::WindowsPlatform;
 
 pub(crate) use windows::Win32::Foundation::HWND;

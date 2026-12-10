@@ -1,7 +1,7 @@
 //! Retained Calculation Pad editor, backed by the shared session.
 use super::*;
 use gpui_kit::EntityInputHandler;
-use gpui_kit::base::input::EditHistoryTag;
+use gpui_kit::base::input::{EditHistoryTag, TypedCharacterEdit};
 use gpui_kit::base::Selectable as _;
 use gpui_kit::base::{
     LogicalStyledExt as _, Slider as BaseSlider, SliderIndicator, SliderThumb, SliderTrack,
@@ -43,6 +43,7 @@ struct PreparedPresentation {
     receipt: calculation_pad_host::TransitionReceipt,
     target_window: AnyWindowHandle,
     editor: Entity<TextareaState>,
+    auto_close_delimiter_gate: Rc<Cell<bool>>,
     source_colors: SourceSyntaxColors,
     editor_receipt: Option<TextareaTransferReceipt>,
     editor_subscription: Subscription,
@@ -219,6 +220,7 @@ enum ConfigMenuAction {
     DocumentUsage(bool),
     ParameterHints(bool),
     Completion(bool),
+    AutoCloseDelimiters(bool),
     OutputWatches(bool),
 }
 
@@ -247,6 +249,8 @@ struct ConfigMenuReceipt {
     parameter_hints: Option<multi_launcher::settings::CalculationPadParameterHints>,
     completion_revision: u64,
     completion: Option<multi_launcher::settings::CalculationPadCompletion>,
+    auto_close_delimiters_revision: u64,
+    auto_close_delimiters: Option<multi_launcher::settings::CalculationPadAutoCloseDelimiters>,
     serial: u64,
 }
 
@@ -347,6 +351,37 @@ fn completion_edit_target(
             selection.start.checked_add(cursor_offset)?,
         ))
     }
+}
+
+fn typed_delimiter_edit(
+    source: &str,
+    selection: std::ops::Range<usize>,
+    typed: char,
+) -> Option<TypedCharacterEdit> {
+    match calculation_pad::smart_delimiter_edit(source, selection, typed)? {
+        calculation_pad::DelimiterEdit::Replace {
+            range,
+            replacement,
+            caret,
+        } => Some(TypedCharacterEdit::Replace {
+            range,
+            replacement,
+            caret,
+        }),
+        calculation_pad::DelimiterEdit::MoveCaret { caret } => {
+            Some(TypedCharacterEdit::MoveCaret { caret })
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn typed_character_commit(typed: char) -> bool {
+    gpui_windows::take_dispatching_typed_character(typed)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn typed_character_commit(_: char) -> bool {
+    false
 }
 
 #[derive(Default)]
@@ -953,6 +988,8 @@ pub(super) struct CalculationPadView {
     completion_scroll: ScrollHandle,
     completion_keys_host: Option<WindowId>,
     completion_keys: Option<Subscription>,
+    auto_close_delimiter_gate: Rc<Cell<bool>>,
+    auto_close_source_guard: Rc<RefCell<String>>,
     _editor_subscription: Subscription,
     session: Option<CalculationPadSession>,
     documents: Vec<calculation_pad::PadDocumentSummary>,
@@ -978,6 +1015,29 @@ pub(super) struct CalculationPadView {
 }
 
 impl CalculationPadView {
+    fn install_auto_close_delimiter_handler(
+        editor: &Entity<TextareaState>,
+        gate: Rc<Cell<bool>>,
+        source_guard: Rc<RefCell<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        editor.update(cx, move |editor, _| {
+            editor.set_typed_character_handler(
+                typed_character_commit,
+                move |source, selection, typed| {
+                    if !gate.get() || !matches!(typed, '(' | ')' | '[' | ']') {
+                        return None;
+                    }
+                    let source = source.to_string();
+                    if source_guard.borrow().as_str() != source.as_str() {
+                        return None;
+                    }
+                    typed_delimiter_edit(&source, selection, typed)
+                },
+            );
+        });
+    }
+
     fn subscribe_editor_changes(
         editor: &Entity<TextareaState>,
         window: &mut Window,
@@ -996,6 +1056,7 @@ impl CalculationPadView {
                 match session.replace_source(text) {
                     Ok(_) => {
                         let source = session.source().unwrap_or("").to_owned();
+                        *view.auto_close_source_guard.borrow_mut() = source.clone();
                         let source_colors = SourceSyntaxColors::current(cx);
                         view.source_colors = source_colors;
                         let decorations = source_syntax_decorations(&source, source_colors);
@@ -1007,6 +1068,7 @@ impl CalculationPadView {
                         view.message = Some(format!("Could not edit document: {error}"));
                         view.updating = true;
                         let source = session.source().unwrap_or("").to_owned();
+                        *view.auto_close_source_guard.borrow_mut() = source.clone();
                         let source_colors = SourceSyntaxColors::current(cx);
                         view.source_colors = source_colors;
                         let decorations = source_syntax_decorations(&source, source_colors);
@@ -1039,6 +1101,8 @@ impl CalculationPadView {
         let source = session.source().unwrap_or("").to_owned();
         let source_colors = SourceSyntaxColors::current(cx);
         let decorations = source_syntax_decorations(&source, source_colors);
+        let auto_close_delimiter_gate = Rc::new(Cell::new(false));
+        let auto_close_source_guard = Rc::new(RefCell::new(source.clone()));
         let editor = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .default_value(source)
@@ -1046,6 +1110,12 @@ impl CalculationPadView {
                 .soft_wrap(display.word_wrap)
                 .auto_grow(8, 20)
         });
+        Self::install_auto_close_delimiter_handler(
+            &editor,
+            auto_close_delimiter_gate.clone(),
+            auto_close_source_guard.clone(),
+            cx,
+        );
         editor.update(cx, |editor, cx| editor.set_decorations(decorations, cx));
         let save_name = cx.new(|cx| InputState::new(window, cx).placeholder("Saved Pad name"));
         let subscription = Self::subscribe_editor_changes(&editor, window, cx);
@@ -1113,6 +1183,8 @@ impl CalculationPadView {
             completion_scroll: ScrollHandle::new(),
             completion_keys_host: None,
             completion_keys: None,
+            auto_close_delimiter_gate,
+            auto_close_source_guard,
             _editor_subscription: subscription,
             session: Some(session),
             documents: Vec::new(),
@@ -1138,7 +1210,7 @@ impl CalculationPadView {
         }
     }
     pub(super) fn blocks_close(&self) -> bool {
-        self.open && (self.transition_pending || self.session.as_ref().is_none_or(|session| session.is_dirty() || session.pending_transition().is_some()) || self.pending_copy || self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || (self.format.dirty() && !self.format.uncertain))
+        self.open && (self.transition_pending || self.session.as_ref().is_none_or(|session| session.is_dirty() || session.pending_transition().is_some()) || self.pending_copy || self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || self.format.auto_close_delimiters.loading || self.format.auto_close_delimiters.busy || (self.format.dirty() && !self.format.uncertain))
     }
     pub(super) fn format_requires_relaunch(&self) -> bool { self.format.uncertain }
 
@@ -1208,6 +1280,7 @@ impl CalculationPadView {
         self.load_document_usage_if_missing(cx);
         self.load_parameter_hints_if_missing(cx);
         self.load_completion_if_missing(cx);
+        self.load_auto_close_delimiters_if_missing(cx);
     }
 
     pub(super) fn format_retry_after_cancel_is_current(
@@ -1254,6 +1327,7 @@ impl CalculationPadView {
             self.load_document_usage_if_missing(cx);
             self.load_parameter_hints_if_missing(cx);
             self.load_completion_if_missing(cx);
+            self.load_auto_close_delimiters_if_missing(cx);
         }
     }
 
@@ -1567,7 +1641,7 @@ impl CalculationPadView {
             self.copy_lease.is_some(),
             self.document_lease.is_some(),
             self.session.is_some(),
-            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy,
+            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || self.format.auto_close_delimiters.loading || self.format.auto_close_delimiters.busy,
             self.format.uncertain,
         ) {
             self.message = Some("Finish the active Calculation Pad operation before changing windows.".into());
@@ -1586,6 +1660,7 @@ impl CalculationPadView {
         let native = self.native.ok_or_else(|| "Calculation Pad has no checked native source window.".to_owned())?;
         self.transition = self.transition.wrapping_add(1).max(1);
         self.transition_guard.store(self.transition, Ordering::Release);
+        self.auto_close_delimiter_gate.set(false);
         self.transition_pending = true;
         self.pending_presentation = None;
         self.message = Some(match target {
@@ -1672,7 +1747,7 @@ impl CalculationPadView {
             || self.pending_copy
             || self.document_lease.is_some()
             || !transition_format_allowed(
-                self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy,
+                self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || self.format.auto_close_delimiters.loading || self.format.auto_close_delimiters.busy,
                 self.format.uncertain,
                 transfer_state,
             )
@@ -1692,6 +1767,7 @@ impl CalculationPadView {
         let display = self.format.display();
         let source_colors = SourceSyntaxColors::current(cx);
         let decorations = source_syntax_decorations(&source_text, source_colors);
+        self.auto_close_delimiter_gate.set(false);
         if transfer_state && self.editor.read(cx).value().as_str() != source_text {
             return Err("Calculation Pad source changed before its destination was prepared.".into());
         }
@@ -1702,6 +1778,13 @@ impl CalculationPadView {
                 .soft_wrap(display.word_wrap)
                 .auto_grow(8, 20)
         });
+        let auto_close_delimiter_gate = Rc::new(Cell::new(false));
+        Self::install_auto_close_delimiter_handler(
+            &editor,
+            auto_close_delimiter_gate.clone(),
+            self.auto_close_source_guard.clone(),
+            cx,
+        );
         editor.update(cx, |editor, cx| editor.set_decorations(decorations, cx));
         let editor_receipt = if transfer_state {
             Some(self.editor.read(cx)
@@ -1725,6 +1808,7 @@ impl CalculationPadView {
             receipt,
             target_window: target_window.window_handle(),
             editor,
+            auto_close_delimiter_gate,
             source_colors,
             editor_receipt,
             editor_subscription,
@@ -1768,7 +1852,7 @@ impl CalculationPadView {
             self.copy_lease.is_some(),
             self.document_lease.is_some(),
             self.session.is_some(),
-            self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy,
+            self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || self.format.auto_close_delimiters.loading || self.format.auto_close_delimiters.busy,
         )
     }
 
@@ -1794,6 +1878,7 @@ impl CalculationPadView {
         }
         self.transition = self.transition.wrapping_add(1).max(1);
         self.transition_guard.store(self.transition, Ordering::Release);
+        self.auto_close_delimiter_gate.set(false);
         self.transition_pending = true;
         self.pending_presentation = None;
         self.message = Some("Recovering Calculation Pad in the launcher window…".into());
@@ -1858,6 +1943,8 @@ impl CalculationPadView {
             || self.format.parameter_hints.busy
             || self.format.completion.loading
             || self.format.completion.busy
+            || self.format.auto_close_delimiters.loading
+            || self.format.auto_close_delimiters.busy
             || self.session.is_none()
             || !native_window_is_valid(native)
         {
@@ -1867,7 +1954,7 @@ impl CalculationPadView {
             return Err("Calculation Pad destination was not prepared.".into());
         };
         if !transition_format_allowed(
-            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy,
+            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || self.format.auto_close_delimiters.loading || self.format.auto_close_delimiters.busy,
             self.format.uncertain,
             prepared.transfer_state,
         ) {
@@ -1960,7 +2047,11 @@ impl CalculationPadView {
             return Err("Calculation Pad recovery contains mismatched editor transfer receipts.".into());
         }
 
+        let transferred_source = prepared.editor.read(cx).value().to_string();
+        *self.auto_close_source_guard.borrow_mut() = transferred_source;
+        self.auto_close_delimiter_gate.set(false);
         self.editor = prepared.editor;
+        self.auto_close_delimiter_gate = prepared.auto_close_delimiter_gate;
         self.source_colors = prepared.source_colors;
         self._editor_subscription = prepared.editor_subscription;
         self.find.install_inputs(prepared.find);
@@ -2009,6 +2100,8 @@ impl CalculationPadView {
             || self.format.parameter_hints.busy
             || self.format.completion.loading
             || self.format.completion.busy
+            || self.format.auto_close_delimiters.loading
+            || self.format.auto_close_delimiters.busy
             || self.format.dirty() && !self.format.uncertain
             || self.document_panel != DocumentPanel::Closed
             || self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
@@ -2024,6 +2117,8 @@ impl CalculationPadView {
             || self.format.parameter_hints.busy
             || self.format.completion.loading
             || self.format.completion.busy
+            || self.format.auto_close_delimiters.loading
+            || self.format.auto_close_delimiters.busy
             || self.transition_pending
             || self.session.as_ref().is_none_or(|session| session.pending_transition().is_some())
     }
@@ -2222,6 +2317,7 @@ impl CalculationPadView {
         self.message = message;
         if close_settled {
             self.open = false;
+            self.auto_close_delimiter_gate.set(false);
             self.set_document_panel(DocumentPanel::Closed);
             self.config_menu = None;
             self.result_context = None;
@@ -2285,13 +2381,14 @@ impl CalculationPadView {
     }
 
     fn document_command(&mut self, command: DocumentCommand, expected: Option<EvaluationBasis>, expected_pending: Option<calculation_pad::PendingTransition>, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_copy || self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
+        if self.pending_copy || self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || self.format.auto_close_delimiters.loading || self.format.auto_close_delimiters.busy || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
             || self.document_panel != DocumentPanel::Closed
                 && matches!(command, DocumentCommand::New | DocumentCommand::Save | DocumentCommand::Close)
             || !document_receipt_current(self.session.as_ref(), expected, expected_pending, self.document_revision, revision) { return; }
         let Some(permit) = self.admission.admit() else { return; };
         let Some(host_authority) = self.host_authority_receipt() else { return; };
         if matches!(command, DocumentCommand::New | DocumentCommand::Open(_) | DocumentCommand::Close | DocumentCommand::Resolve(_)) {
+            self.auto_close_delimiter_gate.set(false);
             self.reset_find(window, cx);
             self.result_context = None;
             self.result_menu = None;
@@ -2828,6 +2925,9 @@ impl CalculationPadView {
 
     fn set_document_panel(&mut self, panel: DocumentPanel) {
         if self.document_panel != panel {
+            if panel != DocumentPanel::Closed {
+                self.auto_close_delimiter_gate.set(false);
+            }
             self.document_panel = panel;
             self.document_panel_revision = self.document_panel_revision.wrapping_add(1).max(1);
         }
@@ -3194,6 +3294,9 @@ impl CalculationPadView {
             && receipt.format_revision_guard.get() == self.format.revision
             && self.format.completion.revision == receipt.completion_revision
             && self.format.completion.display() == receipt.completion
+            && self.format.auto_close_delimiters.revision
+                == receipt.auto_close_delimiters_revision
+            && self.format.auto_close_delimiters.display() == receipt.auto_close_delimiters
             && self.document_panel == DocumentPanel::Closed
     }
 
@@ -3211,6 +3314,7 @@ impl CalculationPadView {
             && !self.format.document_usage.busy
             && !self.format.parameter_hints.busy
             && !self.format.completion.busy
+            && !self.format.auto_close_delimiters.busy
             && self.host_authority_is_current(&receipt.host, window, cx)
     }
 
@@ -3375,6 +3479,14 @@ impl CalculationPadView {
                     cx,
                 );
             }
+            ConfigMenuAction::AutoCloseDelimiters(enabled) => {
+                self.save_auto_close_delimiters(
+                    receipt,
+                    multi_launcher::settings::CalculationPadAutoCloseDelimiters { enabled },
+                    window,
+                    cx,
+                );
+            }
             ConfigMenuAction::OutputWatches(visible) => {
                 self.watches.set_visible(visible);
                 cx.notify();
@@ -3397,6 +3509,7 @@ impl CalculationPadView {
         self.load_source_display_if_missing(cx);
         self.load_document_usage_if_missing(cx);
         self.load_parameter_hints_if_missing(cx);
+        self.load_auto_close_delimiters_if_missing(cx);
         let Some(host) = self.host_authority_receipt() else {
             return false;
         };
@@ -3411,6 +3524,7 @@ impl CalculationPadView {
         let document_usage = self.format.document_usage_display();
         let parameter_hints = self.format.parameter_hints_display();
         let completion = self.format.completion_display();
+        let auto_close_delimiters = self.format.auto_close_delimiters.display();
         let number_format_precision = evaluation
             .iter()
             .flat_map(|evaluation| evaluation.lines.iter())
@@ -3455,6 +3569,8 @@ impl CalculationPadView {
             parameter_hints,
             completion_revision: self.format.completion.revision,
             completion,
+            auto_close_delimiters_revision: self.format.auto_close_delimiters.revision,
+            auto_close_delimiters,
             serial: self.config_menu_serial,
         };
         let enabled = !self.transition_pending
@@ -3463,6 +3579,8 @@ impl CalculationPadView {
             && !self.format.document_usage.busy
             && !self.format.parameter_hints.busy
             && !self.format.completion.busy
+            && !self.format.auto_close_delimiters.loading
+            && !self.format.auto_close_delimiters.busy
             && !self.pending_copy
             && !self.admission.is_fenced();
         let calculation_enabled = enabled && options.is_some();
@@ -3471,6 +3589,7 @@ impl CalculationPadView {
             && !self.format.source_display.busy
             && !self.format.parameter_hints.busy
             && !self.format.completion.busy
+            && !self.format.auto_close_delimiters.busy
             && !self.format.source_display.uncertain
             && !self.format.source_display.conflicted
             && pending.is_none()
@@ -3487,6 +3606,7 @@ impl CalculationPadView {
             && !self.format.document_usage.busy
             && !self.format.parameter_hints.busy
             && !self.format.completion.busy
+            && !self.format.auto_close_delimiters.busy
             && !self.format.document_usage.uncertain
             && !self.format.document_usage.conflicted;
         let document_usage_status = self.format.document_usage.status.clone();
@@ -3495,6 +3615,7 @@ impl CalculationPadView {
             && !self.format.parameter_hints.busy
             && !self.format.parameter_hints.uncertain
             && !self.format.parameter_hints.conflicted
+            && !self.format.auto_close_delimiters.busy
             && pending.is_none()
             && !self.transition_pending
             && !self.pending_copy
@@ -3512,6 +3633,7 @@ impl CalculationPadView {
             && !self.format.completion.busy
             && !self.format.completion.uncertain
             && !self.format.completion.conflicted
+            && !self.format.auto_close_delimiters.busy
             && pending.is_none()
             && !self.transition_pending
             && !self.pending_copy
@@ -3522,6 +3644,23 @@ impl CalculationPadView {
                 "Loading Completions…".into()
             } else {
                 "Completions unavailable".into()
+            }
+        });
+        let auto_close_delimiters_enabled = self.format.auto_close_delimiters.baseline.is_some()
+            && !self.format.auto_close_delimiters.loading
+            && !self.format.auto_close_delimiters.busy
+            && !self.format.auto_close_delimiters.uncertain
+            && !self.format.auto_close_delimiters.conflicted
+            && pending.is_none()
+            && !self.transition_pending
+            && !self.pending_copy
+            && !self.admission.is_fenced();
+        let auto_close_delimiters_status = self.format.auto_close_delimiters.status.clone();
+        let auto_close_delimiters_unavailable = auto_close_delimiters_status.clone().unwrap_or_else(|| {
+            if self.format.auto_close_delimiters.loading {
+                "Loading Auto-close delimiters…".into()
+            } else {
+                "Auto-close delimiters unavailable".into()
             }
         });
         let output_watches_visible = self.watches.visible();
@@ -3707,6 +3846,7 @@ impl CalculationPadView {
             });
             let completion_selected = selected_in_root.clone();
             let parameter_hints_selected = selected_in_root.clone();
+            let auto_close_delimiters_selected = selected_in_root.clone();
             menu = menu.submenu("Editor options", window, cx, move |menu, _, _| {
                 let mut menu = if let Some(completion) = completion {
                     let selected = completion_selected.clone();
@@ -3748,6 +3888,33 @@ impl CalculationPadView {
                 {
                     menu = menu.item(
                         PopupMenuItem::new(parameter_hints_unavailable.clone()).disabled(true),
+                    );
+                }
+                menu = if let Some(auto_close_delimiters) = auto_close_delimiters {
+                    let selected = auto_close_delimiters_selected.clone();
+                    menu.item(
+                        PopupMenuItem::new("Auto-close delimiters")
+                            .checked(auto_close_delimiters.enabled)
+                            .disabled(!auto_close_delimiters_enabled)
+                            .on_click(move |_, _, _| {
+                                selected.set(Some(ConfigMenuAction::AutoCloseDelimiters(
+                                    !auto_close_delimiters.enabled,
+                                )));
+                            }),
+                    )
+                } else {
+                    menu.item(
+                        PopupMenuItem::new(auto_close_delimiters_unavailable.clone())
+                            .disabled(true),
+                    )
+                };
+                if auto_close_delimiters.is_some()
+                    && (auto_close_delimiters_status.is_some()
+                        || !auto_close_delimiters_enabled)
+                {
+                    menu = menu.item(
+                        PopupMenuItem::new(auto_close_delimiters_unavailable.clone())
+                            .disabled(true),
                     );
                 }
                 menu
@@ -4399,9 +4566,11 @@ impl CalculationPadView {
         });
     }
     fn set_editor_from_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.auto_close_delimiter_gate.set(false);
         self.reset_find_if_document_changed(window, cx);
         let Some(session) = self.session.as_mut() else { return; };
         let source = session.source().unwrap_or("").to_owned();
+        *self.auto_close_source_guard.borrow_mut() = source.clone();
         let source_colors = SourceSyntaxColors::current(cx);
         self.source_colors = source_colors;
         let decorations = source_syntax_decorations(&source, source_colors);
@@ -4442,6 +4611,7 @@ impl CalculationPadView {
 }
 impl Drop for CalculationPadView {
     fn drop(&mut self) {
+        self.auto_close_delimiter_gate.set(false);
         self.revoke_copy();
         self.revoke_document();
         self.wake.close();
@@ -5395,6 +5565,7 @@ impl CalculationPadView {
 }
 impl Render for CalculationPadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.auto_close_delimiter_gate.set(false);
         let watch_host_authority = self.host_authority_receipt();
         let watch_pad_focus = self.editor.focus_handle(cx);
         let current_source_colors = SourceSyntaxColors::current(cx);
@@ -5420,6 +5591,7 @@ impl Render for CalculationPadView {
                 .child(Label::new("Working with the saved Pad…")).into_any_element();
         };
         session.advance_automatic();
+        let canonical_source = session.source().map(str::to_owned);
         let document_incarnation = session.document_incarnation();
         let basis = session.evaluation_basis();
         let displayed = session.displayed_evaluation();
@@ -5620,6 +5792,34 @@ impl Render for CalculationPadView {
         if !document_panel_open && let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
         let completion_receipt = self.prepare_completion_receipt(window, cx);
         self.set_completion_receipt(completion_receipt.clone(), window, cx);
+        let auto_close_enabled = self.format.auto_close_delimiters.baseline
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.display.enabled)
+            && !self.format.auto_close_delimiters.loading
+            && !self.format.auto_close_delimiters.busy
+            && !self.format.auto_close_delimiters.uncertain
+            && !self.format.auto_close_delimiters.conflicted;
+        let source_has_focus = watch_pad_focus.is_focused(window);
+        let source_is_composing = self.editor.read(cx).has_active_composition();
+        let source_is_current = canonical_source.as_deref().is_some_and(|source| {
+            self.editor.read(cx).value().as_str() == source
+                && self.auto_close_source_guard.borrow().as_str() == source
+        });
+        let auto_close_is_current = auto_close_enabled
+            && completion_receipt.is_none()
+            && self.open
+            && !parent_controls_pending
+            && !self.pending_copy
+            && self.document_transition_receipt().is_none()
+            && !self.find.is_open()
+            && self.config_menu.is_none()
+            && self.result_menu.is_none()
+            && self.result_context.is_none()
+            && source_has_focus
+            && !source_is_composing
+            && source_is_current
+            && self.current(window, cx);
+        self.auto_close_delimiter_gate.set(auto_close_is_current);
         let completion_list = completion_receipt.as_ref().map(|receipt| {
             let palette = appearance::current(cx).palette;
             let row_style = ButtonCustomVariant::new(cx)
@@ -5962,8 +6162,26 @@ mod tests {
         close_settlement_is_terminal, completion_edit_target, restore_document_loan, source_reveal_receipt_current,
         DocumentLoanReceipt, HostAuthorityReceipt, host_work_pending,
         copy_basis_is_current, copy_payload, current_provider, document_receipt_current,
-        transition_format_allowed, transition_work_is_clear,
+        transition_format_allowed, transition_work_is_clear, typed_delimiter_edit,
+        TypedCharacterEdit,
     };
+
+    #[test]
+    fn typed_delimiter_adapter_preserves_replacement_and_caret_proposals() {
+        match typed_delimiter_edit("雪", 0..3, '(') {
+            Some(TypedCharacterEdit::Replace { range, replacement, caret }) => {
+                assert_eq!(range, 0..3);
+                assert_eq!(replacement, "(雪)");
+                assert_eq!(caret, 4);
+            }
+            _ => panic!("opening delimiter should wrap the selected UTF-8 source"),
+        }
+
+        match typed_delimiter_edit("value)", 5..5, ')') {
+            Some(TypedCharacterEdit::MoveCaret { caret }) => assert_eq!(caret, 6),
+            _ => panic!("matching closer should advance the caret without replacing text"),
+        }
+    }
 
     #[test]
     fn completion_edit_uses_candidate_range_when_selection_is_empty() {

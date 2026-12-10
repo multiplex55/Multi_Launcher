@@ -21,6 +21,10 @@ The local changes are limited to:
   exposes the receipt only during that input callback, hides it in nested
   absent/key-up callbacks, restores its prior scope on return, and provides a
   one-shot accessor.
-- `src/gpui_windows.rs` re-exports only the receipt type and one-shot accessor.
+- `src/events.rs` authorizes one matching translated character during synchronous
+  `WM_CHAR` delivery. IME character delivery shares the UTF-16 decode path and
+  composition callbacks mask that authorization.
+- `src/gpui_windows.rs` re-exports the keydown receipt and the scoped character
+  accessor used by the Pad's optional typed-character policy.
 
 No additional keyboard hook, queue, text filtering, or input logging is added.

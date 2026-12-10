@@ -32,7 +32,7 @@ use super::{
         EditorScrollbar, EditorScrollbarSnapshot, LongestLineKey, OverviewRulerRows, TextElement,
         clamp_horizontal_scroll_offset,
     },
-    kind::InputModeKind,
+    kind::{InputModeKind, TypedCharacterEdit, TypedCharacterHandler},
     mask_pattern::normalize_number_input,
     mode::LayoutMode,
     undo_manager::{EditIntent, UndoManager},
@@ -4524,6 +4524,59 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.silent_replace_text = false;
     }
 
+    fn try_typed_character_edit(
+        &mut self,
+        range: &Range<usize>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut characters = new_text.chars();
+        let Some(typed) = characters.next() else {
+            return false;
+        };
+        if characters.next().is_some()
+            || !self.selections.is_single()
+            || !self.focus_handle.is_focused(window)
+        {
+            return false;
+        }
+        match self.extras.typed_character_edit(&self.text, range.clone(), typed) {
+            Some(TypedCharacterEdit::Replace { range: replacement_range, replacement, caret })
+                if replacement_range == *range
+                    && caret.checked_sub(range.start)
+                        .is_some_and(|relative| replacement.is_char_boundary(relative)) =>
+            {
+                let before = *self.active_selection();
+                self.undo_manager.begin_transaction_with(EditIntent::Atomic);
+                self.replace_text_in_ranges(&[(replacement_range, replacement)], window, cx);
+                self.set_cursor_to(caret);
+                self.update_preferred_column();
+                self.undo_manager.record_selections(
+                    vec![before],
+                    self.selections.iter().copied().collect(),
+                );
+                self.undo_manager.commit_transaction();
+                self.scroll_to(caret, None, cx);
+                cx.notify();
+                true
+            }
+            Some(TypedCharacterEdit::MoveCaret { caret })
+                if range.is_empty()
+                    && caret <= self.text.len()
+                    && self.text.clip_offset(caret, Bias::Left) == caret =>
+            {
+                self.undo_manager.break_transaction_coalescing();
+                self.set_cursor_to(caret);
+                self.update_preferred_column();
+                self.scroll_to(caret, None, cx);
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Apply a batch of edits as one atomic history transaction.
     ///
     /// `edits` are `(byte range in the current pre-edit document, replacement)`
@@ -4914,6 +4967,18 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             }))
             .unwrap_or(self.selected_range());
         let range = self.normalize_token_range(range);
+
+        if range_utf16.is_none()
+            && !ends_composition
+            && self.ime_original_text.is_none()
+            && !self.silent_replace_text
+            && !self.replaying_history
+            && requested_intent.is_none()
+            && !self.undo_manager.has_open_transaction()
+            && self.try_typed_character_edit(&range, new_text, window, cx)
+        {
+            return;
+        }
 
         // Skip-over as a pure cursor move: a typed closer that already follows
         // the cursor moves past it without touching text or history, so Undo
@@ -12325,6 +12390,82 @@ mod tests {
     }
 
     #[gpui::test]
+    fn textarea_typed_character_wraps_atomically_and_skips_without_history(cx: &mut TestAppContext) {
+        let view = InputView::build_textarea(cx, |state| state.default_value("雪"));
+        view.window_handle.update(cx, |_, window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_selected_range(0..3, cx);
+                state.set_typed_character_handler(
+                    |character| matches!(character, '(' | ')'),
+                    |source, range, character| match character {
+                        '(' => Some(TypedCharacterEdit::Replace {
+                            replacement: format!("({})", source.slice(range.clone())),
+                            caret: range.end + 1,
+                            range,
+                        }),
+                        ')' => Some(TypedCharacterEdit::MoveCaret { caret: range.end + 1 }),
+                        _ => None,
+                    },
+                );
+                state.replace_text_in_range(None, "(", window, cx);
+                assert_eq!(state.value().as_ref(), "(雪)");
+                assert_eq!(state.selected_range(), 4..4);
+                let revision = state.document_revision;
+                state.replace_text_in_range(None, ")", window, cx);
+                assert_eq!(state.value().as_ref(), "(雪)");
+                assert_eq!(state.selected_range(), 5..5);
+                assert_eq!(state.document_revision, revision);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value().as_ref(), "雪");
+                assert_eq!(state.selected_range(), 0..3);
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value().as_ref(), "(雪)");
+                assert_eq!(state.selected_range(), 4..4);
+                state.set_selected_range(0..5, cx);
+                state.insert_clipboard(ClipboardItem::new_string("(".to_owned()), window, cx);
+                assert_eq!(state.value().as_ref(), "(");
+                state.clear_typed_character_handler();
+                state.replace_text_in_range(None, "(", window, cx);
+                assert_eq!(state.value().as_ref(), "((");
+            });
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn textarea_typed_character_ignores_ime_unproven_and_invalid_proposals(cx: &mut TestAppContext) {
+        let view = InputView::build_textarea(cx, |state| state);
+        view.window_handle.update(cx, |_, window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_typed_character_handler(
+                    |_| false,
+                    |_, _, _| unreachable!("unproven input must not request an edit"),
+                );
+                state.replace_text_in_range(None, "(", window, cx);
+                assert_eq!(state.value().as_ref(), "(");
+                state.set_typed_character_handler(
+                    |_| true,
+                    |_, range, _| Some(TypedCharacterEdit::Replace {
+                        caret: range.start + 1,
+                        replacement: "雪".into(),
+                        range,
+                    }),
+                );
+                state.replace_text_in_range(None, "(", window, cx);
+                assert_eq!(state.value().as_ref(), "((");
+                state.set_typed_character_handler(
+                    |_| true,
+                    |_, _, _| unreachable!("marked commits must not request a typed edit"),
+                );
+                state.replace_and_mark_text_in_range(None, "雪", None, window, cx);
+                state.replace_text_in_range(None, "(", window, cx);
+                assert_eq!(state.value().as_ref(), "(((");
+            });
+        }).unwrap();
+    }
+
+    #[gpui::test]
     fn test_auto_close_parens(cx: &mut TestAppContext) {
         let view = InputView::<EditorMode>::new(cx);
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
@@ -14542,6 +14683,27 @@ impl InputBaseState<crate::input::InputMode> {
 
 /// Methods that only ordinary multi-line text offers.
 impl InputBaseState<crate::input::TextareaMode> {
+    /// Install a per-state committed-character edit provider.
+    ///
+    /// The first callback must authenticate and consume the origin of the
+    /// matching character. It should return false on uninstrumented platforms.
+    /// The second callback may propose an edit or return `None` to pass through.
+    pub fn set_typed_character_handler(
+        &mut self,
+        is_typed_commit: fn(char) -> bool,
+        handler: impl Fn(&Rope, Range<usize>, char) -> Option<TypedCharacterEdit> + 'static,
+    ) {
+        self.extras.typed_character_handler = Some(TypedCharacterHandler {
+            is_typed_commit,
+            propose: Box::new(handler),
+        });
+    }
+
+    /// Restore ordinary typing for this textarea.
+    pub fn clear_typed_character_handler(&mut self) {
+        self.extras.typed_character_handler = None;
+    }
+
     /// Display physical line numbers in this textarea's gutter.
     pub fn line_numbers(mut self, enabled: bool) -> Self {
         self.extras.line_numbers = enabled;
