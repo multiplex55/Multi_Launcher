@@ -316,6 +316,23 @@ mod tests {
             &source,
             &destination,
             destination_window,
+            true,
+            3,
+            &source,
+            &destination,
+            destination_window,
+            false,
+        ));
+        let dock_ticket = TransferTicket { source_popout: true, ..ticket };
+        assert!(transfer_source_matches(
+            &dock_ticket, 3, 4, &source, source_window, true
+        ));
+        assert!(prepared_destination_matches(
+            &dock_ticket,
+            3,
+            &source,
+            &destination,
+            destination_window,
             false,
             3,
             &source,
@@ -325,17 +342,17 @@ mod tests {
         ));
         destination_owner.retire();
         assert!(!prepared_destination_matches(
-            &ticket,
+            &dock_ticket,
             3,
             &source,
             &destination,
             destination_window,
-            true,
+            false,
             3,
             &source,
             &destination,
             destination_window,
-            true,
+            false,
         ));
     }
 

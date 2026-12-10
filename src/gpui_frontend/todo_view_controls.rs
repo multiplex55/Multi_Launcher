@@ -272,8 +272,10 @@ impl TodoView {
         }).peekable();
         links.peek()?;
         let palette = appearance::current(cx).palette;
+        let viewport_width = self.rows_scroll.bounds().size.width;
+        let group_width = if viewport_width > px(16.) { viewport_width } else { px(342.) };
         let mut group = div().id("todo-attached-notes").flex().flex_col()
-            .gap_1().p_1().border_1().rounded(px(3.))
+            .w(group_width).gap_1().px(px(6.)).py_1().border_1().rounded(px(3.))
             .border_color(appearance::to_hsla(palette.control_border))
             .child(Label::new("Attached notes").id("todo-attached-notes-heading").text_sm());
         for (source, token) in links {
@@ -283,13 +285,22 @@ impl TodoView {
             let excerpt = note.map_or_else(|| "note not found".to_owned(), |note| {
                 note_links::attached_note_excerpt(&note.content, token.anchor)
             });
-            group = group.child(div().flex().flex_wrap().items_center().gap(px(6.))
-                .child(Label::new(title.to_owned()).id(format!("todo-attachment-title-{offset}")).text_sm().font_semibold())
-                .child(Label::new(excerpt).id(format!("todo-attachment-excerpt-{offset}")).text_xs().min_w_0())
-                .child(Button::new(format!("todo-attachment-open-{offset}")).small().label("Open at anchor")
+            // Keep the excerpt's words and the action in one wrapping flow.
+            // A single, intrinsically wide Label would force the title and
+            // action onto their own lines in the horizontal list.
+            let item = div().flex().flex_wrap().items_center().gap_x(px(3.)).gap_y(px(1.))
+                .child(Label::new(title.to_owned()).id(format!("todo-attachment-title-{offset}"))
+                    .text_sm().font_semibold().mr(px(3.)).max_w_full())
+                .children(excerpt.split_whitespace().enumerate().map(|(index, word)| {
+                    Label::new(word.to_owned()).id(format!("todo-attachment-{offset}-word-{index}"))
+                        .text_size(px(11.)).line_height(px(16.)).max_w_full()
+                }))
+                .child(Button::new(format!("todo-attachment-open-{offset}")).small().h(px(28.)).ml(px(5.))
+                    .label("Open at anchor")
                     .accessibility_label(format!("Open note {title} at referenced anchor"))
                     .disabled(!enabled || note.is_none())
-                    .on_click(todo_note_click(row, source, token, notes, note, true, cx))));
+                    .on_click(todo_note_click(row, source, token, notes, note, true, cx)));
+            group = group.child(item);
         }
         Some(group.into_any_element())
     }

@@ -369,11 +369,14 @@ impl RootWindow {
             let border = appearance::to_hsla(theme.palette.control_border);
             let title_fill = appearance::to_hsla(theme.palette.control_active_fill);
             let body_padding = px(metrics.window_padding);
-            let title_height = px((metrics.row_min_height + 2.0 * metrics.window_padding).max(42.0));
+            let title_height = px(metrics.row_min_height + 2.0 * (metrics.panel_padding + metrics.stroke_width));
+            let button_height = px(metrics.row_min_height);
+            let body_line_height = px(metrics.line_height);
+            let metadata_line_height = px(metrics.small_text_size + metrics.item_spacing_y);
             let close = root.clone();
             let close_lease = request.lease.clone();
             let cancel_button = Button::new("tempfile-clear-cancel").label("Cancel").track_focus(&cancel_focus)
-                .when(dashboard, |button| button.small().h(px(metrics.row_min_height)).tab_stop(true))
+                .when(dashboard, |button| button.small().h(button_height).tab_stop(true))
                 .on_click(move |_, window, cx| {
                     let _ = cancel.update(cx, |root, cx| {
                         root.tempfile_clear.cancel(cancel_request.serial, &cancel_request.lease);
@@ -384,7 +387,7 @@ impl RootWindow {
             let confirm_button = Button::new("tempfile-clear-confirm").label(if dashboard { "Confirm" } else { "Clear" }).disabled(!valid)
                 .when(dashboard, |button| button
                     .small()
-                    .h(px(metrics.row_min_height))
+                    .h(button_height)
                     .tab_stop(true)
                     .tooltip(preview.clone()))
                 .on_click(move |_, window, cx| {
@@ -416,7 +419,8 @@ impl RootWindow {
                         });
                     });
                 });
-            let buttons = div().flex().flex_wrap().gap_2();
+            let buttons = div().flex().flex_wrap().gap_2()
+                .when(dashboard, |buttons| buttons.gap(px(metrics.item_spacing_x)));
             let buttons = if dashboard {
                 let emphasized = div().relative().child(confirm_button).when(valid, |button| button.child(
                     div().absolute().left(px(2.0)).top(px(5.0)).bottom(px(5.0)).w(px(2.0)).rounded_full().bg(error),
@@ -438,19 +442,26 @@ impl RootWindow {
                     "Clear temp files".to_owned()
                 } else {
                     preview
-                }).when(dashboard, |label| label.text_size(px(metrics.body_text_size))))
+                }).when(dashboard, |label| label
+                    .text_size(px(metrics.body_text_size)).line_height(body_line_height)))
                 .when(dashboard, |body| body
                     .child(Label::new("Triggered by dashboard")
-                        .text_size(px(metrics.small_text_size)).text_color(text.opacity(0.65)))
+                        .text_size(px(metrics.small_text_size)).line_height(metadata_line_height)
+                        .text_color(text.opacity(0.65)))
                     .child(div().flex().items_center().gap(px(metrics.item_spacing_x))
                         .child(div().size(px(7.0)).rounded_full().bg(warning))
-                        .child(Label::new("This action cannot be undone.").text_color(warning)))
-                    .child(div().mt(px(metrics.section_spacing)).mb(px(metrics.item_spacing_y)).h(px(metrics.stroke_width)).bg(border)))
+                        .child(Label::new("This action cannot be undone.")
+                            .text_size(px(metrics.body_text_size)).line_height(body_line_height)
+                            .text_color(warning)))
+                    .child(div().mt(px(metrics.section_spacing))
+                        .mb(px((metrics.item_spacing_y - metrics.stroke_width).max(0.0)))
+                        .h(px(metrics.stroke_width)).bg(border)))
                 .child(buttons);
             dialog
                 .when(!dashboard, |dialog| dialog.title("Clear temporary files?"))
                 .when(dashboard, |dialog| dialog
                     .centered().width(px(340.0)).overlay(false).p_0()
+                    .entrance(gpui_kit::component::dialog::DialogEntrance::Fade)
                     .min_h(px(0.0)).rounded(px(metrics.corner_radius)).overflow_hidden().shadow_lg())
                 .keyboard(false)
                 .close_button(false)
@@ -484,11 +495,25 @@ impl RootWindow {
                     })
                     .flex().flex_col()
                     .when(dashboard, |dialog| dialog.child(
-                        div().relative().flex().items_center().justify_center().h(title_height).w_full().bg(title_fill)
+                        div().relative().flex().items_center().justify_center().h(title_height)
+                            .w_full().pr(button_height).bg(title_fill)
                             .child(Label::new("Confirm destructive action").text_size(px(metrics.heading_text_size)))
                             .child(Button::new("dashboard-tempfile-clear-close")
                                 .accessibility_label("Close confirmation")
-                                .icon(gpui_kit::component::IconName::Close).small().ghost().tab_stop(true)
+                                .small().ghost().tab_stop(true).w(px(24.0)).px_0()
+                                .child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+                                    let inset = point(px(2.0), px(2.0));
+                                    let top_left = bounds.origin + inset;
+                                    let bottom_right = bounds.bottom_right() - inset;
+                                    let mut mark = gpui::PathBuilder::stroke(px(metrics.stroke_width));
+                                    mark.move_to(top_left);
+                                    mark.line_to(bottom_right);
+                                    mark.move_to(point(bottom_right.x, top_left.y));
+                                    mark.line_to(point(top_left.x, bottom_right.y));
+                                    if let Ok(mark) = mark.build() {
+                                        window.paint_path(mark, text);
+                                    }
+                                }).size(px(metrics.icon_size)))
                                 .absolute().right(px(metrics.panel_padding))
                                 .on_click(move |_, window, cx| {
                                     let _ = close.update(cx, |root, cx| {

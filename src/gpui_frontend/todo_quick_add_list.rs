@@ -113,6 +113,24 @@ pub(super) enum Event {
 
 pub(super) type Handler = Rc<dyn Fn(Event, &mut Window, &mut Context<TodoQuickAddList>)>;
 
+fn destructive_button_marker(button: Button, error: Hsla, enabled: bool) -> impl IntoElement {
+    div()
+        .relative()
+        .flex_shrink_0()
+        .child(button)
+        .when(enabled, |button| {
+            button.child(
+                div()
+                    .absolute()
+                    .left(px(3.0))
+                    .top(px(5.0))
+                    .bottom(px(5.0))
+                    .w(px(2.0))
+                    .bg(error),
+            )
+        })
+}
+
 #[derive(Clone)]
 struct ClearReview {
     authority: Authority,
@@ -943,6 +961,7 @@ impl TodoQuickAddList {
             .aria_label(accessible_name)
             .small()
             .w(px(42.0))
+            .flex_shrink_0()
             .disabled(disabled);
         if disabled {
             return field.into_any_element();
@@ -979,6 +998,7 @@ impl TodoQuickAddList {
             .relative()
             .w(px(42.0))
             .h(px(28.0))
+            .flex_shrink_0()
             .cursor_col_resize()
             .child(field)
             .child(number_drag_area(
@@ -1505,19 +1525,21 @@ impl Render for TodoQuickAddList {
         let indices = quick_add_filtered_indices(&self.snapshot.entries, &filter_value);
         let theme = cx.theme();
         let colors = appearance::current(cx).palette;
+        let error = appearance::to_hsla(colors.error);
         let list = cx.entity().downgrade();
 
         let clear_authority = authority.clone();
+        let clear_enabled = !blocked && can_clear && review.is_none();
         let clear = Button::new("todo-quick-add-clear-completed")
             .label("Clear Completed")
             .small()
-            .danger()
             .disabled(blocked || !can_clear || review.is_some())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.authority_current(&clear_authority, window, cx) {
                     view.begin_clear_review(window, cx);
                 }
             }));
+        let clear = destructive_button_marker(clear, error, clear_enabled);
 
         let mut body = div()
             .id("todo-quick-add-management")
@@ -1535,13 +1557,13 @@ impl Render for TodoQuickAddList {
             let confirm = Button::new("todo-quick-add-clear-confirm")
                 .label("Confirm")
                 .small()
-                .danger()
                 .disabled(blocked)
                 .on_click(move |_, window, cx| {
                     let _ = confirm_list.update(cx, |view, cx| {
                         view.confirm_clear(&confirm_review, window, cx);
                     });
                 });
+            let confirm = destructive_button_marker(confirm, error, !blocked);
             let cancel_list = list.clone();
             let cancel_review = review.clone();
             let cancel = Button::new("todo-quick-add-clear-cancel")
@@ -1558,8 +1580,7 @@ impl Render for TodoQuickAddList {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(div().w(px(2.0)).h(px(18.0)).bg(theme.warning))
-                    .child(Label::new("Clear completed todos?").text_color(theme.warning))
+                    .child(Label::new("Clear completed todos?"))
                     .child(confirm)
                     .child(cancel),
             );
@@ -1572,7 +1593,13 @@ impl Render for TodoQuickAddList {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(Label::new("Filter").w(px(33.0)))
+                    .child(
+                        Label::new("Filter")
+                            .text_size(px(13.0))
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .w(px(33.0)),
+                    )
                     .child(
                         Input::new(&self.filter)
                             .aria_label("Filter Todos")
@@ -1593,6 +1620,7 @@ impl Render for TodoQuickAddList {
             .id("todo-quick-add-list-rows")
             .flex()
             .flex_col()
+            .items_start()
             .gap(px(2.0))
             .min_w(px(340.0));
         let mut occurrences = HashMap::<String, usize>::new();
@@ -1649,6 +1677,7 @@ impl Render for TodoQuickAddList {
                     );
                 });
             })
+            .flex_shrink_0()
             .child(
                 div()
                     .flex()
@@ -1683,16 +1712,18 @@ impl Render for TodoQuickAddList {
 
             let remove_authority = authority.clone();
             let remove_entry = entry.clone();
+            let remove_enabled = !row_blocked && writable;
             let remove_button = Button::new(SharedString::from(format!(
                 "todo-quick-add-remove-{}-{}",
                 row_id, key.occurrence
             )))
             .label("Remove")
             .small()
-            .disabled(row_blocked || !writable)
+            .disabled(!remove_enabled)
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.begin_remove(&remove_authority, index, &remove_entry, window, cx);
             }));
+            let remove_button = destructive_button_marker(remove_button, error, remove_enabled);
             let link_authority = authority.clone();
             let link_entry = entry.clone();
             let link_owner = cx.weak_entity();
@@ -1776,15 +1807,19 @@ impl Render for TodoQuickAddList {
                             .aria_label(format!("{} tags", entry.text))
                             .small()
                             .w(px(112.0))
+                            .flex_shrink_0()
                             .disabled((row_blocked && !tags_can_coalesce) || !writable),
                     )
-                    .child(remove),
+                    .child(remove.flex_shrink_0()),
             );
         }
 
         body.child(
             div()
                 .id("todo-quick-add-list-scroll")
+                .flex()
+                .flex_col()
+                .items_start()
                 .min_w(px(0.0))
                 .max_h(px(88.0))
                 .overflow_y_scroll()

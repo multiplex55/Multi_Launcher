@@ -1867,7 +1867,6 @@ impl RootWindow {
                 view
             }
         };
-        let has_entry = handoff.is_some();
         if let Some(entry) = handoff {
             self.install_docked_todo_handoff(&view, entry, window, cx);
         }
@@ -1881,10 +1880,13 @@ impl RootWindow {
                     == multi_launcher::settings::RememberedPresentation::Popout
             });
         if prefers_popup {
-            let focus = view.read(cx).filter.focus_handle(cx);
-            if has_entry {
-                focus.focus(window, cx);
-            }
+            let focus = {
+                let view = view.read(cx);
+                match (&view.draft, view.resume_draft_focus) {
+                    (Some(draft), Some(0)) => draft.text_input().focus_handle(cx),
+                    _ => view.filter.focus_handle(cx),
+                }
+            };
             let origin = utility_host::ColdUtilityOrigin {
                 host: window.window_handle(),
                 native,
@@ -1898,7 +1900,14 @@ impl RootWindow {
                 view.rehosting = true;
                 view.mount.clone()
             });
-            self.start_todo_rehost(true, None, source, Some(origin), cx);
+            // The cold-origin check must reopen the launcher window. Run it
+            // after this activation callback releases its Window borrow.
+            cx.spawn(async move |root, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    root.start_todo_rehost(true, None, source, Some(origin), cx);
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
