@@ -2663,20 +2663,13 @@ impl CalculationPadDialog {
         };
     }
 
-    fn reconcile_input_selections(&mut self, old_source: Option<&str>, old_ids: Option<&[LineId]>, exact_input_edit: bool) {
+    fn sync_input_availability(&mut self) {
         if self.pad_view.inputs.is_empty() { return; }
-        let source = self.session.source().unwrap_or_default();
-        let inputs = crate::calculation_pad::literal_inputs(source);
-        let ids = self.session.line_ids().unwrap_or_default();
+        let Some(metadata) = self.session.view_metadata() else { return; };
         for selected in &mut self.pad_view.inputs {
-            let ambiguous = !exact_input_edit && old_source.zip(old_ids).is_some_and(|(old, old_ids)| {
-                let Some(index) = old_ids.iter().position(|id| *id == selected.id) else { return false; };
-                let Some(line) = old.lines().nth(index) else { return false; };
-                let previous: Vec<_> = old.lines().enumerate().filter_map(|(i, candidate)| (candidate == line).then_some(i)).collect();
-                let current: Vec<_> = source.lines().enumerate().filter_map(|(i, candidate)| (candidate == line).then_some(i)).collect();
-                previous.len() > 1 && previous != current
-            });
-            if ambiguous || !inputs.iter().any(|input| ids.get(input.line) == Some(&selected.id) && input.name == selected.name) {
+            if metadata.inputs.iter().any(|saved| {
+                saved.id == selected.id && saved.name == selected.name && saved.unavailable
+            }) {
                 selected.unavailable = true;
             }
         }
@@ -4454,10 +4447,6 @@ impl CalculationPadDialog {
             .document_incarnation()
             .zip(self.session.current_id());
         let source_was_edited = renamed || accepted_input_commit || host.edited_source.is_some();
-        let old_source = (!self.pad_view.inputs.is_empty() && accepted_source_or_history)
-            .then(|| self.session.source().unwrap_or_default().to_owned());
-        let old_ids = old_source.as_ref().map(|_| self.session.line_ids().unwrap_or_default().to_vec());
-
         if let Some(source) = host.edited_source.take() {
             if let Err(error) = self.session.replace_source(source) {
                 self.set_error(error);
@@ -4512,9 +4501,7 @@ impl CalculationPadDialog {
         if self.session.pending_transition().is_none()
             && let Some(view) = host.pad_view.take()
         { self.pad_view = view; }
-        if accepted_source_or_history {
-            self.reconcile_input_selections(old_source.as_deref(), old_ids.as_deref(), accepted_input_commit);
-        }
+        if accepted_source_or_history { self.sync_input_availability(); }
         if current_basis.is_some() && host.document_basis == current_basis && self.session.pending_transition().is_none() {
             self.persist_view_state_in_session();
         }
@@ -5510,12 +5497,10 @@ impl CalculationPadDialog {
                     && region.hidden.start <= target.end && target.start < region.hidden.end
             }));
         }
-        let old_source = (!self.pad_view.inputs.is_empty()).then(|| self.session.source().unwrap_or_default().to_owned());
-        let old_ids = old_source.as_ref().map(|_| self.session.line_ids().unwrap_or_default().to_vec());
         match self.session.apply_inspector_insert(request) {
             Ok(changed) => {
                 if changed {
-                    self.reconcile_input_selections(old_source.as_deref(), old_ids.as_deref(), false);
+                    self.sync_input_availability();
                     self.persist_view_state_in_session();
                     self.inspector_caret = None;
                     self.schedule_recovery_snapshot(ctx);
@@ -8284,11 +8269,14 @@ mod tests {
         dialog.test_replace_source("x = 2\nx = 2");
         let id = dialog.session.line_id(0).unwrap();
         dialog.pad_view.inputs.push(super::InputSelection { id, name: "x".into(), unavailable: false, config: Default::default(), draft: None });
+        dialog.persist_view_state_in_session();
         let mut host = dialog.empty_host_effects(egui::ViewportId::ROOT);
         host.pass_accepted = true;
         host.edited_source = Some("x = 2".into());
         complete_host_effects(&mut dialog, &ctx, host);
         assert!(dialog.pad_view.inputs[0].unavailable);
+        let saved = dialog.session.view_metadata().unwrap().inputs.iter().find(|input| input.id == id && input.name == "x").unwrap();
+        assert!(saved.unavailable);
     }
 
     #[test]
@@ -8299,11 +8287,14 @@ mod tests {
         dialog.test_replace_source("x = 2\nx = 2\ny = 1");
         let id = dialog.session.line_id(0).unwrap();
         dialog.pad_view.inputs.push(super::InputSelection { id, name: "x".into(), unavailable: false, config: Default::default(), draft: None });
+        dialog.persist_view_state_in_session();
         let mut host = dialog.empty_host_effects(egui::ViewportId::ROOT);
         host.pass_accepted = true;
         host.edited_source = Some("x = 2\ny = 1\nx = 2".into());
         complete_host_effects(&mut dialog, &ctx, host);
         assert!(dialog.pad_view.inputs[0].unavailable);
+        let saved = dialog.session.view_metadata().unwrap().inputs.iter().find(|input| input.id == id && input.name == "x").unwrap();
+        assert!(saved.unavailable);
     }
 
     #[test]

@@ -20,7 +20,7 @@ use super::worker::{EvaluationStamp, EvaluationWorker, Request as EvaluationRequ
 use crate::platform::app_data::AppDataRoot;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub(crate) const MAX_UNDO_ENTRIES: usize = 64;
 pub(crate) const MAX_UNDO_BYTES: usize = 2 * 1024 * 1024;
@@ -839,6 +839,7 @@ impl PendingAction {
 pub struct CalculationPadSession {
     store: PadDocumentStore,
     current: Option<ActiveDocument>,
+    editable_input_cache: Mutex<Option<(EvaluationStamp, Arc<[super::document::LiteralInput]>)>>,
     pending: Option<PendingAction>,
     history: EditHistory,
     evaluation_wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -952,7 +953,7 @@ impl CalculationPadSession {
         }
         let line_ids = current.line_ids.clone();
         let next_id = current.next_line_id;
-        self.commit_source_edit(preview.plan.source.clone(), line_ids, next_id, related).map_err(|error| error.to_string())
+        self.commit_source_edit(preview.plan.source.clone(), line_ids, next_id, related, false).map_err(|error| error.to_string())
     }
     /// Creates an immediately usable blank session without touching the filesystem.
     pub fn new(root: &AppDataRoot) -> Self {
@@ -963,6 +964,7 @@ impl CalculationPadSession {
         Self {
             store,
             current: Some(ActiveDocument::new_blank()),
+            editable_input_cache: Mutex::new(None),
             pending: None,
             history: EditHistory::default(),
             evaluation_wake: None,
@@ -1488,6 +1490,25 @@ impl CalculationPadSession {
             .map(|document| document.line_ids.as_slice())
     }
 
+    /// Reuse source literal classification while the exact editor basis remains current.
+    pub(crate) fn editable_input_literals(&self) -> Option<Arc<[super::document::LiteralInput]>> {
+        let basis = self.evaluation_stamp()?;
+        let source = self.source()?;
+        let mut cache = self
+            .editable_input_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_basis, inputs)) = &*cache
+            && *cached_basis == basis
+        {
+            return Some(Arc::clone(inputs));
+        }
+        let inputs: Arc<[super::document::LiteralInput]> =
+            super::document::literal_inputs(source).into();
+        *cache = Some((basis, Arc::clone(&inputs)));
+        Some(inputs)
+    }
+
     pub fn line_id(&self, line_index: usize) -> Option<LineId> {
         self.current
             .as_ref()
@@ -1699,7 +1720,7 @@ impl CalculationPadSession {
         let current = self.current.as_ref().ok_or("No document is open.")?;
         let ids = current.line_ids.clone();
         let next = current.next_line_id;
-        self.commit_source_edit(source, ids, next, RelatedReferenceEdits::default()).map_err(|error| error.to_string())
+        self.commit_source_edit(source, ids, next, RelatedReferenceEdits::default(), true).map_err(|error| error.to_string())
     }
 
     pub(crate) fn input_projection(&self, line_id: LineId) -> Result<super::input::InputProjection, String> {
@@ -1707,7 +1728,15 @@ impl CalculationPadSession {
         let selection = current.view.inputs.iter().find(|input| input.id == line_id).ok_or("Input is not selected.")?;
         if selection.unavailable { return Err("Input is unavailable.".into()); }
         let line = current.line_ids.iter().position(|id| *id == line_id).ok_or("Input no longer exists.")?;
-        let descriptor = super::document::literal_inputs(&current.source).into_iter().find(|input| input.line == line && input.name == selection.name).ok_or("Input changed or is no longer a literal.")?;
+        let descriptor = self
+            .editable_input_literals()
+            .and_then(|inputs| {
+                inputs
+                    .iter()
+                    .find(|input| input.line == line && input.name == selection.name)
+                    .cloned()
+            })
+            .ok_or("Input changed or is no longer a literal.")?;
         super::input::project(descriptor, selection.config.clone())
     }
 
@@ -1751,7 +1780,7 @@ impl CalculationPadSession {
             &source,
             current.next_line_id,
         )?;
-        self.commit_source_edit(source, line_ids, next_line_id, related)
+        self.commit_source_edit(source, line_ids, next_line_id, related, false)
     }
 
     /// Commits a prepared top-level splice while preserving every retained row.
@@ -1784,7 +1813,7 @@ impl CalculationPadSession {
             next_id = next_id.checked_add(1).ok_or(SessionError::LineIdExhausted)?;
         }
         ids.extend_from_slice(&current.line_ids[old_count - suffix..]);
-        self.commit_source_edit(prepared.source, ids, next_id, RelatedReferenceEdits::default())
+        self.commit_source_edit(prepared.source, ids, next_id, RelatedReferenceEdits::default(), false)
     }
 
     /// Restores an unnamed recovery draft over the session's initial blank
@@ -1854,6 +1883,7 @@ impl CalculationPadSession {
         line_ids: Vec<LineId>,
         next_line_id: u64,
         related: RelatedReferenceEdits,
+        exact_input_edit: bool,
     ) -> Result<bool, SessionError> {
         let current = self
             .current
@@ -1872,7 +1902,15 @@ impl CalculationPadSession {
             super::chart::options::SeriesKey::Vector(_) => false,
             super::chart::options::SeriesKey::Distribution(_) => false,
         }).map(|index| current.chart_output_ids[index])).collect();
-        let view = related.apply(&current.view, false, true).map_err(SessionError::InvalidRelatedMetadata)?;
+        let mut view = related.apply(&current.view, false, true).map_err(SessionError::InvalidRelatedMetadata)?;
+        reconcile_input_metadata(
+            Some(&current.source),
+            Some(&current.line_ids),
+            &source,
+            &line_ids,
+            &mut view,
+            exact_input_edit,
+        );
         let mut after = before.clone();
         after.source = source.clone();
         after.line_ids = line_ids.clone();
@@ -1921,7 +1959,7 @@ impl CalculationPadSession {
         }
         let line_ids = current.line_ids.clone();
         let next_line_id = current.next_line_id;
-        self.commit_source_edit(source, line_ids, next_line_id, RelatedReferenceEdits::default())
+        self.commit_source_edit(source, line_ids, next_line_id, RelatedReferenceEdits::default(), false)
     }
 
     pub fn undo(&mut self) -> bool {
@@ -1935,9 +1973,17 @@ impl CalculationPadSession {
             return false;
         };
         let Some(mut entry) = self.history.undo.back().cloned() else { return false; };
-        let Ok((view, watch_ids, hidden_watch_ids, sensitivity_ids, sensitivity_hidden, chart_ids, chart_hidden, hidden_styles)) = entry.replay(&current.view, &current.watch_ids, &current.hidden_watch_ids, &current.sensitivity_output_ids, &current.hidden_sensitivity_output_ids, &current.chart_output_ids, &current.hidden_chart_output_ids, &current.hidden_chart_styles, true) else {
+        let Ok((mut view, watch_ids, hidden_watch_ids, sensitivity_ids, sensitivity_hidden, chart_ids, chart_hidden, hidden_styles)) = entry.replay(&current.view, &current.watch_ids, &current.hidden_watch_ids, &current.sensitivity_output_ids, &current.hidden_sensitivity_output_ids, &current.chart_output_ids, &current.hidden_chart_output_ids, &current.hidden_chart_styles, true) else {
             return false;
         };
+        reconcile_input_metadata(
+            Some(&current.source),
+            Some(&current.line_ids),
+            &entry.before.source,
+            &entry.before.line_ids,
+            &mut view,
+            false,
+        );
         if self.history.undo.pop_back().is_none() {
             return false;
         }
@@ -1971,9 +2017,17 @@ impl CalculationPadSession {
             return false;
         };
         let Some(mut entry) = self.history.redo.back().cloned() else { return false; };
-        let Ok((view, watch_ids, hidden_watch_ids, sensitivity_ids, sensitivity_hidden, chart_ids, chart_hidden, hidden_styles)) = entry.replay(&current.view, &current.watch_ids, &current.hidden_watch_ids, &current.sensitivity_output_ids, &current.hidden_sensitivity_output_ids, &current.chart_output_ids, &current.hidden_chart_output_ids, &current.hidden_chart_styles, false) else {
+        let Ok((mut view, watch_ids, hidden_watch_ids, sensitivity_ids, sensitivity_hidden, chart_ids, chart_hidden, hidden_styles)) = entry.replay(&current.view, &current.watch_ids, &current.hidden_watch_ids, &current.sensitivity_output_ids, &current.hidden_sensitivity_output_ids, &current.chart_output_ids, &current.hidden_chart_output_ids, &current.hidden_chart_styles, false) else {
             return false;
         };
+        reconcile_input_metadata(
+            Some(&current.source),
+            Some(&current.line_ids),
+            &entry.after.source,
+            &entry.after.line_ids,
+            &mut view,
+            false,
+        );
         if self.history.redo.pop_back().is_none() {
             return false;
         }
@@ -2383,6 +2437,41 @@ fn validate_source_size(source: &str) -> Result<(), SessionError> {
 fn apply_editable_state(document: &mut ActiveDocument, state: &EditableState) {
     document.source.clone_from(&state.source);
     document.line_ids.clone_from(&state.line_ids);
+}
+
+fn reconcile_input_metadata(
+    old_source: Option<&str>,
+    old_ids: Option<&[LineId]>,
+    current_source: &str,
+    current_ids: &[LineId],
+    view: &mut PadViewMetadata,
+    exact_input_edit: bool,
+) {
+    if view.inputs.is_empty() {
+        return;
+    }
+    let inputs = super::document::literal_inputs(current_source);
+    let selected = view
+        .inputs
+        .iter()
+        .map(|input| (input.id, input.name.as_str()))
+        .collect::<Vec<_>>();
+    let available = super::editable_input_selection::input_selection_validity_after_edit_from_inputs(
+        old_source,
+        old_ids,
+        current_source,
+        current_ids,
+        &inputs,
+        selected,
+        exact_input_edit,
+    );
+    for (input, available) in view.inputs.iter_mut().zip(available) {
+        if !available {
+            // Unavailability is intentionally sticky across Undo. Reselecting
+            // through the chooser creates a fresh default input reference.
+            input.unavailable = true;
+        }
+    }
 }
 
 fn remap_line_ids(

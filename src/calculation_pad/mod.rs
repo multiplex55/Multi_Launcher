@@ -12,6 +12,8 @@ mod completions;
 mod copy;
 pub use copy::copy_all_results;
 mod dependencies;
+mod editable_input_selection;
+pub mod editable_inputs;
 mod delimiter_edit;
 mod document;
 mod exact;

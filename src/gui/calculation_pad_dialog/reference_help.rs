@@ -554,17 +554,12 @@ impl CalculationPadDialog {
                 Some("The Pad changed. Choose the insertion point again.".into());
             return;
         }
-        let old_source = (!self.pad_view.inputs.is_empty())
-            .then(|| self.session.source().unwrap_or_default().to_owned());
-        let old_ids = old_source
-            .as_ref()
-            .map(|_| self.session.line_ids().unwrap_or_default().to_vec());
         match self
             .session
             .apply_reference_example(pending.anchor.basis, pending.prepared)
         {
             Ok(true) => {
-                self.reconcile_input_selections(old_source.as_deref(), old_ids.as_deref(), false);
+                self.sync_input_availability();
                 self.persist_view_state_in_session();
                 self.source_highlight = None;
                 self.dependency_navigation = None;
