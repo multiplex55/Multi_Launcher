@@ -281,8 +281,49 @@ The GPUI Configure card expanded to the available width. Saving remained reachab
 
 In Manual mode, editing 2 to 4 preserved the displayed 2/6 and showed Outdated results. The toolbar Calculate action restored current 4/12 in both frontends. The Calculate control was about 14 px farther right in GPUI before toolbar spacing reconciliation. [Stock Manual](egui/dec10-pad-layout-egui-manual-outdated.jpg) · [GPUI Manual](gpui/dec10-pad-layout-gpui-manual-outdated.jpg)
 
+### Corrected Pad clipping and splitter replay
+
+Both frontends ran `4CB7A1818509AC9A1ED7110BD4853073EBF892B6B53867421339258DD25E4AEF` with fresh identical settings. At the same attached width and height, the corrected GPUI separator and pane headings were within about 1–4 px of stock. The splitter painted the stock-width solid bar and the empty Source displayed the same two-line placeholder. Source text still started about 10 px lower and looked smaller. [Stock empty](egui/dec10-pad-layout-egui-corrected-empty.jpg) · [GPUI empty](gpui/dec10-pad-layout-gpui-corrected-empty.jpg) · [Stock wide](egui/dec10-pad-layout-egui-corrected-wide.jpg) · [GPUI wide](gpui/dec10-pad-layout-gpui-corrected-wide.jpg)
+
+The same 13-line paste stayed inside the GPUI Source frame, and Results revealed the active r13. Ctrl+Home and Ctrl+End moved both panes between their first and last rows, and wheel scrolling Source left Results in place. Native Pop Out and Dock retained the document with Source clipped. In the stock workflow Source immediately scrolled to the new caret after paste. GPUI still required Ctrl+End to reveal that caret. [Stock paste](egui/dec10-pad-layout-egui-corrected-stacked-long.jpg) · [GPUI paste](gpui/dec10-pad-layout-gpui-corrected-stacked-long.jpg) · [GPUI Ctrl+End](gpui/dec10-pad-layout-gpui-corrected-source-end.jpg) · [GPUI Ctrl+Home](gpui/dec10-pad-layout-gpui-corrected-source-home.jpg)
+
 ### Paired Auto-close delimiters
 
 The Windows pair used stable launcher `F6944D5271010105123E842071EA23B04317B278BB23673443A08B98993088F7`, the same 1516 × 937 launcher and 900 × 650 attached Pad, and dark disposable baseline settings `4EAFE5697CC82BB88EAB17F623C576FB320B62370D49AC23AC94C4D04574BDED`. Both modes placed Auto-close after Completions and Parameter hints. With the option off, Shift+9 inserted one opener. With it on, Shift+9 wrapped selected `9`, Shift+0 skipped the existing closer and one Ctrl+Z restored `9`. [egui menu](egui/dec10-auto-paired-menu.jpg) · [GPUI menu](gpui/dec10-auto-menu-off.jpg) · [egui off](egui/dec10-auto-paired-off.jpg) · [GPUI off](gpui/dec10-auto-off-typed.jpg) · [egui skip](egui/dec10-auto-paired-skip.jpg) · [GPUI skip](gpui/dec10-auto-skip.jpg) · [egui Undo](egui/dec10-auto-paired-undo.jpg) · [GPUI Undo](gpui/dec10-auto-undo.jpg)
 
 Both modes paired brackets and skipped the existing closer, inserted a pasted opener literally, and produced `sqr(` when a completion was visible. GPUI also wrapped and then restored the complete Unicode selection `雪`. Native GPUI Pop Out wrapped `9` as `[9]`. Dock restored the attached editor, and skipping the closer followed by one Undo restored `9`. Stock read back the GPUI-enabled preference while retaining both sibling check marks. GPUI then restarted with the stock-disabled preference and typed a single `[`. Actual IME composition and alternate keyboard layouts remain open on the US English test desktop. [egui brackets](egui/dec10-auto-paired-bracket.jpg) · [GPUI brackets](gpui/dec10-auto-bracket-skip.jpg) · [egui paste](egui/dec10-auto-paired-paste.jpg) · [GPUI paste](gpui/dec10-auto-paste.jpg) · [egui completion](egui/dec10-auto-paired-arbitration.jpg) · [GPUI completion](gpui/dec10-auto-completion-arbitration.jpg) · [Unicode wrap](gpui/dec10-auto-unicode-wrap.jpg) · [Unicode Undo](gpui/dec10-auto-unicode-undo.jpg) · [Pop Out](gpui/dec10-auto-pop-wrap.jpg) · [Dock Undo](gpui/dec10-auto-docked-undo.jpg) · [egui readback](egui/dec10-auto-gpui-readback.jpg) · [GPUI readback](gpui/dec10-auto-stock-readback-off.jpg)
+
+## Stock Rename Variable
+
+The stable Windows launcher `4CB7A1818509AC9A1ED7110BD4853073EBF892B6B53867421339258DD25E4AEF` ran in an isolated profile with a 598 × 494 attached Pad. Source contained `x = 2 # keep`, `y = x * 3`, and `x + y` on separate lines. A left click placed the caret on row 1. A right click on the `y` binding on row 2 opened the one-item Rename Variable menu at the pointer. Its inline panel targeted `y` in document scope, including loop bindings. The panel dimmed the main controls and initially disabled Apply. Previewing `total` enabled Apply and showed two occurrences on two physical lines. Applying changed both locations, kept the comment, and left the numerical results intact.
+
+- [Right-click on the row 2 binding](egui/dec10-pad-egui-rename-clicked-binding.jpg)
+- [Inline panel before preview](egui/dec10-pad-egui-rename-panel.jpg)
+- [Two-row preview](egui/dec10-pad-egui-rename-preview.jpg)
+- [Source and results after Apply](egui/dec10-pad-egui-rename-applied.jpg)
+
+The GPUI replay, F2, Cancel and Undo remain open for the Rename Variable checkpoint.
+
+## Matched immediate paste and Undo replay
+
+Both profiles started from identical settings (SHA-256 `4EAFE5697CC82BB88EAB17F623C576FB320B62370D49AC23AC94C4D04574BDED`) with Paste Sequences shortcuts disabled. Windows launched the same stable executable (SHA-256 `49A2A60589F3AE5C4F2341CACD42785F78DC2ADD4D9B2386DBEE830D50800AE4`) in each mode. The dark attached Pad measured 900 × 650 before resizing and 598 × 494 afterward. At the default stacked split, both modes started with `x = 2 # keep` and `y = x * 3`. Config Menu → Copy all gave the same 13-line Source after appending a newline and pasting.
+
+Immediately after Ctrl+V, both modes revealed the final Source line and selected the visible r13 diagnostic without additional input. Ctrl+Home revealed the first line and r1. Ctrl+End and one Ctrl+Z removed the pasted block and restored the two evaluated rows in both modes. During the stock immediate Undo capture, Source briefly showed an empty viewport at the prior scroll position. GPUI immediately showed the original two lines and the blank third line. The matched compact paste captures still show GPUI Results about 10 pixels higher, tighter Source line spacing, and different gutter/frame and scrollbar treatment. The earlier corrected replay covers wheel and rehosting.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Wide, empty | [Capture](egui/dec10-pad-final-egui-wide-empty.jpg) | [Capture](gpui/dec10-pad-final-gpui-wide-empty.jpg) |
+| Immediately after paste | [Capture](egui/dec10-pad-final-egui-paste.jpg) | [Capture](gpui/dec10-pad-final-gpui-paste.jpg) |
+| Ctrl+Home | [Capture](egui/dec10-pad-final-egui-home.jpg) | [Capture](gpui/dec10-pad-final-gpui-home.jpg) |
+| Immediately after one Undo | [Capture](egui/dec10-pad-final-egui-undo.jpg) | [Capture](gpui/dec10-pad-final-gpui-undo.jpg) |
+
+## Stock keyboard rename and dirty Close references
+
+With the same three-line Source, F2 from the `x` binding opened Rename Variable for `x`. Escape returned to Source. Shift+F10 from the same spot opened the stock one-item menu anchored at the Source frame. Applying a rename and pressing Ctrl+Z once restored the three original lines. Stock dirty Close shows a bordered inline card with Save, Discard and Keep Editing, and dims Source and Results. Keep Editing dismisses the card and retains Source. The GPUI layout candidate used a single row with a generic question and Cancel. The corrective batch keeps the existing checked document transition.
+
+- [Stock F2](egui/dec10-pad-egui-rename-f2.jpg)
+- [Stock Shift+F10](egui/dec10-pad-egui-rename-key-menu.jpg)
+- [Stock rename Undo](egui/dec10-pad-egui-rename-undo.jpg)
+- [Stock dirty Close](egui/dec10-pad-final-egui-dirty-wide.jpg)
+- [Stock Keep Editing](egui/dec10-pad-final-egui-keep-editing.jpg)
+- [GPUI dirty Close baseline at compact size](gpui/dec10-pad-final-gpui-dirty.jpg)

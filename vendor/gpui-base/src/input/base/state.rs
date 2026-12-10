@@ -3505,6 +3505,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
+        let revision_before_paste = self.document_revision;
         // Distribute one clipboard line per selection when the counts match.
         // Otherwise insert the whole clipboard text at each cursor.
         if !self.selections.is_single() {
@@ -3524,7 +3525,15 @@ impl<M: InputModeKind> InputBaseState<M> {
         } else {
             self.replace_text_in_range_silent(None, &new_text, window, cx);
         }
-        self.scroll_to(self.cursor(), None, cx);
+        if self.is_code_editor() || self.mode.is_auto_grow() {
+            self.scroll_to(self.cursor(), None, cx);
+        } else if self.document_revision != revision_before_paste {
+            // The paste can grow the document past the previous scroll extent.
+            // Let prepaint reveal the active caret using the new layout and bounds.
+            self.deferred_scroll_offset = None;
+            self.last_selected_range = None;
+            cx.notify();
+        }
     }
 
     /// The intent of a batch the caller did not label: inserting text at
@@ -10172,6 +10181,46 @@ mod tests {
                     state.input_bounds
                 );
             });
+        });
+    }
+
+    #[gpui::test]
+    fn test_paste_reveals_caret_after_multiline_content_grows(cx: &mut TestAppContext) {
+        let input_view = InputView::build_textarea(cx, |state| state.line_numbers(true));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        cx.run_until_parked();
+
+        let text = "a + 1\n".repeat(150) + "a + 2";
+        cx.update(|window, cx| {
+            assert_eq!(input.read(cx).scroll_offset().y, px(0.));
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            input.update(cx, |state, cx| state.paste(&Paste, window, cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            input.read_with(cx, |state, _| {
+                assert_eq!(state.selected_range(), text.len()..text.len());
+                assert!(state.scroll_size.height > state.input_bounds.size.height);
+                let offset = state.scroll_offset().y;
+                assert!(offset < px(0.));
+                let caret = state
+                    .last_layout
+                    .as_ref()
+                    .and_then(|layout| layout.cursor_bounds)
+                    .expect("the pasted text has an active caret");
+                assert!(caret.top() + offset >= state.input_bounds.top());
+                assert!(caret.bottom() + offset <= state.input_bounds.bottom());
+            });
+            input.update(cx, |state, cx| state.set_scroll_offset(point(px(0.), px(0.)), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            assert_eq!(input.read(cx).scroll_offset().y, px(0.));
+            input.update(cx, |state, cx| state.undo(&Undo, window, cx));
+            assert_eq!(input.read(cx).text.len(), 0);
         });
     }
 

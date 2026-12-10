@@ -331,14 +331,27 @@ struct SliderPresentation {
     step: f32,
 }
 
-const FIELDS: [(&str, fn(&Settings) -> &str); 6] = [
-    ("Label", |s| &s.label),
-    ("Description", |s| &s.description),
-    ("Suffix (decorative)", |s| &s.suffix),
-    ("Minimum", |s| &s.minimum),
-    ("Maximum", |s| &s.maximum),
-    ("Step", |s| &s.step),
+const VALUE_LIMIT: usize = calculation_pad::MAX_EXPRESSION_BYTES + 1;
+const FIELDS: [(&str, usize, fn(&Settings) -> &str); 6] = [
+    ("Label", 257, |s| &s.label),
+    ("Description", 1025, |s| &s.description),
+    ("Suffix (decorative)", 129, |s| &s.suffix),
+    ("Minimum", 257, |s| &s.minimum),
+    ("Maximum", 257, |s| &s.maximum),
+    ("Step", 257, |s| &s.step),
 ];
+
+fn limited_input(
+    value: impl Into<SharedString>,
+    limit: usize,
+    window: &mut Window,
+    cx: &mut Context<InputState>,
+) -> InputState {
+    InputState::new(window, cx)
+        .default_value(value)
+        .character_limit(limit)
+        .paste_line_breaks_as_spaces(true)
+}
 
 struct Draft {
     input: Entity<InputState>,
@@ -392,12 +405,13 @@ pub(super) struct ValidatedInputs(
 impl PreparedInput {
     fn new(
         source: &Entity<InputState>,
+        limit: usize,
         window: &mut Window,
         transfer: bool,
         cx: &mut App,
     ) -> Result<Self, String> {
         let value = source.read(cx).value();
-        let target = cx.new(|cx| InputState::new(window, cx).default_value(value));
+        let target = cx.new(|cx| limited_input(value, limit, window, cx));
         let receipt = transfer
             .then(|| source.read(cx).preflight_transfer_to(target.read(cx)))
             .transpose()
@@ -548,10 +562,8 @@ impl EditableInputs {
         window: &mut Window,
         cx: &mut Context<CalculationPadView>,
     ) {
-        let fields = FIELDS.map(|(_, value)| {
-            cx.new(|cx| {
-                InputState::new(window, cx).default_value(value(&origin.settings).to_owned())
-            })
+        let fields = FIELDS.map(|(_, limit, value)| {
+            cx.new(|cx| limited_input(value(&origin.settings).to_owned(), limit, window, cx))
         });
         let control = origin.settings.control;
         self.configuration = Some(Configuration {
@@ -570,7 +582,7 @@ impl EditableInputs {
         window: &mut Window,
         cx: &mut Context<CalculationPadView>,
     ) {
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(literal.value.clone()));
+        let input = cx.new(|cx| limited_input(literal.value.clone(), VALUE_LIMIT, window, cx));
         let subscription = Self::subscribe_draft(id, &input, window, cx);
         self.drafts.insert(
             id,
@@ -610,7 +622,7 @@ impl EditableInputs {
     ) -> Result<PreparedInputs, String> {
         let mut drafts = Vec::with_capacity(self.drafts.len());
         for (&id, draft) in &self.drafts {
-            let input = PreparedInput::new(&draft.input, window, transfer, cx)?;
+            let input = PreparedInput::new(&draft.input, VALUE_LIMIT, window, transfer, cx)?;
             let subscription = Self::subscribe_draft(id, &input.target, window, cx);
             drafts.push((id, input, subscription));
         }
@@ -621,7 +633,8 @@ impl EditableInputs {
                 let fields = config
                     .fields
                     .iter()
-                    .map(|input| PreparedInput::new(input, window, transfer, cx))
+                    .zip(FIELDS)
+                    .map(|(input, (_, limit, _))| PreparedInput::new(input, limit, window, transfer, cx))
                     .collect::<Result<Vec<_>, _>>()?;
                 let fields = fields
                     .try_into()
@@ -817,9 +830,10 @@ impl EditableInputs {
             .flex()
             .flex_col()
             .gap_1()
-            .p_2()
+            .p(px(6.0))
             .self_start()
             .max_w_full()
+            .when(self.configuration.is_some(), |panel| panel.w_full())
             .border_1()
             .border_color(cx.theme().border)
             .rounded(px(4.0))
@@ -1284,12 +1298,12 @@ fn render_configuration(
     let mut form = div()
         .flex()
         .flex_col()
-        .gap_1()
+        .gap(px(8.0))
         .border_t_1()
         .border_color(cx.theme().border)
         .pt_1()
         .child(Label::new("Input settings"));
-    for (field, ((label, _), input)) in FIELDS.iter().zip(&config.fields).enumerate() {
+    for (field, ((label, _, _), input)) in FIELDS.iter().zip(&config.fields).enumerate() {
         form = form.child(
             div()
                 .id(SharedString::from(format!(
@@ -1300,7 +1314,7 @@ fn render_configuration(
                 .flex_wrap()
                 .items_center()
                 .gap_1()
-                .child(div().w(px(116.0)).child(Label::new(*label)))
+                .child(div().w(px(116.0)).flex_shrink_0().child(Label::new(*label).text_size(px(13.0)).whitespace_nowrap()))
                 .child(
                     Input::new(input)
                         .small()
