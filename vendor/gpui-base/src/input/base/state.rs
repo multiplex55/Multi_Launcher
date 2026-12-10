@@ -50,6 +50,21 @@ use crate::{AutoScroll, StepAction, TestSupportExt as _};
 
 pub(super) const EDITOR_ELEMENT_ID: &str = "input-state";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SingleLineEditing {
+    character_limit: usize,
+    paste_line_breaks_as_spaces: bool,
+}
+
+impl Default for SingleLineEditing {
+    fn default() -> Self {
+        Self {
+            character_limit: usize::MAX,
+            paste_line_breaks_as_spaces: false,
+        }
+    }
+}
+
 /// Vertical clearance to retain when revealing a text position.
 pub(crate) enum ScrollPadding {
     Minimal,
@@ -523,6 +538,7 @@ pub struct InputBaseState<M: InputModeKind> {
     /// This flag tells the renderer to prefer the end of the current visual line.
     pub(crate) cursor_line_end_affinity: bool,
     pub(super) pattern: Option<regex::Regex>,
+    single_line_editing: SingleLineEditing,
     pub(super) validate: Option<Box<dyn Fn(&str, &mut App) -> bool + 'static>>,
     /// The step strategy for [`super::NumberInput`] to increment/decrement.
     /// See [`Self::step`] and [`Self::step_by`].
@@ -1080,6 +1096,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             show_whitespaces: false,
             loading: false,
             pattern: None,
+            single_line_editing: SingleLineEditing::default(),
             validate: None,
             number_step: Some(NumberStep::Fixed(1.)),
             number_min: None,
@@ -3479,7 +3496,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.set_pending_intent(EditIntent::Atomic);
 
         if !self.is_multi_line() {
-            new_text = new_text.replace('\n', "");
+            new_text = if self.single_line_editing.paste_line_breaks_as_spaces {
+                new_text.replace(['\r', '\n'], " ")
+            } else {
+                new_text.replace('\n', "")
+            };
             self.replace_text_in_range_silent(None, &new_text, window, cx);
             return;
         }
@@ -4383,6 +4404,24 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
     }
 
+    /// Limit incoming characters after accounting for the selection being replaced.
+    fn limit_replacement<'a>(&self, range: &Range<usize>, incoming: &'a str) -> &'a str {
+        let limit = self.single_line_editing.character_limit;
+        if limit == usize::MAX
+            || incoming.is_empty()
+            || self.undo_manager.is_ignoring()
+            || self.validated_token_edit
+        {
+            return incoming;
+        }
+        let retained = self.text.chars().count() - self.text.slice(range.clone()).chars().count();
+        let remaining = limit.saturating_sub(retained);
+        match incoming.char_indices().nth(remaining) {
+            Some((end, _)) => &incoming[..end],
+            None => incoming,
+        }
+    }
+
     pub(crate) fn is_valid_input(&self, new_text: &str, cx: &mut Context<Self>) -> bool {
         if new_text.is_empty() {
             return true;
@@ -4968,6 +5007,17 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             .unwrap_or(self.selected_range());
         let range = self.normalize_token_range(range);
 
+        let limited_text = self.limit_replacement(&range, new_text);
+        if !new_text.is_empty()
+            && limited_text.is_empty()
+            && range.is_empty()
+            && !ends_composition
+            && self.ime_original_text.is_none()
+        {
+            return;
+        }
+        let new_text = limited_text;
+
         if range_utf16.is_none()
             && !ends_composition
             && self.ime_original_text.is_none()
@@ -5243,6 +5293,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             .unwrap_or(self.selected_range());
         let range = self.normalize_token_range(range);
 
+        let new_text = self.limit_replacement(&range, new_text);
         let auto_closed_pairs_before = self.mode.auto_closed_pairs().clone();
         let old_text = self.text.clone();
         // Marked text does not emit `InputEvent::Change`, so no edit belongs to
@@ -7202,6 +7253,128 @@ mod tests {
                 f(crate::input::InputState::new(window, cx))
             })
         }
+    }
+
+    #[gpui::test]
+    fn single_line_character_limit_inserts_the_scalar_prefix_and_keeps_legacy_history(
+        cx: &mut TestAppContext,
+    ) {
+        let view = InputView::build(cx, |state| state.character_limit(4));
+        view.window_handle
+            .update(cx, |_, window, cx| {
+                view.input.update(cx, |state, cx| {
+                    state.set_value("雪β", window, cx);
+                    state.set_selected_range(3..5, cx);
+                    state.replace_text_in_range(None, "🧮e\u{301}x", window, cx);
+                    assert_eq!(state.value().as_ref(), "雪🧮e\u{301}");
+                    assert_eq!(state.cursor(), "雪🧮e\u{301}".len());
+                    let revision = state.document_revision;
+                    state.replace_text_in_range(None, "!", window, cx);
+                    assert_eq!(state.document_revision, revision);
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "雪β");
+                    assert_eq!(state.selected_range(), 3..5);
+                    state.redo(&Redo, window, cx);
+                    assert_eq!(state.value().as_ref(), "雪🧮e\u{301}");
+
+                    state.set_value("abcdef", window, cx);
+                    assert_eq!(state.value().as_ref(), "abcdef");
+                    state.set_selected_range(1..2, cx);
+                    state.replace_text_in_range(None, "Ω", window, cx);
+                    assert_eq!(state.value().as_ref(), "acdef");
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "abcdef");
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn single_line_character_limit_covers_paste_and_both_ime_commit_paths(
+        cx: &mut TestAppContext,
+    ) {
+        let view = InputView::build(cx, |state| {
+            state.character_limit(4).paste_line_breaks_as_spaces(true)
+        });
+        view.window_handle
+            .update(cx, |_, window, cx| {
+                view.input.update(cx, |state, cx| {
+                    state.insert_clipboard(
+                        ClipboardItem::new_string("ø\r\nβz".into()),
+                        window,
+                        cx,
+                    );
+                    assert_eq!(state.value().as_ref(), "ø  β");
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "");
+
+                    state.set_value("abc", window, cx);
+                    state.set_selected_range(3..3, cx);
+                    state.replace_and_mark_text_in_range(None, "😀雪", Some(3..3), window, cx);
+                    assert_eq!(state.value().as_ref(), "abc😀");
+                    assert_eq!(state.cursor(), "abc😀".len());
+                    state.unmark_text(window, cx);
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "abc");
+
+                    state.replace_and_mark_text_in_range(None, "Ω", None, window, cx);
+                    state.replace_text_in_range(None, "雪β", window, cx);
+                    assert_eq!(state.value().as_ref(), "abc雪");
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "abc");
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn limited_single_line_input_transfers_selection_and_exact_history(
+        cx: &mut TestAppContext,
+    ) {
+        let source = InputView::build(cx, |state| {
+            state.character_limit(2).paste_line_breaks_as_spaces(true).default_value("雪αβ")
+        });
+        let destination = InputView::build(cx, |state| {
+            state.character_limit(2).paste_line_breaks_as_spaces(true).default_value("雪😀")
+        });
+        let mismatched = InputView::build(cx, |state| {
+            state.character_limit(2).default_value("雪😀")
+        });
+        source.window_handle.update(cx, |_, window, cx| {
+            source.input.update(cx, |state, cx| {
+                state.set_selected_range(3..7, cx);
+                state.replace_text_in_range(None, "😀文", window, cx);
+                assert_eq!(state.value().as_ref(), "雪😀");
+                state.set_selected_range_with_direction(3..7, true, cx);
+            });
+        }).unwrap();
+        let transfer = cx.update(|app| {
+            let source = source.input.read(app);
+            assert!(matches!(
+                source.preflight_transfer_to(mismatched.input.read(app)),
+                Err(TextareaTransferError::NonPlainTextContent)
+            ));
+            let destination = destination.input.read(app);
+            let receipt = source.preflight_transfer_to(destination).unwrap();
+            source.validate_transfer_to(destination, receipt).unwrap()
+        });
+        cx.update(|app| {
+            source.input.update(app, |source, cx| {
+                destination.input.update(cx, |destination, cx| {
+                    destination.apply_prevalidated_transfer_from(source, transfer, cx).unwrap();
+                });
+            });
+        });
+        destination.window_handle.update(cx, |_, window, cx| {
+            destination.input.update(cx, |state, cx| {
+                assert_eq!(state.selected_range(), 3..7);
+                assert!(state.is_selection_reversed());
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value().as_ref(), "雪αβ");
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value().as_ref(), "雪😀");
+            });
+        }).unwrap();
     }
 
     #[gpui::test]
@@ -14241,6 +14414,21 @@ impl InputBaseState<crate::input::InputMode> {
         Self::new_in_mode(window, cx)
     }
 
+    /// Limit how many Unicode scalars can remain after an insertion.
+    ///
+    /// Interactive replacements retain the longest prefix that fits. Existing
+    /// values and undo/redo history keep their exact text.
+    pub fn character_limit(mut self, limit: usize) -> Self {
+        self.single_line_editing.character_limit = limit;
+        self
+    }
+
+    /// Convert each pasted CR or LF to a space instead of removing it.
+    pub fn paste_line_breaks_as_spaces(mut self, enabled: bool) -> Self {
+        self.single_line_editing.paste_line_breaks_as_spaces = enabled;
+        self
+    }
+
     /// Set a custom step function of the [`super::NumberInput`].
     ///
     /// The `f` receives the current value and the [`StepAction`], and returns
@@ -14505,6 +14693,9 @@ impl<M: InputModeKind> InputBaseState<M> {
     ) -> Result<PlainTextTransferReceipt<M>, TextareaTransferError> {
         self.check_plain_transfer_eligibility(single_line)?;
         destination.check_plain_transfer_eligibility(single_line)?;
+        if single_line && self.single_line_editing != destination.single_line_editing {
+            return Err(TextareaTransferError::NonPlainTextContent);
+        }
         if self.text != destination.text {
             return Err(TextareaTransferError::TextMismatch);
         }
@@ -14550,6 +14741,9 @@ impl<M: InputModeKind> InputBaseState<M> {
     ) -> Result<(), TextareaTransferError> {
         self.check_plain_transfer_eligibility(single_line)?;
         destination.check_plain_transfer_eligibility(single_line)?;
+        if single_line && self.single_line_editing != destination.single_line_editing {
+            return Err(TextareaTransferError::NonPlainTextContent);
+        }
         let source_scroll_offset = self
             .deferred_scroll_offset
             .unwrap_or_else(|| self.scroll_handle.offset());
@@ -14649,7 +14843,8 @@ impl InputBaseState<crate::input::InputMode> {
     ///
     /// Masked inputs, formatted or validated controls, inline-token content,
     /// active IME composition and mismatched text are refused. The destination
-    /// must be a fresh Input state created for its own Window with the same text.
+    /// must be a fresh Input state created for its own Window with the same
+    /// text and single-line editing policy.
     pub fn preflight_transfer_to(
         &self,
         destination: &Self,
@@ -14714,6 +14909,22 @@ impl InputBaseState<crate::input::TextareaMode> {
     pub fn set_line_numbers(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.extras.line_numbers != enabled {
             self.extras.line_numbers = enabled;
+            cx.notify();
+        }
+    }
+
+    /// Override the line-number gutter's solid background for this textarea.
+    ///
+    /// The fill stays opaque to mask horizontally scrolled text. Pass `None`
+    /// to restore the theme's background.
+    pub fn set_line_number_gutter_background(
+        &mut self,
+        background: Option<Hsla>,
+        cx: &mut Context<Self>,
+    ) {
+        let background = background.map(|color| Hsla { a: 1.0, ..color });
+        if self.extras.line_number_gutter_background != background {
+            self.extras.line_number_gutter_background = background;
             cx.notify();
         }
     }

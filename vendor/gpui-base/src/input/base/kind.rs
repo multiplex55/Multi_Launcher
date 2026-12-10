@@ -94,6 +94,11 @@ pub trait InputExtras: Default + 'static {
         false
     }
 
+    /// An optional local background for the fixed line-number gutter.
+    fn line_number_gutter_background(&self) -> Option<gpui::Hsla> {
+        None
+    }
+
     /// Decoration ranges to paint, innermost collection first.
     fn decoration_layers(&self) -> Vec<&[TextDecoration]> {
         Vec::new()
@@ -403,6 +408,7 @@ impl InputModeKind for TextareaMode {
 #[derive(Default)]
 pub struct TextareaExtras {
     pub(crate) line_numbers: bool,
+    pub(crate) line_number_gutter_background: Option<gpui::Hsla>,
     pub(crate) decorations: Vec<TextDecoration>,
     pub(crate) typed_character_handler: Option<TypedCharacterHandler>,
 }
@@ -446,6 +452,10 @@ impl InputExtras for TextareaExtras {
 
     fn show_line_numbers(&self) -> bool {
         self.line_numbers
+    }
+
+    fn line_number_gutter_background(&self) -> Option<gpui::Hsla> {
+        self.line_number_gutter_background
     }
 
     fn decoration_layers(&self) -> Vec<&[TextDecoration]> {

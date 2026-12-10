@@ -4098,8 +4098,10 @@ impl<M: InputModeKind> Element for TextElement<M> {
             // Always give it an opaque editor background when the theme does not
             // provide a dedicated gutter color, and cover the complete gutter so
             // text cannot show through its right-side spacing/fold-icon area.
-            let gutter_bg = editor_style
-                .editor_gutter_background
+            let gutter_bg = self.state.read(cx)
+                .extras
+                .line_number_gutter_background()
+                .or(editor_style.editor_gutter_background)
                 .unwrap_or(editor_background);
             let gutter_bounds = editor_gutter_bounds(
                 input_bounds,
@@ -4508,7 +4510,15 @@ mod tests {
                 input.read(cx).last_layout.as_ref().unwrap().line_number_width,
                 px(0.)
             );
-            input.update(cx, |state, cx| state.set_line_numbers(true, cx));
+            assert_eq!(input.read(cx).extras.line_number_gutter_background(), None);
+            input.update(cx, |state, cx| {
+                state.set_line_numbers(true, cx);
+                state.set_line_number_gutter_background(Some(gpui::black().opacity(0.25)), cx);
+            });
+            assert_eq!(
+                input.read(cx).extras.line_number_gutter_background(),
+                Some(gpui::black())
+            );
             window.draw(cx).clear(cx);
             assert!(
                 input.read(cx).last_layout.as_ref().unwrap().line_number_width > px(8.)
@@ -4519,7 +4529,10 @@ mod tests {
                     .default_value("α\r\nβ\r\n")
             });
             assert!(input.read(cx).preflight_transfer_to(destination.read(cx)).is_ok());
-            input.update(cx, |state, cx| state.set_line_numbers(false, cx));
+            input.update(cx, |state, cx| {
+                state.set_line_numbers(false, cx);
+                state.set_line_number_gutter_background(None, cx);
+            });
             window.draw(cx).clear(cx);
             assert_eq!(
                 input.read(cx).last_layout.as_ref().unwrap().line_number_width,

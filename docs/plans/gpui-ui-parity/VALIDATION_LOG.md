@@ -2353,3 +2353,7 @@ The expanded Windows library run `c2590057-9a79-4c43-a6f4-7bc43b68ad57` passed a
 ## Calculation Pad corrected Editable inputs frontend
 
 The locked Windows launcher `05A34468DC8597B93403897CB955F20B6789B9A4F65799E7EE84EEE2026EF064` built successfully. Nextest run `babc0c0a-5f18-4167-b1d5-86fc20f58b8c` passed all 26 selected frontend tests. Paired Windows replay verified chooser click and keyboard reselection, Configure with Windows accessibility active, Description focus across Pop Out and Dock, slider Apply and stale configuration rejection. Both modes used identical fixture bytes and settings. The card and pane geometry and typing limits remain open in consolidated Pad acceptance. [Corrected replay](evidence/visual/calculation-pad/README.md#corrected-editable-inputs-replay)
+
+## Consolidated Calculation Pad toolkit checks
+
+Standalone Windows Nextest run `5bc7cdb9-349b-4bd3-83e5-677ff248ae63` passed paste and IME coverage and exposed two failures when Undo attempted to restore over-limit source from history. The corrected logic bypasses the edit limit during history replay. The isolated retry `5f2ac18e-4b32-45fe-8784-84457ea8c432` passed all four selected cases for Unicode limits, paste and IME, exact selection and Undo across rehost, and an opaque opt-in line number gutter. Paired launcher acceptance is separate and remains open.
