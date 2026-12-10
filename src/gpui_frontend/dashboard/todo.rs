@@ -14,6 +14,7 @@ struct CardState {
     config: TodoWidgetConfig,
     focus: FocusHandle,
     feedback: Option<String>,
+    edit_epoch: u64,
 }
 
 struct Pending {
@@ -98,6 +99,47 @@ fn todo_action(index: usize, entry: &TodoEntry) -> Action {
         desc: "Todo".into(),
         action: format!("todo:done:{index}"),
         args: None,
+    }
+}
+
+fn visible_todo_id(config: &TodoWidgetConfig, entries: &[TodoEntry], id: &str) -> bool {
+    if id.trim().is_empty() || entries.iter().filter(|entry| entry.id == id).count() != 1 {
+        return false;
+    }
+    TodoWidget::new(config.clone())
+        .displayed_entries(entries)
+        .iter()
+        .any(|(_, entry)| entry.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TodoEntry, TodoWidgetConfig, visible_todo_id};
+
+    #[test]
+    fn dashboard_todo_open_requires_visible_unique_id_with_equal_labels() {
+        let home = TodoEntry {
+            id: "home".into(),
+            text: "Review package".into(),
+            done: false,
+            priority: 1,
+            tags: vec!["home".into()],
+            entity_refs: Vec::new(),
+        };
+        let work = TodoEntry {
+            id: "work".into(),
+            priority: 3,
+            tags: vec!["work".into()],
+            ..home.clone()
+        };
+        let config = TodoWidgetConfig {
+            filter_tags: vec!["home".into()],
+            ..TodoWidgetConfig::default()
+        };
+        assert!(visible_todo_id(&config, &[home.clone(), work.clone()], "home"));
+        assert!(!visible_todo_id(&config, &[home.clone(), work.clone()], "work"));
+        let duplicate = TodoEntry { id: "home".into(), ..work };
+        assert!(!visible_todo_id(&config, &[home, duplicate], "home"));
     }
 }
 
@@ -197,6 +239,107 @@ impl RootWindow {
             .slots
             .get(&origin.slot)
             .is_some_and(|card| card.generation == origin.generation)
+    }
+
+    fn dashboard_todo_edit_is_current(
+        &self,
+        origin: &Origin,
+        owner: &Arc<multi_launcher::plugins::todo::CheckedTodoOwner>,
+        snapshot: &Arc<CheckedTodoSnapshot>,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        !window.has_active_dialog(cx)
+            && self.todo_card_current(origin, window, cx)
+            && self.dashboard_todo_entry_current(origin, owner, snapshot, id, None, true, cx)
+    }
+
+    fn dashboard_todo_entry_current(
+        &self,
+        origin: &Origin,
+        owner: &Arc<multi_launcher::plugins::todo::CheckedTodoOwner>,
+        snapshot: &Arc<CheckedTodoSnapshot>,
+        id: &str,
+        edit_epoch: Option<u64>,
+        require_action_epoch: bool,
+        cx: &App,
+    ) -> bool {
+        self.dashboard_body_owned(cx)
+            && !self.restart_admission.is_fenced()
+            && (!require_action_epoch || self.dashboard_epoch == origin.epoch)
+            && self.native_window.is_some_and(|native| {
+                json_utility::native_host_current(&self.root_visibility, origin.revision, Some(native), false)
+            })
+            && self.dashboard_source.snapshot().is_some_and(|snapshot| {
+                current_slot(&snapshot, origin.generation, &origin.slot)
+            })
+            && self.dashboard_ui.todo.pending.is_none()
+            && snapshot.actionable
+            && Arc::ptr_eq(snapshot, &owner.snapshot())
+            && self.todo_owner.lock().ok().and_then(|slot| slot.clone())
+                .is_some_and(|current| current.is_ok_and(|current| Arc::ptr_eq(&current, owner)))
+            && self.dashboard_ui.todo.slots.get(&origin.slot)
+                .is_some_and(|card| {
+                    card.generation == origin.generation
+                        && edit_epoch.is_none_or(|epoch| card.edit_epoch == epoch)
+                        && visible_todo_id(&card.config, &snapshot.entries, id)
+                })
+    }
+
+    fn open_dashboard_todo(
+        &mut self,
+        origin: Origin,
+        owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>,
+        snapshot: Arc<CheckedTodoSnapshot>,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.dashboard_todo_edit_is_current(&origin, &owner, &snapshot, &id, window, cx) {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let Some(card) = self.dashboard_ui.todo.slots.get_mut(&origin.slot) else { return; };
+        card.edit_epoch = card.edit_epoch.wrapping_add(1);
+        let edit_epoch = card.edit_epoch;
+        let host = window.window_handle();
+        let worker_owner = owner.clone();
+        let worker_snapshot = snapshot.clone();
+        let worker_id = id.clone();
+        let worker = cx.background_executor().spawn(async move {
+            worker_owner.edit_basis(&worker_snapshot, &worker_id)
+        });
+        cx.spawn(async move |root, cx| {
+            let basis = worker.await;
+            let Some(root) = root.upgrade() else { return; };
+            let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
+                if !root.dashboard_todo_edit_is_current(&origin, &owner, &snapshot, &id, window, cx) {
+                    return;
+                }
+                if !root.dashboard_ui.todo.slots.get(&origin.slot)
+                    .is_some_and(|card| card.edit_epoch == edit_epoch)
+                {
+                    return;
+                }
+                let Some(basis) = basis else {
+                    if let Some(card) = root.dashboard_ui.todo.slots.get_mut(&origin.slot) {
+                        card.feedback = Some("That Todo can no longer be edited.".into());
+                    }
+                    cx.notify();
+                    return;
+                };
+                let issued_owner = owner.clone();
+                let issued_snapshot = snapshot.clone();
+                root.present_dashboard_todo(
+                    owner, snapshot, basis, permit,
+                    move |root, require_action_epoch, cx| root.dashboard_todo_entry_current(
+                        &origin, &issued_owner, &issued_snapshot, &id, Some(edit_epoch), require_action_epoch, cx,
+                    ),
+                    window, cx,
+                );
+            });
+        }).detach();
     }
 
     fn filter_dashboard_todos(
@@ -365,6 +508,7 @@ impl RootWindow {
                 config: config.clone(),
                 focus: cx.focus_handle(),
                 feedback: None,
+                edit_epoch: 0,
             });
         if card_state.generation != generation {
             *card_state = CardState {
@@ -372,6 +516,7 @@ impl RootWindow {
                 config: config.clone(),
                 focus: cx.focus_handle(),
                 feedback: None,
+                edit_epoch: 0,
             };
         }
         let config = card_state.config.clone();
@@ -648,7 +793,7 @@ fn todo_summary(
 #[inline(never)]
 fn todo_rows(
     origin: &Origin,
-    owner: &multi_launcher::plugins::todo::CheckedTodoOwner,
+    owner: &Arc<multi_launcher::plugins::todo::CheckedTodoOwner>,
     snapshot: Arc<CheckedTodoSnapshot>,
     displayed: Vec<(usize, TodoEntry)>,
     scroll: ScrollHandle,
@@ -662,6 +807,9 @@ fn todo_rows(
         .track_scroll(&scroll)
         .flex()
         .flex_col()
+        .border_t_1()
+        .border_color(appearance::to_hsla(colors.control_border))
+        .pt_1()
         .gap_1()
         .min_h(px(0.0))
         .max_h(px(200.0))
@@ -674,6 +822,13 @@ fn todo_rows(
         let snapshot = snapshot.clone();
         let origin = origin.clone();
         let weak = weak.clone();
+        let edit_allowed = available && snapshot.actionable && !entry.id.trim().is_empty()
+            && snapshot.entries.iter().filter(|other| other.id == entry.id).count() == 1;
+        let edit_id = entry.id.clone();
+        let edit_origin = origin.clone();
+        let edit_snapshot = snapshot.clone();
+        let edit_owner = owner.clone();
+        let edit_root = weak.clone();
         let done = entry.done;
         let tags = entry
             .tags
@@ -686,7 +841,9 @@ fn todo_rows(
                 .id(format!("dashboard-todo-row-{index}"))
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(6.0))
+                .min_h(px(28.0))
+                .px_1()
                 .child(
                     Checkbox::new(SharedString::from(format!("dashboard-todo-toggle-{index}")))
                         .accessibility_label(format!("Complete {}", entry.text))
@@ -715,10 +872,20 @@ fn todo_rows(
                                 }),
                         ),
                 )
-                .child(Label::new(format!(
-                    "{} (p{}) {tags}",
-                    entry.text, entry.priority
-                ))),
+                .child(Label::new(format!("{} (p{})", entry.text, entry.priority))
+                    .id("dashboard-todo-row-title").text_size(px(13.0)).min_w_0().truncate())
+                .children((!tags.is_empty()).then(|| Label::new(tags)
+                    .id("dashboard-todo-row-tags").text_size(px(11.0)).truncate()))
+                .child(Button::new("dashboard-todo-open-row")
+                    .small().h(px(22.0)).label("Open")
+                    .accessibility_label(format!("Open {} (priority {})", entry.text, entry.priority))
+                    .disabled(!edit_allowed)
+                    .on_click(move |_, window, app| {
+                        let _ = edit_root.update(app, |root, cx| {
+                            root.open_dashboard_todo(edit_origin.clone(), edit_owner.clone(),
+                                edit_snapshot.clone(), edit_id.clone(), window, cx);
+                        });
+                    })),
         );
     }
     rows.into_any_element()

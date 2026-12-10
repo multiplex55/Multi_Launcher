@@ -28,6 +28,14 @@ use controls::{TodoNotePicker, TodoPriorityDrag};
 
 pub(super) const WAIT: &str = "Wait for the current Todo operation to finish.";
 
+struct DashboardTodoEntry {
+    owner: Arc<CheckedTodoOwner>,
+    snapshot: Arc<CheckedTodoSnapshot>,
+    basis: CheckedTodoEditBasis,
+    permit: EffectPermit,
+    origin_current: std::rc::Rc<dyn Fn(&RootWindow, bool, &App) -> bool>,
+}
+
 enum TodoWrite {
     Toggle(CheckedTodoReceipt),
     Edit {
@@ -695,6 +703,65 @@ impl TodoView {
         }
     }
 
+    fn install_checked_draft(
+        &mut self,
+        basis: CheckedTodoEditBasis,
+        revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.note_picker = None;
+        self.priority_drag = None;
+        self.draft = Some(TodoDraft::new(basis, revision, window, cx));
+        self.subscribe_draft_priority(window, cx);
+        self.feedback = None;
+        self.reveal_draft(window, cx);
+        cx.notify();
+    }
+
+    fn dashboard_entry_error(&self, id: &str, cx: &App) -> Option<&'static str> {
+        if self.host_close_blocked() || self.note_picker.is_some() || self.note_handoff.is_some() {
+            return Some(WAIT);
+        }
+        (entry_request(
+            self.draft.as_ref().map(|draft| (draft.id(), draft.dirty(cx))),
+            id,
+        ) == EntryRequest::RefuseDirty).then_some(FINISH_EDIT)
+    }
+
+    fn install_dashboard_entry(
+        &mut self,
+        owner: &Arc<CheckedTodoOwner>,
+        snapshot: &Arc<CheckedTodoSnapshot>,
+        basis: CheckedTodoEditBasis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.mounted(window.window_handle().window_id(), self.popout)
+            || window.has_active_dialog(cx)
+            || self.admission.is_fenced()
+            || !Arc::ptr_eq(snapshot, &owner.snapshot())
+            || !self.owner.lock().ok().and_then(|slot| slot.clone())
+                .is_some_and(|current| current.is_ok_and(|current| Arc::ptr_eq(&current, owner)))
+        {
+            return false;
+        }
+        if let Some(error) = self.dashboard_entry_error(&basis.entry().id, cx) {
+            self.feedback = Some(error.into());
+            cx.notify();
+            return false;
+        }
+        self.resume_draft_focus = Some(0);
+        if self.draft.as_ref().is_some_and(|draft| draft.id() == basis.entry().id && draft.dirty(cx)) {
+            self.feedback = None;
+            self.reveal_draft(window, cx);
+        } else {
+            self.draft_epoch = self.draft_epoch.wrapping_add(1).max(1);
+            self.install_checked_draft(basis, self.draft_epoch, window, cx);
+        }
+        true
+    }
+
     fn begin_edit(
         &mut self,
         id: &str,
@@ -783,13 +850,7 @@ impl TodoView {
                         cx.notify();
                         return;
                     }
-                    view.note_picker = None;
-                    view.priority_drag = None;
-                    view.draft = Some(TodoDraft::new(basis, revision, window, cx));
-                    view.subscribe_draft_priority(window, cx);
-                    view.feedback = None;
-                    view.reveal_draft(window, cx);
-                    cx.notify();
+                    view.install_checked_draft(basis, revision, window, cx);
                 });
             });
         })
@@ -1370,6 +1431,31 @@ impl RootWindow {
         .detach();
     }
     pub(super) fn open_todo_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_todo_view_with(None, window, cx);
+    }
+
+    pub(super) fn present_dashboard_todo(
+        &mut self,
+        owner: Arc<CheckedTodoOwner>,
+        snapshot: Arc<CheckedTodoSnapshot>,
+        basis: CheckedTodoEditBasis,
+        permit: EffectPermit,
+        origin_current: impl Fn(&RootWindow, bool, &App) -> bool + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = DashboardTodoEntry {
+            owner, snapshot, basis, permit, origin_current: std::rc::Rc::new(origin_current),
+        };
+        self.open_todo_view_with(Some(entry), window, cx);
+    }
+
+    fn open_todo_view_with(
+        &mut self,
+        mut dashboard: Option<DashboardTodoEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !window.is_window_active()
@@ -1384,7 +1470,66 @@ impl RootWindow {
             return;
         };
         if self.todo_popup.is_some() {
-            self.reveal_todo_popup(window, cx);
+            if let Some(DashboardTodoEntry { owner, snapshot, basis, permit, origin_current }) = dashboard {
+                let query = format!("todo edit {}", basis.entry().text);
+                let source_query = self.query.read(cx).value();
+                let root = cx.weak_entity();
+                let source = window.window_handle();
+                let activation_origin = origin_current.clone();
+                let issued_query = source_query.clone();
+                self.reveal_todo_popup_checked(
+                    window,
+                    cx,
+                    move |root, cx| {
+                        root.query.read(cx).value() == issued_query
+                            && activation_origin(
+                                root, current_foreground_identity() == Some(native.identity), cx,
+                            )
+                    },
+                    move |view, window, cx| {
+                        let Some(native) = view.native else { return; };
+                        if !view.install_dashboard_entry(&owner, &snapshot, basis, window, cx) {
+                            return;
+                        }
+                        let destination = window.window_handle().window_id();
+                        let view_id = cx.entity().entity_id();
+                        let mount = view.mount.clone();
+                        let draft_epoch = view.draft_epoch;
+                        cx.spawn(async move |_, cx| {
+                            let Some(root) = root.upgrade() else { return; };
+                            let _ = update_kit_window_content(source, &root, cx, |root, window, cx| {
+                                // Activating Todo revokes Dashboard input actions on the launcher.
+                                // The exact installed destination now owns the accepted handoff.
+                                if !root.restart_admission.is_fenced()
+                                    && root.query.read(cx).value() == source_query
+                                    && origin_current(root, false, cx)
+                                    && current_foreground_identity() == Some(native.identity)
+                                    && root.todo_popup.as_ref().is_some_and(|popup| {
+                                        popup.window.window_id() == destination
+                                            && popup.native == Some(native)
+                                            && checked_hash_popup_visible(native)
+                                    })
+                                    && root.todo_view.as_ref().is_some_and(|entity| {
+                                        let view = entity.read(cx);
+                                        entity.entity_id() == view_id
+                                            && !view.rehosting
+                                            && view.mounted(destination, true)
+                                            && view.mount.matches(&mount)
+                                            && view.draft_epoch == draft_epoch
+                                    })
+                                {
+                                    let _permit = permit;
+                                    if query_set_outcome_text(&CommandOutcome::query(query.clone())).is_some() {
+                                        root.set_launcher_query_and_local_focus(query, false, window, cx);
+                                    }
+                                }
+                            });
+                        }).detach();
+                    },
+                );
+            } else {
+                self.reveal_todo_popup(window, cx);
+            }
             return;
         }
         if self
@@ -1399,6 +1544,9 @@ impl RootWindow {
         let view = match self.todo_view.clone() {
             Some(view) if view.read(cx).open => {
                 if !view.read(cx).rehosting {
+                    if let Some(entry) = dashboard.take() {
+                        self.install_docked_dashboard_todo(&view, entry, window, cx);
+                    }
                     self.raise_todo_workspace(window, cx);
                 }
                 return;
@@ -1422,6 +1570,10 @@ impl RootWindow {
                 view
             }
         };
+        let from_dashboard = dashboard.is_some();
+        if let Some(entry) = dashboard {
+            self.install_docked_dashboard_todo(&view, entry, window, cx);
+        }
         self.raise_todo_workspace(window, cx);
         let prefers_popup = multi_launcher::settings::UtilityToolKey::parse("todo-view")
             .ok()
@@ -1432,10 +1584,14 @@ impl RootWindow {
                     == multi_launcher::settings::RememberedPresentation::Popout
             });
         if prefers_popup {
+            let focus = view.read(cx).filter.focus_handle(cx);
+            if from_dashboard {
+                focus.focus(window, cx);
+            }
             let origin = utility_host::ColdUtilityOrigin {
                 host: window.window_handle(),
                 native,
-                focus: view.read(cx).filter.focus_handle(cx),
+                focus,
                 revision: self
                     .root_visibility
                     .request_revision
@@ -1448,6 +1604,20 @@ impl RootWindow {
             self.start_todo_rehost(true, None, source, Some(origin), cx);
         }
         cx.notify();
+    }
+
+    fn install_docked_dashboard_todo(
+        &mut self,
+        view: &Entity<TodoView>,
+        entry: DashboardTodoEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let DashboardTodoEntry { owner, snapshot, basis, permit, .. } = entry;
+        let query = format!("todo edit {}", basis.entry().text);
+        if view.update(cx, |view, cx| view.install_dashboard_entry(&owner, &snapshot, basis, window, cx)) {
+            let _ = self.apply_query_set_outcome(CommandOutcome::query(query), permit, window, cx);
+        }
     }
 
     pub(super) fn todo_scroll_item(&self, id: WindowId, cx: &App) -> usize {

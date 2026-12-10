@@ -33,18 +33,37 @@ The first GPUI executable (SHA-256 `EAD4A56AF18BBD0F3DA6FAE59783CB1F61111C8AF77D
 
 The corrected startup executable (SHA-256 `B85078DAE4A977276103B808E8A9E84DFE34B81A9F004AE1E32F78A429078E3F`) matched the stock filter, summary, progress and row grouping. At priority 0 it showed Alpha, one of two done and one remaining. Raising priority to 2 changed the summary to zero of one done. Completing Alpha at priority 0 removed it from the Open list and changed the summary to two of two done. Only Alpha's `done` field changed on disk. Open todos filled Search with `todo` and opened the retained Todo View with both entries.
 
-The final menu correction (SHA-256 `E3E292C61EAF91C41EDBD23D40E62512A6DB622EA377C533A56EBF4BAF02F781`, over `e9e6c70a1`) applied Done after the popup closed. Beta was the only visible row and the summary stayed at one of two done. [Selecting Work with Done still active](gpui/todo-work-done.jpg) left zero of one done and no rows to show. These session filters left the Todo file byte-identical. Stock's per-row Open editor, widget-specific Properties and Jump Mode remain open.
+The final menu correction (SHA-256 `E3E292C61EAF91C41EDBD23D40E62512A6DB622EA377C533A56EBF4BAF02F781`, over `e9e6c70a1`) applied Done after the popup closed. Beta was the only visible row and the summary stayed at one of two done. [Selecting Work with Done still active](gpui/todo-work-done.jpg) left zero of one done and no rows to show. These session filters left the Todo file byte-identical. Widget-specific Properties and Jump Mode remain open. [Verified per-row Open](#verified-per-row-open-and-checked-editing)
 
 Locked `fast-dev` Nextest run `7347722e-ee6b-4b0f-9d7e-99e31bf644cc` passed both selected library tests. The Dashboard projection test verified totals across status filters and original row indices. The checked toggle test verified exact mutation in both directions, sibling preservation and stale-target refusal.
 
 ### Multiple Todo rows with Windows accessibility
 
-The December 10 stable launcher SHA-256 `F8952497F605A4F7E96371551844612247BC7D66C20C443FB1A6EB201183C5B6` used a disposable Todo file SHA-256 `F94797242D684D00D3669A0D2BF7F20158C4F325B2EBE5B73C455F9614021353`. The two open tasks had the same label and distinct IDs, tags and priorities. Stock rendered both rows. Clicking the lower Home row opened Work in View Todos with the label-based Search text. The Todo file remained byte-identical. Stock passes the Dashboard snapshot index to a fresh Todo View read. Use distinct labels for ordinary paired acceptance and exact IDs for the duplicate-label safety check.
+The December 10 stable launcher SHA-256 `F8952497F605A4F7E96371551844612247BC7D66C20C443FB1A6EB201183C5B6` used a disposable Todo file SHA-256 `F94797242D684D00D3669A0D2BF7F20158C4F325B2EBE5B73C455F9614021353`. The two open tasks had the same label and distinct IDs, tags and priorities. Stock rendered both rows. Clicking the lower Home row opened the exact Home editor and set the label-based Search text. The Work task above the editing fields is the first item in the task list. Scrolling the editor confirmed priority 1 and tag Home, including with separate distinct-label data. The Todo file remained byte-identical.
 
 The matching GPUI launcher exited during native startup with accessibility active. A diagnostic rerun confirmed the pinned GPUI duplicate node assertion. The startup regression is scoped separately from the per-row Open feature.
 
 - [Stock card](egui/dec10-dashboard-todo-row-egui-list.jpg)
-- [Clicked Home and saw Work](egui/dec10-dashboard-todo-row-egui-mis-target.jpg)
+- [Task list above the selected editor](egui/dec10-dashboard-todo-row-egui-task-list.jpg)
 - [Stock Search text](egui/dec10-dashboard-todo-row-egui-query.jpg)
 
 The repaired launcher SHA-256 `EA6F19C9536A9E0E47BF69C8488B49625BEB0DBB5CA436AFF0CF062D3E46C528` displayed both rows and closed cleanly. The GPUI launch log recorded accessibility activation. The same Todo file and settings began both runs. [Stock](egui/dec10-dashboard-todo-row-egui-aligned.jpg) [GPUI](gpui/dec10-dashboard-todo-row-gpui-aligned.jpg)
+- [Selected Home editor with equal labels](egui/dec10-dashboard-todo-row-egui-home-fields.jpg)
+
+The distinct-label stock replay used Todo file SHA-256 `29AE1530DB0B7E8122D46F4F66AC7FEBFF1B4799B8B2275F1FC5B595B2F7285A`. Clicking the lower row put `Review home package` in the editor and set the launcher query to `todo edit Review home package`. The selected editor showed priority 1 and tag Home. [Card](egui/dec10-dashboard-todo-distinct-egui-list.jpg) [Editing text](egui/dec10-dashboard-todo-distinct-egui-editor.jpg) [Priority and tag](egui/dec10-dashboard-todo-distinct-egui-fields.jpg) [Search](egui/dec10-dashboard-todo-distinct-egui-query.jpg)
+
+The first Dashboard row Open candidate used the stable launcher SHA-256 `0AE2164BC526BD7EE9C10D9115B75884BF7D33C639983D06285063628B8BABBE`. Both modes opened Home from the lower Dashboard row and showed priority 1. GPUI accepted the exact launcher query on its attached route, refused to overwrite the dirty Home draft when Work was selected, retained the draft when Home was selected again, and allowed Cancel. The native route replaced Work with Home in the same popup and Dock retained the selected draft. The launcher query stayed blank on that native route. No edits were saved.
+
+- Row placement [egui](egui/dec10-todo-open-egui-card.jpg) [GPUI](gpui/dec10-todo-open-gpui-card.jpg)
+- Exact editor [egui](egui/dec10-todo-open-egui-selected.jpg) [egui priority and tag](egui/dec10-todo-open-egui-fields.jpg) [GPUI](gpui/dec10-todo-open-gpui-selected.jpg)
+- GPUI [dirty draft refusal](gpui/dec10-todo-open-gpui-dirty-refused.jpg), [same-draft reuse](gpui/dec10-todo-open-gpui-dirty-retained.jpg), [attached Search](gpui/dec10-todo-open-gpui-query.jpg), [native Home](gpui/dec10-todo-open-gpui-native.jpg), [Dock receipt](gpui/dec10-todo-open-gpui-docked.jpg) and [blank query after native handoff](gpui/dec10-todo-open-gpui-query-after-native.jpg)
+
+### Verified per-row Open and checked editing
+
+The corrected build SHA-256 `930F5A5232EF747FB4E39698B5F1AEAAE90854F910D20A99615DC58F43152636` set the same launcher query in both modes when Open targeted an existing native Todo window. GPUI reused the original HWND, focused Home with priority 1, retained it on Dock, and left the distinct-label fixture byte-identical. The duplicate-label GPUI run changed only the lower Home task's tag to `HomeChecked`. Work and all other keys were unchanged.
+
+The launcher result below `todo edit …` appears in stock and is absent in GPUI. Typing the same query directly reproduces the difference. Track that Search behavior separately from the verified Dashboard-to-editor route.
+
+- Native handoff query [egui](egui/dec10-todo-final-egui-query-after-native.jpg) [GPUI](gpui/dec10-todo-final-gpui-query-after-native.jpg)
+- GPUI [exact native Home editor](gpui/dec10-todo-final-gpui-native-home.jpg), [Dock](gpui/dec10-todo-final-gpui-docked.jpg) and [direct typed query](gpui/dec10-todo-final-gpui-typed-query.jpg)
+- GPUI [equal-label Home](gpui/dec10-todo-final-gpui-equal-label-home.jpg) and [checked Save](gpui/dec10-todo-final-gpui-equal-label-saved.jpg)

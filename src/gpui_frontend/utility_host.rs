@@ -2983,6 +2983,17 @@ impl RootWindow {
         self.start_hosted_rehost::<todo_view::TodoView>(popout, gesture, source, None, cold_origin, cx);
     }
     pub(super) fn reveal_todo_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.reveal_hosted_popup::<todo_view::TodoView>(window, cx); }
+
+    pub(super) fn reveal_todo_popup_checked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        origin_current: impl Fn(&RootWindow, &App) -> bool + 'static,
+        apply: impl FnOnce(&mut todo_view::TodoView, &mut Window, &mut Context<todo_view::TodoView>)
+            + 'static,
+    ) -> bool {
+        self.reveal_hosted_popup_if::<todo_view::TodoView>(window, cx, origin_current, apply)
+    }
     pub(super) fn drain_file_lock_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::file_lock::FileLockView>(cx, detach); }
     pub(super) fn start_file_lock_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) { self.start_hosted_rehost::<super::file_lock::FileLockView>(popout, gesture, source, None, None, cx); }
     pub(super) fn start_file_lock_cold_rehost(&mut self, source: utility_mount::MountReceipt, origin: ColdUtilityOrigin, cx: &mut Context<Self>) {
