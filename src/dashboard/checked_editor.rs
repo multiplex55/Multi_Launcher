@@ -1,6 +1,8 @@
 //! Checked, unsanitized Dashboard editor transactions.
 use super::config::{DashboardConfig, GridConfig, SlotConfig, dashboard_config_transaction_guard};
-use super::widgets::{NoteOpenMode, RecentNotesConfig, WidgetRegistry};
+use super::widgets::{
+    NoteOpenMode, RecentNotesConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetRegistry,
+};
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
 use serde_json::value::{RawValue, to_raw_value};
 use std::collections::BTreeMap;
@@ -170,6 +172,17 @@ pub enum RecentNotesProperty {
     Reset,
 }
 
+#[derive(Clone)]
+pub enum TodoProperty {
+    Count(usize),
+    ShowProgress(bool),
+    Status(TodoStatusFilter),
+    MinimumPriority(u8),
+    Sort(TodoSort),
+    Query(String),
+    Reset,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SaveError {
     Conflict,
@@ -308,6 +321,59 @@ impl DashboardDraft {
                 .get(key)
                 .is_none_or(|current| current.get() != value.get())
             {
+                settings.insert(key.into(), value);
+                changed = true;
+            }
+        }
+        if changed {
+            let updated = to_raw_value(&settings)?;
+            slot.slot.settings = serde_json::from_str(updated.get())?;
+            slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+            self.slots_changed = true;
+        }
+        Ok(changed)
+    }
+
+    pub fn set_todo_property(&mut self, token: SlotToken, property: TodoProperty) -> anyhow::Result<bool> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "todo", "Todo slot changed");
+        let mut settings = match slot.raw.get("settings", 6) {
+            None => RawObject::new(),
+            Some(value) if value.get().trim() == "null" => RawObject::new(),
+            Some(value) if matches!(property, TodoProperty::Reset)
+                && !value.get().trim_start().starts_with('{') => RawObject::new(),
+            Some(value) => unique_object(value.get().as_bytes())?,
+        };
+        let changes = match property {
+            TodoProperty::Count(count) => {
+                anyhow::ensure!((1..=50).contains(&count), "Show between 1 and 50 todos.");
+                vec![("count", to_raw_value(&count)?)]
+            }
+            TodoProperty::ShowProgress(show) => vec![("show_progress", to_raw_value(&show)?)],
+            TodoProperty::Status(status) => vec![("status", to_raw_value(&status)?)],
+            TodoProperty::MinimumPriority(priority) => vec![("min_priority", to_raw_value(&priority)?)],
+            TodoProperty::Sort(sort) => vec![("sort", to_raw_value(&sort)?)],
+            TodoProperty::Query(query) => {
+                vec![("query", to_raw_value(&(!query.trim().is_empty()).then_some(query))?)]
+            }
+            TodoProperty::Reset => {
+                let defaults = TodoWidgetConfig::default();
+                vec![
+                    ("count", to_raw_value(&defaults.count)?),
+                    ("show_progress", to_raw_value(&defaults.show_progress)?),
+                    ("status", to_raw_value(&defaults.status)?),
+                    ("min_priority", to_raw_value(&defaults.min_priority)?),
+                    ("filter_tags", to_raw_value(&defaults.filter_tags)?),
+                    ("show_done", to_raw_value(&defaults.show_done)?),
+                    ("sort", to_raw_value(&defaults.sort)?),
+                    ("query", to_raw_value(&defaults.query)?),
+                ]
+            }
+        };
+        let mut changed = false;
+        for (key, value) in changes {
+            if settings.get(key).is_none_or(|current| current.get() != value.get()) {
                 settings.insert(key.into(), value);
                 changed = true;
             }
@@ -651,8 +717,46 @@ impl DashboardDraft {
 
 #[cfg(test)]
 mod tests {
-    use super::{DashboardDraft, RecentNotesProperty, SaveError};
-    use crate::dashboard::widgets::{NoteOpenMode, WidgetRegistry};
+    use super::{DashboardDraft, RecentNotesProperty, SaveError, TodoProperty};
+    use crate::dashboard::widgets::{NoteOpenMode, TodoSort, TodoStatusFilter, WidgetRegistry};
+
+    #[test]
+    fn todo_properties_scope_edits_and_reset_to_the_exact_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let sibling = r#"{"widget":"timers", "row":1,"col":1,"opaque":[1, 2]}"#;
+        let initial = format!(
+            r#"{{"slots":[["todo","todo",0,0,1,1,{{"opaque":{{ "x": [1,2] }},"count":2,"filter_tags":["home"],"show_done":true}}],{sibling}]}}"#
+        );
+        std::fs::write(&path, &initial).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let wrong = draft.slots()[1].token;
+        assert!(draft.set_todo_property(wrong, TodoProperty::Count(3)).is_err());
+        assert!(draft.set_todo_property(token, TodoProperty::Count(51)).is_err());
+        assert!(draft.set_todo_property(token, TodoProperty::Count(3)).unwrap());
+        assert!(draft.set_todo_property(token, TodoProperty::Status(TodoStatusFilter::Done)).unwrap());
+        assert!(draft.set_todo_property(token, TodoProperty::Sort(TodoSort::Created)).unwrap());
+        assert!(draft.set_todo_property(token, TodoProperty::Query("todo list".into())).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+        draft.save(|| true).unwrap();
+        let edited: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(edited["slots"][0][6]["filter_tags"][0], "home");
+        assert_eq!(edited["slots"][0][6]["show_done"], true);
+        assert!(draft.set_todo_property(token, TodoProperty::Reset).unwrap());
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(sibling));
+        assert!(saved.contains(r#"{ "x": [1,2] }"#));
+        let value: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let settings = &value["slots"][0][6];
+        assert_eq!(settings["count"], 5);
+        assert_eq!(settings["status"], "open");
+        assert!(settings["query"].is_null());
+        assert_eq!(settings["filter_tags"], serde_json::json!([]));
+        assert_eq!(settings["show_done"], false);
+    }
 
     #[test]
     fn recent_notes_fields_preserve_positional_slot_and_unknown_settings_until_reset() {

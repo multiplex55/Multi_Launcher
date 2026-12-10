@@ -42,14 +42,14 @@ pub(super) struct Transfer {
     source: utility_mount::MountReceipt,
     revision: u64,
     token: SlotToken,
-    tag: Entity<InputState>,
-    focused: bool,
+    inputs: Vec<Entity<InputState>>,
+    focused: Option<usize>,
+    todo: bool,
     source_scroll: ScrollHandle,
     source_offset: Point<Pixels>,
     prepared: Option<(
         utility_mount::MountReceipt,
-        Entity<InputState>,
-        InputTransferReceipt,
+        Vec<(Entity<InputState>, InputTransferReceipt)>,
     )>,
 }
 
@@ -85,12 +85,15 @@ impl Editor {
     ) {
         let Some(token) = self.selected else {
             self.recent_notes_fields = None;
+            self.todo_fields = None;
             return;
         };
         if self
             .recent_notes_fields
             .as_ref()
             .is_some_and(|fields| fields.token == token && self.mount_is_current(&fields.mount))
+            || self.todo_fields.as_ref()
+                .is_some_and(|fields| fields.token == token && self.mount_is_current(&fields.mount))
         {
             return;
         }
@@ -121,6 +124,7 @@ impl Editor {
             return;
         }
         self.recent_notes_fields = None;
+        self.sync_todo_fields(window, cx);
         if let Some(token) = self.selected
             && let Some(config) = self.recent_notes_config(token)
         {
@@ -510,6 +514,14 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.schedule_recent_notes_fields(window, cx);
+        if let Some(index) = self.todo_focused_field.take()
+            && let Some(fields) = self.todo_fields.as_ref()
+            && self.mount_is_current(&fields.mount)
+            && let Some(input) = fields.inputs.get(index)
+        {
+            input.focus_handle(cx).focus(window, cx);
+            return;
+        }
         if std::mem::take(&mut self.recent_notes_tag_focused)
             && let Some(fields) = self.recent_notes_fields.as_ref()
             && self.mount_is_current(&fields.mount)
@@ -525,31 +537,33 @@ impl Editor {
         source: &utility_mount::MountReceipt,
         _cx: &mut Context<Self>,
     ) -> Result<Option<u64>, String> {
-        let Some(fields) = self.recent_notes_fields.as_ref() else {
+        let todo = self.todo_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
+        let notes = self.recent_notes_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
+        let (token, mount, inputs, focused, todo) = if let Some(fields) = todo {
+            (fields.token, &fields.mount, fields.inputs.clone(), self.todo_focused_field, true)
+        } else if let Some(fields) = notes {
+            if !self.recent_notes_config(fields.token).is_some_and(|config| config.is_ok()) {
+                return Ok(None);
+            }
+            (fields.token, &fields.mount, vec![fields.tag.clone()], self.recent_notes_tag_focused.then_some(0), false)
+        } else {
             return Ok(None);
         };
         if !self.mount_is_current(source)
-            || !source.matches(&fields.mount)
-            || self.selected != Some(fields.token)
+            || !source.matches(mount)
         {
-            return Err("The Recent Notes tag editor changed before rehosting.".into());
+            return Err("The selected property editor changed before rehosting.".into());
         }
-        if !self
-            .recent_notes_config(fields.token)
-            .is_some_and(|config| config.is_ok())
-        {
-            return Ok(None);
-        }
-        let focused = self.recent_notes_tag_focused;
         self.recent_notes_transfer_id = self.recent_notes_transfer_id.wrapping_add(1);
         let ticket = self.recent_notes_transfer_id;
         self.recent_notes_transfer = Some(Transfer {
             ticket,
             source: source.clone(),
             revision: self.revision,
-            token: fields.token,
-            tag: fields.tag.clone(),
+            token,
+            inputs,
             focused,
+            todo,
             source_scroll: self.body_scroll.clone(),
             source_offset: self.body_scroll.offset(),
             prepared: None,
@@ -578,13 +592,14 @@ impl Editor {
             .as_mut()
             .filter(|transfer| Some(transfer.ticket) == ticket && transfer.source.matches(source))
             .ok_or_else(|| "The Recent Notes transfer changed.".to_owned())?;
-        let tag = new_tag(transfer.tag.read(cx).value().to_string(), window, cx);
-        let receipt = transfer
-            .tag
-            .read(cx)
-            .preflight_transfer_to(tag.read(cx))
-            .map_err(transfer_error)?;
-        transfer.prepared = Some((destination.clone(), tag, receipt));
+        let mut inputs = Vec::with_capacity(transfer.inputs.len());
+        for source in &transfer.inputs {
+            let input = new_tag(source.read(cx).value().to_string(), window, cx);
+            let receipt = source.read(cx).preflight_transfer_to(input.read(cx))
+                .map_err(transfer_error)?;
+            inputs.push((input, receipt));
+        }
+        transfer.prepared = Some((destination.clone(), inputs));
         Ok(())
     }
 
@@ -610,39 +625,23 @@ impl Editor {
             })
             .ok_or_else(|| "The selected Recent Notes slot changed.".to_owned())?;
         let token = transfer.token;
-        let source_tag = transfer.tag.clone();
+        let source_inputs = transfer.inputs.clone();
         let focused = transfer.focused;
+        let todo = transfer.todo;
         let offset = transfer.source_offset;
-        let config = self
-            .recent_notes_config(token)
-            .and_then(Result::ok)
-            .ok_or_else(|| "The Recent Notes slot changed.".to_owned())?;
-        let (_, tag, receipt) = self
+        let (_, prepared) = self
             .recent_notes_transfer
             .as_mut()
             .and_then(|transfer| transfer.prepared.take())
-            .filter(|(mount, _, _)| mount.matches(destination) && self.mount_is_current(mount))
-            .ok_or_else(|| "The prepared Recent Notes window changed.".to_owned())?;
-        let receipt = source_tag
-            .read(cx)
-            .validate_transfer_to(tag.read(cx), receipt)
-            .map_err(transfer_error)?;
-        source_tag
-            .update(cx, |source, cx| {
-                tag.update(cx, |target, cx| {
-                    target.apply_prevalidated_transfer_from(source, receipt, cx)
-                })
-            })
-            .map_err(transfer_error)?;
-        self.install_recent_notes_fields(token, config.open_mode, tag.clone(), window, cx);
-        // The interim destination can prepaint before the tag has been mounted and
+            .filter(|(mount, _)| mount.matches(destination) && self.mount_is_current(mount))
+            .ok_or_else(|| "The prepared Dashboard properties window changed.".to_owned())?;
+        let destination_inputs = transfer_fields(&source_inputs, prepared, cx)?;
+        self.install_property_transfer(token, todo, destination_inputs, focused, window, cx)?;
+        // The interim destination can prepaint before the inputs have been mounted and
         // clamp the source handle against its shorter body. Install a fresh handle
         // only with the settled fields, so prepaint clamps against the full body.
         self.body_scroll = ScrollHandle::new();
         self.body_scroll.set_offset(offset);
-        if focused {
-            tag.focus_handle(cx).focus(window, cx);
-        }
         Ok(())
     }
 
@@ -666,42 +665,54 @@ impl Editor {
             .filter(|transfer| Some(transfer.ticket) == ticket && transfer.source.matches(source))
             .ok_or_else(|| "The Recent Notes transfer changed.".to_owned())?;
         let token = transfer.token;
-        let config = self
-            .recent_notes_config(token)
-            .and_then(Result::ok)
-            .ok_or_else(|| "The Recent Notes slot changed.".to_owned())?;
-        let tag = transfer.tag.clone();
+        let inputs = transfer.inputs.clone();
         let focused = transfer.focused;
+        let todo = transfer.todo;
         let source_scroll = transfer.source_scroll.clone();
         let source_offset = transfer.source_offset;
-        if let Some(fields) = self.recent_notes_fields.as_ref()
-            && fields.tag != tag
-        {
-            let receipt = fields
-                .tag
-                .read(cx)
-                .preflight_transfer_to(tag.read(cx))
-                .and_then(|receipt| {
-                    fields
-                        .tag
-                        .read(cx)
-                        .validate_transfer_to(tag.read(cx), receipt)
-                })
-                .map_err(transfer_error)?;
-            fields
-                .tag
-                .update(cx, |source, cx| {
-                    tag.update(cx, |target, cx| {
-                        target.apply_prevalidated_transfer_from(source, receipt, cx)
-                    })
-                })
-                .map_err(transfer_error)?;
+        let current = if todo {
+            self.todo_fields.as_ref().filter(|fields| fields.token == token)
+                .map(|fields| fields.inputs.clone())
+        } else {
+            self.recent_notes_fields.as_ref().filter(|fields| fields.token == token)
+                .map(|fields| vec![fields.tag.clone()])
+        };
+        if let Some(current) = current.filter(|current| *current != inputs) {
+            let prepared = current.iter().zip(&inputs).map(|(source, target)| {
+                source.read(cx).preflight_transfer_to(target.read(cx))
+                    .map(|receipt| (target.clone(), receipt)).map_err(transfer_error)
+            }).collect::<Result<_, _>>()?;
+            transfer_fields(&current, prepared, cx)?;
         }
-        self.install_recent_notes_fields(token, config.open_mode, tag.clone(), window, cx);
+        self.install_property_transfer(token, todo, inputs, focused, window, cx)?;
         self.body_scroll = source_scroll;
         self.body_scroll.set_offset(source_offset);
-        if focused {
-            tag.focus_handle(cx).focus(window, cx);
+        Ok(())
+    }
+
+    fn install_property_transfer(
+        &mut self,
+        token: SlotToken,
+        todo: bool,
+        fields: Vec<Entity<InputState>>,
+        focused: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let focus = focused.and_then(|index| fields.get(index)).map(|input| input.focus_handle(cx));
+        if todo {
+            self.todo_config(token).and_then(Result::ok)
+                .ok_or_else(|| "The selected Todo slot changed.".to_owned())?;
+            self.install_todo_fields(token, fields, window, cx);
+        } else {
+            let config = self.recent_notes_config(token).and_then(Result::ok)
+                .ok_or_else(|| "The selected Recent Notes slot changed.".to_owned())?;
+            let tag = fields.into_iter().next()
+                .ok_or_else(|| "The prepared Recent Notes tag changed.".to_owned())?;
+            self.install_recent_notes_fields(token, config.open_mode, tag, window, cx);
+        }
+        if let Some(focus) = focus {
+            focus.focus(window, cx);
         }
         Ok(())
     }
@@ -721,6 +732,7 @@ impl Editor {
             .recent_notes_fields
             .as_ref()
             .is_some_and(|fields| self.mount_is_current(&fields.mount))
+            || self.todo_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
         {
             return Ok(true);
         }
@@ -728,4 +740,25 @@ impl Editor {
         self.recent_notes_commit_transfer(ticket, source, destination, window, cx)?;
         Ok(true)
     }
+}
+
+fn transfer_fields(
+    sources: &[Entity<InputState>],
+    prepared: Vec<(Entity<InputState>, InputTransferReceipt)>,
+    cx: &mut App,
+) -> Result<Vec<Entity<InputState>>, String> {
+    if sources.len() != prepared.len() {
+        return Err("The Dashboard property fields changed during rehosting.".to_owned());
+    }
+    let transfers = sources.iter().zip(prepared).map(|(source, (target, receipt))| {
+        source.read(cx).validate_transfer_to(target.read(cx), receipt)
+            .map(|receipt| (source, target, receipt))
+            .map_err(transfer_error)
+    }).collect::<Result<Vec<_>, _>>()?;
+    transfers.into_iter().map(|(source, target, receipt)| {
+        source.update(cx, |source, cx| {
+            target.update(cx, |target, cx| target.apply_prevalidated_transfer_from(source, receipt, cx))
+        }).map_err(transfer_error)?;
+        Ok(target)
+    }).collect()
 }

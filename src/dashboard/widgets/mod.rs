@@ -89,7 +89,7 @@ pub use system_actions::SystemWidget;
 pub use system_controls::SystemControlsWidget;
 pub use system_status::SystemStatusWidget;
 pub use tempfiles::TempfilesWidget;
-pub use todo::{TodoStatusFilter, TodoWidget, TodoWidgetConfig};
+pub use todo::{TodoSort, TodoStatusFilter, TodoWidget, TodoWidgetConfig, todo_query_suggestions};
 pub use todo_focus::TodoFocusWidget;
 pub use volume::VolumeWidget;
 pub use weather_site::WeatherSiteWidget;

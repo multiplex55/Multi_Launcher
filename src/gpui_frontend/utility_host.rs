@@ -2092,14 +2092,14 @@ impl HostedUtility for dashboard_editor::Editor {
         self.recent_notes_recover_transfer(ticket, source, destination, window, cx)
     }
     fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool {
-        if self.mounted(id, true) && self.blocks_close() {
+        if self.mounted(id, true) && self.blocks_close(cx) {
             self.status = Some(dashboard_editor::WAIT.into());
             cx.notify();
             return false;
         }
         true
     }
-    fn close_blocked(&self, _: &App) -> bool { self.blocks_close() }
+    fn close_blocked(&self, cx: &App) -> bool { self.blocks_close(cx) }
     fn activation_lost(&mut self, _: &mut Context<Self>) { self.revoke(); }
     fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
         self.host = host;

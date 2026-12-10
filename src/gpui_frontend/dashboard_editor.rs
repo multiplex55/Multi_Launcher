@@ -5,6 +5,7 @@ use multi_launcher::dashboard::checked_editor::{DashboardDraft, SaveError, SlotT
 use multi_launcher::dashboard::widgets::WidgetRegistry;
 use multi_launcher::plugin::Plugin;
 mod recent_notes_properties;
+mod todo_properties;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::DashboardEditor;
@@ -230,6 +231,9 @@ pub(super) struct Editor {
     recent_notes_transfer_id: u64,
     recent_notes_tag_focused: bool,
     recent_notes_pointer_focus: Option<bool>,
+    todo_fields: Option<todo_properties::Fields>,
+    todo_focused_field: Option<usize>,
+    todo_pointer_focus: Option<Option<usize>>,
     add_expanded: bool,
     show_preview: bool,
     preview_pointer: Option<PreviewPointer>,
@@ -281,6 +285,9 @@ impl Editor {
             recent_notes_transfer_id: 0,
             recent_notes_tag_focused: false,
             recent_notes_pointer_focus: None,
+            todo_fields: None,
+            todo_focused_field: None,
+            todo_pointer_focus: None,
             add_expanded: false,
             show_preview: false,
             preview_pointer: None,
@@ -335,8 +342,13 @@ impl Editor {
             floating_workspace::PointerKind::Resize => self.resize_focus.focus(window, cx),
         }
     }
-    pub(super) fn blocks_close(&self) -> bool {
-        self.rehosting || self.busy || (self.open && (self.dirty || self.unverified))
+    fn effective_dirty(&self, cx: &App) -> bool {
+        self.dirty || self.todo_query_pending(cx)
+    }
+
+    pub(super) fn blocks_close(&self, cx: &App) -> bool {
+        self.rehosting || self.busy
+            || (self.open && (self.effective_dirty(cx) || self.unverified || self.todo_query_is_composing(cx)))
     }
     pub(super) fn revoke(&mut self) {
         self.preview_pointer = None;
@@ -422,9 +434,17 @@ impl Editor {
             cx.notify();
             return false;
         }
+        if self.todo_has_composition(cx) {
+            self.status = Some("Finish composing the Todo field before changing windows.".into());
+            cx.notify();
+            return false;
+        }
         let Some(authority) = self.host_authority(cx) else {
             return false;
         };
+        if !self.settle_todo_query(window, cx) {
+            return false;
+        }
         let gesture = hash_dock::Gesture {
             source: authority.native,
             foreground_authorized: true,
@@ -434,6 +454,8 @@ impl Editor {
         let target = !self.popout;
         self.recent_notes_tag_focused =
             previous_tag_focus.unwrap_or_else(|| self.recent_notes_tag_has_focus(window, cx));
+        self.todo_focused_field = self.todo_pointer_focus.take()
+            .unwrap_or_else(|| self.todo_focused_field(window, cx));
         self.transfer_source = Some(authority);
         self.preview_pointer = None;
         self.rehosting = true;
@@ -556,6 +578,7 @@ impl Editor {
                         view.draft = Some(Arc::new(Mutex::new(draft)));
                         view.selected = None;
                         view.recent_notes_fields = None;
+                        view.todo_fields = None;
                         view.swap = None;
                         view.dirty = false;
                         view.unverified = false;
@@ -581,18 +604,25 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if !self.dirty || self.unverified {
+        if self.todo_query_is_composing(cx) {
+            self.status = Some("Finish composing the Todo query before reloading.".into());
+            cx.notify();
+            return;
+        }
+        if !self.effective_dirty(cx) || (self.unverified && !self.todo_query_pending(cx)) {
             self.load(window, cx);
             return;
         }
         let weak = cx.entity().downgrade();
         let revision = self.revision;
+        let query = self.todo_query_discard_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
             return;
         };
         window.open_alert_dialog(cx, move |alert, _, _| {
             let weak = weak.clone();
             let authority = authority.clone();
+            let query = query.clone();
             alert
                 .title(Label::new("Discard Dashboard draft and reload?"))
                 .description(Label::new(
@@ -603,7 +633,10 @@ impl Editor {
                 .keyboard(true)
                 .on_ok(move |_, window, app| {
                     weak.update(app, |view, cx| {
-                        if !view.review_is_current(&authority, revision, window, cx) {
+                        if !view.review_is_current(&authority, revision, window, cx)
+                            || view.todo_query_is_composing(cx)
+                            || view.todo_query_discard_receipt(cx) != query
+                        {
                             return false;
                         }
                         view.begin_load(cx);
@@ -616,10 +649,12 @@ impl Editor {
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy
             || self.unverified
-            || !self.dirty
             || !self.current(window, cx)
             || window.has_active_dialog(cx)
         {
+            return;
+        }
+        if !self.settle_todo_query(window, cx) || !self.dirty {
             return;
         }
         let Some(draft) = self.draft.clone() else {
@@ -753,18 +788,25 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if !self.dirty && !self.unverified {
+        if self.todo_query_is_composing(cx) {
+            self.status = Some("Finish composing the Todo query before closing.".into());
+            cx.notify();
+            return;
+        }
+        if !self.effective_dirty(cx) && !self.unverified {
             self.finish_close(window, cx);
             return;
         }
         let weak = cx.entity().downgrade();
         let revision = self.revision;
+        let query = self.todo_query_discard_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
             return;
         };
         window.open_alert_dialog(cx, move |alert, _, _| {
             let weak = weak.clone();
             let authority = authority.clone();
+            let query = query.clone();
             alert
                 .title(Label::new("Discard Dashboard draft?"))
                 .description(Label::new("Unsaved Dashboard changes will be discarded."))
@@ -773,7 +815,10 @@ impl Editor {
                 .keyboard(true)
                 .on_ok(move |_, window, app| {
                     weak.update(app, |view, cx| {
-                        if !view.review_is_current(&authority, revision, window, cx) {
+                        if !view.review_is_current(&authority, revision, window, cx)
+                            || view.todo_query_is_composing(cx)
+                            || view.todo_query_discard_receipt(cx) != query
+                        {
                             return false;
                         }
                         window.close_dialog(cx);
@@ -893,6 +938,7 @@ impl Editor {
                             Ok(()) => {
                                 view.selected = None;
                                 view.recent_notes_fields = None;
+                                view.todo_fields = None;
                                 view.swap = None;
                                 view.dirty = true;
                                 view.revision = view.revision.wrapping_add(1);
@@ -1138,6 +1184,14 @@ impl Editor {
             && self.current(window, cx)
             && !window.has_active_dialog(cx)
         {
+            if !self.draft.as_ref().is_some_and(|draft| {
+                draft.try_lock().is_ok_and(|draft| draft.slots().iter().any(|slot| slot.token == token))
+            }) {
+                return;
+            }
+            if self.selected != Some(token) && !self.settle_todo_query(window, cx) {
+                return;
+            }
             self.preview_pointer = None;
             self.preview_error = None;
             self.selected = Some(token);
@@ -1698,6 +1752,11 @@ impl Render for Editor {
                         editor: cx.weak_entity(),
                         disabled,
                     });
+                } else if item.widget == "todo" {
+                    panel = panel.child(todo_properties::Properties {
+                        editor: cx.weak_entity(),
+                        disabled,
+                    });
                 }
             }
         }
@@ -1725,7 +1784,7 @@ impl Render for Editor {
                         Button::new("dashboard-editor-save")
                             .small()
                             .label("Save")
-                            .disabled(disabled || !self.dirty)
+                            .disabled(disabled || !self.effective_dirty(cx))
                             .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
                     )
                     .child(
@@ -1745,6 +1804,8 @@ impl Render for Editor {
                                     if event.button == MouseButton::Left {
                                         view.recent_notes_pointer_focus =
                                             Some(view.recent_notes_tag_has_focus(window, cx));
+                                        view.todo_pointer_focus =
+                                            Some(view.todo_focused_field(window, cx));
                                     }
                                 },
                             ))
@@ -1758,6 +1819,9 @@ impl Render for Editor {
                                             .recent_notes_pointer_focus
                                             .take()
                                             .filter(|_| matches!(event, ClickEvent::Mouse(_)));
+                                        if !matches!(event, ClickEvent::Mouse(_)) {
+                                            view.todo_pointer_focus = None;
+                                        }
                                         view.request_rehost(previous_focus, window, cx);
                                     })),
                             ),

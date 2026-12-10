@@ -111,6 +111,11 @@ impl Default for TodoWidgetConfig {
     }
 }
 
+/// Suggested Open action queries, ordered like the stock Dashboard editor.
+pub fn todo_query_suggestions(ctx: &WidgetSettingsContext<'_>) -> Vec<String> {
+    query_suggestions(ctx, &["todo"], &["todo", "todo list", "todo add"])
+}
+
 #[derive(Default)]
 pub struct TodoWidget {
     cfg: TodoWidgetConfig,
@@ -255,7 +260,7 @@ impl TodoWidget {
 
             ui.separator();
             ui.heading("Open action");
-            let suggestions = query_suggestions(ctx, &["todo"], &["todo", "todo list", "todo add"]);
+            let suggestions = todo_query_suggestions(ctx);
             if cfg.query.is_none()
                 && let Some(s) = suggestions.first()
             {

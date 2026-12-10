@@ -8594,7 +8594,7 @@ impl RootWindow {
         allow_multi_manager_save: bool,
         cx: &mut Context<Self>,
     ) -> Result<RestartSnapshot, String> {
-        if self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Err(dashboard_editor::WAIT.into()); }
+        if self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Err(dashboard_editor::WAIT.into()); }
         let gesture_reservation = multi_launcher::plugins::mouse_gestures::reserve_frontend_restart()
             .map_err(|error| format!("Mouse Gestures prevents restart: {error}. Disable gestures and stop click observation, or quit and reopen."))?;
         drop(gesture_reservation);
@@ -15485,7 +15485,7 @@ impl RootWindow {
         if self.timer_view.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).recovery_pending())
             || self.timer_retiring.iter().any(|window| window.native_window.is_none())
         { return Some(RootCloseBlocker::TimerRehost); }
-        if self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Some(RootCloseBlocker::DashboardEditor); }
+        if self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::DashboardEditor); }
         if self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx))
             || self.gesture_settings.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
