@@ -14,6 +14,8 @@ pub(super) enum FocusTarget {
     FindReplacement,
     GoTo,
     SaveAs,
+    EditableInputValue(multi_launcher::calculation_pad::LineId),
+    EditableInputConfiguration(multi_launcher::calculation_pad::LineId, usize),
     Format(usize),
     Result(multi_launcher::calculation_pad::LineId),
     ResultContext,

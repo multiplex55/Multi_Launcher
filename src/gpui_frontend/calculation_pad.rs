@@ -14,6 +14,8 @@ use gpui_kit::component::slider::SliderValue;
 mod find;
 #[path = "calculation_pad_format.rs"]
 mod format;
+#[path = "calculation_pad_inputs.rs"]
+mod inputs;
 #[path = "calculation_pad_watches.rs"]
 mod watches;
 use multi_launcher::calculation_pad::{
@@ -51,6 +53,7 @@ struct PreparedPresentation {
     save_name: Entity<InputState>,
     save_name_receipt: Option<InputTransferReceipt>,
     watches_name: watches::PreparedNameInput,
+    editable_inputs: inputs::PreparedInputs,
     transfer_state: bool,
     focus: FocusHandle,
     resize_focus: FocusHandle,
@@ -221,6 +224,7 @@ enum ConfigMenuAction {
     ParameterHints(bool),
     Completion(bool),
     AutoCloseDelimiters(bool),
+    EditableInputs(bool),
     OutputWatches(bool),
 }
 
@@ -972,6 +976,7 @@ pub(super) struct CalculationPadView {
     documents_scroll: ScrollHandle,
     find: find::FindOwner,
     watches: watches::OutputWatches,
+    editable_inputs: inputs::EditableInputs,
     format: format::FormatOwner,
     document_usage_expanded: bool,
     document_panel: DocumentPanel,
@@ -1167,6 +1172,7 @@ impl CalculationPadView {
             documents_scroll: ScrollHandle::new(),
             find,
             watches,
+            editable_inputs: inputs::EditableInputs::default(),
             format,
             document_usage_expanded: false,
             document_panel: DocumentPanel::Closed,
@@ -1501,6 +1507,8 @@ impl CalculationPadView {
             calculation_pad_host::FocusTarget::GoTo
         } else if self.save_name.focus_handle(cx).is_focused(window) {
             calculation_pad_host::FocusTarget::SaveAs
+        } else if let Some(target) = self.editable_inputs.capture_focus(window, cx) {
+            target
         } else if let Some(index) = self.format.focus.iter().position(|focus| focus.is_focused(window)) {
             calculation_pad_host::FocusTarget::Format(index)
         } else if self.resize_focus.is_focused(window) {
@@ -1569,6 +1577,10 @@ impl CalculationPadView {
                 Some(self.find.goto_input.focus_handle(cx))
             }
             calculation_pad_host::FocusTarget::SaveAs => Some(self.save_name.focus_handle(cx)),
+            calculation_pad_host::FocusTarget::EditableInputValue(_)
+            | calculation_pad_host::FocusTarget::EditableInputConfiguration(_, _) => {
+                self.editable_inputs.focus_handle(target, cx)
+            }
             calculation_pad_host::FocusTarget::Format(index) => {
                 self.format.focus.get(index).cloned()
             }
@@ -1803,6 +1815,7 @@ impl CalculationPadView {
                 .map_err(transfer_error_feedback)?)
         } else { None };
         let watches_name = self.watches.prepare_name_input(target_window, transfer_state, cx)?;
+        let editable_inputs = self.editable_inputs.prepare_for_host(target_window, transfer_state, cx)?;
         let editor_subscription = Self::subscribe_editor_changes(&editor, target_window, cx);
         self.pending_presentation = Some(PreparedPresentation {
             receipt,
@@ -1816,6 +1829,7 @@ impl CalculationPadView {
             save_name,
             save_name_receipt,
             watches_name,
+            editable_inputs,
             transfer_state,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
@@ -1980,6 +1994,11 @@ impl CalculationPadView {
             prepared.transfer_state,
             cx,
         )?;
+        let editable_inputs_transfer = self.editable_inputs.validate_for_host(
+            &mut prepared.editable_inputs,
+            prepared.transfer_state,
+            cx,
+        )?;
         if prepared.transfer_state {
             let Some((query_receipt, replacement_receipt, goto_receipt)) = prepared.find.transfer_receipts.take() else {
                 return Err("Calculation Pad destination contains incomplete Find editor receipts.".into());
@@ -2040,6 +2059,7 @@ impl CalculationPadView {
                 watches_name_transfer,
                 cx,
             )?;
+            inputs::EditableInputs::apply_host_transfer(editable_inputs_transfer, cx)?;
         } else if prepared.editor_receipt.is_some()
             || prepared.find.transfer_receipts.is_some()
             || prepared.save_name_receipt.is_some()
@@ -2057,6 +2077,7 @@ impl CalculationPadView {
         self.find.install_inputs(prepared.find);
         self.save_name = prepared.save_name;
         self.watches.install_name_input(prepared.watches_name);
+        self.editable_inputs.install_host(prepared.editable_inputs);
         self.focus = prepared.focus;
         self.resize_focus = prepared.resize_focus;
         self.result_context_focus = prepared.result_context_focus;
@@ -3487,6 +3508,10 @@ impl CalculationPadView {
                     cx,
                 );
             }
+            ConfigMenuAction::EditableInputs(visible) => {
+                self.editable_inputs.set_visible(visible);
+                cx.notify();
+            }
             ConfigMenuAction::OutputWatches(visible) => {
                 self.watches.set_visible(visible);
                 cx.notify();
@@ -3664,6 +3689,7 @@ impl CalculationPadView {
             }
         });
         let output_watches_visible = self.watches.visible();
+        let editable_inputs_visible = self.editable_inputs.visible();
         let document_usage_unavailable = document_usage_status.clone().unwrap_or_else(|| {
             if self.format.document_usage.loading {
                 "Loading Document usage…".into()
@@ -3762,10 +3788,21 @@ impl CalculationPadView {
                     menu
                 });
             let document_usage_selected = selected_in_root.clone();
+            let editable_inputs_selected = selected_in_root.clone();
             let output_watches_selected = selected_in_root.clone();
             menu = menu.submenu("View", window, cx, move |menu, _, _| {
                 let selected = output_watches_selected.clone();
+                let editable_inputs_selected = editable_inputs_selected.clone();
                 let mut menu = menu.item(
+                    PopupMenuItem::new("Editable inputs")
+                        .checked(editable_inputs_visible)
+                        .disabled(!enabled)
+                        .on_click(move |_, _, _| {
+                            editable_inputs_selected.set(Some(ConfigMenuAction::EditableInputs(
+                                !editable_inputs_visible,
+                            )));
+                        }),
+                ).item(
                     PopupMenuItem::new("Output watches")
                         .checked(output_watches_visible)
                         .disabled(!enabled)
@@ -5619,6 +5656,23 @@ impl Render for CalculationPadView {
         let stale = displayed
             .as_ref()
             .is_some_and(|result| Some(result.basis) != basis);
+        self.editable_inputs.reset_for_document(document_incarnation);
+        let editable_inputs_panel = if self.editable_inputs.visible() {
+            match (self.editable_inputs.snapshot(session), watch_host_authority.clone()) {
+                (Ok(snapshot), Some(host)) => Some(self.editable_inputs.render(
+                    snapshot,
+                    session,
+                    self.open && !parent_controls_pending && !self.pending_copy && !self.admission.is_fenced(),
+                    inputs::Receipt::new(host, self.presentation_epoch, document_revision),
+                    window,
+                    cx,
+                )),
+                (Err(message), _) => Some(Label::new(message).text_color(cx.theme().warning).into_any_element()),
+                (_, None) => None,
+            }
+        } else {
+            None
+        };
         self.watches.reset_for_document(document_incarnation, window, cx);
         let output_watches_panel = if self.watches.visible() {
             if let (Some(snapshot), Some(host)) = (session.output_watches(), watch_host_authority) {
@@ -5768,6 +5822,9 @@ impl Render for CalculationPadView {
         panel = panel.child(toolbar);
         if let Some(message) = &self.message {
             panel = panel.child(Label::new(message.clone()));
+        }
+        if let Some(editable_inputs_panel) = editable_inputs_panel {
+            panel = panel.child(editable_inputs_panel);
         }
         if self
             .format
