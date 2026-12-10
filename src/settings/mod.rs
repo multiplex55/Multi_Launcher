@@ -36,6 +36,8 @@ pub use store::{
     CalculationPadParameterHintsError, CalculationPadParameterHintsSnapshot,
     CalculationPadCompletion, CalculationPadCompletionAcknowledgement,
     CalculationPadCompletionError, CalculationPadCompletionSnapshot,
+    CalculationPadAutoCloseDelimiters, CalculationPadAutoCloseDelimitersAcknowledgement,
+    CalculationPadAutoCloseDelimitersError, CalculationPadAutoCloseDelimitersSnapshot,
     CalculationPadFormatAcknowledgement, CalculationPadFormatError, CalculationPadFormatSnapshot,
     CalculationPadResultFormat, CalculationPadSourceDisplay,
     CalculationPadSourceDisplayAcknowledgement, CalculationPadSourceDisplayError,

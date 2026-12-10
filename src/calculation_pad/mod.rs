@@ -12,6 +12,7 @@ mod completions;
 mod copy;
 pub use copy::copy_all_results;
 mod dependencies;
+mod delimiter_edit;
 mod document;
 mod exact;
 mod find_replace;
@@ -56,6 +57,7 @@ pub use comparison::{
     ComparisonResultRef, ComparisonRow, ComparisonSide, ComparisonSlot,
 };
 pub use completions::{CalculationPadSuggestion, completion_suggestions};
+pub use delimiter_edit::{DelimiterEdit, smart_delimiter_edit};
 pub use dependencies::{DependencyLocation, DependencyRow, DependencySnapshot};
 pub use document::{
     CalculationDocument, CalculationEvaluation, CalculationLineResult, CalculationValue, EvaluationUsage,

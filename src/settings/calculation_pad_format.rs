@@ -88,6 +88,20 @@ impl From<CalculationPadDisplayPreferences> for CalculationPadCompletion {
     }
 }
 
+/// Whether Calculation Pad inserts matching delimiters around typed selections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalculationPadAutoCloseDelimiters {
+    pub enabled: bool,
+}
+
+impl From<CalculationPadDisplayPreferences> for CalculationPadAutoCloseDelimiters {
+    fn from(value: CalculationPadDisplayPreferences) -> Self {
+        Self {
+            enabled: value.auto_close_delimiters,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalculationPadFormatSnapshot {
     pub display: CalculationPadDisplayPreferences,
@@ -184,16 +198,24 @@ pub struct CalculationPadCompletionSnapshot {
     baseline: CalculationPadDisplayBooleanSnapshot,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalculationPadAutoCloseDelimitersSnapshot {
+    pub display: CalculationPadAutoCloseDelimiters,
+    baseline: CalculationPadDisplayBooleanSnapshot,
+}
+
 const SOURCE_DISPLAY_KEYS: [&str; 2] = ["line_numbers", "word_wrap"];
 const DOCUMENT_USAGE_KEY: &str = "show_document_usage";
 const PARAMETER_HINTS_KEY: &str = "parameter_hints";
 const COMPLETION_KEY: &str = "completion";
+const AUTO_CLOSE_DELIMITERS_KEY: &str = "auto_close_delimiters";
 
 #[derive(Clone, Copy)]
 enum CalculationPadDisplayBooleanField {
     DocumentUsage,
     ParameterHints,
     Completion,
+    AutoCloseDelimiters,
 }
 
 impl CalculationPadDisplayBooleanField {
@@ -202,6 +224,7 @@ impl CalculationPadDisplayBooleanField {
             Self::DocumentUsage => DOCUMENT_USAGE_KEY,
             Self::ParameterHints => PARAMETER_HINTS_KEY,
             Self::Completion => COMPLETION_KEY,
+            Self::AutoCloseDelimiters => AUTO_CLOSE_DELIMITERS_KEY,
         }
     }
 
@@ -210,6 +233,7 @@ impl CalculationPadDisplayBooleanField {
             Self::DocumentUsage => display.show_document_usage,
             Self::ParameterHints => display.parameter_hints,
             Self::Completion => display.completion,
+            Self::AutoCloseDelimiters => display.auto_close_delimiters,
         }
     }
 
@@ -218,6 +242,7 @@ impl CalculationPadDisplayBooleanField {
             Self::DocumentUsage => "Calculation Pad document usage visibility",
             Self::ParameterHints => "Calculation Pad parameter hints",
             Self::Completion => "Calculation Pad completion",
+            Self::AutoCloseDelimiters => "Calculation Pad auto-close delimiters",
         }
     }
 }
@@ -271,6 +296,12 @@ pub struct CalculationPadParameterHintsAcknowledgement {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalculationPadCompletionAcknowledgement {
     pub snapshot: CalculationPadCompletionSnapshot,
+    pub persisted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalculationPadAutoCloseDelimitersAcknowledgement {
+    pub snapshot: CalculationPadAutoCloseDelimitersSnapshot,
     pub persisted: bool,
 }
 
@@ -380,6 +411,34 @@ impl std::fmt::Display for CalculationPadCompletionError {
 
 impl std::error::Error for CalculationPadCompletionError {}
 
+#[derive(Debug)]
+pub enum CalculationPadAutoCloseDelimitersError {
+    Canceled,
+    Conflict,
+    Store(String),
+    CommittedUnverified(String),
+}
+
+impl std::fmt::Display for CalculationPadAutoCloseDelimitersError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Canceled => {
+                f.write_str("Calculation Pad auto-close delimiters save was canceled")
+            }
+            Self::Conflict => f.write_str(
+                "Calculation Pad auto-close delimiters setting changed; reload before saving",
+            ),
+            Self::Store(error) => f.write_str(error),
+            Self::CommittedUnverified(error) => write!(
+                f,
+                "Calculation Pad auto-close delimiters setting was saved but could not be verified: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CalculationPadAutoCloseDelimitersError {}
+
 enum Root {
     Object(RawSettingsObject),
     Positional(Vec<Box<serde_json::value::RawValue>>),
@@ -463,6 +522,19 @@ impl From<DisplayBooleanSaveError> for CalculationPadCompletionError {
             DisplayBooleanSaveError::Conflict => Self::Conflict,
             DisplayBooleanSaveError::Store(error) => Self::Store(error),
             DisplayBooleanSaveError::CommittedUnverified(error) => Self::CommittedUnverified(error),
+        }
+    }
+}
+
+impl From<DisplayBooleanSaveError> for CalculationPadAutoCloseDelimitersError {
+    fn from(error: DisplayBooleanSaveError) -> Self {
+        match error {
+            DisplayBooleanSaveError::Canceled => Self::Canceled,
+            DisplayBooleanSaveError::Conflict => Self::Conflict,
+            DisplayBooleanSaveError::Store(error) => Self::Store(error),
+            DisplayBooleanSaveError::CommittedUnverified(error) => {
+                Self::CommittedUnverified(error)
+            }
         }
     }
 }
@@ -763,6 +835,33 @@ fn inspect_completion(
     ))
 }
 
+fn inspect_auto_close_delimiters(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    root: &Root,
+) -> anyhow::Result<(
+    CalculationPadAutoCloseDelimitersSnapshot,
+    usize,
+    Vec<(String, Box<serde_json::value::RawValue>)>,
+)> {
+    let (baseline, position, fields) = inspect_display_boolean(
+        path,
+        bytes,
+        root,
+        CalculationPadDisplayBooleanField::AutoCloseDelimiters,
+    )?;
+    Ok((
+        CalculationPadAutoCloseDelimitersSnapshot {
+            display: CalculationPadAutoCloseDelimiters {
+                enabled: baseline.value,
+            },
+            baseline,
+        },
+        position,
+        fields,
+    ))
+}
+
 impl Settings {
     pub fn calculation_pad_format_snapshot(
         path: impl AsRef<Path>,
@@ -877,6 +976,36 @@ impl Settings {
         save_completion(path.as_ref(), baseline, desired, None, current)
     }
 
+    pub fn calculation_pad_auto_close_delimiters_snapshot(
+        path: impl AsRef<Path>,
+    ) -> Result<
+        CalculationPadAutoCloseDelimitersSnapshot,
+        CalculationPadAutoCloseDelimitersError,
+    > {
+        let path = path.as_ref();
+        let _guard = transaction_guard();
+        let bytes = source(path)
+            .map_err(|error| CalculationPadAutoCloseDelimitersError::Store(error.to_string()))?;
+        let root = parse_root(bytes.as_deref()).map_err(|error| {
+            CalculationPadAutoCloseDelimitersError::Store(error.to_string())
+        })?;
+        inspect_auto_close_delimiters(path, bytes.as_deref(), &root)
+            .map(|value| value.0)
+            .map_err(|error| CalculationPadAutoCloseDelimitersError::Store(error.to_string()))
+    }
+
+    pub fn save_calculation_pad_auto_close_delimiters_checked(
+        path: impl AsRef<Path>,
+        baseline: &CalculationPadAutoCloseDelimitersSnapshot,
+        desired: CalculationPadAutoCloseDelimiters,
+        current: impl Fn() -> bool,
+    ) -> Result<
+        CalculationPadAutoCloseDelimitersAcknowledgement,
+        CalculationPadAutoCloseDelimitersError,
+    > {
+        save_auto_close_delimiters(path.as_ref(), baseline, desired, None, current)
+    }
+
     pub(crate) fn save_calculation_pad_source_display_cancellable(
         path: &Path,
         baseline: &CalculationPadSourceDisplaySnapshot,
@@ -927,6 +1056,22 @@ impl Settings {
             return Err(CalculationPadCompletionError::Canceled);
         }
         save_completion(path, baseline, desired, Some(token), current)
+    }
+
+    pub(crate) fn save_calculation_pad_auto_close_delimiters_cancellable(
+        path: &Path,
+        baseline: &CalculationPadAutoCloseDelimitersSnapshot,
+        desired: CalculationPadAutoCloseDelimiters,
+        token: &SettingsBooleanSaveToken,
+        current: impl Fn() -> bool,
+    ) -> Result<
+        CalculationPadAutoCloseDelimitersAcknowledgement,
+        CalculationPadAutoCloseDelimitersError,
+    > {
+        if !token.mark_waiting_for_settings() {
+            return Err(CalculationPadAutoCloseDelimitersError::Canceled);
+        }
+        save_auto_close_delimiters(path, baseline, desired, Some(token), current)
     }
 
     pub(crate) fn save_calculation_pad_format_cancellable(
@@ -1192,6 +1337,39 @@ fn save_completion(
     Ok(CalculationPadCompletionAcknowledgement {
         snapshot: CalculationPadCompletionSnapshot {
             display: CalculationPadCompletion {
+                enabled: baseline.value,
+            },
+            baseline,
+        },
+        persisted,
+    })
+}
+
+fn save_auto_close_delimiters(
+    path: &Path,
+    baseline: &CalculationPadAutoCloseDelimitersSnapshot,
+    desired: CalculationPadAutoCloseDelimiters,
+    token: Option<&SettingsBooleanSaveToken>,
+    current: impl Fn() -> bool,
+) -> Result<
+    CalculationPadAutoCloseDelimitersAcknowledgement,
+    CalculationPadAutoCloseDelimitersError,
+> {
+    if baseline.display.enabled != baseline.baseline.value {
+        return Err(CalculationPadAutoCloseDelimitersError::Conflict);
+    }
+    let (baseline, persisted) = save_display_boolean(
+        path,
+        &baseline.baseline,
+        CalculationPadDisplayBooleanField::AutoCloseDelimiters,
+        desired.enabled,
+        token,
+        current,
+    )
+    .map_err(CalculationPadAutoCloseDelimitersError::from)?;
+    Ok(CalculationPadAutoCloseDelimitersAcknowledgement {
+        snapshot: CalculationPadAutoCloseDelimitersSnapshot {
+            display: CalculationPadAutoCloseDelimiters {
                 enabled: baseline.value,
             },
             baseline,
@@ -1650,6 +1828,91 @@ mod tests {
                 || true,
             ),
             Err(CalculationPadCompletionError::Conflict)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), changed_ambiguous);
+    }
+
+    #[test]
+    fn auto_close_delimiters_save_preserves_siblings_and_default_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"foreign":true,"calculation_pad_display":{"completion":false,"parameter_hints":true,"word_wrap":false,"number_mode":"Auto","opaque":{"duplicate":1,"duplicate":2}}}"#,
+        )
+        .unwrap();
+        let baseline = Settings::calculation_pad_auto_close_delimiters_snapshot(&path).unwrap();
+        assert!(!baseline.display.enabled);
+        std::fs::write(
+            &path,
+            br#"{"foreign":true,"later":true,"calculation_pad_display":{"completion":true,"parameter_hints":false,"word_wrap":true,"number_mode":"Fixed","opaque":{"duplicate":1,"duplicate":2},"editor_extension":{"mode":"compact"}}}"#,
+        )
+        .unwrap();
+
+        let desired = CalculationPadAutoCloseDelimiters { enabled: true };
+        let acknowledgement = Settings::save_calculation_pad_auto_close_delimiters_checked(
+            &path,
+            &baseline,
+            desired,
+            || true,
+        )
+        .unwrap();
+        assert!(acknowledgement.persisted);
+        assert_eq!(acknowledgement.snapshot.display, desired);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""foreign":true"#));
+        assert!(text.contains(r#""later":true"#));
+        assert!(text.contains(r#""auto_close_delimiters":true"#));
+        assert!(text.contains(r#""completion":true"#));
+        assert!(text.contains(r#""parameter_hints":false"#));
+        assert!(text.contains(r#""word_wrap":true"#));
+        assert!(text.contains(r#""number_mode":"Fixed""#));
+        assert!(text.contains(r#""editor_extension":{"mode":"compact"}"#));
+        assert!(text.contains(r#""duplicate":1,"duplicate":2"#));
+    }
+
+    #[test]
+    fn auto_close_delimiters_save_rejects_stale_and_ambiguous_raw_baselines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"calculation_pad_display":{"auto_close_delimiters":true,"completion":true}}"#,
+        )
+        .unwrap();
+        let baseline = Settings::calculation_pad_auto_close_delimiters_snapshot(&path).unwrap();
+        let stale =
+            br#"{"calculation_pad_display":{"auto_close_delimiters":false,"completion":false}}"#;
+        std::fs::write(&path, stale).unwrap();
+        assert!(matches!(
+            Settings::save_calculation_pad_auto_close_delimiters_checked(
+                &path,
+                &baseline,
+                CalculationPadAutoCloseDelimiters { enabled: false },
+                || true,
+            ),
+            Err(CalculationPadAutoCloseDelimitersError::Conflict)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), stale);
+
+        std::fs::write(
+            &path,
+            br#"{"calculation_pad_display":{"auto_close_delimiters":false,"auto_close_delimiters":false}}"#,
+        )
+        .unwrap();
+        let baseline = Settings::calculation_pad_auto_close_delimiters_snapshot(&path).unwrap();
+        assert!(!baseline.display.enabled);
+        let changed_ambiguous = br#"{"calculation_pad_display":{"auto_close_delimiters":false,"auto_close_delimiters":false,"extension":true}}"#;
+        std::fs::write(&path, changed_ambiguous).unwrap();
+        assert!(matches!(
+            Settings::save_calculation_pad_auto_close_delimiters_checked(
+                &path,
+                &baseline,
+                CalculationPadAutoCloseDelimiters { enabled: false },
+                || true,
+            ),
+            Err(CalculationPadAutoCloseDelimitersError::Conflict)
         ));
         assert_eq!(std::fs::read(&path).unwrap().as_slice(), changed_ambiguous);
     }

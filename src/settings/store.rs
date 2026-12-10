@@ -28,6 +28,8 @@ pub use calculation_pad_format::{
     CalculationPadParameterHintsError, CalculationPadParameterHintsSnapshot,
     CalculationPadCompletion, CalculationPadCompletionAcknowledgement,
     CalculationPadCompletionError, CalculationPadCompletionSnapshot,
+    CalculationPadAutoCloseDelimiters, CalculationPadAutoCloseDelimitersAcknowledgement,
+    CalculationPadAutoCloseDelimitersError, CalculationPadAutoCloseDelimitersSnapshot,
     CalculationPadResultFormat, CalculationPadSourceDisplay,
     CalculationPadSourceDisplayAcknowledgement, CalculationPadSourceDisplayError,
     CalculationPadSourceDisplaySnapshot,

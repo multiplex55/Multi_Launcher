@@ -3,7 +3,8 @@
 use std::ops::Range;
 
 pub(super) use crate::calculation_pad::{
-    CalculationPadSuggestion as Suggestion, completion_suggestions as suggestions,
+    CalculationPadSuggestion as Suggestion, DelimiterEdit,
+    completion_suggestions as suggestions, smart_delimiter_edit,
 };
 use crate::calculation_pad::SyntaxSpan;
 pub(super) use crate::calculation_pad::{SyntaxKind, syntax_spans};
@@ -341,31 +342,6 @@ pub(super) fn matching_delimiters(source: &str, caret: usize) -> Option<(usize, 
         .find(|(left, right)| *left == candidate || *right == candidate)
 }
 
-pub(super) fn smart_edit(
-    source: &str,
-    selection: Range<usize>,
-    character: char,
-) -> Option<(String, usize)> {
-    let selected = source.get(selection.clone())?;
-    let closing = match character {
-        '(' => ')',
-        '[' => ']',
-        _ => return None,
-    };
-    if source.len().checked_add(2)? > crate::calculation_pad::MAX_ADMITTED_DOCUMENT_BYTES {
-        return None;
-    }
-    let mut result = String::with_capacity(source.len().checked_add(2)?);
-    result.push_str(&source[..selection.start]);
-    result.push(character);
-    result.push_str(selected);
-    result.push(closing);
-    result.push_str(&source[selection.end..]);
-    Some((
-        result,
-        selection.start + character.len_utf8() + selected.len(),
-    ))
-}
 impl<'a> SourcePositions<'a> {
     pub fn new(source: &'a str) -> Self {
         Self { source }
@@ -434,10 +410,20 @@ mod tests {
     }
     #[test]
     fn smart_pairs_wrap_unicode_and_ignore_comment_delimiters() {
-        let (source, caret) = smart_edit("雪 + 2", 0..3, '(').unwrap();
-        assert_eq!(source, "(雪) + 2");
+        let source = "雪 + 2";
+        let Some(DelimiterEdit::Replace {
+            range,
+            replacement,
+            caret,
+        }) = smart_delimiter_edit(source, 0..3, '(')
+        else {
+            panic!("opening delimiter should wrap the selected source");
+        };
+        let mut updated = source.to_owned();
+        updated.replace_range(range, &replacement);
+        assert_eq!(updated, "(雪) + 2");
         assert_eq!(caret, 4);
-        assert_eq!(matching_delimiters(&source, 0), Some((0, 4)));
+        assert_eq!(matching_delimiters(&updated, 0), Some((0, 4)));
         assert_eq!(matching_delimiters("# (ignore)\n{a[b]}\n[2]", 2), None);
         assert_eq!(matching_delimiters("# (ignore)\n{a[b]}\n[2]", 13), None);
     }

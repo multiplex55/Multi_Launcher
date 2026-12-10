@@ -6278,13 +6278,15 @@ impl CalculationPadDialog {
                 text.next().is_none().then_some(character)
             });
             if let Some(character) = typed {
-                let action = if matches!(character, '(' | '[') {
-                    editor::smart_edit(source, range.clone(), character).map(|(updated, cursor)| (Some(updated), cursor))
-                } else if range.is_empty() && matches!(character, ')' | ']')
-                    && source[range.start..].starts_with(character)
-                {
-                    Some((None, range.start + character.len_utf8()))
-                } else { None };
+                let action = match editor::smart_delimiter_edit(source, range, character) {
+                    Some(editor::DelimiterEdit::Replace { range, replacement, caret }) => {
+                        let mut updated = source.to_owned();
+                        updated.replace_range(range, &replacement);
+                        Some((Some(updated), caret))
+                    }
+                    Some(editor::DelimiterEdit::MoveCaret { caret }) => Some((None, caret)),
+                    None => None,
+                };
                 if let Some((updated, cursor)) = action {
                     ui.input_mut(|input| input.events.retain(|event| !matches!(event, egui::Event::Text(text) if text.chars().eq(std::iter::once(character)))));
                     if let Some(updated) = updated {

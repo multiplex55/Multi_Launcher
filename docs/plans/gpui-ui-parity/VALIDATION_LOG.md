@@ -2331,3 +2331,7 @@ Windows Nextest run `d1eac0b9-1cb7-4530-bc83-b3260a56ee64` passed all 28 selecte
 ## Calculation Pad Completions frontend behavior
 
 The locked launcher `FD4477301456AC850AF2E2AAF2C23510252740FC08B7E9A038CFD1DB3948D7EA` and Windows Nextest run `8fd17c2d-21f5-47a9-bec7-343396a9eae2` passed all 23 selected launcher tests. The run includes new exact replacement and caret cases plus existing Find, formatting, document ownership, close and rehost regressions. Native Windows confirmed Tab and Enter, pointer acceptance, separate Undo steps, Escape, suffix replacement, ordinary Enter with the option off, stock preference readback and GPUI Pop Out/Dock. The measured candidate styling discrepancy remains open for reconciliation. [Same-build evidence](evidence/visual/calculation-pad/README.md#paired-completions-functional-replay)
+
+## Calculation Pad shared Auto-close delimiters
+
+Windows Nextest run `7eab9160-8fbb-4380-b8d6-8246a775943a` passed all 13 selected cases. The corrected runner covered UTF-8 selection wrapping, caret-only closer skips, the absolute source-byte limit, stock editor behavior, default-off checked saves, sibling preservation and adjacent Completions regressions. [Stock Auto-close cases](evidence/visual/calculation-pad/README.md#stock-auto-close-delimiters)
