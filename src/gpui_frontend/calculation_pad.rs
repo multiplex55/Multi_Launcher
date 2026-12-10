@@ -1,11 +1,14 @@
 //! Retained Calculation Pad editor, backed by the shared session.
 use super::*;
 use gpui_kit::EntityInputHandler;
+use gpui_kit::base::input::EditHistoryTag;
+use gpui_kit::base::Selectable as _;
 use gpui_kit::base::{
     LogicalStyledExt as _, Slider as BaseSlider, SliderIndicator, SliderThumb, SliderTrack,
 };
 use gpui_kit::base::input::TextDecoration;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
+use gpui_kit::component::button::{ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::slider::SliderValue;
 #[path = "calculation_pad_find.rs"]
 mod find;
@@ -215,6 +218,7 @@ enum ConfigMenuAction {
     WordWrap(bool),
     DocumentUsage(bool),
     ParameterHints(bool),
+    Completion(bool),
     OutputWatches(bool),
 }
 
@@ -241,6 +245,8 @@ struct ConfigMenuReceipt {
     document_usage: Option<multi_launcher::settings::CalculationPadDocumentUsage>,
     parameter_hints_revision: u64,
     parameter_hints: Option<multi_launcher::settings::CalculationPadParameterHints>,
+    completion_revision: u64,
+    completion: Option<multi_launcher::settings::CalculationPadCompletion>,
     serial: u64,
 }
 
@@ -255,6 +261,92 @@ struct ConfigMenu {
     precision_gesture: Rc<RefCell<PrecisionSliderGesture>>,
     _dismiss: Subscription,
     _precision_keys: Subscription,
+}
+
+#[derive(Clone)]
+struct CompletionListReceipt {
+    mount: utility_mount::MountReceipt,
+    host: HostAuthorityReceipt,
+    presentation_epoch: u64,
+    document_revision: u64,
+    incarnation: calculation_pad::DocumentIncarnation,
+    source_revision: u64,
+    source: String,
+    caret: usize,
+    selection: std::ops::Range<usize>,
+    reversed: bool,
+    preference_revision: u64,
+    candidates: Vec<calculation_pad::CalculationPadSuggestion>,
+}
+
+impl CompletionListReceipt {
+    fn same_editor_context(&self, other: &Self) -> bool {
+        self.presentation_epoch == other.presentation_epoch
+            && self.document_revision == other.document_revision
+            && self.incarnation == other.incarnation
+            && self.source_revision == other.source_revision
+            && self.source == other.source
+            && self.caret == other.caret
+            && self.selection == other.selection
+            && self.reversed == other.reversed
+            && self.preference_revision == other.preference_revision
+            && self.candidates == other.candidates
+    }
+}
+
+#[derive(Clone)]
+struct CompletionDismissal {
+    incarnation: calculation_pad::DocumentIncarnation,
+    source_revision: u64,
+    source: String,
+    caret: usize,
+    selection: std::ops::Range<usize>,
+    reversed: bool,
+}
+
+impl CompletionDismissal {
+    fn matches_editor_context(
+        &self,
+        incarnation: calculation_pad::DocumentIncarnation,
+        source_revision: u64,
+        source: &str,
+        caret: usize,
+        selection: &std::ops::Range<usize>,
+        reversed: bool,
+    ) -> bool {
+        self.incarnation == incarnation
+            && self.source_revision == source_revision
+            && self.source == source
+            && self.caret == caret
+            && self.selection == *selection
+            && self.reversed == reversed
+    }
+
+    fn matches(&self, receipt: &CompletionListReceipt) -> bool {
+        self.matches_editor_context(
+            receipt.incarnation,
+            receipt.source_revision,
+            &receipt.source,
+            receipt.caret,
+            &receipt.selection,
+            receipt.reversed,
+        )
+    }
+}
+
+fn completion_edit_target(
+    candidate: &calculation_pad::CalculationPadSuggestion,
+    selection: &std::ops::Range<usize>,
+) -> Option<(std::ops::Range<usize>, usize)> {
+    if selection.is_empty() {
+        Some((candidate.replacement.clone(), candidate.cursor))
+    } else {
+        let cursor_offset = candidate.cursor.checked_sub(candidate.replacement.start)?;
+        Some((
+            selection.clone(),
+            selection.start.checked_add(cursor_offset)?,
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -854,6 +946,13 @@ pub(super) struct CalculationPadView {
     config_focus: FocusHandle,
     config_menu_serial: u64,
     config_menu: Option<ConfigMenu>,
+    completion_receipt: Option<CompletionListReceipt>,
+    completion_selected: usize,
+    completion_dismissed: Option<CompletionDismissal>,
+    completion_edit_history: EditHistoryTag,
+    completion_scroll: ScrollHandle,
+    completion_keys_host: Option<WindowId>,
+    completion_keys: Option<Subscription>,
     _editor_subscription: Subscription,
     session: Option<CalculationPadSession>,
     documents: Vec<calculation_pad::PadDocumentSummary>,
@@ -1007,6 +1106,13 @@ impl CalculationPadView {
             config_focus: cx.focus_handle(),
             config_menu_serial: 0,
             config_menu: None,
+            completion_receipt: None,
+            completion_selected: 0,
+            completion_dismissed: None,
+            completion_edit_history: EditHistoryTag::default(),
+            completion_scroll: ScrollHandle::new(),
+            completion_keys_host: None,
+            completion_keys: None,
             _editor_subscription: subscription,
             session: Some(session),
             documents: Vec::new(),
@@ -1032,7 +1138,7 @@ impl CalculationPadView {
         }
     }
     pub(super) fn blocks_close(&self) -> bool {
-        self.open && (self.transition_pending || self.session.as_ref().is_none_or(|session| session.is_dirty() || session.pending_transition().is_some()) || self.pending_copy || self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || (self.format.dirty() && !self.format.uncertain))
+        self.open && (self.transition_pending || self.session.as_ref().is_none_or(|session| session.is_dirty() || session.pending_transition().is_some()) || self.pending_copy || self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || (self.format.dirty() && !self.format.uncertain))
     }
     pub(super) fn format_requires_relaunch(&self) -> bool { self.format.uncertain }
 
@@ -1101,6 +1207,7 @@ impl CalculationPadView {
         self.load_source_display_if_missing(cx);
         self.load_document_usage_if_missing(cx);
         self.load_parameter_hints_if_missing(cx);
+        self.load_completion_if_missing(cx);
     }
 
     pub(super) fn format_retry_after_cancel_is_current(
@@ -1146,6 +1253,7 @@ impl CalculationPadView {
             self.load_source_display_if_missing(cx);
             self.load_document_usage_if_missing(cx);
             self.load_parameter_hints_if_missing(cx);
+            self.load_completion_if_missing(cx);
         }
     }
 
@@ -1459,7 +1567,7 @@ impl CalculationPadView {
             self.copy_lease.is_some(),
             self.document_lease.is_some(),
             self.session.is_some(),
-            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy,
+            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy,
             self.format.uncertain,
         ) {
             self.message = Some("Finish the active Calculation Pad operation before changing windows.".into());
@@ -1564,7 +1672,7 @@ impl CalculationPadView {
             || self.pending_copy
             || self.document_lease.is_some()
             || !transition_format_allowed(
-                self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy,
+                self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy,
                 self.format.uncertain,
                 transfer_state,
             )
@@ -1660,7 +1768,7 @@ impl CalculationPadView {
             self.copy_lease.is_some(),
             self.document_lease.is_some(),
             self.session.is_some(),
-            self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy,
+            self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy,
         )
     }
 
@@ -1748,6 +1856,8 @@ impl CalculationPadView {
             || self.format.document_usage.busy
             || self.format.parameter_hints.loading
             || self.format.parameter_hints.busy
+            || self.format.completion.loading
+            || self.format.completion.busy
             || self.session.is_none()
             || !native_window_is_valid(native)
         {
@@ -1757,7 +1867,7 @@ impl CalculationPadView {
             return Err("Calculation Pad destination was not prepared.".into());
         };
         if !transition_format_allowed(
-            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy,
+            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy,
             self.format.uncertain,
             prepared.transfer_state,
         ) {
@@ -1897,6 +2007,8 @@ impl CalculationPadView {
             || self.format.source_display.busy
             || self.format.parameter_hints.loading
             || self.format.parameter_hints.busy
+            || self.format.completion.loading
+            || self.format.completion.busy
             || self.format.dirty() && !self.format.uncertain
             || self.document_panel != DocumentPanel::Closed
             || self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
@@ -1910,6 +2022,8 @@ impl CalculationPadView {
             || self.format.source_display.busy
             || self.format.parameter_hints.loading
             || self.format.parameter_hints.busy
+            || self.format.completion.loading
+            || self.format.completion.busy
             || self.transition_pending
             || self.session.as_ref().is_none_or(|session| session.pending_transition().is_some())
     }
@@ -2171,7 +2285,7 @@ impl CalculationPadView {
     }
 
     fn document_command(&mut self, command: DocumentCommand, expected: Option<EvaluationBasis>, expected_pending: Option<calculation_pad::PendingTransition>, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_copy || self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
+        if self.pending_copy || self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
             || self.document_panel != DocumentPanel::Closed
                 && matches!(command, DocumentCommand::New | DocumentCommand::Save | DocumentCommand::Close)
             || !document_receipt_current(self.session.as_ref(), expected, expected_pending, self.document_revision, revision) { return; }
@@ -2407,6 +2521,309 @@ impl CalculationPadView {
             && self.host_authority_receipt().is_some_and(|authority| {
                 self.host_authority_is_current(&authority, window, cx)
             })
+    }
+
+    fn prepare_completion_receipt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<CompletionListReceipt> {
+        if !self.format.completion.baseline.as_ref().is_some_and(|snapshot| snapshot.display.enabled)
+            || self.format.completion.loading
+            || self.format.completion.busy
+            || self.format.completion.uncertain
+            || self.format.completion.conflicted
+            || self.pending_copy
+            || self.document_lease.is_some()
+            || self.transition_pending
+            || self.document_panel != DocumentPanel::Closed
+            || self.find.is_open()
+            || self.config_menu.is_some()
+            || self.result_menu.is_some()
+            || self.result_context.is_some()
+            || self.presentation == calculation_pad_host::Presentation::Attached
+                && self.attached_collapsed
+            || !self.current(window, cx)
+            || !self.editor.focus_handle(cx).is_focused(window)
+            || self.editor.read(cx).has_active_composition()
+        {
+            return None;
+        }
+
+        let session = self.session.as_ref()?;
+        if session.pending_transition().is_some() {
+            return None;
+        }
+        let incarnation = session.document_incarnation()?;
+        let source_revision = session.revision()?;
+        let source = session.source()?.to_owned();
+        let editor = self.editor.read(cx);
+        if editor.value().as_str() != source {
+            return None;
+        }
+        let selection = editor.selected_range();
+        let reversed = editor.is_selection_reversed();
+        let caret = if reversed { selection.start } else { selection.end };
+        if self.completion_dismissed.as_ref().is_some_and(|dismissed| {
+            !dismissed.matches_editor_context(
+                incarnation,
+                source_revision,
+                &source,
+                caret,
+                &selection,
+                reversed,
+            )
+        }) {
+            self.completion_dismissed = None;
+        }
+        let candidates = calculation_pad::completion_suggestions(&source, caret);
+        if candidates.is_empty() {
+            return None;
+        }
+        let host = self.host_authority_receipt()?;
+        if !host.matches_view(self) || !self.host_authority_is_current(&host, window, cx) {
+            return None;
+        }
+        let receipt = CompletionListReceipt {
+            mount: self.mount.clone(),
+            host,
+            presentation_epoch: self.presentation_epoch,
+            document_revision: self.document_revision,
+            incarnation,
+            source_revision,
+            source,
+            caret,
+            selection,
+            reversed,
+            preference_revision: self.format.completion.revision,
+            candidates,
+        };
+        if self.completion_dismissed.as_ref().is_some_and(|dismissed| dismissed.matches(&receipt)) {
+            return None;
+        }
+        let same_context = self.completion_receipt.as_ref()
+            .is_some_and(|current| current.same_editor_context(&receipt));
+        if !same_context {
+            self.completion_selected = 0;
+            self.completion_scroll.scroll_to_top_of_item(0);
+        } else {
+            self.completion_selected = self.completion_selected.min(receipt.candidates.len() - 1);
+        }
+        Some(receipt)
+    }
+
+    fn set_completion_receipt(
+        &mut self,
+        receipt: Option<CompletionListReceipt>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.completion_receipt = receipt;
+        if self.completion_receipt.is_none() {
+            self.completion_keys = None;
+            self.completion_keys_host = None;
+            return;
+        }
+        let host = window.window_handle().window_id();
+        if self.completion_keys.is_some() && self.completion_keys_host == Some(host) {
+            return;
+        }
+        self.completion_keys = None;
+        self.completion_keys_host = Some(host);
+        let weak = cx.entity().downgrade();
+        self.completion_keys = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.modifiers != Modifiers::default() {
+                return;
+            }
+            let handled = weak
+                .update(cx, |view, cx| {
+                    view.handle_completion_keystroke(event.keystroke.key.as_str(), window, cx)
+                })
+                .unwrap_or(false);
+            if handled {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        }));
+    }
+
+    fn completion_receipt_is_current(
+        &self,
+        receipt: &CompletionListReceipt,
+        require_editor_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let displayed_receipt_is_current = self.completion_receipt.as_ref()
+            .is_some_and(|current| current.same_editor_context(receipt));
+        if !displayed_receipt_is_current
+            || !receipt.mount.is_current()
+            || !receipt.mount.matches(&self.mount)
+            || !receipt.host.matches_view(self)
+            || self.presentation_epoch != receipt.presentation_epoch
+            || self.document_revision != receipt.document_revision
+            || self.format.completion.revision != receipt.preference_revision
+            || !self.format.completion.baseline.as_ref().is_some_and(|snapshot| snapshot.display.enabled)
+            || self.format.completion.loading
+            || self.format.completion.busy
+            || self.format.completion.uncertain
+            || self.format.completion.conflicted
+            || self.pending_copy
+            || self.document_lease.is_some()
+            || self.transition_pending
+            || self.document_panel != DocumentPanel::Closed
+            || self.find.is_open()
+            || self.config_menu.is_some()
+            || self.result_menu.is_some()
+            || self.result_context.is_some()
+            || self.session.as_ref().is_none_or(|session| {
+                session.pending_transition().is_some()
+                    || session.document_incarnation() != Some(receipt.incarnation)
+                    || session.revision() != Some(receipt.source_revision)
+                    || session.source() != Some(receipt.source.as_str())
+            })
+            || !self.current(window, cx)
+            || !receipt.host.matches_view(self)
+            || !self.host_authority_is_current(&receipt.host, window, cx)
+            || self.editor.read(cx).value().as_str() != receipt.source
+            || self.editor.read(cx).selected_range() != receipt.selection
+            || self.editor.read(cx).is_selection_reversed() != receipt.reversed
+            || self.editor.read(cx).has_active_composition()
+            || require_editor_focus && !self.editor.focus_handle(cx).is_focused(window)
+        {
+            return false;
+        }
+        calculation_pad::completion_suggestions(&receipt.source, receipt.caret) == receipt.candidates
+    }
+
+    fn handle_completion_keystroke(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !matches!(key, "up" | "down" | "tab" | "enter" | "escape") {
+            return false;
+        }
+        let Some(receipt) = self.completion_receipt.clone() else {
+            return false;
+        };
+        if !self.completion_receipt_is_current(&receipt, true, window, cx) {
+            return false;
+        }
+        match key {
+            "escape" => {
+                self.completion_dismissed = Some(CompletionDismissal {
+                    incarnation: receipt.incarnation,
+                    source_revision: receipt.source_revision,
+                    source: receipt.source,
+                    caret: receipt.caret,
+                    selection: receipt.selection,
+                    reversed: receipt.reversed,
+                });
+                self.completion_receipt = None;
+                cx.notify();
+                true
+            }
+            "up" | "down" => {
+                let length = receipt.candidates.len();
+                if length == 0 {
+                    return false;
+                }
+                self.completion_selected = if key == "up" {
+                    if self.completion_selected == 0 { length - 1 } else { self.completion_selected - 1 }
+                } else {
+                    (self.completion_selected + 1) % length
+                };
+                self.completion_scroll.scroll_to_item(
+                    self.completion_selected,
+                );
+                cx.notify();
+                true
+            }
+            "tab" | "enter" => {
+                let selected = self.completion_selected.min(receipt.candidates.len().saturating_sub(1));
+                self.apply_completion(&receipt, selected, window, cx)
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_completion(
+        &mut self,
+        receipt: &CompletionListReceipt,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.completion_receipt_is_current(receipt, false, window, cx) {
+            return false;
+        }
+        let Some(candidate) = receipt.candidates.get(index) else {
+            return false;
+        };
+        let Some((range, caret)) = completion_edit_target(candidate, &receipt.selection) else {
+            return false;
+        };
+        let mut next_source = receipt.source.clone();
+        if range.start > range.end || range.end > next_source.len()
+            || !next_source.is_char_boundary(range.start)
+            || !next_source.is_char_boundary(range.end)
+            || !candidate.insertion.is_char_boundary(caret.saturating_sub(range.start))
+        {
+            return false;
+        }
+        next_source.replace_range(range.clone(), &candidate.insertion);
+        if !next_source.is_char_boundary(caret) {
+            return false;
+        }
+        if next_source == receipt.source {
+            self.editor.update(cx, |editor, cx| {
+                editor.set_selected_range(caret..caret, cx);
+            });
+            self.completion_dismissed = Some(CompletionDismissal {
+                incarnation: receipt.incarnation,
+                source_revision: receipt.source_revision,
+                source: next_source,
+                caret,
+                selection: caret..caret,
+                reversed: false,
+            });
+            self.completion_receipt = None;
+            self.editor.focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return true;
+        }
+        let edit_history = self.completion_edit_history.clone();
+        let applied = self.editor.update(cx, |editor, cx| {
+            editor.replace_tagged_range_at_caret(
+                range,
+                &candidate.insertion,
+                caret,
+                &edit_history,
+                window,
+                cx,
+            )
+        });
+        if !applied {
+            return false;
+        }
+        let source_revision = self.session.as_ref()
+            .filter(|session| session.source() == Some(next_source.as_str()))
+            .and_then(|session| session.revision())
+            .unwrap_or_else(|| receipt.source_revision.saturating_add(1));
+        self.completion_dismissed = Some(CompletionDismissal {
+            incarnation: receipt.incarnation,
+            source_revision,
+            source: next_source,
+            caret,
+            selection: caret..caret,
+            reversed: false,
+        });
+        self.completion_receipt = None;
+        self.editor.focus_handle(cx).focus(window, cx);
+        cx.notify();
+        true
     }
 
     fn set_document_panel(&mut self, panel: DocumentPanel) {
@@ -2775,6 +3192,8 @@ impl CalculationPadView {
             && self.session.as_ref().and_then(|session| session.pending_transition()) == receipt.pending
             && self.session.as_ref().and_then(|session| session.document_options()) == receipt.options
             && receipt.format_revision_guard.get() == self.format.revision
+            && self.format.completion.revision == receipt.completion_revision
+            && self.format.completion.display() == receipt.completion
             && self.document_panel == DocumentPanel::Closed
     }
 
@@ -2791,6 +3210,7 @@ impl CalculationPadView {
             && !self.format.busy
             && !self.format.document_usage.busy
             && !self.format.parameter_hints.busy
+            && !self.format.completion.busy
             && self.host_authority_is_current(&receipt.host, window, cx)
     }
 
@@ -2947,6 +3367,14 @@ impl CalculationPadView {
                     cx,
                 );
             }
+            ConfigMenuAction::Completion(enabled) => {
+                self.save_completion(
+                    receipt,
+                    multi_launcher::settings::CalculationPadCompletion { enabled },
+                    window,
+                    cx,
+                );
+            }
             ConfigMenuAction::OutputWatches(visible) => {
                 self.watches.set_visible(visible);
                 cx.notify();
@@ -2982,6 +3410,7 @@ impl CalculationPadView {
         let source_display = self.format.source_display();
         let document_usage = self.format.document_usage_display();
         let parameter_hints = self.format.parameter_hints_display();
+        let completion = self.format.completion_display();
         let number_format_precision = evaluation
             .iter()
             .flat_map(|evaluation| evaluation.lines.iter())
@@ -3024,6 +3453,8 @@ impl CalculationPadView {
             document_usage,
             parameter_hints_revision: self.format.parameter_hints.revision,
             parameter_hints,
+            completion_revision: self.format.completion.revision,
+            completion,
             serial: self.config_menu_serial,
         };
         let enabled = !self.transition_pending
@@ -3031,6 +3462,7 @@ impl CalculationPadView {
             && !self.format.busy
             && !self.format.document_usage.busy
             && !self.format.parameter_hints.busy
+            && !self.format.completion.busy
             && !self.pending_copy
             && !self.admission.is_fenced();
         let calculation_enabled = enabled && options.is_some();
@@ -3038,6 +3470,7 @@ impl CalculationPadView {
             && !self.format.source_display.loading
             && !self.format.source_display.busy
             && !self.format.parameter_hints.busy
+            && !self.format.completion.busy
             && !self.format.source_display.uncertain
             && !self.format.source_display.conflicted
             && pending.is_none()
@@ -3053,6 +3486,7 @@ impl CalculationPadView {
             && !self.format.document_usage.loading
             && !self.format.document_usage.busy
             && !self.format.parameter_hints.busy
+            && !self.format.completion.busy
             && !self.format.document_usage.uncertain
             && !self.format.document_usage.conflicted;
         let document_usage_status = self.format.document_usage.status.clone();
@@ -3071,6 +3505,23 @@ impl CalculationPadView {
                 "Loading Parameter hints…".into()
             } else {
                 "Parameter hints unavailable".into()
+            }
+        });
+        let completion_enabled = self.format.completion.baseline.is_some()
+            && !self.format.completion.loading
+            && !self.format.completion.busy
+            && !self.format.completion.uncertain
+            && !self.format.completion.conflicted
+            && pending.is_none()
+            && !self.transition_pending
+            && !self.pending_copy
+            && !self.admission.is_fenced();
+        let completion_status = self.format.completion.status.clone();
+        let completion_unavailable = completion_status.clone().unwrap_or_else(|| {
+            if self.format.completion.loading {
+                "Loading Completions…".into()
+            } else {
+                "Completions unavailable".into()
             }
         });
         let output_watches_visible = self.watches.visible();
@@ -3254,9 +3705,30 @@ impl CalculationPadView {
                     menu.item(PopupMenuItem::new(source_display_unavailable).disabled(true))
                 }
             });
+            let completion_selected = selected_in_root.clone();
             let parameter_hints_selected = selected_in_root.clone();
             menu = menu.submenu("Editor options", window, cx, move |menu, _, _| {
-                let mut menu = if let Some(hints) = parameter_hints {
+                let mut menu = if let Some(completion) = completion {
+                    let selected = completion_selected.clone();
+                    menu.item(
+                        PopupMenuItem::new("Completions")
+                            .checked(completion.enabled)
+                            .disabled(!completion_enabled)
+                            .on_click(move |_, _, _| {
+                                selected.set(Some(ConfigMenuAction::Completion(!completion.enabled)));
+                            }),
+                    )
+                } else {
+                    menu.item(PopupMenuItem::new(completion_unavailable.clone()).disabled(true))
+                };
+                if completion.is_some()
+                    && (completion_status.is_some() || !completion_enabled)
+                {
+                    menu = menu.item(
+                        PopupMenuItem::new(completion_unavailable.clone()).disabled(true),
+                    );
+                }
+                menu = if let Some(hints) = parameter_hints {
                     let selected = parameter_hints_selected.clone();
                     menu.item(
                         PopupMenuItem::new("Parameter hints")
@@ -5146,10 +5618,46 @@ impl Render for CalculationPadView {
             panel = panel.child(self.render_document_decision(receipt, cx));
         }
         if !document_panel_open && let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
+        let completion_receipt = self.prepare_completion_receipt(window, cx);
+        self.set_completion_receipt(completion_receipt.clone(), window, cx);
+        let completion_list = completion_receipt.as_ref().map(|receipt| {
+            let palette = appearance::current(cx).palette;
+            let row_style = ButtonCustomVariant::new(cx)
+                .foreground(appearance::to_hsla(palette.primary_text))
+                .hover(appearance::to_hsla(palette.control_hover_fill))
+                .active(appearance::to_hsla(palette.selection_fill));
+            let mut rows = div()
+                .id("calculation-pad-completion-rows")
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(4.0))
+                .max_h(px(64.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.completion_scroll);
+            for (index, candidate) in receipt.candidates.iter().enumerate() {
+                let click_receipt = receipt.clone();
+                let label = candidate.label.clone();
+                rows = rows.child(
+                    Button::new(("calculation-pad-completion", index))
+                        .small()
+                        .label(label.clone())
+                        .accessibility_label(label)
+                        .custom(row_style)
+                        .selected(index == self.completion_selected)
+                        .h(px(27.0))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.apply_completion(&click_receipt, index, window, cx);
+                        })),
+                );
+            }
+            rows
+        });
         let parameter_hint = if self
             .format
             .parameter_hints_display()
             .is_some_and(|preferences| preferences.enabled)
+            && completion_receipt.is_none()
             && !self.format.parameter_hints.uncertain
             && !self.format.parameter_hints.conflicted
             && self.open
@@ -5204,6 +5712,7 @@ impl Render for CalculationPadView {
                     .readonly(parent_controls_pending)
                     .aria_label("Calculation Pad source"),
             )
+            .children(completion_list)
             .children(parameter_hint.map(|text| {
                 Label::new(text)
                     .id("calculation-pad-parameter-hint")
@@ -5404,6 +5913,7 @@ impl RootWindow {
                         view.load_source_display_if_missing(cx);
                         view.load_document_usage_if_missing(cx);
                         view.load_parameter_hints_if_missing(cx);
+                        view.load_completion_if_missing(cx);
                     }
                 });
             });
@@ -5449,11 +5959,33 @@ impl RootWindow {
 mod tests {
     use super::{
         CopyTarget, attached_pad_reveal_receipt_current, close_command_may_retire,
-        close_settlement_is_terminal, restore_document_loan, source_reveal_receipt_current,
+        close_settlement_is_terminal, completion_edit_target, restore_document_loan, source_reveal_receipt_current,
         DocumentLoanReceipt, HostAuthorityReceipt, host_work_pending,
         copy_basis_is_current, copy_payload, current_provider, document_receipt_current,
         transition_format_allowed, transition_work_is_clear,
     };
+
+    #[test]
+    fn completion_edit_uses_candidate_range_when_selection_is_empty() {
+        let candidate = calculation_pad::CalculationPadSuggestion {
+            label: "round()".into(),
+            insertion: "round()".into(),
+            replacement: 4..7,
+            cursor: 10,
+        };
+        assert_eq!(completion_edit_target(&candidate, &(7..7)), Some((4..7, 10)));
+    }
+
+    #[test]
+    fn completion_edit_replaces_active_selection_and_preserves_candidate_cursor_offset() {
+        let candidate = calculation_pad::CalculationPadSuggestion {
+            label: "round()".into(),
+            insertion: "round()".into(),
+            replacement: 4..7,
+            cursor: 10,
+        };
+        assert_eq!(completion_edit_target(&candidate, &(1..3)), Some((1..3, 7)));
+    }
 
     #[test]
     fn result_menu_keyboard_anchor_uses_visible_scrolled_row() {

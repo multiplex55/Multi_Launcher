@@ -4,6 +4,8 @@ use multi_launcher::settings::{
     CalculationPadDisplayPreferences, CalculationPadDocumentUsage,
     CalculationPadDocumentUsageError, CalculationPadDocumentUsageSnapshot,
     CalculationPadFormatError, CalculationPadFormatSnapshot, CalculationPadResultFormat,
+    CalculationPadCompletion, CalculationPadCompletionError,
+    CalculationPadCompletionSnapshot,
     CalculationPadParameterHints, CalculationPadParameterHintsError,
     CalculationPadParameterHintsSnapshot,
     CalculationPadSourceDisplay,
@@ -28,6 +30,7 @@ pub(super) struct FormatOwner {
     pub source_display: SourceDisplayOwner,
     pub document_usage: DocumentUsageOwner,
     pub parameter_hints: ParameterHintsOwner,
+    pub completion: CompletionOwner,
 }
 
 pub(super) struct SourceDisplayOwner {
@@ -61,6 +64,20 @@ pub(super) struct DocumentUsageOwner {
 pub(super) struct ParameterHintsOwner {
     pub baseline: Option<CalculationPadParameterHintsSnapshot>,
     pub pending: Option<CalculationPadParameterHints>,
+    pub loading: bool,
+    pub busy: bool,
+    pub uncertain: bool,
+    pub conflicted: bool,
+    pub revision: u64,
+    pub status: Option<String>,
+    pub lease: Option<Arc<AtomicBool>>,
+    pub blur: Option<Subscription>,
+    pub activation: Option<Subscription>,
+}
+
+pub(super) struct CompletionOwner {
+    pub baseline: Option<CalculationPadCompletionSnapshot>,
+    pub pending: Option<CalculationPadCompletion>,
     pub loading: bool,
     pub busy: bool,
     pub uncertain: bool,
@@ -153,6 +170,19 @@ impl FormatOwner {
                 blur: None,
                 activation: None,
             },
+            completion: CompletionOwner {
+                baseline: None,
+                pending: None,
+                loading: false,
+                busy: false,
+                uncertain: false,
+                conflicted: false,
+                revision: 0,
+                status: None,
+                lease: None,
+                blur: None,
+                activation: None,
+            },
         }
     }
 }
@@ -185,6 +215,9 @@ impl FormatOwner {
         if let Some(hints) = self.parameter_hints.display() {
             display.parameter_hints = hints.enabled;
         }
+        if let Some(completion) = self.completion.display() {
+            display.completion = completion.enabled;
+        }
         display
     }
     pub fn source_display(&self) -> Option<CalculationPadSourceDisplay> {
@@ -204,6 +237,13 @@ impl FormatOwner {
                 .map(|snapshot| CalculationPadParameterHints::from(snapshot.display))
         })
     }
+    pub fn completion_display(&self) -> Option<CalculationPadCompletion> {
+        self.completion.display().or_else(|| {
+            self.baseline
+                .as_ref()
+                .map(|snapshot| CalculationPadCompletion::from(snapshot.display))
+        })
+    }
     pub fn revoke(&self) {
         if let Some(lease) = &self.lease {
             lease.store(false, Ordering::Release);
@@ -215,6 +255,9 @@ impl FormatOwner {
             lease.store(false, Ordering::Release);
         }
         if let Some(lease) = &self.parameter_hints.lease {
+            lease.store(false, Ordering::Release);
+        }
+        if let Some(lease) = &self.completion.lease {
             lease.store(false, Ordering::Release);
         }
     }
@@ -245,6 +288,13 @@ impl FormatOwner {
         self.parameter_hints.blur = None;
         self.parameter_hints.activation = None;
     }
+
+    fn settle_completion(&mut self) {
+        self.completion.busy = false;
+        self.completion.lease = None;
+        self.completion.blur = None;
+        self.completion.activation = None;
+    }
 }
 
 impl SourceDisplayOwner {
@@ -262,6 +312,13 @@ impl DocumentUsageOwner {
 
 impl ParameterHintsOwner {
     pub fn display(&self) -> Option<CalculationPadParameterHints> {
+        self.pending
+            .or_else(|| self.baseline.as_ref().map(|snapshot| snapshot.display))
+    }
+}
+
+impl CompletionOwner {
+    pub fn display(&self) -> Option<CalculationPadCompletion> {
         self.pending
             .or_else(|| self.baseline.as_ref().map(|snapshot| snapshot.display))
     }
@@ -991,6 +1048,310 @@ impl CalculationPadView {
                     Ok(Err(error)) => owner.status = Some(error.to_string()),
                     Err(error) => {
                         owner.status = Some(format!("Parameter hints read failed: {error}"));
+                    }
+                }
+                owner.revision = owner.revision.wrapping_add(1).max(1);
+                view.settle_format_wait(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn save_completion(
+        &mut self,
+        receipt: &super::ConfigMenuReceipt,
+        desired: CalculationPadCompletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = &self.format.completion;
+        if !self.config_menu_action_is_current(receipt, window, cx)
+            || owner.revision != receipt.completion_revision
+            || owner.display() != receipt.completion
+            || owner.loading
+            || owner.busy
+            || owner.uncertain
+            || owner.conflicted
+        {
+            return;
+        }
+        let Some(baseline) = owner.baseline.clone() else {
+            self.load_completion(cx);
+            return;
+        };
+        if baseline.display == desired {
+            self.editor.focus_handle(cx).focus(window, cx);
+            return;
+        }
+        let Some(host_authority) = self.host_authority_receipt() else {
+            self.format.completion.status = Some(
+                "Calculation Pad's native window could not be verified for Completions.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        if !host_authority.matches_view(self)
+            || !self.host_authority_is_current(&host_authority, window, cx)
+        {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let (permit, workers, path) = {
+            let root = root.read(cx);
+            let Some(permit) = root.restart_admission.admit() else {
+                return;
+            };
+            (
+                permit,
+                root.settings_save_workers.clone(),
+                root.settings_path.clone(),
+            )
+        };
+
+        self.format.completion.pending = Some(desired);
+        self.format.completion.revision = self.format.completion.revision.wrapping_add(1).max(1);
+        let revision = self.format.completion.revision;
+        self.format.completion.busy = true;
+        self.format.completion.status = Some("Saving Completions…".into());
+        self.editor.focus_handle(cx).focus(window, cx);
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        self.format.completion.blur = Some(cx.on_focus_out(
+            &self.focus,
+            window,
+            move |_, _, _, _| blur.store(false, Ordering::Release),
+        ));
+        let active = lease.clone();
+        self.format.completion.activation = Some(cx.observe_window_activation(
+            window,
+            move |_, window, _| {
+                if !window.is_window_active() {
+                    active.store(false, Ordering::Release);
+                }
+            },
+        ));
+        self.format.completion.lease = Some(lease.clone());
+        let mount = self.mount.clone();
+        let worker_mount = mount.clone();
+        let visibility = self.visibility.clone();
+        let admission = self.admission.clone();
+        let worker_host_authority = host_authority.clone();
+        let worker_lease = lease.clone();
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            worker_mount.is_current()
+                && worker_lease.load(Ordering::Acquire)
+                && !admission.is_fenced()
+                && worker_host_authority.worker_current(&visibility, &admission)
+        });
+        let (receiver, token) = match workers.begin_calculation_pad_completion_save(
+            path,
+            baseline.clone(),
+            desired,
+            current,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                self.format.completion.pending = None;
+                self.format.settle_completion();
+                self.format.completion.status = Some(error);
+                self.settle_format_wait(cx);
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { receiver.recv() });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let result = task.await;
+            workers.acknowledge_boolean_preference_save(token.id());
+            let _ = weak.update(cx, |view, cx| {
+                if !mount.is_current() || !mount.matches(&view.mount) {
+                    return;
+                }
+                let owns_operation = {
+                    let owner = &view.format.completion;
+                    owner.busy
+                        && owner.revision == revision
+                        && owner.baseline.as_ref() == Some(&baseline)
+                        && owner
+                            .lease
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &lease))
+                };
+                if !owns_operation {
+                    return;
+                }
+                view.format.settle_completion();
+                let mut reload = false;
+                {
+                    let owner = &mut view.format.completion;
+                    match result {
+                        Ok(Ok(ack)) if ack.snapshot.display == desired => {
+                            owner.baseline = Some(ack.snapshot);
+                            owner.pending = None;
+                            owner.uncertain = false;
+                            owner.conflicted = false;
+                            owner.status = None;
+                        }
+                        Ok(Ok(_)) => {
+                            owner.pending = None;
+                            owner.uncertain = true;
+                            owner.status = Some(
+                                "Completions were saved but could not be verified; reloading the checked value.".into(),
+                            );
+                            reload = true;
+                        }
+                        Ok(Err(CalculationPadCompletionError::CommittedUnverified(error))) => {
+                            owner.pending = None;
+                            owner.uncertain = true;
+                            owner.status = Some(format!(
+                                "Completions may have been saved: {error}. Reloading the checked value."
+                            ));
+                            reload = true;
+                        }
+                        Ok(Err(CalculationPadCompletionError::Conflict)) => {
+                            owner.pending = None;
+                            owner.conflicted = true;
+                            owner.status = Some(
+                                "Completions changed elsewhere; refreshing the checked value.".into(),
+                            );
+                            reload = true;
+                        }
+                        Ok(Err(CalculationPadCompletionError::Canceled)) => {
+                            owner.pending = None;
+                            owner.status = None;
+                        }
+                        Ok(Err(error)) => {
+                            owner.pending = None;
+                            owner.status = Some(error.to_string());
+                        }
+                        Err(error) => {
+                            owner.pending = None;
+                            owner.uncertain = true;
+                            owner.status = Some(format!(
+                                "Completions save acknowledgement is uncertain: {error}. Reloading the checked value."
+                            ));
+                            reload = true;
+                        }
+                    }
+                    owner.revision = owner.revision.wrapping_add(1).max(1);
+                }
+                view.settle_format_wait(cx);
+                cx.notify();
+                if reload && view.open && !view.transition_pending {
+                    view.load_completion(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn load_completion_if_missing(&mut self, cx: &mut Context<Self>) {
+        if self.format.completion.baseline.is_none()
+            || self.format.completion.conflicted
+            || self.format.completion.uncertain
+        {
+            self.load_completion(cx);
+        }
+    }
+
+    pub(super) fn load_completion(&mut self, cx: &mut Context<Self>) {
+        if self.format.completion.loading
+            || self.format.completion.busy
+            || self.pending_copy
+            || self.transition_pending
+            || !self.open
+            || self
+                .session
+                .as_ref()
+                .is_none_or(|session| session.pending_transition().is_some())
+        {
+            return;
+        }
+        let Some(host_authority) = self.host_authority_receipt() else {
+            self.format.completion.status = Some(
+                "Calculation Pad's native window could not be verified for Completions.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let (receiver, permit) = {
+            let root = root.read(cx);
+            let Some(permit) = root.restart_admission.admit() else {
+                return;
+            };
+            match root
+                .settings_save_workers
+                .begin_calculation_pad_completion_read(root.settings_path.clone())
+            {
+                Ok(receiver) => (receiver, permit),
+                Err(error) => {
+                    self.format.completion.status = Some(error);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        self.format.completion.loading = true;
+        self.format.completion.status = Some("Reading Completions…".into());
+        let mount = self.mount.clone();
+        let revision = self.format.completion.revision;
+        let presentation_epoch = self.presentation_epoch;
+        let visibility = self.visibility.clone();
+        let admission = self.admission.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { receiver.recv() });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                if !mount.is_current()
+                    || !mount.matches(&view.mount)
+                    || !view.format.completion.loading
+                    || view.format.completion.revision != revision
+                {
+                    return;
+                }
+                let presentation_is_current = view.open
+                    && !view.transition_pending
+                    && view.presentation_epoch == presentation_epoch;
+                let host_is_current = host_authority.matches_view(view)
+                    && host_authority.worker_current(&visibility, &admission)
+                    && view.host.window_id() == host_authority.host;
+                let owner = &mut view.format.completion;
+                owner.loading = false;
+                if !presentation_is_current || !host_is_current {
+                    owner.revision = owner.revision.wrapping_add(1).max(1);
+                    owner.status = Some(
+                        "Completions read was superseded; retry from Config Menu.".into(),
+                    );
+                    view.settle_format_wait(cx);
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        owner.baseline = Some(snapshot);
+                        owner.pending = None;
+                        owner.uncertain = false;
+                        owner.conflicted = false;
+                        owner.status = None;
+                    }
+                    Ok(Err(error)) => owner.status = Some(error.to_string()),
+                    Err(error) => {
+                        owner.status = Some(format!("Completions read failed: {error}"));
                     }
                 }
                 owner.revision = owner.revision.wrapping_add(1).max(1);
