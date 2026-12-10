@@ -2,7 +2,7 @@
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RenameScope {
+pub enum RenameScope {
     Document,
     Parameter { owner_line: usize },
     Function { owner_line: usize },

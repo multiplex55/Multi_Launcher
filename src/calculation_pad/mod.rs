@@ -47,7 +47,7 @@ pub(crate) use document::{MAX_WORK, MAX_SEQUENCE_ELEMENTS, MAX_LOOP_ITERATIONS, 
 pub(crate) use vector::{MAX_VECTOR_COMPONENTS, MAX_VECTOR_PARSE_WORK};
 pub(crate) use exact::{MAX_BITS as MAX_EXACT_BITS, MAX_SCALE as MAX_EXACT_SCALE};
 pub(crate) use session::{MAX_UNDO_BYTES, MAX_UNDO_ENTRIES};
-pub(crate) use session::RenamePreview;
+pub use session::RenamePreview;
 pub(crate) use limits::source_admitted;
 pub use calendar::CalendarValue;
 
@@ -78,7 +78,8 @@ pub use quantity::{CalculatedQuantity, QuantityError};
 pub use vector::CalculationVector;
 pub use document::CalculationSequence;
 pub(crate) use document::{literal_inputs, LiteralInput, watch_name, editor_bindings, editor_loop_header, editor_control_keyword, editor_function_scope, editor_callback_ranges, function_signature_help, is_vector_callback, FUNCTIONS};
-pub(crate) use document::rename::{RenamePlan, RenameScope};
+pub use document::rename::RenameScope;
+pub(crate) use document::rename::RenamePlan;
 
 pub(crate) use persistence::{PadViewMetadata, PadInputReference, SensitivitySettings};
 pub(crate) use input::{InputConfig, InputControl, InputKind, SampleNumber};

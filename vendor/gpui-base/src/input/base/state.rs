@@ -14458,6 +14458,11 @@ mod tests {
 
 /// Methods that only a single-line input offers.
 impl InputBaseState<crate::input::InputMode> {
+    /// Whether an IME composition is active or awaiting its final commit.
+    pub fn has_active_composition(&self) -> bool {
+        self.transfer_has_active_composition()
+    }
+
     /// Create a single-line text input state.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_in_mode(window, cx)
@@ -14981,6 +14986,11 @@ impl InputBaseState<crate::input::TextareaMode> {
     /// Whether an IME composition is active or awaiting its final commit.
     pub fn has_active_composition(&self) -> bool {
         self.transfer_has_active_composition()
+    }
+
+    /// Width of the laid-out gutter, excluding frame padding and scroll offset.
+    pub fn line_number_gutter_width(&self) -> Option<Pixels> {
+        self.last_layout.as_ref().map(|layout| layout.line_number_width)
     }
 
     /// Check whether this ordinary Textarea can transfer its native editing

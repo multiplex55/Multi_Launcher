@@ -327,3 +327,42 @@ With the same three-line Source, F2 from the `x` binding opened Rename Variable 
 - [Stock dirty Close](egui/dec10-pad-final-egui-dirty-wide.jpg)
 - [Stock Keep Editing](egui/dec10-pad-final-egui-keep-editing.jpg)
 - [GPUI dirty Close baseline at compact size](gpui/dec10-pad-final-gpui-dirty.jpg)
+
+## Stock Remember last source
+
+The stable launcher `49A2A60589F3AE5C4F2341CACD42785F78DC2ADD4D9B2386DBEE830D50800AE4` opened a 900 × 650 attached Pad in a disposable egui profile. The Config Menu placed the default-off checkbox between Editor options and Copy all. After enabling it and entering `x = 7 # remember` and `x * 3` on separate lines, title Close returned directly to Search. The profile contained `calculation_pad/last_source.json` (SHA-256 `5CDD2E6A9A154DBFFE58CA309A874ABB1A0DB78C8D1CD08EC5BCA12F73F366FC`) with exact Source and automatic/standard options. After a launcher restart, explicit Open restored the unnamed dirty draft and calculated both rows. Turning the checkbox off retained the open draft and cleared the recovery file. The next Close showed the dirty decision. Discard followed by Open showed a blank Pad, and the recovery file remained absent.
+
+- [Default checkbox](egui/dec10-pad-egui-recovery-default.jpg)
+- [Direct Close after editing](egui/dec10-pad-egui-recovery-closed.jpg)
+- [Recovered Source after restart](egui/dec10-pad-egui-recovery-restart.jpg)
+- [Enabled checkbox after restart](egui/dec10-pad-egui-recovery-enabled.jpg)
+- [Source retained after disable](egui/dec10-pad-egui-recovery-disable-keeps-source.jpg)
+- [Blank Pad after Discard and Open](egui/dec10-pad-egui-recovery-disabled-reopen.jpg)
+
+## Stock Source folding
+
+The stable Windows egui launcher `49A2A60589F3AE5C4F2341CACD42785F78DC2ADD4D9B2386DBEE830D50800AE4` opened Source with four physical lines. An explicit region on lines 1–3 enclosed `x = 2`; `y = x * 3` was on line 4. Config Menu → Editor options initially showed **Fold line 1: # region Demo** unchecked. After checking it, Source showed physical lines 1 and 4 with no placeholder line. Results still showed r2 and r4. Ctrl+G to line 2 expanded the fold, revealed all four Source lines, and selected r2. GPUI implementation and paired replay remain open.
+
+- [Editor options and unchecked fold](egui/dec10-pad-egui-fold-menu.jpg)
+- [Collapsed region and physical numbering](egui/dec10-pad-egui-fold-collapsed.jpg)
+- [Go to line 2 expands the region](egui/dec10-pad-egui-fold-reveal.jpg)
+
+## Matched Rename and dirty Close replay
+
+Windows used the same stable launcher, SHA-256 `A396EFA110A770FEE513A8EF1E6952D12F5F932ED82E15083F6DE47116761D3C`, with byte-identical starting settings (`4EAFE5697CC82BB88EAB17F623C576FB320B62370D49AC23AC94C4D04574BDED`) and the same dark desktop. Both attached Pads measured 900 × 650 for Rename and 598 × 494 for the stacked layout and dirty Close. Source contained `x = 2 # keep`, `y = x * 3`, and `x + y`.
+
+Right-click on `y` offered Rename Variable in both modes and targeted the clicked binding while the prior caret was on `x`. The preview showed two affected physical lines. Apply updated the binding and use, preserved the comment and results, and one Source Undo restored the full original text. GPUI disabled Apply after changing the previewed name and reported invalid input. F2 chose the active caret binding, Escape closed the panel, and Shift+F10 opened the one-item context menu. GPUI also opened the same Rename panel in a native Pad and Dock returned the document to the attached Pad. The native F2 capture documents functionality at that host's existing geometry.
+
+In the 598 × 494 pair, the corrected Results header and first row aligned within about 1 pixel, the line pitch matched at about 20 pixels, and the Source frame moved inside the numbered gutter. The dirty Close card used stock action names and dimmed both panes. Keep Editing retained the draft, untitled Save opened Save As, Escape returned to the same decision, and Discard closed. The GPUI card was about 45 pixels wider. Two behavioral differences remain open: GPUI right-click moved the active Source row behind the Rename panel, and Apply briefly offered completions from the inserted name. Stock retained the earlier active row and did not show those completions.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Wide empty | [Capture](egui/dec10-pad-rename-final-egui-wide-empty.jpg) | [Capture](gpui/dec10-pad-rename-final-gpui-wide-empty.jpg) |
+| Compact stacked | [Capture](egui/dec10-pad-rename-final-egui-stacked.jpg) | [Capture](gpui/dec10-pad-rename-final-gpui-stacked.jpg) |
+| Right-click menu | [Capture](egui/dec10-pad-rename-final-egui-menu.jpg) | [Native menu surface](gpui/dec10-pad-rename-final-gpui-menu-popup.jpg) |
+| Preview | [Capture](egui/dec10-pad-rename-final-egui-preview.jpg) | [Capture](gpui/dec10-pad-rename-final-gpui-preview.jpg) |
+| One Undo | [Capture](egui/dec10-pad-rename-final-egui-undo.jpg) | [Capture](gpui/dec10-pad-rename-final-gpui-undo.jpg) |
+| Dirty Close | [Capture](egui/dec10-pad-rename-final-egui-dirty.jpg) | [Capture](gpui/dec10-pad-rename-final-gpui-dirty.jpg) |
+| Keep Editing | [Capture](egui/dec10-pad-rename-final-egui-keep.jpg) | [Capture](gpui/dec10-pad-rename-final-gpui-keep.jpg) |
+
+Additional GPUI captures show [invalid-name feedback](gpui/dec10-pad-rename-final-gpui-invalid.jpg), [post-Apply completions](gpui/dec10-pad-rename-final-gpui-applied.jpg), [attached F2](gpui/dec10-pad-rename-final-gpui-f2.jpg), [native F2](gpui/dec10-pad-rename-final-gpui-native-f2.jpg), [the docked document](gpui/dec10-pad-rename-final-gpui-docked.jpg), and [Save As from dirty Close](gpui/dec10-pad-rename-final-gpui-dirty-save-as.jpg).

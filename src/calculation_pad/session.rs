@@ -870,25 +870,42 @@ pub enum EvaluationStatus {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RenamePreview {
-    pub basis: super::EvaluationBasis,
-    pub plan: super::RenamePlan,
+pub struct RenamePreview {
+    pub(crate) basis: super::EvaluationBasis,
+    pub(crate) plan: super::RenamePlan,
     caret: usize,
     replacement: String,
     view: PadViewMetadata,
 }
 
+impl RenamePreview {
+    pub fn occurrence_count(&self) -> usize {
+        self.plan.ranges.len()
+    }
+
+    pub fn affected_lines(&self) -> &[usize] {
+        &self.plan.lines
+    }
+
+    pub fn replacement_source(&self) -> &str {
+        &self.plan.source
+    }
+}
+
 impl CalculationPadSession {
-    pub(crate) fn rename_target(&self, caret: usize) -> Result<(String, super::RenameScope), String> {
+    /// Resolve the binding at a UTF-8 source byte offset.
+    pub fn rename_target(&self, caret: usize) -> Result<(String, super::RenameScope), String> {
         if self.pending.is_some() { return Err("Resolve the pending document transition first.".into()); }
         let source = self.source().ok_or("No document is open.")?;
         super::document::rename::target(source, caret)
     }
-    pub(crate) fn rename_preview_is_current(&self, preview: &RenamePreview) -> bool {
+    /// Whether the preview still describes this source revision and its references.
+    pub fn rename_preview_is_current(&self, preview: &RenamePreview) -> bool {
         self.pending.is_none() && self.evaluation_basis() == Some(preview.basis)
             && self.current.as_ref().is_some_and(|current| current.view == preview.view)
     }
-    pub(crate) fn preview_rename(&self, caret: usize, replacement: &str) -> Result<RenamePreview, String> {
+    /// Prepare and validate a rename without changing the retained document.
+    pub fn preview_rename(&self, caret: usize, replacement: &str) -> Result<RenamePreview, String> {
         let current = self.current.as_ref().ok_or("No document is open.")?;
         if self.pending.is_some() { return Err("Resolve the pending document transition first.".into()); }
         let basis = self.evaluation_basis().ok_or("No document is open.")?;
@@ -908,7 +925,8 @@ impl CalculationPadSession {
         Ok(RenamePreview { basis, plan, caret, replacement: replacement.to_owned(), view: current.view.clone() })
     }
 
-    pub(crate) fn apply_rename(&mut self, preview: &RenamePreview) -> Result<bool, String> {
+    /// Apply a still-current preview as one source and related-reference edit.
+    pub fn apply_rename(&mut self, preview: &RenamePreview) -> Result<bool, String> {
         self.ensure_editable().map_err(|error| error.to_string())?;
         if self.evaluation_basis() != Some(preview.basis) { return Err("The document changed; preview the rename again.".into()); }
         let current = self.current.as_ref().ok_or("No document is open.")?;

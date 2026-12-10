@@ -18,6 +18,8 @@ mod format;
 mod inputs;
 #[path = "calculation_pad_layout.rs"]
 mod layout;
+#[path = "calculation_pad_rename.rs"]
+mod rename;
 #[path = "calculation_pad_watches.rs"]
 mod watches;
 use multi_launcher::calculation_pad::{
@@ -977,6 +979,7 @@ pub(super) struct CalculationPadView {
     source_colors: SourceSyntaxColors,
     floating_body_scroll: ScrollHandle,
     split: layout::State,
+    rename: rename::State,
     attached_collapsed: bool,
     attached_title_focus: FocusHandle,
     results_scroll: ScrollHandle,
@@ -1175,6 +1178,7 @@ impl CalculationPadView {
             source_colors,
             floating_body_scroll: ScrollHandle::new(),
             split: layout::State::default(),
+            rename: rename::State::default(),
             attached_collapsed: false,
             attached_title_focus: cx.focus_handle(),
             results_scroll: ScrollHandle::new(),
@@ -1429,6 +1433,7 @@ impl CalculationPadView {
         }
         self.reset_find(window, cx);
         self.split.reset_geometry();
+        self.rename.clear_menu();
         self.mount = self.owner.attach();
         self.open = true;
         self.host = host;
@@ -1651,7 +1656,7 @@ impl CalculationPadView {
         if self.presentation == target {
             return Err("Calculation Pad already uses that presentation.".into());
         }
-        if self.document_panel != DocumentPanel::Closed
+        if self.rename.is_open() || self.document_panel != DocumentPanel::Closed
             || self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
         {
             self.message = Some("Finish the open document panel before changing windows.".into());
@@ -1680,6 +1685,7 @@ impl CalculationPadView {
             return Err("Calculation Pad has active text composition.".into());
         }
         self.split.cancel_drag();
+        self.rename.clear_menu();
         let focus = self.capture_transition_focus(window, cx);
         let native = self.native.ok_or_else(|| "Calculation Pad has no checked native source window.".to_owned())?;
         self.transition = self.transition.wrapping_add(1).max(1);
@@ -1927,7 +1933,7 @@ impl CalculationPadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.split.saving()
+        if self.rename.is_open() || self.split.saving()
             || !self.open
             || self.transition_pending
             || !self.native_host_receipt.as_ref().is_some_and(|current| {
@@ -2126,6 +2132,7 @@ impl CalculationPadView {
         !self.open
             || self.session.is_none()
             || self.split.saving()
+            || self.rename.is_open()
             || self.pending_copy
             || self.format.busy
             || self.format.document_usage.loading
@@ -2197,7 +2204,7 @@ impl CalculationPadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.split.saving()
+        if self.rename.is_open() || self.split.saving()
             || !self.floating_mount_is_current(mount)
             || !self.root.upgrade().is_some_and(|root| {
                 root.read(cx).floating_workspace.is_mounted(
@@ -2248,7 +2255,12 @@ impl CalculationPadView {
         if self.escape_handled_frame {
             return true;
         }
-        let handled = if self.split.cancel_drag().is_some() {
+        if self.rename.has_active_composition(cx) {
+            return false;
+        }
+        let handled = if self.rename.is_open() {
+            self.close_rename(window, cx)
+        } else if self.split.cancel_drag().is_some() {
             cx.notify();
             true
         } else if self.document_panel != DocumentPanel::Closed {
@@ -2271,7 +2283,7 @@ impl CalculationPadView {
     pub(super) fn has_escape_state(&self, mount: floating_workspace::MountIdentity) -> bool {
         self.floating_mount_is_current(mount)
             && self.config_menu.is_none()
-            && (self.split.drag.is_some() || self.document_panel != DocumentPanel::Closed
+            && (self.rename.is_open() || self.split.drag.is_some() || self.document_panel != DocumentPanel::Closed
                 || self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
                 || self.result_context.is_some()
                 || self.find.is_open())
@@ -2357,6 +2369,7 @@ impl CalculationPadView {
         self.message = message;
         if close_settled {
             self.split.reset_geometry();
+            self.rename.clear_menu();
             self.open = false;
             self.auto_close_delimiter_gate.set(false);
             self.set_document_panel(DocumentPanel::Closed);
@@ -2422,7 +2435,7 @@ impl CalculationPadView {
     }
 
     fn document_command(&mut self, command: DocumentCommand, expected: Option<EvaluationBasis>, expected_pending: Option<calculation_pad::PendingTransition>, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_copy || self.split.saving() || self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || self.format.auto_close_delimiters.loading || self.format.auto_close_delimiters.busy || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
+        if self.rename.is_open() || self.pending_copy || self.split.saving() || self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || self.format.auto_close_delimiters.loading || self.format.auto_close_delimiters.busy || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
             || self.document_panel != DocumentPanel::Closed
                 && matches!(command, DocumentCommand::New | DocumentCommand::Save | DocumentCommand::Close)
             || !document_receipt_current(self.session.as_ref(), expected, expected_pending, self.document_revision, revision) { return; }
@@ -2666,7 +2679,7 @@ impl CalculationPadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<CompletionListReceipt> {
-        if !self.format.completion.baseline.as_ref().is_some_and(|snapshot| snapshot.display.enabled)
+        if self.rename.is_open() || !self.format.completion.baseline.as_ref().is_some_and(|snapshot| snapshot.display.enabled)
             || self.format.completion.loading
             || self.format.completion.busy
             || self.format.completion.uncertain
@@ -3143,7 +3156,7 @@ impl CalculationPadView {
     }
 
     fn parent_actions_available(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.document_panel == DocumentPanel::Closed
+        !self.rename.is_open() && self.document_panel == DocumentPanel::Closed
             && self.session.as_ref().is_some_and(|session| session.pending_transition().is_none())
             && self.config_menu.is_none()
             && self.result_menu.is_none()
@@ -3558,13 +3571,14 @@ impl CalculationPadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.split.saving()
+        if self.rename.is_open() || self.split.saving()
             || self.config_menu.is_some()
             || self.document_panel != DocumentPanel::Closed
             || !self.current(window, cx)
         {
             return false;
         }
+        self.rename.clear_menu();
         self.load_source_display_if_missing(cx);
         self.load_document_usage_if_missing(cx);
         self.load_parameter_hints_if_missing(cx);
@@ -4166,7 +4180,7 @@ impl CalculationPadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !mount.is_current()
+        if self.rename.is_open() || !mount.is_current()
             || !mount.matches(&self.mount)
             || self.visibility.request_revision.load(Ordering::Acquire) != revision
             || self.document_panel != DocumentPanel::Closed
@@ -4650,6 +4664,7 @@ impl CalculationPadView {
         });
     }
     fn set_editor_from_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename.clear_menu();
         self.auto_close_delimiter_gate.set(false);
         self.reset_find_if_document_changed(window, cx);
         let Some(session) = self.session.as_mut() else { return; };
@@ -5250,10 +5265,21 @@ impl CalculationPadView {
         receipt: DocumentPanelReceipt,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut decision = div().flex().flex_wrap().gap_2().child(Label::new("Save changes before continuing?"));
-        for (index, (label, choice)) in [("Save", calculation_pad::TransitionDecision::Save), ("Discard", calculation_pad::TransitionDecision::Discard), ("Cancel", calculation_pad::TransitionDecision::Cancel)].into_iter().enumerate() {
+        let description = match receipt.pending {
+            Some(calculation_pad::PendingTransition::New) => "Save changes before creating a new pad?",
+            Some(calculation_pad::PendingTransition::Open(_)) => "Save changes before opening the selected pad?",
+            Some(calculation_pad::PendingTransition::Close) => "Save changes before closing the Calculation Pad?",
+            None => return div(),
+        };
+        let metrics = appearance::current(cx).metrics;
+        let mut actions = div().flex().flex_wrap().gap(px(metrics.item_spacing_x));
+        for (index, (key, label, choice)) in [
+            ("pad-decision-save", "Save", calculation_pad::TransitionDecision::Save),
+            ("pad-decision-discard", "Discard", calculation_pad::TransitionDecision::Discard),
+            ("pad-decision-cancel", "Keep Editing", calculation_pad::TransitionDecision::Cancel),
+        ].into_iter().enumerate() {
             let action_receipt = receipt.clone();
-            decision = decision.child(Button::new(SharedString::from(format!("pad-decision-{label}"))).label(label)
+            actions = actions.child(Button::new(key).label(label).small().h(px(28.0))
                 .track_focus(&self.document_decision_focus[index])
                 .tab_stop(true)
                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -5271,7 +5297,11 @@ impl CalculationPadView {
                     }
                 })));
         }
-        decision
+        layout::inline_card(cx)
+            .mt(px(8.0)).self_start().max_w_full()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(Label::new("Unsaved changes").id("pad-decision-title")))
+            .child(Label::new(description).id("pad-decision-description"))
+            .child(actions)
     }
 
     fn render_document_usage(
@@ -5659,6 +5689,7 @@ impl Render for CalculationPadView {
         let mono_font_family = cx.theme().mono_font_family.clone();
         let pad_metrics = appearance::current(cx).metrics;
         let mono_font_size = px(pad_metrics.body_text_size);
+        let source_line_height = px(pad_metrics.line_height * (20.0 / 18.0));
         let Some(session) = self.session.as_mut() else {
             return div().id("calculation-pad-busy").key_context("CalculationPad").track_focus(&self.focus)
                 .capture_action(cx.listener(|_, _: &CalculationPadGoToLine, _, cx| cx.stop_propagation()))
@@ -5669,7 +5700,7 @@ impl Render for CalculationPadView {
                     .bg(editor_background)
                     .font_family(mono_font_family.clone())
                     .text_size(mono_font_size)
-                    .line_height(px(pad_metrics.line_height))
+                    .line_height(source_line_height)
                     .readonly(true)
                     .aria_label("Calculation Pad source"))
                 .child(Label::new("Working with the saved Pad…")).into_any_element();
@@ -5689,7 +5720,8 @@ impl Render for CalculationPadView {
         let split_saving = self.split.saving();
         let controls_pending = pending.is_some() || host_transition_pending;
         let document_panel_open = self.document_panel != DocumentPanel::Closed;
-        let parent_controls_pending = controls_pending || document_panel_open;
+        let rename_open = self.rename.is_open();
+        let parent_controls_pending = controls_pending || document_panel_open || rename_open;
         let document_revision = self.document_revision;
         let name = session.current_name().unwrap_or("Untitled").to_owned();
         let dirty = session.is_dirty();
@@ -5716,7 +5748,7 @@ impl Render for CalculationPadView {
         self.watches.reset_for_document(document_incarnation, window, cx);
         let output_watches_panel = if self.watches.visible() {
             if let (Some(snapshot), Some(host)) = (session.output_watches(), watch_host_authority) {
-                let watches_enabled = self.open && !controls_pending && !document_panel_open && !self.pending_copy
+                let watches_enabled = self.open && !parent_controls_pending && !self.pending_copy
                     && !self.admission.is_fenced();
                 let formatted_copy_enabled = !self.format.busy && !self.format.uncertain
                     && !self.format.dirty() && self.format.baseline.is_some();
@@ -5732,7 +5764,9 @@ impl Render for CalculationPadView {
                 ))
             } else { None }
         } else { None };
-        let separator_inset = if editable_inputs_panel.is_some() || output_watches_panel.is_some() {
+        let separator_inset = if rename_open || document_panel_open || pending.is_some() {
+            0.0
+        } else if editable_inputs_panel.is_some() || output_watches_panel.is_some() {
             7.0
         } else {
             14.0
@@ -5741,6 +5775,10 @@ impl Render for CalculationPadView {
             .id("calculation-pad")
             .key_context("CalculationPad")
             .track_focus(&self.focus)
+            .capture_action(cx.listener(|view, action: &rename::RenameClickedVariable, window, cx| {
+                view.open_clicked_rename(action, window, cx);
+                cx.stop_propagation();
+            }))
             .capture_action(cx.listener(|view, _: &CalculationPadGoToLine, window, cx| {
                 if view.pad_child_focus_is_current(window, cx) {
                     if view.parent_actions_available(window, cx) {
@@ -5774,6 +5812,19 @@ impl Render for CalculationPadView {
                     cx.stop_propagation();
                     return;
                 }
+                let modifiers = event.keystroke.modifiers;
+                let handled_rename = !event.is_held && match event.keystroke.key.as_str() {
+                    "f2" if modifiers == Modifiers::default() => view.open_rename_at_caret(window, cx),
+                    "f10" if modifiers == (Modifiers { shift: true, ..Modifiers::default() }) => {
+                        view.open_rename_keyboard_menu(window, cx)
+                    }
+                    _ => false,
+                };
+                if handled_rename {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" && event.keystroke.modifiers == Modifiers::default()
                     && !event.is_held {
                     if view.handle_escape(window, cx, false) {
@@ -5782,7 +5833,7 @@ impl Render for CalculationPadView {
                 }
             }))
             .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Undo, window, cx| {
-                if view.document_panel == DocumentPanel::Closed
+                if !view.rename.is_open() && view.document_panel == DocumentPanel::Closed
                     && view.editor.focus_handle(cx).is_focused(window)
                     && view.current(window, cx)
                     && view.session.as_ref().is_some_and(|session| session.pending_transition().is_none()) {
@@ -5795,7 +5846,7 @@ impl Render for CalculationPadView {
                 }
             }))
             .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Redo, window, cx| {
-                if view.document_panel == DocumentPanel::Closed
+                if !view.rename.is_open() && view.document_panel == DocumentPanel::Closed
                     && view.editor.focus_handle(cx).is_focused(window)
                     && view.current(window, cx)
                     && view.session.as_ref().is_some_and(|session| session.pending_transition().is_none()) {
@@ -5837,7 +5888,7 @@ impl Render for CalculationPadView {
                             .compact()
                             .track_focus(&self.config_focus)
                             .tab_stop(true)
-                            .disabled(host_transition_pending || pending.is_some() || document_panel_open || split_saving)
+                            .disabled(host_transition_pending || pending.is_some() || document_panel_open || split_saving || rename_open)
                             .on_click(cx.listener(move |view, _: &gpui::ClickEvent, window, cx| {
                                 if config_mount.is_current()
                                     && config_mount.matches(&view.mount)
@@ -5881,7 +5932,10 @@ impl Render for CalculationPadView {
         } else if let Some(receipt) = self.document_transition_receipt() {
             panel = panel.child(self.render_document_decision(receipt, cx));
         }
-        if !document_panel_open && let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
+        if !document_panel_open && !rename_open && let Some(find) = self.find_panel(cx) {
+            panel = panel.child(find);
+        }
+        panel = panel.children(self.render_rename(cx));
         let completion_receipt = self.prepare_completion_receipt(window, cx);
         self.set_completion_receipt(completion_receipt.clone(), window, cx);
         let auto_close_enabled = self.format.auto_close_delimiters.baseline
@@ -6010,6 +6064,8 @@ impl Render for CalculationPadView {
             canonical_source.as_deref()?.get(..caret)
                 .map(|prefix| prefix.bytes().filter(|&byte| byte == b'\n').count())
         }).flatten();
+        let rename_editor = self.editor.clone();
+        let rename_view = cx.entity().downgrade();
         let source = div()
             .flex()
             .flex_col()
@@ -6018,18 +6074,25 @@ impl Render for CalculationPadView {
             .min_w_0()
             .gap_1()
             .child(Label::new("Source").text_size(px(17.0)))
-            .child(
+            .child(div().relative().w_full().child(
                 Textarea::new(&self.editor)
                     .small()
                     .h(px(panes.source_height))
                     .overflow_hidden()
+                    .bordered(false)
                     .bg(editor_background)
                     .font_family(mono_font_family)
                     .text_size(mono_font_size)
-                    .line_height(px(pad_metrics.line_height))
+                    .line_height(source_line_height)
                     .readonly(parent_controls_pending)
-                    .aria_label("Calculation Pad source"),
-            )
+                    .tab_index(if rename_open { -1 } else { 0 })
+                    .aria_label("Calculation Pad source")
+                    .context_menu(move |menu, window, cx| {
+                        rename_view.update(cx, |view, cx| {
+                            view.source_rename_menu(menu, &rename_editor, basis, window, cx)
+                        }).unwrap_or_default()
+                    }),
+            ).child(self.render_source_frame(cx)))
             .children(completion_list)
             .children(parameter_hint.map(|text| {
                 Label::new(text)
@@ -6075,11 +6138,14 @@ impl Render for CalculationPadView {
         let results = self.render_results(results, displayed, panes.results_height, source_line, window, cx);
         let grip = self.render_split_grip(&panes, measurement, parent_controls_pending, cx);
         let measure = self.render_split_measurement(cx);
-        let panes = div().relative().flex().items_start().w_full().min_w_0()
+        let panes = div().id("calculation-pad-panes").relative().flex().items_start().w_full().min_w_0()
             .when(axis == layout::Axis::Stacked, |pane| pane.flex_col())
+            .when(rename_open || document_panel_open || pending.is_some(), |pane| pane.opacity(0.52))
+            .when(rename_open, |pane| pane.capture_any_mouse_down(|_, _, cx| cx.stop_propagation()))
             .child(measure)
             .child(source)
             .child(grip)
+            .when(axis == layout::Axis::Stacked, |pane| pane.child(div().h(px(5.0)).flex_shrink_0()))
             .child(results);
         panel = panel
             .child(div().w_full().mt(px(separator_inset)).h(px(1.0)).bg(cx.theme().border))

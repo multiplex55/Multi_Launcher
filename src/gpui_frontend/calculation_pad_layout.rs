@@ -106,7 +106,7 @@ impl Measurement {
                 axis,
                 source: self.width,
                 results: self.width,
-                source_height: ((source - 36.0).max(70.0) - reserved).max(35.0),
+                source_height: ((source - 31.0).max(70.0) - reserved).max(35.0),
                 results_height: (results - 36.0).max(70.0),
                 grip_length: self.width,
             },
@@ -243,7 +243,56 @@ impl State {
     }
 }
 
+pub(super) fn inline_card(cx: &App) -> Div {
+    let metrics = appearance::current(cx).metrics;
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(metrics.item_spacing_y))
+        .p(px(metrics.panel_padding))
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded(px(4.0))
+}
+
 impl CalculationPadView {
+    pub(super) fn render_source_frame(&self, cx: &App) -> impl IntoElement + use<> {
+        let editor = self.editor.clone();
+        let palette = appearance::current(cx).palette;
+        let idle = appearance::to_hsla(palette.control_border);
+        let focused = appearance::to_hsla(palette.selection_border);
+        canvas(
+            |_, _, _| (),
+            move |mut bounds, _, window, cx| {
+                let state = editor.read(cx);
+                if let Some(gutter) = state
+                    .line_number_gutter_width()
+                    .filter(|width| *width > px(0.0))
+                {
+                    let inset = (state.input_bounds().left() - bounds.left() + gutter - px(4.0))
+                        .clamp(px(0.0), bounds.size.width);
+                    bounds.origin.x += inset;
+                    bounds.size.width -= inset;
+                }
+                let stroke = if editor.focus_handle(cx).is_focused(window) {
+                    focused
+                } else {
+                    idle
+                };
+                window.paint_quad(gpui::quad(
+                    bounds,
+                    px(4.0),
+                    gpui::transparent_black(),
+                    px(1.0),
+                    stroke,
+                    gpui::BorderStyle::Solid,
+                ));
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
     pub(super) fn split_fallback(&self, window: &Window) -> Measurement {
         let viewport = window.viewport_size();
         let body = self.floating_body_scroll.bounds().size;
