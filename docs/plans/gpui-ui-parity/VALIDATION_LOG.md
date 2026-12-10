@@ -2323,3 +2323,7 @@ Windows Nextest run `6e44bcdb-6ecf-454e-bee8-313c56d9d7b0` passed all nine selec
 ## Paired Parameter hints and Watch placement reconciliation
 
 The grouped frontend run `de3acd41-1f01-434c-b158-297fa4f124c9` passed all 21 selected launcher cases. Native Windows candidate `238543ECD026CBD0522CB54E3213724F46F34DB19F2FCE389632633C62950C98` verified caret-only changes, comment and focus suppression, Pop Out/Dock and checked preference restart and stock readback. Watch Copy feedback stayed below the card and a disabled remove target left the Save As Name focus and canonical rows intact. The final locked build `E4E0C4776CA2DB3A3192EC4A9E0A751E06CC62023126B02DED0E76C452079E11` wrapped the same authored signature under Source in both modes at full size and in a compact attached GPUI Pad. [Hints](evidence/visual/calculation-pad/README.md#paired-parameter-hints) · [Watch reconciliation](evidence/visual/calculation-pad/README.md#paired-output-watches)
+
+## Calculation Pad shared Completions
+
+Windows Nextest run `d1eac0b9-1cb7-4530-bc83-b3260a56ee64` passed all 28 selected cases with the checked-in exit-status-preserving wrapper. Coverage includes shared UTF-8 replacement, call suffixes, comments, callback shadowing, stock editor completion and parameter hints, and checked writes for Completions, Parameter hints and Document Usage. GPUI interaction and paired visual acceptance remain open. [Stock Completions reference](evidence/visual/calculation-pad/README.md#stock-completions)

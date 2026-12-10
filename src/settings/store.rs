@@ -26,6 +26,8 @@ pub use calculation_pad_format::{
     CalculationPadFormatAcknowledgement, CalculationPadFormatError, CalculationPadFormatSnapshot,
     CalculationPadParameterHints, CalculationPadParameterHintsAcknowledgement,
     CalculationPadParameterHintsError, CalculationPadParameterHintsSnapshot,
+    CalculationPadCompletion, CalculationPadCompletionAcknowledgement,
+    CalculationPadCompletionError, CalculationPadCompletionSnapshot,
     CalculationPadResultFormat, CalculationPadSourceDisplay,
     CalculationPadSourceDisplayAcknowledgement, CalculationPadSourceDisplayError,
     CalculationPadSourceDisplaySnapshot,

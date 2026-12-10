@@ -74,6 +74,20 @@ impl From<CalculationPadDisplayPreferences> for CalculationPadParameterHints {
     }
 }
 
+/// Whether Calculation Pad offers source completions while editing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalculationPadCompletion {
+    pub enabled: bool,
+}
+
+impl From<CalculationPadDisplayPreferences> for CalculationPadCompletion {
+    fn from(value: CalculationPadDisplayPreferences) -> Self {
+        Self {
+            enabled: value.completion,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalculationPadFormatSnapshot {
     pub display: CalculationPadDisplayPreferences,
@@ -164,14 +178,22 @@ pub struct CalculationPadParameterHintsSnapshot {
     baseline: CalculationPadDisplayBooleanSnapshot,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalculationPadCompletionSnapshot {
+    pub display: CalculationPadCompletion,
+    baseline: CalculationPadDisplayBooleanSnapshot,
+}
+
 const SOURCE_DISPLAY_KEYS: [&str; 2] = ["line_numbers", "word_wrap"];
 const DOCUMENT_USAGE_KEY: &str = "show_document_usage";
 const PARAMETER_HINTS_KEY: &str = "parameter_hints";
+const COMPLETION_KEY: &str = "completion";
 
 #[derive(Clone, Copy)]
 enum CalculationPadDisplayBooleanField {
     DocumentUsage,
     ParameterHints,
+    Completion,
 }
 
 impl CalculationPadDisplayBooleanField {
@@ -179,6 +201,7 @@ impl CalculationPadDisplayBooleanField {
         match self {
             Self::DocumentUsage => DOCUMENT_USAGE_KEY,
             Self::ParameterHints => PARAMETER_HINTS_KEY,
+            Self::Completion => COMPLETION_KEY,
         }
     }
 
@@ -186,6 +209,7 @@ impl CalculationPadDisplayBooleanField {
         match self {
             Self::DocumentUsage => display.show_document_usage,
             Self::ParameterHints => display.parameter_hints,
+            Self::Completion => display.completion,
         }
     }
 
@@ -193,6 +217,7 @@ impl CalculationPadDisplayBooleanField {
         match self {
             Self::DocumentUsage => "Calculation Pad document usage visibility",
             Self::ParameterHints => "Calculation Pad parameter hints",
+            Self::Completion => "Calculation Pad completion",
         }
     }
 }
@@ -240,6 +265,12 @@ pub struct CalculationPadDocumentUsageAcknowledgement {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalculationPadParameterHintsAcknowledgement {
     pub snapshot: CalculationPadParameterHintsSnapshot,
+    pub persisted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalculationPadCompletionAcknowledgement {
+    pub snapshot: CalculationPadCompletionSnapshot,
     pub persisted: bool,
 }
 
@@ -323,6 +354,32 @@ impl std::fmt::Display for CalculationPadParameterHintsError {
 
 impl std::error::Error for CalculationPadParameterHintsError {}
 
+#[derive(Debug)]
+pub enum CalculationPadCompletionError {
+    Canceled,
+    Conflict,
+    Store(String),
+    CommittedUnverified(String),
+}
+
+impl std::fmt::Display for CalculationPadCompletionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Canceled => f.write_str("Calculation Pad completion save was canceled"),
+            Self::Conflict => f.write_str(
+                "Calculation Pad completion setting changed; reload before saving",
+            ),
+            Self::Store(error) => f.write_str(error),
+            Self::CommittedUnverified(error) => write!(
+                f,
+                "Calculation Pad completion setting was saved but could not be verified: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CalculationPadCompletionError {}
+
 enum Root {
     Object(RawSettingsObject),
     Positional(Vec<Box<serde_json::value::RawValue>>),
@@ -389,6 +446,17 @@ impl From<DisplayBooleanSaveError> for CalculationPadDocumentUsageError {
 }
 
 impl From<DisplayBooleanSaveError> for CalculationPadParameterHintsError {
+    fn from(error: DisplayBooleanSaveError) -> Self {
+        match error {
+            DisplayBooleanSaveError::Canceled => Self::Canceled,
+            DisplayBooleanSaveError::Conflict => Self::Conflict,
+            DisplayBooleanSaveError::Store(error) => Self::Store(error),
+            DisplayBooleanSaveError::CommittedUnverified(error) => Self::CommittedUnverified(error),
+        }
+    }
+}
+
+impl From<DisplayBooleanSaveError> for CalculationPadCompletionError {
     fn from(error: DisplayBooleanSaveError) -> Self {
         match error {
             DisplayBooleanSaveError::Canceled => Self::Canceled,
@@ -668,6 +736,33 @@ fn inspect_parameter_hints(
     ))
 }
 
+fn inspect_completion(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    root: &Root,
+) -> anyhow::Result<(
+    CalculationPadCompletionSnapshot,
+    usize,
+    Vec<(String, Box<serde_json::value::RawValue>)>,
+)> {
+    let (baseline, position, fields) = inspect_display_boolean(
+        path,
+        bytes,
+        root,
+        CalculationPadDisplayBooleanField::Completion,
+    )?;
+    Ok((
+        CalculationPadCompletionSnapshot {
+            display: CalculationPadCompletion {
+                enabled: baseline.value,
+            },
+            baseline,
+        },
+        position,
+        fields,
+    ))
+}
+
 impl Settings {
     pub fn calculation_pad_format_snapshot(
         path: impl AsRef<Path>,
@@ -759,6 +854,29 @@ impl Settings {
         save_parameter_hints(path.as_ref(), baseline, desired, None, current)
     }
 
+    pub fn calculation_pad_completion_snapshot(
+        path: impl AsRef<Path>,
+    ) -> Result<CalculationPadCompletionSnapshot, CalculationPadCompletionError> {
+        let path = path.as_ref();
+        let _guard = transaction_guard();
+        let bytes = source(path)
+            .map_err(|error| CalculationPadCompletionError::Store(error.to_string()))?;
+        let root = parse_root(bytes.as_deref())
+            .map_err(|error| CalculationPadCompletionError::Store(error.to_string()))?;
+        inspect_completion(path, bytes.as_deref(), &root)
+            .map(|value| value.0)
+            .map_err(|error| CalculationPadCompletionError::Store(error.to_string()))
+    }
+
+    pub fn save_calculation_pad_completion_checked(
+        path: impl AsRef<Path>,
+        baseline: &CalculationPadCompletionSnapshot,
+        desired: CalculationPadCompletion,
+        current: impl Fn() -> bool,
+    ) -> Result<CalculationPadCompletionAcknowledgement, CalculationPadCompletionError> {
+        save_completion(path.as_ref(), baseline, desired, None, current)
+    }
+
     pub(crate) fn save_calculation_pad_source_display_cancellable(
         path: &Path,
         baseline: &CalculationPadSourceDisplaySnapshot,
@@ -796,6 +914,19 @@ impl Settings {
             return Err(CalculationPadParameterHintsError::Canceled);
         }
         save_parameter_hints(path, baseline, desired, Some(token), current)
+    }
+
+    pub(crate) fn save_calculation_pad_completion_cancellable(
+        path: &Path,
+        baseline: &CalculationPadCompletionSnapshot,
+        desired: CalculationPadCompletion,
+        token: &SettingsBooleanSaveToken,
+        current: impl Fn() -> bool,
+    ) -> Result<CalculationPadCompletionAcknowledgement, CalculationPadCompletionError> {
+        if !token.mark_waiting_for_settings() {
+            return Err(CalculationPadCompletionError::Canceled);
+        }
+        save_completion(path, baseline, desired, Some(token), current)
     }
 
     pub(crate) fn save_calculation_pad_format_cancellable(
@@ -1031,6 +1162,36 @@ fn save_parameter_hints(
     Ok(CalculationPadParameterHintsAcknowledgement {
         snapshot: CalculationPadParameterHintsSnapshot {
             display: CalculationPadParameterHints {
+                enabled: baseline.value,
+            },
+            baseline,
+        },
+        persisted,
+    })
+}
+
+fn save_completion(
+    path: &Path,
+    baseline: &CalculationPadCompletionSnapshot,
+    desired: CalculationPadCompletion,
+    token: Option<&SettingsBooleanSaveToken>,
+    current: impl Fn() -> bool,
+) -> Result<CalculationPadCompletionAcknowledgement, CalculationPadCompletionError> {
+    if baseline.display.enabled != baseline.baseline.value {
+        return Err(CalculationPadCompletionError::Conflict);
+    }
+    let (baseline, persisted) = save_display_boolean(
+        path,
+        &baseline.baseline,
+        CalculationPadDisplayBooleanField::Completion,
+        desired.enabled,
+        token,
+        current,
+    )
+    .map_err(CalculationPadCompletionError::from)?;
+    Ok(CalculationPadCompletionAcknowledgement {
+        snapshot: CalculationPadCompletionSnapshot {
+            display: CalculationPadCompletion {
                 enabled: baseline.value,
             },
             baseline,
@@ -1405,6 +1566,92 @@ mod tests {
             Err(CalculationPadParameterHintsError::Conflict)
         ));
         assert_eq!(std::fs::read(&path).unwrap().as_slice(), ambiguous_competitor);
+    }
+
+    #[test]
+    fn completion_save_merges_other_display_and_opaque_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"foreign":true,"calculation_pad_display":{"completion":true,"parameter_hints":true,"show_document_usage":true,"line_numbers":true,"word_wrap":false,"number_mode":"Auto","opaque":{"duplicate":1,"duplicate":2}}}"#,
+        )
+        .unwrap();
+        let baseline = Settings::calculation_pad_completion_snapshot(&path).unwrap();
+        assert!(baseline.display.enabled);
+        std::fs::write(
+            &path,
+            br#"{"foreign":true,"later":true,"calculation_pad_display":{"completion":true,"parameter_hints":false,"show_document_usage":false,"line_numbers":false,"word_wrap":true,"number_mode":"Fixed","opaque":{"duplicate":1,"duplicate":2},"editor_extension":{"mode":"compact"}}}"#,
+        )
+        .unwrap();
+
+        let desired = CalculationPadCompletion { enabled: false };
+        let acknowledgement = Settings::save_calculation_pad_completion_checked(
+            &path,
+            &baseline,
+            desired,
+            || true,
+        )
+        .unwrap();
+        assert!(acknowledgement.persisted);
+        assert_eq!(acknowledgement.snapshot.display, desired);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""foreign":true"#));
+        assert!(text.contains(r#""later":true"#));
+        assert!(text.contains(r#""completion":false"#));
+        assert!(text.contains(r#""parameter_hints":false"#));
+        assert!(text.contains(r#""show_document_usage":false"#));
+        assert!(text.contains(r#""line_numbers":false"#));
+        assert!(text.contains(r#""word_wrap":true"#));
+        assert!(text.contains(r#""number_mode":"Fixed""#));
+        assert!(text.contains(r#""editor_extension":{"mode":"compact"}"#));
+        assert!(text.contains(r#""duplicate":1,"duplicate":2"#));
+    }
+
+    #[test]
+    fn completion_save_rejects_stale_and_ambiguous_raw_baselines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"calculation_pad_display":{"completion":true,"parameter_hints":true}}"#,
+        )
+        .unwrap();
+        let baseline = Settings::calculation_pad_completion_snapshot(&path).unwrap();
+        let stale = br#"{"calculation_pad_display":{"completion":false,"parameter_hints":false}}"#;
+        std::fs::write(&path, stale).unwrap();
+        assert!(matches!(
+            Settings::save_calculation_pad_completion_checked(
+                &path,
+                &baseline,
+                CalculationPadCompletion { enabled: false },
+                || true,
+            ),
+            Err(CalculationPadCompletionError::Conflict)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), stale);
+
+        std::fs::write(
+            &path,
+            br#"{"calculation_pad_display":{"completion":false,"completion":false}}"#,
+        )
+        .unwrap();
+        let baseline = Settings::calculation_pad_completion_snapshot(&path).unwrap();
+        assert!(!baseline.display.enabled);
+        let changed_ambiguous =
+            br#"{"calculation_pad_display":{"completion":false,"completion":false,"extension":true}}"#;
+        std::fs::write(&path, changed_ambiguous).unwrap();
+        assert!(matches!(
+            Settings::save_calculation_pad_completion_checked(
+                &path,
+                &baseline,
+                CalculationPadCompletion { enabled: false },
+                || true,
+            ),
+            Err(CalculationPadCompletionError::Conflict)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), changed_ambiguous);
     }
 
     #[test]

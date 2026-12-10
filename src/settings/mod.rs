@@ -34,6 +34,8 @@ pub use store::{
     CalculationPadDocumentUsageError, CalculationPadDocumentUsageSnapshot,
     CalculationPadParameterHints, CalculationPadParameterHintsAcknowledgement,
     CalculationPadParameterHintsError, CalculationPadParameterHintsSnapshot,
+    CalculationPadCompletion, CalculationPadCompletionAcknowledgement,
+    CalculationPadCompletionError, CalculationPadCompletionSnapshot,
     CalculationPadFormatAcknowledgement, CalculationPadFormatError, CalculationPadFormatSnapshot,
     CalculationPadResultFormat, CalculationPadSourceDisplay,
     CalculationPadSourceDisplayAcknowledgement, CalculationPadSourceDisplayError,

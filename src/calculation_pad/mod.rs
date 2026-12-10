@@ -8,6 +8,7 @@ mod calendar;
 mod chart;
 pub(crate) use chart::{ChartDefinition, ChartSource};
 mod comparison;
+mod completions;
 mod copy;
 pub use copy::copy_all_results;
 mod dependencies;
@@ -54,6 +55,7 @@ pub use comparison::{
     ComparisonContext, ComparisonRelation, ComparisonRequest, ComparisonResult,
     ComparisonResultRef, ComparisonRow, ComparisonSide, ComparisonSlot,
 };
+pub use completions::{CalculationPadSuggestion, completion_suggestions};
 pub use dependencies::{DependencyLocation, DependencyRow, DependencySnapshot};
 pub use document::{
     CalculationDocument, CalculationEvaluation, CalculationLineResult, CalculationValue, EvaluationUsage,
