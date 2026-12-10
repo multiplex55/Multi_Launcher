@@ -2661,7 +2661,7 @@ struct RootWindow {
     external_drop: external_drop::State,
     bookmark_authoring: bookmark_authoring::State,
     plugin_editor: Option<Entity<plugin_editor::PluginEditorView>>,
-    plugin_editor_initial_mount: Option<floating_workspace::MountIdentity>,
+    plugin_editor_initial_entry: Option<plugin_editor::InitialEntry>,
     plugin_editor_popup: Option<utility_mount::UtilityPopup>,
     plugin_editor_retiring: Vec<RetiringHashWindow>,
     plugin_membership_pending: Option<multi_launcher::settings::StatelessPlugin>,
@@ -7192,11 +7192,14 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, multi_manager_paths::FLOATING_DEFAULT_SIZE),
             )),
-            floating_workspace::FloatingWindowKey::PluginEditor => Some((
-                plugin_editor::FLOATING_MIN_SIZE,
-                note_editor::FLOATING_MAX_SIZE,
-                self.floating_workspace.preferred_size(key, plugin_editor::FLOATING_DEFAULT_SIZE),
-            )),
+            floating_workspace::FloatingWindowKey::PluginEditor => {
+                let available = self.floating_move_viewport(key);
+                Some((
+                    plugin_editor::FLOATING_MIN_SIZE,
+                    note_editor::FLOATING_MAX_SIZE,
+                    self.floating_workspace.preferred_size(key, plugin_editor::default_attached_size(available)),
+                ))
+            }
             floating_workspace::FloatingWindowKey::Settings => {
                 let available = self
                     .floating_workspace
@@ -11763,6 +11766,30 @@ impl RootWindow {
         cx.notify();
     }
 
+    fn open_plugin_editor_exact(
+        &mut self,
+        target: multi_launcher::settings_editor::catalog::BuiltinPluginEditorControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !plugin_editor::exact_target_available(self, &target)
+            || self.restart_admission.is_fenced()
+        {
+            return;
+        }
+        self.open_plugin_editor(window, cx);
+        if let Some(view) = self.plugin_editor.as_ref()
+            && view.read(cx).open() && !view.read(cx).rehosting()
+        {
+            view.update(cx, |view, cx| {
+                view.queue_exact_reveal(target, cx);
+                if !view.popout() {
+                    view.focus_host(window, cx);
+                }
+            });
+        }
+    }
+
     fn open_plugin_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.floating_workspace_host_is_current()
             || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
@@ -11801,7 +11828,10 @@ impl RootWindow {
         self.floating_workspace.mount(plugin_editor::FLOATING_KEY, mount);
         self.raise_floating_workspace_window(plugin_editor::FLOATING_KEY, mount, window, cx);
         if opening {
-            self.plugin_editor_initial_mount = Some(mount);
+            self.plugin_editor_initial_entry = Some(plugin_editor::InitialEntry {
+                mount,
+                visibility_revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            });
             self.schedule_plugin_editor_initial_entry(window, cx);
         }
         cx.notify();
@@ -11813,24 +11843,99 @@ impl RootWindow {
         {
             return;
         }
-        let Some(mount) = self.plugin_editor_initial_mount.take() else { return; };
-        if !self.floating_workspace_mount_is_current(plugin_editor::FLOATING_KEY, mount, cx) {
-            return;
+        let Some(entry) = self.plugin_editor_initial_entry else { return; };
+        let root = cx.weak_entity();
+        window.on_next_frame(move |window, app| {
+            Self::deliver_plugin_editor_initial_entry(root, entry, true, window, app);
+        });
+    }
+
+    fn plugin_editor_initial_entry_pending(&self, mount: floating_workspace::MountIdentity) -> bool {
+        self.plugin_editor_initial_entry.is_some_and(|entry| entry.matches(
+            Some(mount), self.root_visibility.request_revision.load(Ordering::Acquire),
+        ))
+    }
+
+    fn deliver_plugin_editor_initial_entry(
+        root: WeakEntity<Self>,
+        entry: plugin_editor::InitialEntry,
+        may_retry: bool,
+        window: &mut Window,
+        app: &mut App,
+    ) {
+        let Ok(Some((view, popout))) = root.update(app, |root, cx| {
+            root.prepare_plugin_editor_initial_entry(entry, may_retry, window, cx)
+        }) else { return; };
+
+        // Rehosting and loading both resolve the RootWindow from the view.
+        // Keep the opening receipt outstanding until this checked handoff
+        // has started work, but run it after the root's borrow ends.
+        view.update(app, |view, cx| {
+            if view.floating_mount_is_current(entry.mount) {
+                if !popout || !view.request_rehost(true, window, cx) {
+                    view.load_membership(window, cx);
+                }
+                cx.notify();
+            }
+        });
+        let _ = root.update(app, |root, _| {
+            if root.plugin_editor_initial_entry == Some(entry) {
+                root.plugin_editor_initial_entry = None;
+            }
+        });
+    }
+
+    fn prepare_plugin_editor_initial_entry(
+        &mut self,
+        entry: plugin_editor::InitialEntry,
+        may_retry: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<plugin_editor::PluginEditorView>, bool)> {
+        if self.plugin_editor_initial_entry != Some(entry) {
+            return None;
         }
-        let Some(view) = self.plugin_editor.as_ref() else { return; };
+        let Some(view) = self.plugin_editor.clone() else {
+            self.plugin_editor_initial_entry = None;
+            return None;
+        };
+        let Some(native) = self.native_window else {
+            self.plugin_editor_initial_entry = None;
+            return None;
+        };
+        if !entry.matches(
+            self.floating_workspace.mounted_identity(plugin_editor::FLOATING_KEY),
+            self.root_visibility.request_revision.load(Ordering::Acquire),
+        ) || self.restart_admission.is_fenced()
+            || !self.floating_workspace_mount_is_current(plugin_editor::FLOATING_KEY, entry.mount, cx)
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native)
+            || !json_utility::native_host_current(&self.root_visibility, entry.visibility_revision, Some(native), false)
+            || window.has_active_dialog(cx)
+        {
+            self.plugin_editor_initial_entry = None;
+            return None;
+        }
+        if self.file_menu_open || self.settings_menu_open || self.help_menu_open {
+            return None;
+        }
         let prefers_popup = UtilityToolKey::parse(plugin_editor::host::KEY).ok().is_some_and(|key| {
             self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout)
         });
-        let weak = view.downgrade();
-        window.defer(cx, move |window, app| {
-            let _ = weak.update(app, |view, cx| {
-                if view.floating_mount_is_current(mount)
-                    && (!prefers_popup || !view.request_rehost(true, window, cx))
-                {
-                    view.load_membership(window, cx);
-                }
-            });
-        });
+        let focused = self.floating_workspace.focused_window() == Some(plugin_editor::FLOATING_KEY)
+            && view.read(cx).initial_entry_focus_is_current(window, cx);
+        let activation_pending = current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active();
+        if activation_pending || (prefers_popup && !focused && may_retry) {
+            if may_retry {
+                let root = cx.weak_entity();
+                window.on_next_frame(move |window, app| {
+                    Self::deliver_plugin_editor_initial_entry(root, entry, false, window, app);
+                });
+            }
+            return None;
+        }
+        Some((view, prefers_popup && focused))
     }
 
     fn open_file_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -19627,7 +19732,7 @@ pub(crate) fn run_foundation_window(
                 external_drop: external_drop::State::default(),
                 bookmark_authoring: bookmark_authoring::State::default(),
                 plugin_editor: None,
-                plugin_editor_initial_mount: None,
+                plugin_editor_initial_entry: None,
                 plugin_editor_popup: None,
                 plugin_editor_retiring: Vec::new(),
                 plugin_membership_pending: None,
@@ -20212,6 +20317,7 @@ pub(crate) fn run_foundation_window(
                 cx.observe_window_activation(window, |root, window, cx| {
                     if window.is_window_active() {
                         root.defer_queued_drop_alias(window, cx);
+                        root.schedule_plugin_editor_initial_entry(window, cx);
                         if let Some(view) = root.clipboard_modify_view.clone().filter(|view| view.read(cx).is_mounted_in(window.window_handle().window_id(), false)) {
                             let receipt = view.read(cx).mount_receipt();
                             let weak = view.downgrade();

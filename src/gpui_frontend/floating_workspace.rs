@@ -209,6 +209,8 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::MultiManagerPaths
                 | FloatingWindowKey::CalculationPad
                 | FloatingWindowKey::Settings
+                | FloatingWindowKey::PluginEditor
+                | FloatingWindowKey::MouseGestureSettings
                 | FloatingWindowKey::TodoView
         )
     }
@@ -250,7 +252,11 @@ impl FloatingWorkspace {
                 window.mount?;
                 window.client_rect
             });
-            let (x, y) = automatic_client_position(available, visible);
+            let (x, y) = match key {
+                FloatingWindowKey::PluginEditor => (0.0, 16.0),
+                FloatingWindowKey::MouseGestureSettings => (16.0, 16.0),
+                _ => automatic_client_position(available, visible),
+            };
             self.windows[index].x = x;
             self.windows[index].y = y;
         }

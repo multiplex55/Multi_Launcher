@@ -1,7 +1,13 @@
 //! Scoped transient Settings search and navigation to mounted controls.
 use super::*;
 use settings_editor::MainSection;
-use multi_launcher::settings_editor::catalog::{SettingsCatalog, ids};
+use multi_launcher::settings_editor::catalog::{BuiltinPluginEditorControl, SettingsCatalog, ids};
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum SearchTarget {
+    Main(Target),
+    Plugin(BuiltinPluginEditorControl),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Target {
@@ -197,6 +203,7 @@ impl DeliverySerial {
 enum SearchAvailability {
     Enabled,
     MalformedNoteOptions,
+    PluginRequiresEnabled,
 }
 
 impl SearchAvailability {
@@ -204,6 +211,7 @@ impl SearchAvailability {
         match self {
             Self::Enabled => None,
             Self::MalformedNoteOptions => Some("Stored Notes options are malformed; edit the stored value before changing this option. The original value is preserved."),
+            Self::PluginRequiresEnabled => None,
         }
     }
 }
@@ -227,8 +235,9 @@ pub(super) struct SettingsNavigation {
     delivery_serial: DeliverySerial,
     enter_latched: bool,
     focus: FocusHandle,
-    results_focus: HashMap<Target, FocusHandle>,
+    results_focus: HashMap<SearchTarget, FocusHandle>,
     catalog: SettingsCatalog,
+    plugin_catalog: std::cell::OnceCell<SettingsCatalog>,
 }
 impl SettingsNavigation {
     pub(super) fn new(
@@ -283,6 +292,7 @@ impl SettingsNavigation {
             focus: cx.focus_handle(),
             results_focus: HashMap::new(),
             catalog: SettingsCatalog::default(),
+            plugin_catalog: std::cell::OnceCell::new(),
         }
     }
     pub(super) fn retire(&mut self) {
@@ -428,7 +438,7 @@ impl SettingsNavigation {
         true
     }
 
-    fn matches(&self, cx: &App) -> Vec<(Target, String, SearchAvailability)> {
+    fn matches(&self, cx: &App) -> Vec<(SearchTarget, String, SearchAvailability)> {
         let Some(root) = self.root.upgrade() else {
             return Vec::new();
         };
@@ -445,15 +455,30 @@ impl SettingsNavigation {
             view.read(cx).note_external_open_is_malformed()
         });
         let mut seen = HashSet::new();
-        self.catalog
+        let mut matches: Vec<_> = self.catalog
             .search(query.as_str())
             .into_iter()
             .filter_map(|entry| {
                 let target = Target::from_id(entry.id.as_str())?;
                 let availability = search_result_availability(target, target_available(root, target, cx), note_options_malformed)?;
-                seen.insert(target).then(|| (target, entry.label.clone(), availability))
+                seen.insert(target).then(|| (SearchTarget::Main(target), entry.label.clone(), availability))
             })
-            .collect()
+            .collect();
+        let catalog = self.plugin_catalog.get_or_init(|| {
+            SettingsCatalog::for_installed_builtins(root.search_catalog.providers.plugins())
+        });
+        matches.extend(catalog.search(query.as_str()).into_iter().filter_map(|entry| {
+            let target = SettingsCatalog::plugin_editor_control(entry)?;
+            plugin_editor::exact_target_installed(root, &target).then(|| {
+                let availability = if plugin_editor::exact_target_available(root, &target) {
+                    SearchAvailability::Enabled
+                } else {
+                    SearchAvailability::PluginRequiresEnabled
+                };
+                (SearchTarget::Plugin(target), entry.label.clone(), availability)
+            })
+        }));
+        matches
     }
 }
 
@@ -466,7 +491,7 @@ fn navigate(
     epoch: u64,
     serial: u64,
     expected_query: String,
-    target: Target,
+    target: SearchTarget,
     focus: FocusHandle,
     window: &mut Window,
     app: &mut App,
@@ -488,11 +513,9 @@ fn navigate(
         nav_state.query_epoch,
         &expected_query,
         nav_state.input.read(app).value().as_str(),
-    ) || !nav_state
-        .catalog
-        .search(&expected_query)
-        .iter()
-        .any(|entry| Target::from_id(entry.id.as_str()) == Some(target))
+    ) || !nav_state.matches(app).iter().any(|(current, _, availability)| {
+        current == &target && *availability == SearchAvailability::Enabled
+    })
     {
         return;
     }
@@ -500,8 +523,7 @@ fn navigate(
         return;
     }
     let state = root_entity.read(app);
-    if !target_available(state, target, app)
-        || !state.settings_operation_visible_current(
+    if !state.settings_operation_visible_current(
             &receipt,
             nav.entity_id(),
             &nav_state.mount,
@@ -524,6 +546,33 @@ fn navigate(
     {
         return;
     }
+    let target = match target {
+        SearchTarget::Main(target) => target,
+        SearchTarget::Plugin(target) => {
+            let origin = window.window_handle().window_id();
+            let plugin_root = root_entity.clone();
+            let Some(launcher) = state.root_window else { return; };
+            if launcher.window_id() == origin {
+                root_entity.update(app, |root, cx| root.open_plugin_editor_exact(target, window, cx));
+            } else {
+                // Validate the initiating Settings host above before crossing into
+                // the launcher host that owns Plugin Settings.
+                let _ = update_kit_window_content(launcher, &plugin_root, app, |root, launcher, cx| {
+                    if root.settings_editor.is_current(frame_mount)
+                        && root.settings_editor.shell_receipt().is_some_and(|shell| {
+                            root.settings_shell_host_current(&shell, origin, cx)
+                        })
+                        && let Some(native) = root.native_window
+                        && checked_native_window(launcher).ok().flatten() == Some(native)
+                        && activate_native_window(native).is_ok()
+                    {
+                        root.open_plugin_editor_exact(target, launcher, cx);
+                    }
+                });
+            }
+            return;
+        }
+    };
     focus.focus(window, app);
     let section = target.main_section();
     let revision = root_entity.update(app, |root, cx| {
@@ -661,7 +710,7 @@ impl Render for SettingsNavigation {
         let matches = self.matches(cx);
         for (target, _, _) in &matches {
             self.results_focus
-                .entry(*target)
+                .entry(target.clone())
                 .or_insert_with(|| cx.focus_handle());
         }
         let epoch = self.query_epoch;
@@ -697,11 +746,18 @@ impl Render for SettingsNavigation {
             panel = panel.child(Label::new("No available settings match."));
         }
         for (target, label, availability) in matches.into_iter().take(16) {
-            if let Some(reason) = availability.disabled_reason() {
-                panel = panel.child(div().flex().flex_col().gap_1()
+            let row_id = SharedString::from(format!("settings-result-row-{target:?}"));
+            if availability != SearchAvailability::Enabled {
+                let reason = match (&target, availability) {
+                    (SearchTarget::Plugin(plugin), SearchAvailability::PluginRequiresEnabled) => {
+                        format!("Enable {} in Plugin Settings first", plugin.name)
+                    }
+                    _ => availability.disabled_reason().unwrap_or("").to_owned(),
+                };
+                panel = panel.child(div().id(row_id).flex().flex_col().gap_1()
                     .child(Button::new(SharedString::from(format!("settings-result-{target:?}")))
                         .label(label).disabled(true).tab_stop(false))
-                    .child(Label::new(reason)));
+                    .child(Label::new(reason).id("prerequisite")));
                 continue;
             }
             let Some(focus) = self.results_focus.get(&target).cloned() else {
@@ -713,8 +769,13 @@ impl Render for SettingsNavigation {
             let root = self.root.clone();
             let host = self.host.clone();
             let frame_mount = self.frame_mount;
-            panel = panel.child(
-                Button::new(SharedString::from(format!("settings-result-{target:?}")))
+            let plugin_description = match &target {
+                SearchTarget::Main(_) => None,
+                SearchTarget::Plugin(target) => self.plugin_catalog.get()
+                    .and_then(|catalog| catalog.entry(target.id.as_str()))
+                    .map(|entry| (target.name.clone(), entry.help.clone(), entry.synonyms.join(", "))),
+            };
+            let button = Button::new(SharedString::from(format!("settings-result-{target:?}")))
                     .label(label)
                     .tab_stop(true)
                     .track_focus(&focus)
@@ -743,7 +804,9 @@ impl Render for SettingsNavigation {
                         if !navigation_receipt_current(
                             &issued, &current.mount, epoch, current.query_epoch, &expected_query,
                             current.input.read(app).value().as_str(),
-                        ) || !target_available(root_entity.read(app), target, app) {
+                        ) || !current.matches(app).iter().any(|(candidate, _, availability)| {
+                            candidate == &target && *availability == SearchAvailability::Enabled
+                        }) {
                             return;
                         }
                         let serial = nav.update(app, |view, _| view.delivery_serial.issue());
@@ -752,11 +815,21 @@ impl Render for SettingsNavigation {
                         let issued = issued.clone();
                         let expected_query = expected_query.clone();
                         let focus = focus.clone();
+                        let target = target.clone();
                         window.on_next_frame(move |window, app| {
                             navigate(root, weak, receipt, frame_mount, issued, epoch, serial, expected_query, target, focus, window, app);
                         });
-                    }),
-            );
+                    });
+            panel = if let Some((name, help, synonyms)) = plugin_description {
+                panel.child(div().id(row_id).flex().items_start().gap_1()
+                    .child(button.small())
+                    .child(div().flex().flex_col().min_w_0()
+                        .child(Label::new(format!("{name} · Plugin Settings")).id("breadcrumb").text_size(px(12.0)))
+                        .child(Label::new(help).id("help").text_size(px(12.0)).whitespace_normal())
+                        .child(Label::new(format!("Also: {synonyms}")).id("synonyms").text_size(px(12.0)).whitespace_normal())))
+            } else {
+                panel.child(button)
+            };
         }
         panel
     }
@@ -766,6 +839,31 @@ impl Render for SettingsNavigation {
 mod tests {
     use super::{DeliverySerial, MainSection, SearchAvailability, Target, current_provider,
         navigation_receipt_current, search_result_availability};
+    use super::{InstalledLauncherProviders, SettingsCatalog};
+    use multi_launcher::settings_editor::catalog::PluginEditorControlKind;
+
+    #[test]
+    fn plugin_editor_search_resolves_distinct_stock_hash_controls() {
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let catalog = SettingsCatalog::for_installed_builtins(providers.plugins());
+        let target_for = |query| {
+            catalog.search(query).into_iter()
+                .filter_map(SettingsCatalog::plugin_editor_control)
+                .find(|target| target.name == "hash_generator")
+                .expect("Hash Generator editor target")
+        };
+        let enabled = target_for("hash enabled");
+        let search = target_for("hash search");
+        assert_eq!(enabled.kind, PluginEditorControlKind::Enabled);
+        assert_eq!(search.kind, PluginEditorControlKind::Search);
+        assert_ne!(enabled.id, search.id);
+        assert!(enabled.id.as_str().ends_with(".enabled"));
+        assert!(search.id.as_str().ends_with(".capability.search"));
+        assert!(SettingsCatalog::for_installed_builtins(std::iter::empty())
+            .search("hash enabled").into_iter().all(|entry| {
+                SettingsCatalog::plugin_editor_control(entry).is_none()
+            }));
+    }
 
     #[test]
     fn settings_search_keeps_malformed_external_open_as_a_disabled_result() {

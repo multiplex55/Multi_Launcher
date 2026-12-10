@@ -275,6 +275,47 @@ pub struct SettingsCatalog {
 }
 
 impl SettingsCatalog {
+    /// Catalog for a retained frontend's installed builtin providers. Runtime
+    /// eligibility is checked by the frontend against its current editor.
+    pub fn for_installed_builtins<'a>(
+        providers: impl IntoIterator<Item = &'a dyn crate::plugin::Plugin>,
+    ) -> Self {
+        let builtins = crate::plugin::builtin_plugin_ids();
+        let plugins = providers
+            .into_iter()
+            .filter_map(|provider| {
+                let name = provider.name();
+                let epoch = builtins.iter().position(|id| *id == name)? as u64 + 1;
+                Some(crate::plugin::PluginCatalogEntry {
+                    name: name.to_owned(),
+                    origin: PluginCatalogOrigin::Builtin,
+                    epoch,
+                    has_settings: false,
+                    enabled: true,
+                    capabilities: provider.capabilities().iter().map(|cap| (*cap).to_owned()).collect(),
+                })
+            })
+            .collect();
+        Self::from_plugin_snapshot(&PluginCatalogSnapshot { revision: 1, plugins })
+    }
+
+    /// Recover exactly the stock plugin membership or Search control identity.
+    pub fn plugin_editor_control(entry: &SettingsCatalogEntry) -> Option<BuiltinPluginEditorControl> {
+        let SettingsOwner::Plugin { name, origin: PluginCatalogOrigin::Builtin, epoch: Some(epoch) } = &entry.owner else {
+            return None;
+        };
+        if entry.section != SettingsSection::PluginEditor {
+            return None;
+        }
+        let stem = format!("plugin_editor.builtin.{name}.{epoch}");
+        let kind = match entry.id.as_str().strip_prefix(&stem)? {
+            ".enabled" => PluginEditorControlKind::Enabled,
+            ".capability.search" => PluginEditorControlKind::Search,
+            _ => return None,
+        };
+        Some(BuiltinPluginEditorControl { id: entry.id.clone(), name: name.clone(), kind })
+    }
+
     pub(crate) fn from_plugin_snapshot(snapshot: &PluginCatalogSnapshot) -> Self {
         let mut seen_plugin_names = BTreeSet::new();
         let mut ambiguous_plugin_names = BTreeSet::new();
@@ -481,6 +522,19 @@ impl SettingsCatalog {
             .iter()
             .all(|entry| ids.insert(entry.id.as_str()))
     }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct BuiltinPluginEditorControl {
+    pub id: SettingsControlId,
+    pub name: String,
+    pub kind: PluginEditorControlKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PluginEditorControlKind {
+    Enabled,
+    Search,
 }
 
 impl Default for SettingsCatalog {

@@ -1,4 +1,5 @@
 //! Compact controls for the dedicated gesture settings body.
+use super::super::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use super::super::*;
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -6,7 +7,11 @@ use gpui_kit::component::{
 };
 use multi_launcher::mouse_gestures::service::{CancelBehavior, NoMatchBehavior, WheelCycleGate};
 use multi_launcher::plugins::mouse_gestures::{MouseGestureSettings, add_ignore_window_title};
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    ops::RangeInclusive,
+    rc::Rc,
+};
 
 #[derive(Clone)]
 pub(super) enum Edit {
@@ -89,12 +94,131 @@ pub(super) type EditHandler = Rc<dyn Fn(Edit, &mut Window, &mut App)>;
 type Parser = fn(&str) -> Option<Edit>;
 const PARSERS: [Parser; 6] = [
     |value| parse_color(value).map(Edit::TrailColor),
-    |value| parse_range(value, 1.0..=20.0).map(Edit::TrailWidth),
-    |value| parse_range(value, 4..=250).map(Edit::TrailInterval),
-    |value| parse_range(value, 4..=500).map(Edit::RecognitionInterval),
+    |value| {
+        NumericField::Width
+            .parse(value)
+            .map(|value| NumericField::Width.edit(value))
+    },
+    |value| {
+        NumericField::TrailInterval
+            .parse(value)
+            .map(|value| NumericField::TrailInterval.edit(value))
+    },
+    |value| {
+        NumericField::RecognitionInterval
+            .parse(value)
+            .map(|value| NumericField::RecognitionInterval.edit(value))
+    },
     |value| parse_range(value, -200.0..=200.0).map(Edit::HintX),
     |value| parse_range(value, -200.0..=200.0).map(Edit::HintY),
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumericField {
+    Width,
+    TrailInterval,
+    RecognitionInterval,
+}
+
+impl NumericField {
+    const ALL: [Self; 3] = [Self::Width, Self::TrailInterval, Self::RecognitionInterval];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Width => 0,
+            Self::TrailInterval => 1,
+            Self::RecognitionInterval => 2,
+        }
+    }
+
+    fn limits(self) -> RangeInclusive<f64> {
+        match self {
+            Self::Width => 1.0..=20.0,
+            Self::TrailInterval => 4.0..=250.0,
+            Self::RecognitionInterval => 4.0..=500.0,
+        }
+    }
+
+    fn speed(self) -> f64 {
+        if self == Self::Width { 0.5 } else { 1.0 }
+    }
+
+    fn ticks(self) -> f64 {
+        // The shared slider's rounded output is integral. Keep hundredths
+        // for fractional trail widths, including the slow Shift drag.
+        if self == Self::Width { 100.0 } else { 1.0 }
+    }
+
+    fn scale_value(self, value: f64, slow: bool, scale: f32) -> f64 {
+        let value = value / self.ticks();
+        if self != Self::Width {
+            return value;
+        }
+        let aim_radius = 1.0 / f64::from(scale.max(f32::MIN_POSITIVE));
+        let decimals =
+            (aim_radius / self.speed()).log10().ceil().clamp(0.0, 15.0) as i32 + i32::from(slow);
+        let decimal_scale = 10.0_f64.powi(decimals);
+        (value * decimal_scale).round() / decimal_scale
+    }
+
+    fn normalize(self, value: f64) -> f64 {
+        let limits = self.limits();
+        let value = value.clamp(*limits.start(), *limits.end());
+        if self == Self::Width {
+            value
+        } else {
+            value.trunc()
+        }
+    }
+
+    fn parse(self, raw: &str) -> Option<f64> {
+        let value: f64 = raw.trim().parse().ok()?;
+        value.is_finite().then(|| self.normalize(value))
+    }
+
+    fn current(self, settings: &MouseGestureSettings) -> f64 {
+        match self {
+            Self::Width => f64::from(settings.trail_width),
+            Self::TrailInterval => settings.trail_interval_ms as f64,
+            Self::RecognitionInterval => settings.recognition_interval_ms as f64,
+        }
+    }
+
+    fn edit(self, value: f64) -> Edit {
+        let value = self.normalize(value);
+        match self {
+            Self::Width => Edit::TrailWidth(value as f32),
+            Self::TrailInterval => Edit::TrailInterval(value as u64),
+            Self::RecognitionInterval => Edit::RecognitionInterval(value as u64),
+        }
+    }
+
+    fn text(self, value: f64) -> String {
+        let value = self.normalize(value);
+        if self != Self::Width {
+            return (value as u64).to_string();
+        }
+        let mut text = (value as f32).to_string();
+        if !text.contains('.') {
+            text.push_str(".0");
+        }
+        text
+    }
+}
+
+struct NumericInteraction {
+    last_valid: Cell<f64>,
+    drag: RefCell<Option<NumberDrag>>,
+}
+
+impl NumericInteraction {
+    fn new(value: f64) -> Rc<Self> {
+        Rc::new(Self {
+            last_valid: Cell::new(value),
+            drag: RefCell::new(None),
+        })
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Fields {
@@ -105,6 +229,7 @@ pub(super) struct Fields {
     hint_x: Entity<InputState>,
     hint_y: Entity<InputState>,
     ignore: Entity<InputState>,
+    numerics: [Rc<NumericInteraction>; 3],
 }
 
 impl Fields {
@@ -127,6 +252,8 @@ impl Fields {
             hint_x,
             hint_y,
             ignore,
+            numerics: NumericField::ALL
+                .map(|field| NumericInteraction::new(field.current(settings))),
         }
     }
 
@@ -154,6 +281,9 @@ impl Fields {
             ignore,
         ]: [Entity<InputState>; 7],
     ) {
+        for control in &self.numerics {
+            control.drag.borrow_mut().take();
+        }
         *self = Self {
             color,
             width,
@@ -162,6 +292,9 @@ impl Fields {
             hint_x,
             hint_y,
             ignore,
+            numerics: std::array::from_fn(|index| {
+                NumericInteraction::new(self.numerics[index].last_valid.get())
+            }),
         };
     }
 
@@ -171,6 +304,10 @@ impl Fields {
         window: &mut Window,
         cx: &mut App,
     ) {
+        for (field, control) in NumericField::ALL.into_iter().zip(&self.numerics) {
+            control.drag.borrow_mut().take();
+            control.last_valid.set(field.current(settings));
+        }
         for (input, value) in self.inputs().into_iter().zip(field_values(settings)) {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
@@ -196,27 +333,77 @@ impl Fields {
             })
     }
 
-    pub(super) fn subscribe<V: 'static>(
+    pub(super) fn subscribe(
         &self,
         window: &Window,
-        cx: &mut Context<V>,
-        on_edit: impl Fn(&mut V, Edit, &mut Window, &mut Context<V>) + Copy + 'static,
+        cx: &mut Context<super::GestureSettingsEditor>,
+        on_edit: impl Fn(
+            &mut super::GestureSettingsEditor,
+            Edit,
+            &mut Window,
+            &mut Context<super::GestureSettingsEditor>,
+        ) + Copy
+        + 'static,
     ) -> Vec<Subscription> {
         let mut subscriptions = self
             .inputs()
             .into_iter()
             .zip(PARSERS)
-            .map(|(input, parse)| {
+            .enumerate()
+            .map(|(index, (input, parse))| {
+                let numeric = index
+                    .checked_sub(1)
+                    .and_then(|index| NumericField::ALL.get(index))
+                    .copied();
                 cx.subscribe_in(
                     input,
                     window,
                     move |view, source, event: &InputEvent, window, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            let value = source.read(cx).value();
-                            if let Some(edit) = parse(value.as_str()) {
-                                on_edit(view, edit, window, cx);
+                        if view.fields.inputs()[index] != source || !view.current_window(window) {
+                            return;
+                        }
+                        match event {
+                            InputEvent::Change => {
+                                let value = source.read(cx).value();
+                                if let Some(numeric) = numeric
+                                    && let Some(value) = numeric.parse(value.as_str())
+                                {
+                                    view.fields.numerics[numeric.index()].last_valid.set(value);
+                                }
+                                if let Some(edit) = parse(value.as_str()) {
+                                    on_edit(view, edit, window, cx);
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
+                            InputEvent::Blur
+                            | InputEvent::PressEnter {
+                                secondary: false,
+                                shift: false,
+                            } if let Some(numeric) = numeric => {
+                                let input = source.read(cx);
+                                if input.presentation().is_readonly()
+                                    || input.has_active_composition()
+                                {
+                                    return;
+                                }
+                                let entered = matches!(event, InputEvent::PressEnter { .. });
+                                let parsed = numeric.parse(input.value().as_str());
+                                let value = parsed.unwrap_or_else(|| {
+                                    view.fields.numerics[numeric.index()].last_valid.get()
+                                });
+                                let text = numeric.text(value);
+                                if input.value().as_str() != text {
+                                    source
+                                        .update(cx, |input, cx| input.set_value(text, window, cx));
+                                }
+                                if entered && let Some(value) = parsed {
+                                    on_edit(view, numeric.edit(value), window, cx);
+                                }
+                                if entered && source.focus_handle(cx).is_focused(window) {
+                                    view.focus.focus(window, cx);
+                                }
+                            }
+                            _ => {}
                         }
                     },
                 )
@@ -271,7 +458,8 @@ impl Fields {
         cx: &App,
     ) -> AnyElement {
         let color = u32::from_be_bytes(settings.trail_color);
-        let palette = appearance::current(cx).palette;
+        let chrome = appearance::current(cx);
+        let palette = chrome.palette;
         let border = appearance::to_hsla(palette.control_border);
         let checkbox =
             |id, label, checked, edit| check(id, label, checked, disabled, edit, &on_edit, palette);
@@ -281,6 +469,7 @@ impl Fields {
             .flex_col()
             .gap_1()
             .w_full()
+            .text_size(px(chrome.metrics.body_text_size * (13.0 / 14.0)))
             .child(checkbox(
                 "gesture-settings-enabled",
                 "Enable mouse gestures",
@@ -304,7 +493,7 @@ impl Fields {
                 row("Trail color")
                     .child(
                         div()
-                            .size(px(18.0))
+                            .w(px(40.0)).h(px(28.0))
                             .rounded(px(3.0))
                             .border_1()
                             .border_color(border)
@@ -317,29 +506,42 @@ impl Fields {
                         text_disabled,
                     )),
             )
-            .child(row("Trail width").child(input(
+            .child(numeric_row("Trail width").child(numeric_input(
+                NumericField::Width,
                 &self.width,
+                &self.numerics[0],
                 "Trail width, 1 to 20",
-                68.0,
                 text_disabled,
+                &on_edit,
             )))
             .child(rule(border))
-            .child(Label::new("Timing / Performance"))
-            .child(row("Trail refresh interval (ms)").child(input(
-                &self.trail_interval,
-                "Trail refresh interval, 4 to 250 milliseconds",
-                68.0,
-                text_disabled,
-            )))
-            .child(row("Recognition interval (ms)").child(input(
-                &self.recognition_interval,
-                "Recognition interval, 4 to 500 milliseconds",
-                68.0,
-                text_disabled,
-            )))
+            .child(Label::new("Timing / Performance")
+                .text_size(px(chrome.metrics.heading_text_size * (17.0 / 18.0)))
+                .line_height(px(18.0)))
+            .child(
+                numeric_row("Trail refresh interval (ms)").child(numeric_input(
+                    NumericField::TrailInterval,
+                    &self.trail_interval,
+                    &self.numerics[1],
+                    "Trail refresh interval, 4 to 250 milliseconds",
+                    text_disabled,
+                    &on_edit,
+                )),
+            )
+            .child(
+                numeric_row("Recognition interval (ms)").child(numeric_input(
+                    NumericField::RecognitionInterval,
+                    &self.recognition_interval,
+                    &self.numerics[2],
+                    "Recognition interval, 4 to 500 milliseconds",
+                    text_disabled,
+                    &on_edit,
+                )),
+            )
             .child(
                 div()
-                    .text_sm()
+                    .text_size(px(chrome.metrics.small_text_size * (11.0 / 12.0)))
+                    .line_height(px(14.0))
                     .child("Lower intervals update more frequently but may use more CPU."),
             )
             .child(rule(border))
@@ -534,7 +736,7 @@ fn ignored_title_row(title: String, disabled: bool, on_remove: EditHandler) -> A
 fn field_values(settings: &MouseGestureSettings) -> [String; 7] {
     [
         format!("#{:08X}", u32::from_be_bytes(settings.trail_color)),
-        settings.trail_width.to_string(),
+        NumericField::Width.text(f64::from(settings.trail_width)),
         settings.trail_interval_ms.to_string(),
         settings.recognition_interval_ms.to_string(),
         settings.hint_offset.0.to_string(),
@@ -567,6 +769,168 @@ fn row(label: &'static str) -> Div {
         .flex_wrap()
         .gap_2()
         .child(Label::new(label).id(label))
+}
+
+fn numeric_row(label: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(Label::new(label).id(label))
+}
+
+#[inline(never)]
+fn numeric_input(
+    field: NumericField,
+    state: &Entity<InputState>,
+    control: &Rc<NumericInteraction>,
+    label: &'static str,
+    text_disabled: bool,
+    on_edit: &EditHandler,
+) -> AnyElement {
+    let press_state = state.clone();
+    let move_state = state.clone();
+    let release_state = state.clone();
+    let key_state = state.clone();
+    let press_control = control.clone();
+    let move_control = control.clone();
+    let release_control = control.clone();
+    let key_control = control.clone();
+    let motion_edit = on_edit.clone();
+    let key_edit = on_edit.clone();
+
+    let capture = number_drag_area(
+        move |event, window, cx| {
+            if text_disabled
+                || !window.is_window_active()
+                || press_state.focus_handle(cx).is_focused(window)
+            {
+                return;
+            }
+            let input = press_state.read(cx);
+            let value = field
+                .parse(input.value().as_str())
+                .unwrap_or_else(|| press_control.last_valid.get());
+            let ticks = field.ticks();
+            let limits = field.limits();
+            *press_control.drag.borrow_mut() = Some(NumberDrag::new(
+                event.position,
+                value * ticks,
+                field.speed() * ticks,
+                Precision::Whole,
+                *limits.start() * ticks..=*limits.end() * ticks,
+            ));
+            window.prevent_default();
+            cx.stop_propagation();
+        },
+        move |event, inside, window, cx| {
+            if text_disabled
+                || !window.is_window_active()
+                || event.pressed_button != Some(MouseButton::Left)
+            {
+                move_control.drag.borrow_mut().take();
+                return;
+            }
+            let scale = window.scale_factor();
+            let slow = event.modifiers
+                == (Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                });
+            let next = move_control
+                .drag
+                .borrow_mut()
+                .as_mut()
+                .and_then(|drag| drag.update(event.position, inside, slow, scale));
+            if let Some(next) = next {
+                set_numeric_value(
+                    field,
+                    field.scale_value(next, slow, scale),
+                    &move_state,
+                    &move_control,
+                    &motion_edit,
+                    window,
+                    cx,
+                );
+            }
+        },
+        move |event, inside, window, cx| {
+            let Some(drag) = release_control.drag.borrow_mut().take() else {
+                return;
+            };
+            if text_disabled || !window.is_window_active() {
+                return;
+            }
+            if drag.is_click(event.position, inside) {
+                release_state.focus_handle(cx).focus(window, cx);
+                release_state.update(cx, |input, cx| input.select_all(window, cx));
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        },
+    );
+    div()
+        .id(label)
+        .accessibility_id(label)
+        .relative()
+        .w(px(40.0))
+        .capture_key_down(move |event, window, cx| {
+            if text_disabled
+                || event.keystroke.modifiers != Modifiers::default()
+                || !key_state.focus_handle(cx).is_focused(window)
+                || key_state.read(cx).has_active_composition()
+            {
+                return;
+            }
+            let direction = match event.keystroke.key.as_str() {
+                "up" => 1.0,
+                "down" => -1.0,
+                _ => return,
+            };
+            let value = field
+                .parse(key_state.read(cx).value().as_str())
+                .unwrap_or_else(|| key_control.last_valid.get());
+            set_numeric_value(
+                field,
+                value + direction * field.speed(),
+                &key_state,
+                &key_control,
+                &key_edit,
+                window,
+                cx,
+            );
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .child(
+            Styled::h(Input::new(state)
+                .aria_label(label)
+                .small()
+                .px(px(5.0))
+                .text_align(gpui::TextAlign::Center)
+                .readonly(text_disabled), px(28.0)),
+        )
+        .child(capture)
+        .into_any_element()
+}
+
+fn set_numeric_value(
+    field: NumericField,
+    value: f64,
+    state: &Entity<InputState>,
+    control: &NumericInteraction,
+    on_edit: &EditHandler,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let value = field.normalize(value);
+    let text = field.text(value);
+    if state.read(cx).value().as_str() != text {
+        state.update(cx, |input, cx| input.set_value(text, window, cx));
+        control.last_valid.set(value);
+        on_edit(field.edit(value), window, cx);
+    }
 }
 
 fn rule(border: Hsla) -> Div {
@@ -608,17 +972,18 @@ fn check(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .min_h(px(28.0))
+                .gap(px(4.0))
                 .child(
                     CheckboxIndicator::new()
                         .checked(checked)
-                        .size(px(18.0))
+                        .size(px(16.0))
                         .rounded(px(3.0))
                         .border_1()
                         .border_color(appearance::to_hsla(palette.control_border))
                         .when(checked, |indicator| {
                             indicator
-                                .bg(appearance::to_hsla(palette.accent))
+                                .bg(appearance::to_hsla(palette.control_fill))
                                 .text_color(appearance::to_hsla(palette.primary_text))
                         })
                         .items_center()
@@ -663,7 +1028,11 @@ fn choice<T: Copy + Eq + 'static, const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_color, parse_range};
+    use super::{Edit, NumericField, parse_color, parse_range};
+    use crate::gpui_frontend::{
+        note_editor::number_drag::{NumberDrag, Precision},
+        point, px,
+    };
 
     #[test]
     fn gesture_settings_field_parsing_keeps_alpha_and_rejects_invalid_drafts() {
@@ -672,5 +1041,42 @@ mod tests {
         assert_eq!(parse_range("250", 4_u64..=250), Some(250));
         assert_eq!(parse_range("251", 4_u64..=250), None);
         assert_eq!(parse_range("NaN", -200.0_f32..=200.0), None);
+    }
+
+    #[test]
+    fn gesture_settings_numeric_fields_clamp_typed_values_and_keep_fractional_drag() {
+        let width = NumericField::Width;
+        let trail = NumericField::TrailInterval;
+        let recognition = NumericField::RecognitionInterval;
+        assert_eq!(width.text(2.0), "2.0");
+        assert_eq!(
+            width.parse("6.5").map(|value| width.text(value)).as_deref(),
+            Some("6.5")
+        );
+        assert!(matches!(
+            trail.parse("999").map(|value| trail.edit(value)),
+            Some(Edit::TrailInterval(250))
+        ));
+        assert!(matches!(
+            recognition.parse("1").map(|value| recognition.edit(value)),
+            Some(Edit::RecognitionInterval(4))
+        ));
+        assert!(width.parse("NaN").is_none());
+
+        let scale = width.ticks();
+        let origin = point(px(0.0), px(0.0));
+        let mut drag = NumberDrag::new(
+            origin,
+            2.0 * scale,
+            width.speed() * scale,
+            Precision::Whole,
+            scale..=20.0 * scale,
+        );
+        let ticks = drag
+            .update(point(px(9.0), px(0.0)), false, false, 1.0)
+            .unwrap();
+        let value = width.scale_value(ticks, false, 1.0);
+        assert!((6.0..=7.0).contains(&value));
+        assert_eq!(width.scale_value(650.0, false, 1.0), 6.5);
     }
 }

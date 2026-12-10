@@ -51,3 +51,37 @@ Both modes ran from SHA-256 `8BF7063C83C7673875C07A788B39FA1A280AAF3557DC2BA3708
 The stock run showed a save-conflict toast involving `enabled_plugins`; its final file retained earlier exclusions despite later live checkbox changes. GPUI's checked confirmation and immediate result refresh preserve its admitted state. The panes still differ in attached frame placement, title controls and row layout. The Google explanatory text clips in the GPUI default width and the membership acknowledgement does not indicate the new state.
 
 In the follow-up candidate SHA-256 `3F635A201178EF3809A795154E0E12A4E4A40F9BB12A7D25AB07013C44CF028D`, the complete Google hint wrapped in the default 540-pixel frame. Confirmed membership saves reported Disabled and Enabled distinctly while the separate Search state remained unchecked. The grouped focused launcher run `dd4d0146-1a65-4977-b973-b6cf295317a4` returned exit status 0 with all 32 tests passed. [Wrapped hint](gpui/dec06-web-wrapped-hint.jpg) · [Disabled acknowledgement](gpui/dec06-web-disabled-ack.jpg) · [Enabled acknowledgement](gpui/dec06-web-enabled-ack.jpg)
+
+## Settings Search baseline for exact installed controls
+
+The December 10 Windows baseline used fast-dev launcher SHA-256 `F91E01036C81E12265E2F25175C0E78F7C7BB1A2B10F268E1A099D31C6DC1BEF` and disposable settings with matching SHA-256 `B10318D095A287EEEB3BA4B072FA9AFB2E97829C6625541D405D1AF12C13D9B4`. Both Paste Sequences shortcuts were unset. The source Settings host differed between baseline captures, so those screenshots establish routing behavior.
+
+- Stock `hash enabled` followed by Enter opened Plugin Settings and scrolled to the checked `hash_generator` membership control, leaving Filter blank. [Query](egui/dec10-plugin-exact-egui-enabled-search.jpg) [Focused control](egui/dec10-plugin-exact-egui-enabled-revealed.jpg)
+- Stock `hash search` followed by clicking the capability result focused the separate checked Search control in the same row. [Query](egui/dec10-plugin-exact-egui-search-query.jpg) [Focused control](egui/dec10-plugin-exact-egui-search-revealed.jpg)
+- GPUI displayed “No available settings match” for both queries. [Enabled](gpui/dec10-plugin-exact-gpui-enabled-baseline.jpg) [Search](gpui/dec10-plugin-exact-gpui-search-baseline.jpg)
+- With the isolated launcher always-on-top setting disabled, the controller captured the stock 542 × 472 native Plugin Settings window unobscured. Native Settings remained open. [Exact native focus](egui/dec10-plugin-exact-egui-native.jpg)
+
+The grouped build SHA-256 `F8952497F605A4F7E96371551844612247BC7D66C20C443FB1A6EB201183C5B6` used matching docked settings SHA-256 `72F1DA76CA24B0AC7427E99EA63C2F3D73FFB358350E99A998CDECBE52C052EE`. GPUI Enter from `hash enabled` reached the checked Enabled control. The stock frame spanned the root client; GPUI opened a 540-pixel frame lower in the scroll body. Returning to Settings Search and entering `hash search` with the retained Plugin Settings window open reproduced a duplicate accessibility node panic in GPUI. Exact Search and attached appearance remain open on this candidate.
+
+- Enabled query [egui](egui/dec10-plugin-candidate-egui-enabled-query.jpg) [GPUI](gpui/dec10-plugin-candidate-gpui-enabled-query.jpg)
+- Plugin Settings [egui](egui/dec10-plugin-candidate-egui-enabled.jpg) [GPUI](gpui/dec10-plugin-candidate-gpui-enabled.jpg)
+- Stock [Search focus](egui/dec10-plugin-candidate-egui-search.jpg)
+
+## Matched attached reveal and existing native focus
+
+Windows launcher SHA-256 `EA6F19C9536A9E0E47BF69C8488B49625BEB0DBB5CA436AFF0CF062D3E46C528` matched the stock attached 1516 × 440 outer frame at x0, y47 and 200 px plugin list. With the previous accessibility failure reproduced as a two-result query over a retained collapsed editor, GPUI remained responsive and focused both exact controls in turn. A matching Filter remained and a conflicting Filter cleared. GPUI settings were byte-identical after both reveals. The only membership change followed an explicit checkbox click and confirmation. Its disabled Search result remained visible with the stock prerequisite and Enter left Settings open. Resize and Dock worked. The stock focus color and neighboring rows still differ, and GPUI keeps a checked Reload control below the list.
+
+- Exact Enabled [egui](egui/dec10-plugin-aligned-egui-enabled.jpg) [GPUI](gpui/dec10-plugin-aligned-gpui-enabled.jpg)
+- Two-result Settings Search [egui](egui/dec10-plugin-aligned-egui-search-query.jpg) [GPUI](gpui/dec10-plugin-aligned-gpui-search-query.jpg)
+- Exact Search [egui](egui/dec10-plugin-aligned-egui-search.jpg) [GPUI](gpui/dec10-plugin-aligned-gpui-search.jpg) [GPUI with matching Filter](gpui/dec10-plugin-aligned-gpui-search-filtered.jpg)
+- GPUI [unavailable Search](gpui/dec10-plugin-aligned-gpui-search-unavailable.jpg) and [resized frame](gpui/dec10-plugin-aligned-gpui-resized.jpg)
+
+The matching native fixture used settings SHA-256 `1D368FBB5C0E1C8F9C593166700E7BD11FEB4481882CED1CB9D17E3CBCD2AAA9`. Stock opened a fresh native Plugin Settings directly. GPUI initially opened attached despite the remembered Pop Out, then manual Pop Out worked. A second Search from native Settings focused the exact separate Search in the same existing 542 × 472 GPUI HWND. Fresh remembered native admission remains open on this artifact. [Stock fresh native](egui/dec10-plugin-aligned-egui-native.jpg) [GPUI existing native](gpui/dec10-plugin-aligned-gpui-existing-native-search.jpg)
+- GPUI [collapsed frame](gpui/dec10-plugin-aligned-gpui-collapsed.jpg), [confirmed membership change](gpui/dec10-plugin-aligned-gpui-membership-off.jpg) and [Dock](gpui/dec10-plugin-aligned-gpui-docked.jpg)
+
+## Fresh remembered native destination
+
+Windows launcher SHA-256 `930F5A5232EF747FB4E39698B5F1AEAAE90854F910D20A99615DC58F43152636` used the same isolated native fixture. With native Settings still open, Enter on `hash enabled` created a fresh remembered 542 × 472 Plugin Settings window and focused Hash Enabled. The second query used the same GPUI HWND and focused the separate Search control. No settings values changed in either frontend. GPUI wraps the description at the narrow native width and retains its checked Reload control.
+
+- Fresh exact Enabled [egui](egui/dec10-plugin-final-egui-native.jpg) [GPUI](gpui/dec10-plugin-final-gpui-native.jpg)
+- Same GPUI native window [exact Search](gpui/dec10-plugin-final-gpui-native-search.jpg)

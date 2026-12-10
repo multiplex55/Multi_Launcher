@@ -324,7 +324,9 @@ impl GestureSettingsEditor {
     }
 
     fn capture_transfer_focus(&self, window: &Window, cx: &App) -> FocusTarget {
-        if self.resize_focus.is_focused(window) {
+        if !self.popout && self.collapsed {
+            FocusTarget::Panel
+        } else if self.resize_focused(window) {
             FocusTarget::Resize
         } else if let Some(index) = self
             .inputs()
@@ -346,6 +348,10 @@ impl GestureSettingsEditor {
             .transfer_focus
             .take()
             .or_else(|| self.transition.as_ref().map(|active| active.focus));
+        if !self.popout && self.collapsed {
+            self.focus_host(window, cx);
+            return;
+        }
         match focus {
             Some(FocusTarget::Input(index)) => {
                 let handle = self.inputs()[index].read(cx).focus_handle(cx);
@@ -538,8 +544,9 @@ impl GestureSettingsEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.focus.focus(window, cx);
-        self.focus.is_focused(window)
+        let attached_focus = if self.collapsed { &self.collapse_focus } else { &self.focus };
+        attached_focus.focus(window, cx);
+        attached_focus.is_focused(window)
     }
 
     pub(in crate::gpui_frontend) fn commit_native_transfer(

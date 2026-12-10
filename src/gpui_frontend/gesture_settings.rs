@@ -1,6 +1,7 @@
 //! Retained Mouse Gesture Settings form and checked work coordination.
 use super::*;
 use fields::{Edit, EditHandler, Fields};
+use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::plugins::mouse_gestures::{
     GpuiGestureCapture, GpuiGestureOwner, MouseGestureSettings,
 };
@@ -26,6 +27,11 @@ pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
 pub(super) const FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 1200.0,
     height: 1000.0,
+};
+const ATTACHED_TITLE_HEIGHT: f32 = 42.0;
+const ATTACHED_COMPACT_TITLE: PreferredWindowSize = PreferredWindowSize {
+    width: 260.0,
+    height: ATTACHED_TITLE_HEIGHT,
 };
 
 enum Work {
@@ -102,6 +108,8 @@ pub(super) struct GestureSettingsEditor {
     subscriptions: Vec<Subscription>,
     session: Option<Session>,
     focus: FocusHandle,
+    collapse_focus: FocusHandle,
+    collapsed: bool,
     resize_focus: FocusHandle,
     scroll: ScrollHandle,
     busy: bool,
@@ -144,6 +152,8 @@ impl GestureSettingsEditor {
             subscriptions,
             session: None,
             focus: cx.focus_handle(),
+            collapse_focus: cx.focus_handle(),
+            collapsed: false,
             resize_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             busy: false,
@@ -252,12 +262,24 @@ impl GestureSettingsEditor {
 
     pub(super) fn focus_host(&self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.owns_focus(window, cx) {
-            self.focus.focus(window, cx);
+            self.mounted_panel_focus().focus(window, cx);
+        }
+    }
+
+    fn mounted_panel_focus(&self) -> &FocusHandle {
+        if !self.popout && self.collapsed {
+            &self.collapse_focus
+        } else {
+            &self.focus
         }
     }
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)
+        if !self.popout && self.collapsed {
+            return self.collapse_focus.is_focused(window);
+        }
+        self.focus.contains_focused(window, cx)
+            || !self.popout && (self.collapse_focus.is_focused(window) || self.resize_focus.is_focused(window))
     }
 
     pub(super) fn focus_pointer(
@@ -267,17 +289,23 @@ impl GestureSettingsEditor {
         cx: &mut Context<Self>,
     ) {
         match kind {
-            floating_workspace::PointerKind::Move => self.focus.focus(window, cx),
-            floating_workspace::PointerKind::Resize => self.resize_focus.focus(window, cx),
+            floating_workspace::PointerKind::Resize if !self.popout && !self.collapsed => {
+                self.resize_focus.focus(window, cx)
+            }
+            _ => self.mounted_panel_focus().focus(window, cx),
         }
     }
 
     pub(super) fn resize_focused(&self, window: &Window) -> bool {
-        self.resize_focus.is_focused(window)
+        !self.popout && !self.collapsed && self.resize_focus.is_focused(window)
     }
 
     fn close_attached(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || self.picker.is_some() || !self.current_window(window) || window.has_active_dialog(cx) {
+        if self.busy()
+            || self.picker.is_some()
+            || !self.current_window(window)
+            || window.has_active_dialog(cx)
+        {
             return;
         }
         let Some(root) = self.root.upgrade() else {
@@ -376,7 +404,12 @@ impl GestureSettingsEditor {
                 Some(authority) => authority,
                 None => return false,
             },
-            None if self.picker.is_none() && self.current_window(window) && !window.has_active_dialog(cx) => None,
+            None if self.picker.is_none()
+                && self.current_window(window)
+                && !window.has_active_dialog(cx) =>
+            {
+                None
+            }
             None => return false,
         };
         let (Some(root), Some(native)) = (self.root.upgrade(), self.native) else {
@@ -534,17 +567,20 @@ impl Render for GestureSettingsEditor {
             view.open_window_picker(window, cx);
         });
         let palette = appearance::current(cx).palette;
+        let metrics = appearance::current(cx).metrics;
         let border = appearance::to_hsla(palette.control_border);
         let footer = div()
             .flex()
             .flex_wrap()
-            .gap_1()
-            .pt_2()
+            .gap(px(6.0))
+            .pt(px(7.0))
             .border_t_1()
             .border_color(border)
             .child(
                 Button::new("mouse-gesture-settings-reload")
                     .label("Reload")
+                    .small()
+                    .h(px(28.0))
                     .disabled(disabled)
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.run(Work::Reload, window, cx);
@@ -553,18 +589,24 @@ impl Render for GestureSettingsEditor {
             .child(
                 Button::new("mouse-gesture-settings-save")
                     .label("Save")
+                    .small()
+                    .h(px(28.0))
                     .disabled(!can_save)
                     .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
             )
             .child(
                 Button::new("mouse-gesture-settings-close")
                     .label("Close")
+                    .small()
+                    .h(px(28.0))
                     .disabled(disabled)
                     .on_click(cx.listener(|view, _, window, cx| view.request_close(window, cx))),
             )
             .child(
                 Button::new("mouse-gesture-settings-rehost")
                     .label(if self.popout { "Dock" } else { "Pop Out" })
+                    .small()
+                    .h(px(28.0))
                     .disabled(disabled)
                     .on_click(cx.listener(|view, _, window, cx| view.native_rehost(window, cx))),
             );
@@ -588,11 +630,19 @@ impl Render for GestureSettingsEditor {
             .size_full()
             .min_h(px(0.0))
             .gap_1()
-            .p_2()
-            .child(Label::new("Gesture behavior"))
-            .child(Label::new(
-                "Changes apply immediately. Save persists them. Close keeps live changes.",
-            ))
+            .p(px(9.0))
+            .child(
+                div().flex().flex_col().gap(px(3.0))
+                    .child(Label::new("Gesture behavior")
+                        .text_size(px(metrics.heading_text_size * (17.0 / 18.0)))
+                        .line_height(px(18.0)))
+                    .child(Label::new("Changes apply immediately. Save persists them; Close does not undo them.")
+                        .text_size(px(metrics.small_text_size * (11.0 / 12.0)))
+                        .line_height(px(14.0)).text_color(cx.theme().muted_foreground))
+                    .child(Label::new("Saved summaries show committed settings.")
+                        .text_size(px(metrics.small_text_size * (11.0 / 12.0)))
+                        .line_height(px(14.0)).text_color(cx.theme().muted_foreground)),
+            )
             .child(
                 div()
                     .id("mouse-gesture-settings-body")
@@ -630,13 +680,24 @@ impl RootWindow {
         self.open_gesture_settings_for_origin(SettingsOpenOrigin::Search, window, cx);
     }
 
-    pub(super) fn open_gesture_settings_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_gesture_settings_from_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_gesture_settings_for_origin(SettingsOpenOrigin::Menu, window, cx);
     }
 
-    fn open_gesture_settings_for_origin(&mut self, origin: SettingsOpenOrigin, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_gesture_settings_for_origin(
+        &mut self,
+        origin: SettingsOpenOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let origin_current = match origin {
-            SettingsOpenOrigin::Search => self.external_owner_is_current(window.focused(cx).as_ref(), window, cx),
+            SettingsOpenOrigin::Search => {
+                self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            }
             SettingsOpenOrigin::Menu => self.settings_menu_open,
         };
         if self.restart_admission.is_fenced()
@@ -670,8 +731,8 @@ impl RootWindow {
                             let root = root.read(app);
                             current_foreground_identity() == Some(native.identity)
                                 && root.gesture_settings.as_ref().is_some_and(|editor| {
-                                editor.read(app).visible_picker_for_parent(root) == Some(child)
-                            })
+                                    editor.read(app).visible_picker_for_parent(root) == Some(child)
+                                })
                         });
                         if valid {
                             let _ = activate_native_window(child);
@@ -744,33 +805,11 @@ pub(super) fn render_current_frame(
     if !root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx) {
         return None;
     }
-    let available = root
-        .root_body_viewport
-        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
-    let preferred = root
-        .floating_workspace
-        .preferred_size(FLOATING_KEY, FLOATING_DEFAULT_SIZE);
-    let fitted = root
-        .floating_workspace
-        .fitted_rect(FLOATING_KEY, preferred, available)?;
-    let movement = root.floating_workspace.reserve_capture(
-        FLOATING_KEY,
-        mount,
-        floating_workspace::PointerKind::Move,
-    )?;
-    let resize = root.floating_workspace.reserve_capture(
-        FLOATING_KEY,
-        mount,
-        floating_workspace::PointerKind::Resize,
-    )?;
     Some(
         FloatingSettings {
             root: cx.weak_entity(),
             view,
             mount,
-            fitted,
-            movement,
-            resize,
             metrics,
             palette,
         }
@@ -783,20 +822,20 @@ struct FloatingSettings {
     root: WeakEntity<RootWindow>,
     view: Entity<GestureSettingsEditor>,
     mount: floating_workspace::MountIdentity,
-    fitted: floating_workspace::FittedFloatingRect,
-    movement: floating_workspace::PointerCapturePayload,
-    resize: floating_workspace::PointerCapturePayload,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
 }
 
 impl RenderOnce for FloatingSettings {
-    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.root
             .clone()
             .update(app, |root, cx| {
-                root.floating_workspace_mount_is_current(FLOATING_KEY, self.mount, cx)
-                    .then(|| self.frame(cx))
+                if root.floating_workspace_mount_is_current(FLOATING_KEY, self.mount, cx) {
+                    self.frame(root, window, cx)
+                } else {
+                    None
+                }
             })
             .ok()
             .flatten()
@@ -806,29 +845,135 @@ impl RenderOnce for FloatingSettings {
 
 impl FloatingSettings {
     #[inline(never)]
-    fn frame(self, cx: &mut Context<RootWindow>) -> AnyElement {
+    fn frame(
+        self,
+        root: &mut RootWindow,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) -> Option<AnyElement> {
         let Self {
             view,
             mount,
-            fitted,
-            movement,
-            resize,
             metrics,
             palette,
             ..
         } = self;
-        let resize_focus = view.read(cx).resize_focus.clone();
-        let title = div()
-            .id("gesture-settings-title")
+        let editor = view.read(cx);
+        let collapsed = editor.collapsed;
+        let chrome_disabled = editor.busy() || editor.picker.is_some();
+        let focused = editor.owns_focus(window, cx);
+        let resize_focus = editor.resize_focus.clone();
+        let collapse_focus = editor.collapse_focus.clone();
+        let preferred = root.floating_workspace.preferred_size(FLOATING_KEY, FLOATING_DEFAULT_SIZE);
+        let fitted = root
+            .floating_workspace
+            .fit_client_window_with_compact_title(
+                FLOATING_KEY,
+                preferred,
+                collapsed.then_some(ATTACHED_COMPACT_TITLE),
+            )?;
+        let movement = root.floating_workspace.reserve_capture(
+            FLOATING_KEY,
+            mount,
+            floating_workspace::PointerKind::Move,
+        )?;
+        let resize = root.floating_workspace.reserve_capture(
+            FLOATING_KEY,
+            mount,
+            floating_workspace::PointerKind::Resize,
+        )?;
+        let title_drag = div()
+            .id("gesture-settings-title-drag")
             .role(Role::Group)
             .aria_label("Mouse Gesture Settings title bar drag region")
             .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .child(
+                Label::new("Mouse Gesture Settings")
+                    .text_size(px(metrics.heading_text_size))
+                    .truncate(),
+            );
+        let title_drag = floating_workspace::pointer_region(
+            title_drag,
+            movement,
+            if collapsed {
+                fitted.drag_visible_size()
+            } else {
+                fitted
+            },
+            cx,
+        );
+        let collapse_view = view.clone();
+        let frame_close = view.clone();
+        let title = div()
+            .id("gesture-settings-title")
+            .role(Role::Group)
+            .aria_label("Mouse Gesture Settings title bar")
+            .flex()
             .flex_shrink_0()
             .items_center()
-            .h(px(34.0))
+            .w_full()
+            .h(px(ATTACHED_TITLE_HEIGHT))
             .px(px(metrics.panel_padding))
-            .child(Label::new("Mouse Gesture Settings").text_size(px(metrics.heading_text_size)));
-        let title = floating_workspace::pointer_region(title, movement, fitted, cx);
+            .bg(appearance::to_hsla(if focused {
+                palette.control_active_fill
+            } else {
+                palette.panel_surface
+            }))
+            .text_color(appearance::to_hsla(palette.primary_text))
+            .child(
+                Button::new("gesture-settings-collapse")
+                    .child(Label::new(if collapsed { "▶" } else { "▼" }).text_size(px(14.0)))
+                    .accessibility_label(if collapsed {
+                        "Expand Mouse Gesture Settings"
+                    } else {
+                        "Collapse Mouse Gesture Settings"
+                    })
+                    .small()
+                    .ghost()
+                    .w(px(28.0))
+                    .px_0()
+                    .track_focus(&collapse_focus)
+                    .tab_stop(true)
+                    .disabled(chrome_disabled)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        collapse_view.update(cx, |view, cx| {
+                            if !view.busy()
+                                && view.picker.is_none()
+                                && view.floating_mount_is_current(mount)
+                                && view.current_window(window)
+                                && !window.has_active_dialog(cx)
+                            {
+                                view.collapsed = !view.collapsed;
+                                view.collapse_focus.focus(window, cx);
+                                cx.notify();
+                            }
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(title_drag)
+            .child(
+                Button::new("gesture-settings-frame-close")
+                    .child(Label::new("×").text_size(px(20.0)))
+                    .accessibility_label("Close Mouse Gesture Settings")
+                    .small()
+                    .ghost()
+                    .w(px(28.0))
+                    .px_0()
+                    .disabled(chrome_disabled)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        frame_close.update(cx, |view, cx| {
+                            if view.floating_mount_is_current(mount) {
+                                view.close_attached(window, cx);
+                            }
+                        });
+                    })),
+            );
         let grip = div()
             .id("gesture-settings-resize")
             .absolute()
@@ -853,15 +998,37 @@ impl FloatingSettings {
                     cx.stop_propagation();
                 }
             }))
-            .child(Label::new("↘"));
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let edge = bounds.bottom_right() - point(px(2.0), px(2.0));
+                        let color = appearance::to_hsla(palette.control_border);
+                        for length in [4.0, 8.0, 12.0] {
+                            let mut mark = gpui::PathBuilder::stroke(px(1.0));
+                            mark.move_to(edge - point(px(length), px(0.0)));
+                            mark.line_to(edge - point(px(0.0), px(length)));
+                            if let Ok(mark) = mark.build() {
+                                window.paint_path(mark, color);
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
         let grip = floating_workspace::pointer_region(grip, resize, fitted, cx);
         let close_view = view.clone();
-        floating_workspace::floating_frame(
+        let frame = floating_workspace::floating_frame(
             "gesture-settings-frame".into(),
             "Mouse Gesture Settings",
-            fitted,
-            appearance::to_hsla(palette.panel_surface),
-            appearance::to_hsla(palette.control_border),
+            fitted.relative_to(root.root_scroll.bounds().origin),
+            appearance::to_hsla(palette.window_surface),
+            appearance::to_hsla(if focused {
+                palette.focus
+            } else {
+                palette.control_border
+            }),
             metrics.corner_radius,
             title,
             div()
@@ -870,8 +1037,8 @@ impl FloatingSettings {
                 .flex_1()
                 .min_h(px(0.0))
                 .min_w(px(0.0))
-                .child(view)
-                .child(grip),
+                .overflow_hidden()
+                .when(!collapsed, |body| body.child(view).child(grip)),
         )
         .capture_any_mouse_down(cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)))
         .on_mouse_down(
@@ -901,6 +1068,7 @@ impl FloatingSettings {
                 cx.stop_propagation();
             }
         }))
-        .into_any_element()
+        .into_any_element();
+        Some(frame)
     }
 }

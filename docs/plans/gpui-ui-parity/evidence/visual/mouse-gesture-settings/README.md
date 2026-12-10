@@ -13,3 +13,28 @@ The GPUI candidate SHA-256 `79B2BF949511B58A68D1AC1B1B466F2D40D651B7EDBB403EFEDA
 - [GPUI native after Reload](gpui/settings-native-reloaded.jpg)
 
 The common Settings shortcut, lower-section comparison and visibility and focus edge cases remain open.
+
+## Numeric control baseline
+
+The December 10 pair used stable launcher SHA-256 `F91E01036C81E12265E2F25175C0E78F7C7BB1A2B10F268E1A099D31C6DC1BEF` and settings SHA-256 `C8E732FCAEB6C88EE9F0B314B8A851BD1FB43B46899DC181E9710B6D891F71AF`. Both Paste Sequences shortcuts were unset. The dark attached hosts measured 520 × 480.
+
+- Stock puts 40 × 28 numeric controls directly after their labels. The timing controls respond to drag. [Initial](egui/dec10-gesture-numeric-egui-default.jpg) [Dragged](egui/dec10-gesture-numeric-egui-dragged.jpg)
+- A click selects the whole stock value for typing. Return commits 6.5 for Trail width and clamps 999 to Trail refresh 250 and 1 to Recognition 4. Save persisted all three values in the isolated settings file. [Selected value](egui/dec10-gesture-numeric-egui-edit.jpg) [Clamped](egui/dec10-gesture-numeric-egui-clamped.jpg) [Saved](egui/dec10-gesture-numeric-egui-saved.jpg)
+- GPUI displayed wider plain fields. Dragging Trail refresh left the value at 16. [Initial](gpui/dec10-gesture-numeric-gpui-baseline.jpg) [After drag](gpui/dec10-gesture-numeric-gpui-drag-baseline.jpg)
+
+The grouped build SHA-256 `F8952497F605A4F7E96371551844612247BC7D66C20C443FB1A6EB201183C5B6` retained identical 520 × 480 attached sizes. GPUI reproduced the stock timing drags (16 to 35 and 40 to 60), accepted fractional width and adjusted it immediately after Return, restored 6.5 after empty input, and persisted the same 6.5 / 250 / 4 as stock. Reload reversed a later unsaved width change. Pop Out and Dock kept all three values. The attached frame still used legacy placement and typography, so geometry reconciliation remains open.
+
+- Initial [egui](egui/dec10-gesture-candidate-egui-default.jpg) [GPUI](gpui/dec10-gesture-candidate-gpui-default.jpg)
+- Typed limits [egui](egui/dec10-gesture-candidate-egui-clamped.jpg) [GPUI](gpui/dec10-gesture-candidate-gpui-clamped.jpg)
+- GPUI [immediate same-field drag](gpui/dec10-gesture-candidate-gpui-enter-drag.jpg), [timing drags](gpui/dec10-gesture-candidate-gpui-dragged.jpg), [save](gpui/dec10-gesture-candidate-gpui-saved.jpg), [reload](gpui/dec10-gesture-candidate-gpui-reload.jpg), [Pop Out](gpui/dec10-gesture-candidate-gpui-native.jpg) and [Dock](gpui/dec10-gesture-candidate-gpui-docked.jpg)
+
+## Matched attached frame and keyboard focus
+
+Windows launcher SHA-256 `EA6F19C9536A9E0E47BF69C8488B49625BEB0DBB5CA436AFF0CF062D3E46C528` matched the stock attached 520 × 480 frame at x17, y47. Both used the same fixture and display as the numeric pair. The width and timer controls rendered at 40 × 28, with the timer controls about 12 px farther left in GPUI. The stock Trail color swatch and GPUI swatch plus hex field remain distinct.
+
+GPUI verified collapsing, dragging the collapsed title, expanding it with Space, resizing, wheel scrolling with the footer pinned, Pop Out/Dock with scroll and frame retained, and Close through the title button. Physical gesture release and hidden-launcher execution remain open.
+
+- Default frame [egui](egui/dec10-gesture-aligned-egui-default.jpg) [GPUI](gpui/dec10-gesture-aligned-gpui-default.jpg)
+- Collapsed [egui](egui/dec10-gesture-aligned-egui-collapsed.jpg) [GPUI](gpui/dec10-gesture-aligned-gpui-collapsed.jpg) [GPUI moved](gpui/dec10-gesture-aligned-gpui-collapsed-moved.jpg)
+- GPUI [resized and scrolled](gpui/dec10-gesture-aligned-gpui-resized-scrolled.jpg), [native](gpui/dec10-gesture-aligned-gpui-native.jpg) and [Dock](gpui/dec10-gesture-aligned-gpui-docked.jpg)
+- Empty input recovery [egui](egui/dec10-gesture-candidate-egui-invalid.jpg) [GPUI](gpui/dec10-gesture-candidate-gpui-invalid.jpg)
