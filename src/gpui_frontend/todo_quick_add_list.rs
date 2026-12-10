@@ -1,12 +1,17 @@
 //! The stock Todo quick-add window's retained list and management controls.
 use super::*;
+use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::menu::ContextMenuExt;
 use multi_launcher::actions::Action;
+use multi_launcher::plugins::note::{self, NoteLinkMenuTarget};
 use multi_launcher::plugins::todo::{
     CheckedTodoEditBasis, CheckedTodoListEdit, CheckedTodoOwner, CheckedTodoReceipt,
     CheckedTodoSnapshot, TodoEntry, quick_add_filtered_indices,
 };
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -15,10 +20,20 @@ struct RowKey {
     occurrence: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RowField {
     Priority,
     Tags,
+}
+
+struct PriorityScrub {
+    motion: NumberDrag,
+    last_preview: u8,
+    original_text: String,
+    original_accepted: u8,
+    original_base: u8,
+    original_conflict: bool,
+    user_revision: u64,
 }
 
 struct RowFields {
@@ -27,8 +42,10 @@ struct RowFields {
     tags: Entity<InputState>,
     accepted_priority: u8,
     revision: u64,
+    user_revision: u64,
     priority_conflict: bool,
     tags_conflict: bool,
+    priority_drag: Rc<RefCell<Option<PriorityScrub>>>,
     _priority_subscription: Subscription,
     _tags_subscription: Subscription,
 }
@@ -81,6 +98,13 @@ pub(super) enum Event {
         id: String,
         preimage: TodoEntry,
     },
+    LinkNote {
+        request: Request,
+        id: String,
+        basis: CheckedTodoEditBasis,
+        target: NoteLinkMenuTarget,
+        notes_version: u64,
+    },
     ClearCompleted {
         request: Request,
         reviewed: Vec<TodoEntry>,
@@ -99,6 +123,11 @@ struct ClearReview {
 #[derive(Clone)]
 enum PendingKind {
     Write,
+    EditTags {
+        key: RowKey,
+        revision: u64,
+        desired_tags: Vec<String>,
+    },
     ClearCompleted(u64),
 }
 
@@ -214,33 +243,6 @@ impl TodoQuickAddList {
         true
     }
 
-    pub(super) fn update_snapshot(
-        &mut self,
-        form: &todo_quick_add::Receipt,
-        snapshot: Arc<CheckedTodoSnapshot>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.form.mount.matches(&form.mount)
-            || self.form.origin != form.origin
-            || self.form.host != form.host
-            || !self.form.mount.is_current()
-            || self.form.host != window.window_handle().window_id()
-            || !Arc::ptr_eq(&self.owner.snapshot(), &snapshot)
-        {
-            return false;
-        }
-
-        let changed = !Arc::ptr_eq(&self.snapshot, &snapshot);
-        self.snapshot = snapshot;
-        if changed {
-            self.clear_review = None;
-            self.sync_rows(window, cx);
-            cx.notify();
-        }
-        true
-    }
-
     pub(super) fn finish_request(
         &mut self,
         request: &Request,
@@ -261,8 +263,9 @@ impl TodoQuickAddList {
             return false;
         }
 
-        let pending_kind = self.pending.take().map(|pending| pending.kind);
+        let pending_kind = self.pending.as_ref().map(|pending| pending.kind.clone());
         let source_is_current = Arc::ptr_eq(&self.snapshot, &request.authority.snapshot);
+        let mut completed = false;
         match result {
             Ok(snapshot) => {
                 let current = self.owner.snapshot();
@@ -278,11 +281,12 @@ impl TodoQuickAddList {
                 } else {
                     self.snapshot = snapshot;
                     self.feedback = None;
-                    if let Some(PendingKind::ClearCompleted(revision)) = pending_kind
+                    completed = true;
+                    if let Some(PendingKind::ClearCompleted(revision)) = pending_kind.as_ref()
                         && self
                             .clear_review
                             .as_ref()
-                            .is_some_and(|review| review.revision == revision)
+                            .is_some_and(|review| review.revision == *revision)
                     {
                         self.clear_review = None;
                     }
@@ -299,11 +303,36 @@ impl TodoQuickAddList {
         }
 
         let current = self.owner.snapshot();
+        let owner_changed_from_preimage = !Arc::ptr_eq(&current, &request.authority.snapshot);
         if !Arc::ptr_eq(&self.snapshot, &current) {
             self.snapshot = current;
             self.clear_review = None;
         }
         self.sync_rows(window, cx);
+        self.pending = None;
+
+        if let Some(PendingKind::EditTags {
+            key,
+            revision,
+            desired_tags,
+        }) = pending_kind
+        {
+            let retry_input = self.rows.get_mut(&key).and_then(|fields| {
+                if !completed && (!source_is_current || owner_changed_from_preimage) {
+                    fields.tags_conflict = true;
+                }
+                let retry_latest = completed
+                    && fields.revision > revision
+                    && !fields.tags.read(cx).has_active_composition()
+                    && !fields.tags_conflict
+                    && tags_from_input(&fields.tags.read(cx).value()) != fields.base.tags
+                    && fields.base.tags == desired_tags;
+                retry_latest.then(|| fields.tags.clone())
+            });
+            if let Some(input) = retry_input {
+                self.commit_row_edit(&key, RowField::Tags, &input, window, cx);
+            }
+        }
         cx.notify();
         true
     }
@@ -332,21 +361,159 @@ impl TodoQuickAddList {
         self.receipt().matches(authority) && self.current(window, cx)
     }
 
-    pub(super) fn event_current(
-        &self,
-        authority: &Authority,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> bool {
-        self.authority_current(authority, window, cx) && !self.busy()
-    }
-
     pub(super) fn request_current(&self, request: &Request, window: &Window) -> bool {
         self.pending
             .as_ref()
             .is_some_and(|pending| pending.id == request.id)
             && self.receipt().matches(&request.authority)
             && self.snapshot_current(window)
+    }
+
+    pub(super) fn toggle_event_current(
+        &self,
+        request: &Request,
+        id: &str,
+        desired_done: bool,
+        window: &Window,
+    ) -> bool {
+        if !self.request_current(request, window) {
+            return false;
+        }
+        let mut entries = request
+            .authority
+            .snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.id == id)
+            .take(2);
+        entries
+            .next()
+            .is_some_and(|entry| entry.done != desired_done && entries.next().is_none())
+    }
+
+    pub(super) fn edit_event_current(
+        &self,
+        request: &Request,
+        id: &str,
+        desired: &CheckedTodoListEdit,
+        revision: u64,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if !self.request_current(request, window)
+            || request
+                .authority
+                .snapshot
+                .entries
+                .iter()
+                .filter(|entry| entry.id == id)
+                .take(2)
+                .count()
+                != 1
+        {
+            return false;
+        }
+        let Some(fields) = self.rows.get(&RowKey {
+            id: id.to_owned(),
+            occurrence: 0,
+        }) else {
+            return false;
+        };
+        if fields.revision != revision {
+            return false;
+        }
+        match desired {
+            CheckedTodoListEdit::Priority(priority) => fields
+                .priority
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u16>()
+                .is_ok_and(|value| value.min(u16::from(u8::MAX)) as u8 == *priority),
+            CheckedTodoListEdit::Tags(tags) => fields.tags.read(cx).value().as_str() == tags,
+        }
+    }
+
+    pub(super) fn finish_unstarted_edit(
+        &mut self,
+        request: &Request,
+        id: &str,
+        desired: &CheckedTodoListEdit,
+        revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.id == request.id)
+            || !self.form.mount.matches(&request.authority.form.mount)
+            || self.form.origin != request.authority.form.origin
+            || self.form.host != request.authority.form.host
+            || !self.form.mount.is_current()
+            || self.form.host != window.window_handle().window_id()
+        {
+            return;
+        }
+        let pending_kind = self.pending.take().map(|pending| pending.kind);
+        let source_is_current = Arc::ptr_eq(&self.snapshot, &request.authority.snapshot)
+            && Arc::ptr_eq(&self.owner.snapshot(), &request.authority.snapshot);
+        let field = match desired {
+            CheckedTodoListEdit::Priority(_) => RowField::Priority,
+            CheckedTodoListEdit::Tags(_) => RowField::Tags,
+        };
+        let key = RowKey {
+            id: id.to_owned(),
+            occurrence: 0,
+        };
+        let pending_matches = match (pending_kind, field) {
+            (Some(PendingKind::Write), RowField::Priority) => true,
+            (
+                Some(PendingKind::EditTags {
+                    key: pending_key,
+                    revision: pending_revision,
+                    ..
+                }),
+                RowField::Tags,
+            ) => pending_key == key && pending_revision == revision,
+            _ => false,
+        };
+
+        let mut retry = None;
+        if !pending_matches {
+            self.feedback =
+                Some("Todo edit changed before it could be saved; review and retry.".into());
+        } else if !source_is_current || window.has_active_dialog(cx) {
+            self.snapshot = self.owner.snapshot();
+            self.clear_review = None;
+            self.sync_rows(window, cx);
+            self.feedback =
+                Some("Todo changed before the edit could be saved; review and retry.".into());
+        } else if let Some(fields) = self.rows.get(&key) {
+            let conflicted = match field {
+                RowField::Priority => fields.priority_conflict,
+                RowField::Tags => fields.tags_conflict,
+            };
+            let input = match field {
+                RowField::Priority => fields.priority.clone(),
+                RowField::Tags => fields.tags.clone(),
+            };
+            if fields.revision > revision && !conflicted {
+                retry = Some(input);
+                self.feedback = None;
+            } else {
+                self.feedback =
+                    Some("Todo edit changed before it could be saved; review and retry.".into());
+            }
+        } else {
+            self.feedback =
+                Some("Todo row is no longer available; refresh the list and retry.".into());
+        }
+
+        if let Some(input) = retry {
+            self.commit_row_edit(&key, field, &input, window, cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn filter_submission_current(
@@ -538,7 +705,8 @@ impl TodoQuickAddList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.authority_current(authority, window, cx)
+        if !window.is_window_active()
+            || !self.authority_current(authority, window, cx)
             || self.busy()
             || !self.row_is_writable(index, entry)
         {
@@ -554,6 +722,54 @@ impl TodoQuickAddList {
             preimage: entry.clone(),
         };
         self.dispatch(event, window, cx);
+    }
+
+    fn begin_link_note(
+        &mut self,
+        authority: &Authority,
+        index: usize,
+        entry: &TodoEntry,
+        target: NoteLinkMenuTarget,
+        notes_version: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.authority_current(authority, window, cx)
+            || self.busy()
+            || !self.row_is_writable(index, entry)
+        {
+            return;
+        }
+        if note::note_version() != notes_version {
+            self.feedback = Some("The selected note changed; open the row menu again.".into());
+            cx.notify();
+            return;
+        }
+        let Some(basis) = self.owner.edit_basis(&self.snapshot, &entry.id) else {
+            self.feedback = Some("Todo changed; refresh the list before linking a note.".into());
+            cx.notify();
+            return;
+        };
+        if basis.entry() != entry {
+            self.feedback = Some("Todo changed; refresh the list before linking a note.".into());
+            cx.notify();
+            return;
+        }
+        let id = entry.id.clone();
+        let Some(request) = self.reserve(authority.clone(), PendingKind::Write) else {
+            return;
+        };
+        self.dispatch(
+            Event::LinkNote {
+                request,
+                id,
+                basis,
+                target,
+                notes_version,
+            },
+            window,
+            cx,
+        );
     }
 
     fn subscribe_row_input(
@@ -575,6 +791,15 @@ impl TodoQuickAddList {
     fn sync_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut occurrences = HashMap::<String, usize>::new();
         let mut active = HashSet::new();
+        let writing_tags = self
+            .pending
+            .as_ref()
+            .and_then(|pending| match &pending.kind {
+                PendingKind::EditTags {
+                    key, desired_tags, ..
+                } => Some((key, desired_tags)),
+                _ => None,
+            });
         for entry in self.snapshot.entries.iter() {
             let occurrence = occurrences.entry(entry.id.clone()).or_default();
             let key = RowKey {
@@ -609,7 +834,16 @@ impl TodoQuickAddList {
                     }
                     let tags_value = fields.tags.read(cx).value();
                     let tags_match_new = tags_from_input(&tags_value) == entry.tags;
-                    if tags_value.as_str() == previous_tags
+                    let is_own_tags_postimage =
+                        writing_tags.is_some_and(|(writing_key, desired)| {
+                            writing_key == &key && desired == &entry.tags
+                        });
+                    if is_own_tags_postimage {
+                        // The checked inline write may become visible before its async
+                        // receipt is delivered. Keep a newer local draft on that row
+                        // without misclassifying our own postimage as a conflicting edit.
+                        fields.tags_conflict = false;
+                    } else if tags_value.as_str() == previous_tags
                         && !fields.tags.read(cx).has_active_composition()
                     {
                         let tags = entry.tags.join(", ");
@@ -648,8 +882,10 @@ impl TodoQuickAddList {
                         tags,
                         accepted_priority: entry.priority,
                         revision: 1,
+                        user_revision: 1,
                         priority_conflict: false,
                         tags_conflict: false,
+                        priority_drag: Rc::new(RefCell::new(None)),
                         _priority_subscription: priority_subscription,
                         _tags_subscription: tags_subscription,
                     },
@@ -667,7 +903,15 @@ impl TodoQuickAddList {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        if !self.current(window, cx) || self.busy() || window.has_active_dialog(cx) {
+        let tags_write_is_current = field == RowField::Tags && self.tags_write_is_current(key);
+        let latest = self.owner.snapshot();
+        if !self.form.mount.is_current()
+            || self.form.host != window.window_handle().window_id()
+            || !latest.actionable
+            || latest.status.is_some()
+            || window.has_active_dialog(cx)
+            || (!tags_write_is_current && (self.busy() || !Arc::ptr_eq(&self.snapshot, &latest)))
+        {
             return false;
         }
         let Some(fields) = self.rows.get(key) else {
@@ -677,7 +921,365 @@ impl TodoQuickAddList {
             RowField::Priority => &fields.priority,
             RowField::Tags => &fields.tags,
         };
-        input == source && !source.read(cx).has_active_composition()
+        input == source
+    }
+
+    fn tags_write_is_current(&self, key: &RowKey) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            matches!(&pending.kind, PendingKind::EditTags { key: writing_key, .. } if writing_key == key)
+        })
+    }
+
+    fn priority_control(
+        &self,
+        key: &RowKey,
+        authority: &Authority,
+        input: &Entity<InputState>,
+        disabled: bool,
+        accessible_name: String,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let field = Input::new(input)
+            .aria_label(accessible_name)
+            .small()
+            .w(px(42.0))
+            .disabled(disabled);
+        if disabled {
+            return field.into_any_element();
+        }
+
+        let input_id = input.entity_id();
+        let drag = self
+            .rows
+            .get(key)
+            .map(|fields| fields.priority_drag.clone());
+        let Some(drag) = drag else {
+            return field.into_any_element();
+        };
+        let press_owner = cx.weak_entity();
+        let move_owner = press_owner.clone();
+        let release_owner = press_owner.clone();
+        let press_key = key.clone();
+        let move_key = key.clone();
+        let release_key = key.clone();
+        let press_authority = authority.clone();
+        let move_authority = authority.clone();
+        let release_authority = authority.clone();
+        let press_input = input.clone();
+        let move_input = input.clone();
+        let release_input = input.clone();
+        let move_drag = drag.clone();
+        let release_drag = drag;
+
+        div()
+            .id(SharedString::from(format!(
+                "todo-quick-add-priority-scrub-{}-{}",
+                key.id, key.occurrence
+            )))
+            .relative()
+            .w(px(42.0))
+            .h(px(28.0))
+            .cursor_col_resize()
+            .child(field)
+            .child(number_drag_area(
+                move |event, window, cx| {
+                    let started = press_owner
+                        .update(cx, |view, cx| {
+                            view.start_priority_scrub(
+                                &press_key,
+                                &press_authority,
+                                &press_input,
+                                event.position,
+                                window,
+                                cx,
+                            )
+                        })
+                        .unwrap_or(false);
+                    if started {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                },
+                move |event, inside, window, cx| {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        move_drag.borrow_mut().take();
+                        return;
+                    }
+                    if let Some(view) = move_owner.upgrade() {
+                        let _ = view.update(cx, |view, cx| {
+                            view.move_priority_scrub(
+                                &move_key,
+                                &move_authority,
+                                input_id,
+                                &move_input,
+                                &move_drag,
+                                event,
+                                inside,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                },
+                move |event, inside, window, cx| {
+                    let _ = release_owner.update(cx, |view, cx| {
+                        view.end_priority_scrub(
+                            &release_key,
+                            &release_authority,
+                            input_id,
+                            &release_input,
+                            event,
+                            inside,
+                            &release_drag,
+                            window,
+                            cx,
+                        );
+                    });
+                },
+            ))
+            .into_any_element()
+    }
+
+    fn start_priority_scrub(
+        &mut self,
+        key: &RowKey,
+        authority: &Authority,
+        input: &Entity<InputState>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !window.is_window_active()
+            || !self.authority_current(authority, window, cx)
+            || self.busy()
+        {
+            return false;
+        }
+        let Some(fields) = self.rows.get(key) else {
+            return false;
+        };
+        if fields.priority != *input
+            || input.focus_handle(cx).is_focused(window)
+            || input.read(cx).has_active_composition()
+            || fields.priority_drag.borrow().is_some()
+        {
+            return false;
+        }
+        let scrub = PriorityScrub {
+            motion: NumberDrag::new(
+                position,
+                f64::from(fields.accepted_priority),
+                1.0,
+                Precision::Whole,
+                0.0..=255.0,
+            ),
+            last_preview: fields.accepted_priority,
+            original_text: input.read(cx).value().to_string(),
+            original_accepted: fields.accepted_priority,
+            original_base: fields.base.priority,
+            original_conflict: fields.priority_conflict,
+            user_revision: fields.user_revision,
+        };
+        *fields.priority_drag.borrow_mut() = Some(scrub);
+        true
+    }
+
+    fn move_priority_scrub(
+        &mut self,
+        key: &RowKey,
+        authority: &Authority,
+        input_id: gpui::EntityId,
+        input: &Entity<InputState>,
+        drag: &Rc<RefCell<Option<PriorityScrub>>>,
+        event: &MouseMoveEvent,
+        inside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active()
+            || !self.authority_current(authority, window, cx)
+            || event.pressed_button != Some(MouseButton::Left)
+        {
+            self.cancel_priority_scrub(key, input_id, input, drag, window, cx);
+            return;
+        }
+        let Some(fields) = self.rows.get(key) else {
+            drag.borrow_mut().take();
+            return;
+        };
+        if fields.priority.entity_id() != input_id || fields.priority != *input {
+            self.cancel_priority_scrub(key, input_id, input, drag, window, cx);
+            return;
+        }
+        let next = drag.borrow_mut().as_mut().and_then(|drag| {
+            drag.motion.update(
+                event.position,
+                inside,
+                event.modifiers.shift,
+                window.scale_factor(),
+            )
+        });
+        let Some(next) = next else {
+            return;
+        };
+        if let Some(scrub) = drag.borrow_mut().as_mut() {
+            scrub.last_preview = next as u8;
+        }
+        if let Some(fields) = self.rows.get_mut(key) {
+            fields.accepted_priority = next as u8;
+        }
+        self.feedback = None;
+        input.update(cx, |input, cx| {
+            input.set_value(format!("{next:.0}"), window, cx)
+        });
+        cx.notify();
+    }
+
+    fn cancel_priority_scrub(
+        &mut self,
+        key: &RowKey,
+        input_id: gpui::EntityId,
+        input: &Entity<InputState>,
+        drag: &Rc<RefCell<Option<PriorityScrub>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.borrow().is_none() {
+            return;
+        }
+        let latest = self.owner.snapshot();
+        if !Arc::ptr_eq(&self.snapshot, &latest) {
+            self.snapshot = latest;
+            self.clear_review = None;
+            self.sync_rows(window, cx);
+        }
+        let Some(scrub) = drag.borrow_mut().take() else {
+            return;
+        };
+        let Some(fields) = self.rows.get_mut(key) else {
+            return;
+        };
+        if fields.priority.entity_id() != input_id || fields.priority != *input {
+            return;
+        }
+
+        let user_typed_after = fields.user_revision != scrub.user_revision;
+        let external_priority_changed = fields.base.priority != scrub.original_base;
+        let restore_value = if external_priority_changed && !user_typed_after {
+            fields.accepted_priority = fields.base.priority;
+            fields.priority_conflict = false;
+            Some(fields.base.priority.to_string())
+        } else if !external_priority_changed && !user_typed_after {
+            fields.accepted_priority = scrub.original_accepted;
+            fields.priority_conflict = scrub.original_conflict;
+            Some(scrub.original_text)
+        } else {
+            if external_priority_changed {
+                fields.accepted_priority = fields.base.priority;
+                fields.priority_conflict = true;
+            } else {
+                fields.accepted_priority = scrub.original_accepted;
+            }
+            None
+        };
+        if let Some(value) = restore_value {
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn end_priority_scrub(
+        &mut self,
+        key: &RowKey,
+        authority: &Authority,
+        input_id: gpui::EntityId,
+        input: &Entity<InputState>,
+        event: &MouseUpEvent,
+        inside: bool,
+        drag: &Rc<RefCell<Option<PriorityScrub>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active()
+            || !self.authority_current(authority, window, cx)
+            || self.rows.get(key).is_none_or(|fields| {
+                fields.priority.entity_id() != input_id || fields.priority != *input
+            })
+        {
+            self.cancel_priority_scrub(key, input_id, input, drag, window, cx);
+            return;
+        }
+        let Some(scrub) = drag.borrow_mut().take() else {
+            return;
+        };
+        if scrub.motion.is_click(event.position, inside) {
+            input.focus_handle(cx).focus(window, cx);
+            input.update(cx, |input, cx| input.select_all(window, cx));
+        } else {
+            if let Some(fields) = self.rows.get_mut(key) {
+                fields.revision = fields.revision.wrapping_add(1).max(1);
+                fields.user_revision = fields.user_revision.wrapping_add(1).max(1);
+                fields.priority_conflict = false;
+            }
+            self.commit_row_edit(key, RowField::Priority, input, window, cx);
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    fn preserve_priority_input_after_scrub(
+        &mut self,
+        key: &RowKey,
+        source: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current_value = source.read(cx).value().to_string();
+        let Some(fields) = self.rows.get(key) else {
+            return false;
+        };
+        if fields.priority != *source
+            || fields
+                .priority_drag
+                .borrow()
+                .as_ref()
+                .is_none_or(|scrub| current_value == scrub.last_preview.to_string())
+        {
+            return false;
+        }
+        let scrub = fields.priority_drag.borrow_mut().take();
+        let Some(scrub) = scrub else {
+            return false;
+        };
+
+        let latest = self.owner.snapshot();
+        let snapshot_changed = !Arc::ptr_eq(&self.snapshot, &latest);
+        if snapshot_changed {
+            self.snapshot = latest;
+            self.clear_review = None;
+            self.sync_rows(window, cx);
+        }
+        let same_input = if let Some(fields) = self.rows.get_mut(key)
+            && fields.priority == *source
+        {
+            fields.revision = fields.revision.wrapping_add(1).max(1);
+            fields.user_revision = fields.user_revision.wrapping_add(1).max(1);
+            fields.accepted_priority = if fields.base.priority != scrub.original_base {
+                fields.base.priority
+            } else {
+                scrub.original_accepted
+            };
+            fields.priority_conflict = false;
+            true
+        } else {
+            false
+        };
+        if snapshot_changed && same_input && source.read(cx).value().as_str() != current_value {
+            source.update(cx, |input, cx| input.set_value(current_value, window, cx));
+        }
+        self.feedback = None;
+        cx.notify();
+        true
     }
 
     fn row_input_event(
@@ -689,26 +1291,62 @@ impl TodoQuickAddList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if field == RowField::Priority
+            && matches!(event, InputEvent::Change)
+            && self.preserve_priority_input_after_scrub(key, source, window, cx)
+        {
+            return;
+        }
         if !self.row_input_current(key, field, source, window, cx) {
             return;
         }
         match event {
             InputEvent::Change => {
+                if field == RowField::Priority
+                    && self
+                        .rows
+                        .get(key)
+                        .is_some_and(|fields| fields.priority_drag.borrow().is_some())
+                {
+                    return;
+                }
                 if let Some(fields) = self.rows.get_mut(key) {
                     fields.revision = fields.revision.wrapping_add(1).max(1);
+                    fields.user_revision = fields.user_revision.wrapping_add(1).max(1);
                     match field {
                         RowField::Priority => fields.priority_conflict = false,
                         RowField::Tags => fields.tags_conflict = false,
                     }
                 }
                 self.feedback = None;
+                if field == RowField::Tags && !source.read(cx).has_active_composition() {
+                    self.commit_row_edit(key, field, source, window, cx);
+                }
                 cx.notify();
             }
             InputEvent::Blur
             | InputEvent::PressEnter {
                 secondary: false,
                 shift: false,
-            } => self.commit_row_edit(key, field, source, window, cx),
+            } => {
+                if field == RowField::Priority
+                    && self
+                        .rows
+                        .get(key)
+                        .is_some_and(|fields| fields.priority_drag.borrow().is_some())
+                {
+                    let input_id = source.entity_id();
+                    let drag = self
+                        .rows
+                        .get(key)
+                        .map(|fields| fields.priority_drag.clone());
+                    if let Some(drag) = drag {
+                        self.cancel_priority_scrub(key, input_id, source, &drag, window, cx);
+                    }
+                } else {
+                    self.commit_row_edit(key, field, source, window, cx);
+                }
+            }
             _ => {}
         }
     }
@@ -749,6 +1387,7 @@ impl TodoQuickAddList {
         let old_base = fields.base.clone();
         let revision = fields.revision;
         let tags = fields.tags.read(cx).value().to_string();
+        let desired_tags = tags_from_input(&tags);
         let entered_priority = fields.priority.read(cx).value().trim().parse::<u16>().ok();
         let priority = match entered_priority {
             Some(priority) => priority.min(u16::from(u8::MAX)) as u8,
@@ -788,7 +1427,15 @@ impl TodoQuickAddList {
             cx.notify();
             return;
         }
-        let Some(request) = self.reserve(authority, PendingKind::Write) else {
+        let pending_kind = match field {
+            RowField::Priority => PendingKind::Write,
+            RowField::Tags => PendingKind::EditTags {
+                key: key.clone(),
+                revision,
+                desired_tags,
+            },
+        };
+        let Some(request) = self.reserve(authority, pending_kind) else {
             return;
         };
         let event = Event::Edit {
@@ -857,12 +1504,14 @@ impl Render for TodoQuickAddList {
         let filter_value = self.filter.read(cx).value();
         let indices = quick_add_filtered_indices(&self.snapshot.entries, &filter_value);
         let theme = cx.theme();
+        let colors = appearance::current(cx).palette;
         let list = cx.entity().downgrade();
 
         let clear_authority = authority.clone();
         let clear = Button::new("todo-quick-add-clear-completed")
             .label("Clear Completed")
             .small()
+            .danger()
             .disabled(blocked || !can_clear || review.is_some())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.authority_current(&clear_authority, window, cx) {
@@ -886,6 +1535,7 @@ impl Render for TodoQuickAddList {
             let confirm = Button::new("todo-quick-add-clear-confirm")
                 .label("Confirm")
                 .small()
+                .danger()
                 .disabled(blocked)
                 .on_click(move |_, window, cx| {
                     let _ = confirm_list.update(cx, |view, cx| {
@@ -908,7 +1558,8 @@ impl Render for TodoQuickAddList {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(Label::new("Clear completed todos?"))
+                    .child(div().w(px(2.0)).h(px(18.0)).bg(theme.warning))
+                    .child(Label::new("Clear completed todos?").text_color(theme.warning))
                     .child(confirm)
                     .child(cancel),
             );
@@ -921,7 +1572,7 @@ impl Render for TodoQuickAddList {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(Label::new("Filter").w(px(44.0)))
+                    .child(Label::new("Filter").w(px(33.0)))
                     .child(
                         Input::new(&self.filter)
                             .aria_label("Filter Todos")
@@ -964,11 +1615,26 @@ impl Render for TodoQuickAddList {
             let toggle_list = list.clone();
             let writable = self.row_is_writable(index, entry);
             let row_blocked = blocked || review_active;
+            let tags_can_coalesce = self.tags_write_is_current(&key)
+                && !dialog_open
+                && !review_active
+                && self.form.mount.is_current()
+                && self.form.host == window.window_handle().window_id()
+                && self.snapshot.status.is_none()
+                && self.snapshot.actionable;
+            let priority_control = self.priority_control(
+                &key,
+                &authority,
+                &fields.priority,
+                row_blocked || !writable,
+                format!("{} priority", entry.text),
+                cx,
+            );
             let done = Checkbox::new(SharedString::from(format!(
                 "todo-quick-add-done-{}-{}",
                 row_id, key.occurrence
             )))
-            .accessibility_label(format!("{} done", entry.text))
+            .accessibility_label(format!("Complete {}", entry.text))
             .checked(entry.done)
             .disabled(row_blocked || !writable)
             .on_change(move |state, _, window, cx| {
@@ -983,11 +1649,41 @@ impl Render for TodoQuickAddList {
                     );
                 });
             })
-            .child(CheckboxIndicator::new().checked(entry.done));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        CheckboxIndicator::new()
+                            .checked(entry.done)
+                            .size(px(16.0))
+                            .flex_shrink_0()
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(appearance::to_hsla(colors.control_border))
+                            .when(entry.done, |indicator| {
+                                indicator
+                                    .bg(appearance::to_hsla(colors.accent))
+                                    .text_color(appearance::to_hsla(colors.primary_text))
+                            })
+                            .text_xs()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if entry.done { "✓" } else { "" }),
+                    )
+                    .child(
+                        Label::new(entry.text.replace('\n', " "))
+                            .text_size(px(13.0))
+                            .whitespace_nowrap()
+                            .flex_shrink_0(),
+                    ),
+            );
 
             let remove_authority = authority.clone();
             let remove_entry = entry.clone();
-            let remove = Button::new(SharedString::from(format!(
+            let remove_button = Button::new(SharedString::from(format!(
                 "todo-quick-add-remove-{}-{}",
                 row_id, key.occurrence
             )))
@@ -997,6 +1693,69 @@ impl Render for TodoQuickAddList {
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.begin_remove(&remove_authority, index, &remove_entry, window, cx);
             }));
+            let link_authority = authority.clone();
+            let link_entry = entry.clone();
+            let link_owner = cx.weak_entity();
+            let remove = div()
+                .id(SharedString::from(format!(
+                    "todo-quick-add-remove-surface-{}-{}",
+                    row_id, key.occurrence
+                )))
+                .child(remove_button)
+                .context_menu(move |mut menu, _, _| {
+                    menu = menu.label("Link note");
+                    match note::note_link_menu_targets_snapshot_with_version() {
+                        Ok((notes_version, targets)) if !targets.is_empty() => {
+                            for target in targets.iter().take(8).cloned() {
+                                let valid_slug = !target.slug.is_empty()
+                                    && !target.slug.contains('#')
+                                    && !target.slug.chars().any(char::is_whitespace)
+                                    && target.slug.trim_matches([',', '.', ';', ')'])
+                                        == target.slug;
+                                let unique = valid_slug
+                                    && targets
+                                        .iter()
+                                        .filter(|other| other.slug == target.slug)
+                                        .count()
+                                        == 1;
+                                let menu_owner = link_owner.clone();
+                                let menu_authority = link_authority.clone();
+                                let menu_entry = link_entry.clone();
+                                let menu_target = target.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!(
+                                        "@note:{} {}",
+                                        target.slug, target.title
+                                    ))
+                                    .disabled(!unique)
+                                    .on_click(
+                                        move |_, window, app| {
+                                            let _ = menu_owner.update(app, |view, cx| {
+                                                view.begin_link_note(
+                                                    &menu_authority,
+                                                    index,
+                                                    &menu_entry,
+                                                    menu_target.clone(),
+                                                    notes_version,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                        }
+                        Ok((_, _)) => {
+                            menu = menu.item(PopupMenuItem::new("No saved notes").disabled(true));
+                        }
+                        Err(_) => {
+                            menu =
+                                menu.item(PopupMenuItem::new("Notes unavailable").disabled(true));
+                        }
+                    }
+                    menu
+                });
 
             rows = rows.child(
                 div()
@@ -1006,27 +1765,18 @@ impl Render for TodoQuickAddList {
                     )))
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
+                    .px(px(4.0))
+                    .min_h(px(28.0))
                     .min_w(px(340.0))
                     .child(done)
-                    .child(
-                        Label::new(entry.text.replace('\n', " "))
-                            .flex_1()
-                            .min_w(px(90.0)),
-                    )
-                    .child(
-                        Input::new(&fields.priority)
-                            .aria_label(format!("{} priority", entry.text))
-                            .small()
-                            .w(px(42.0))
-                            .disabled(row_blocked || !writable),
-                    )
+                    .child(priority_control)
                     .child(
                         Input::new(&fields.tags)
                             .aria_label(format!("{} tags", entry.text))
                             .small()
                             .w(px(112.0))
-                            .disabled(row_blocked || !writable),
+                            .disabled((row_blocked && !tags_can_coalesce) || !writable),
                     )
                     .child(remove),
             );
@@ -1040,6 +1790,8 @@ impl Render for TodoQuickAddList {
                 .overflow_y_scroll()
                 .overflow_x_scroll()
                 .track_scroll(&self.scroll)
+                .vertical_scrollbar(&self.scroll)
+                .horizontal_scrollbar(&self.scroll)
                 .child(rows),
         )
         .into_any_element()

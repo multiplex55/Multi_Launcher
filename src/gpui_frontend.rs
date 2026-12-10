@@ -19502,7 +19502,11 @@ pub(crate) fn run_foundation_window(
     let todo_wake = Arc::new(HashWakeSignal::default());
     let calendar_wake = Arc::new(HashWakeSignal::default());
     let dashboard_wake = Arc::new(HashWakeSignal::default());
-    let dashboard_source = Arc::new(dashboard::Source::start(dashboard_settings, dashboard_wake.clone()));
+    let dashboard_source = Arc::new(dashboard::Source::start(
+        dashboard_settings,
+        startup_settings.reduce_dashboard_work_when_unfocused,
+        dashboard_wake.clone(),
+    ));
     let multi_manager_auto = Arc::new(multi_manager_auto::Owner::default());
     let multi_manager_auto_for_root = multi_manager_auto.clone();
     let multi_manager_hotkeys = Arc::new(multi_manager_hotkeys::Owner::default());

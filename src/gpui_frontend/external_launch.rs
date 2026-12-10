@@ -1450,7 +1450,7 @@ fn execute_request(
                     refocus: true,
                 })
         }
-        RunCommand::TempfileClear { receipt, guard, .. } => {
+        RunCommand::TempfileClear { receipt, guard, origin, .. } => {
             let effect = (|| {
                 let receipt = receipt.lock()
                     .map_err(|_| anyhow::anyhow!("Temporary-file clear review was unavailable"))?
@@ -1458,8 +1458,8 @@ fn execute_request(
                     .ok_or_else(|| anyhow::anyhow!("Temporary-file clear review expired"))?;
                 multi_launcher::actions::tempfiles::clear_checked_tempfiles_with_effect(
                     receipt,
-                    || guard.current(),
-                    || guard.effect_current(),
+                    || origin.worker_scope_current() && guard.current(),
+                    || origin.worker_scope_current() && guard.effect_current(),
                 )
             })();
             CommandBus.complete_checked_tempfile_clear(

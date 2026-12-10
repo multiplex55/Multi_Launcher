@@ -177,10 +177,19 @@ impl RootWindow {
             .entry(slot.identity.clone())
             .or_insert_with(|| CardState::new(generation, config))
             .apply_layout(generation, config);
+        let dashboard_visible = self.root_visibility.visible.load(Ordering::Acquire);
+        let pause_unfocused = self.dashboard_source.reduce_work_when_unfocused
+            && (!dashboard_visible || !window.is_window_active());
         let actions_enabled = !window.has_active_dialog(cx)
             && !self.external_launch.operation_pending()
             && !self.tempfile_clear.review_active();
-        if actions_enabled && window.is_window_active() {
+        if pause_unfocused {
+            // The stock cache restarts its clock when Dashboard paints before
+            // its launcher is visible and focused.
+            if let Some(state) = self.dashboard_ui.tempfiles.slots.get_mut(&slot.identity) {
+                state.last_refresh = Instant::now();
+            }
+        } else if actions_enabled {
             self.refresh_dashboard_tempfile_slot(&slot.identity, generation, config, cx);
         }
         let state = &self.dashboard_ui.tempfiles.slots[&slot.identity];
@@ -193,6 +202,10 @@ impl RootWindow {
         };
         let root = cx.weak_entity();
         Card {
+            title: match &slot.identity {
+                SlotIdentity::Id { id, .. } => id.clone(),
+                _ => format!("tempfiles ({}, {})", slot.row, slot.col),
+            },
             rows: state.rows.clone(),
             refresh_tooltip: config.refresh_tooltip(),
             status: state.status.clone(),
@@ -376,6 +389,7 @@ impl RootWindow {
 
 #[derive(IntoElement)]
 struct Card {
+    title: String,
     rows: Vec<Row>,
     refresh_tooltip: String,
     status: Option<String>,
@@ -385,25 +399,33 @@ struct Card {
 }
 
 impl RenderOnce for Card {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = appearance::current(cx);
+        let metrics = theme.metrics;
+        let small_button_height = px(metrics.line_height + metrics.button_padding_y);
+        let button_height = px(metrics.row_min_height);
+        let pitch = px(metrics.row_min_height + metrics.item_spacing_y);
+        let gap_x = px(metrics.item_spacing_x);
+        let gap_y = px(metrics.item_spacing_y);
         let refresh_handler = self.handler.clone();
         let refresh_origin = self.origin.clone();
         let mut card = div()
             .id("dashboard-tempfiles")
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(gap_y)
             .min_h(px(0.0))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .child(Label::new("Temporary Files"))
+                    .gap(gap_x)
+                    .child(Label::new(self.title).text_size(px(metrics.heading_text_size)))
                     .child(
                         Button::new("dashboard-tempfiles-refresh")
                             .label("Refresh")
                             .small()
+                            .h(small_button_height)
                             .tab_stop(true)
                             .tooltip(self.refresh_tooltip)
                             .disabled(!self.actions_enabled)
@@ -415,16 +437,24 @@ impl RenderOnce for Card {
                                 );
                             }),
                     ),
-            )
-            .child(
+            );
+
+        if let Some(status) = self.status {
+            card = card.child(
+                div().text_color(appearance::to_hsla(theme.palette.warning)).child(status),
+            );
+        }
+
+        card = card.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(gap_x)
                     .child(
                         Button::new("dashboard-tempfiles-add")
                             .label("Add")
                             .small()
+                            .h(button_height)
                             .tab_stop(true)
                             .disabled(!self.actions_enabled)
                             .on_click({
@@ -439,6 +469,7 @@ impl RenderOnce for Card {
                         Button::new("dashboard-tempfiles-clear-all")
                             .label("Clear all")
                             .small()
+                            .h(button_height)
                             .tab_stop(true)
                             .disabled(!self.actions_enabled)
                             .on_click({
@@ -450,10 +481,6 @@ impl RenderOnce for Card {
                             }),
                     ),
             );
-
-        if let Some(status) = self.status {
-            card = card.child(Label::new(status));
-        }
 
         if self.rows.is_empty() {
             return card.child(Label::new("No temp files found."));
@@ -473,13 +500,13 @@ impl RenderOnce for Card {
                 )))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .min_h(px(28.0))
+                .gap(gap_x)
+                .min_h(pitch)
                 .min_w(px(0.0))
                 .child(
                     Label::new(display_name.clone())
                         .id("dashboard-tempfile-name")
-                        .text_size(px(13.0))
+                        .text_size(px(metrics.body_text_size))
                         .flex_shrink_0(),
                 );
 
@@ -487,7 +514,7 @@ impl RenderOnce for Card {
                 item = item.child(
                     Label::new(format!("({})", row.file_name))
                         .id("dashboard-tempfile-filename")
-                        .text_size(px(11.0))
+                        .text_size(px(metrics.small_text_size))
                         .flex_shrink_0(),
                 );
             }
@@ -501,6 +528,7 @@ impl RenderOnce for Card {
                 )))
                 .label("Open")
                 .small()
+                .h(small_button_height)
                 .tab_stop(true)
                 .disabled(!self.actions_enabled)
                 .tooltip("Open file (not folder)")
@@ -522,6 +550,7 @@ impl RenderOnce for Card {
                 )))
                 .label("Clear")
                 .small()
+                .h(small_button_height)
                 .tab_stop(true)
                 .disabled(!self.actions_enabled)
                 .on_click(move |_, window, app| {

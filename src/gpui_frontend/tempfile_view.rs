@@ -5,6 +5,9 @@ use multi_launcher::actions::tempfiles::{CreateAndOpenOutcome, PublishedReason};
 
 pub(super) const WAIT: &str = "Wait for Create Temp File to finish.";
 static NEXT_TOAST_ID: AtomicU64 = AtomicU64::new(u64::MAX);
+const TITLE_HEIGHT: f32 = 43.0;
+const COMPACT_TITLE: PreferredWindowSize = PreferredWindowSize { width: 204.0, height: TITLE_HEIGHT };
+const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize { width: 360.0, height: 240.0 };
 
 pub(super) fn current_provider(query: &str, action: &Action, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
     search_providers::tempfile_rows(query, enabled, caps).contains(action)
@@ -54,10 +57,10 @@ impl TempfileView {
         let mount = owner.attach();
         Self { open: true, pending: false, root, owner, mount, host: window.window_handle(), focus: cx.focus_handle(),
             frame_focus: cx.focus_handle(), title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
-            alias: cx.new(|cx| InputState::new(window, cx).placeholder("Alias")),
-            text: cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 12).placeholder("Text")),
+            alias: cx.new(|cx| InputState::new(window, cx)),
+            text: cx.new(|cx| TextareaState::new(window, cx)),
             body_scroll: ScrollHandle::default(), feedback: None, focus_guard: None, size,
-            body_viewport_height: (size.height - 90.0).max(40.0), collapsed: false }
+            body_viewport_height: (size.height - 200.0).max(32.0), collapsed: false }
     }
     pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
         floating_workspace::MountIdentity { generation: self.mount.generation(), session_epoch: self.mount.owner_identity() }
@@ -68,7 +71,6 @@ impl TempfileView {
     pub(super) fn floating_focus_handle(&self) -> FocusHandle { self.frame_focus.clone() }
     pub(super) fn title_focus_handle(&self) -> FocusHandle { self.title_focus.clone() }
     pub(super) fn resize_focus_handle(&self) -> FocusHandle { self.resize_focus.clone() }
-    pub(super) fn body_scroll_handle(&self) -> ScrollHandle { self.body_scroll.clone() }
     pub(super) fn preferred_size(&self) -> multi_launcher::settings::PreferredWindowSize { self.size }
     pub(super) fn owns_floating_focus(&self, window: &Window, cx: &App) -> bool {
         self.frame_focus.is_focused(window) || self.frame_focus.contains_focused(window, cx)
@@ -88,7 +90,7 @@ impl TempfileView {
         if self.floating_mount_is_current(mount) { self.collapsed = !self.collapsed; }
     }
     pub(super) fn set_body_viewport_height(&mut self, height: f32, mount: floating_workspace::MountIdentity, cx: &mut Context<Self>) {
-        let height = height.max(40.0);
+        let height = height.max(32.0);
         if self.floating_mount_is_current(mount) && self.body_viewport_height != height {
             self.body_viewport_height = height;
             cx.notify();
@@ -258,19 +260,38 @@ impl Render for TempfileView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let save = self.mount.clone();
         let cancel = self.mount.clone();
-        let mut panel = div().id("tempfile-form").track_focus(&self.focus).w_full().max_w_full().flex().flex_col().gap_1().p_2()
-            .child(Label::new("Alias"))
-            .child(Input::new(&self.alias).readonly(self.pending).aria_label("Alias"))
-            .child(Label::new("Text"))
-            .child(div().id("tempfile-text-scroll").max_h(px(self.body_viewport_height)).overflow_y_scroll().child(Textarea::new(&self.text).readonly(self.pending).aria_label("Text")));
-        if let Some(message) = &self.feedback { panel = panel.child(Label::new(message.clone())); }
-        panel.child(div().flex().gap_2()
-            .child(Button::new("tempfile-save").label("Save").disabled(self.pending).on_click(cx.listener(move |view, _, window, cx| {
+        let palette = appearance::current(cx).palette;
+        let surface = appearance::to_hsla(palette.window_surface);
+        let mut body = div().id("tempfile-form-scroll")
+            .flex().flex_col().flex_1().min_h_0().min_w_0().gap(px(3.))
+            .overflow_y_scroll().track_scroll(&self.body_scroll)
+            .child(div().flex().flex_wrap().flex_shrink_0().items_center().gap_x(px(6.)).gap_y(px(7.))
+                .child(div().flex().items_center().h(px(27.))
+                    .child(Label::new("Alias").id("tempfile-alias-label").text_sm()))
+                .child(div().w(px(320.)).max_w_full().flex_shrink_0()
+                    .child(Input::new(&self.alias).small().bg(surface)
+                        .readonly(self.pending).aria_label("Alias"))))
+            .child(div().pb(px(3.)).flex_shrink_0()
+                .child(Label::new("Save creates a text file and opens it in its associated application.")
+                    .id("tempfile-create-help").text_size(px(11.)).line_height(px(14.))
+                    .text_color(appearance::to_hsla(palette.primary_text)).opacity(0.72)))
+            .child(Label::new("Text").id("tempfile-text-label").text_sm().line_height(px(17.)))
+            .child(div().id("tempfile-text-viewport").h(px(self.body_viewport_height)).flex_shrink_0().overflow_hidden()
+                .child(Textarea::new(&self.text).h_full().bg(surface).readonly(self.pending).aria_label("Text")));
+        if let Some(message) = &self.feedback {
+            body = body.child(Label::new(message.clone()).id("tempfile-create-feedback"));
+        }
+        let footer = div().flex().flex_shrink_0().gap(px(6.)).pt(px(6.))
+            .border_t_1().border_color(appearance::to_hsla(palette.control_border))
+            .child(Button::new("tempfile-save").label("Save").small().h(px(28.)).disabled(self.pending).on_click(cx.listener(move |view, _, window, cx| {
                 if save.is_current() && save.matches(&view.mount) { view.save(window, cx); }
             })))
-            .child(Button::new("tempfile-cancel").label("Cancel").disabled(self.pending).on_click(cx.listener(move |view, _, window, cx| {
+            .child(Button::new("tempfile-cancel").label("Cancel").small().h(px(28.)).disabled(self.pending).on_click(cx.listener(move |view, _, window, cx| {
                 if cancel.is_current() && cancel.matches(&view.mount) { view.cancel(window, cx); }
-            }))))
+            })));
+        div().id("tempfile-form").track_focus(&self.focus).size_full()
+            .min_h_0().min_w_0().flex().flex_col().p(px(8.))
+            .child(body).child(footer)
     }
 }
 
@@ -291,9 +312,9 @@ impl RootWindow {
             store.track_key(key);
             match store.preference(key) {
                 multi_launcher::settings::UtilitySizePreference::Preferred(size) => size,
-                _ => multi_launcher::settings::PreferredWindowSize { width: 360.0, height: 240.0 },
+                _ => DEFAULT_SIZE,
             }
-        }).unwrap_or(multi_launcher::settings::PreferredWindowSize { width: 360.0, height: 240.0 });
+        }).unwrap_or(DEFAULT_SIZE);
         let root = cx.entity().downgrade();
         let view = cx.new(|cx| TempfileView::new(root, size, window, cx));
         view.read(cx).alias.focus_handle(cx).focus(window, cx);
@@ -319,23 +340,100 @@ pub(super) fn render_current_floating_frame(
     let key = floating_workspace::FloatingWindowKey::TempfileCreate;
     let mount = view.read(cx).floating_mount_identity();
     if !root.floating_workspace_mount_is_current(key, mount, cx) { return None; }
-    let available = root.root_body_viewport.unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
     let preferred = root.floating_workspace.preferred_size(key, view.read(cx).preferred_size());
-    let fitted = root.floating_workspace.fitted_rect(key, preferred, available)?;
     let collapsed = view.read(cx).collapsed();
-    let fitted = tempfile_floating::fit_collapsed_rect(fitted, available, collapsed);
+    let fitted = root.floating_workspace.fit_client_window_with_compact_title(
+        key, preferred, collapsed.then_some(COMPACT_TITLE),
+    )?;
+    let capture_geometry = if collapsed || fitted.requested.height < fitted.fitted.height {
+        fitted.drag_visible_size()
+    } else {
+        fitted
+    };
     let title_capture = root.floating_workspace.reserve_capture(key, mount, floating_workspace::PointerKind::Move)?;
     let resize_capture = root.floating_workspace.reserve_capture(key, mount, floating_workspace::PointerKind::Resize)?;
-    let body_height = (fitted.fitted.height - 92.0).max(40.0);
     let focused = view.read(cx).owns_floating_focus(window, cx);
     let pane_focus = view.read(cx).floating_focus_handle();
     let title_focus = view.read(cx).title_focus_handle();
     let resize_focus = view.read(cx).resize_focus_handle();
-    let body_scroll = view.read(cx).body_scroll_handle();
     let pending = view.read(cx).pending;
-    view.update(cx, |view, cx| view.set_body_viewport_height(body_height, mount, cx));
-    Some(tempfile_floating::frame(key, mount, fitted, title_capture, resize_capture, "Create Temp File", pane_focus,
-        title_focus, resize_focus, body_scroll, collapsed, pending, focused, view.clone(), palette, metrics, cx))
+    if !collapsed {
+        view.update(cx, |view, cx| view.set_body_viewport_height(fitted.fitted.height - 200.0, mount, cx));
+    }
+    let title = floating_workspace::pointer_region(
+        div().id("create-tempfile-drag").role(Role::Group)
+            .aria_label("Create Temp File title bar drag region")
+            .flex().flex_1().h_full().min_w_0().px(px(9.)).items_center().justify_center()
+            .child(Label::new("Create Temp File").id("create-tempfile-title")
+                .text_size(px(17.)).min_w_0().max_w_full().truncate()),
+        title_capture, capture_geometry, cx,
+    );
+    let collapse = view.clone();
+    let title = div().id("create-tempfile-titlebar").w_full().h(px(TITLE_HEIGHT))
+        .flex().flex_shrink_0().items_center().px(px(4.))
+        .bg(appearance::to_hsla(if focused { palette.control_active_fill } else { palette.panel_surface }))
+        .text_color(appearance::to_hsla(palette.primary_text))
+        .child(Button::new("create-tempfile-collapse")
+            .child(Label::new(if collapsed { "▶" } else { "▼" }).id("create-tempfile-collapse-glyph").text_size(px(14.)))
+            .accessibility_label(if collapsed { "Expand Create Temp File" } else { "Collapse Create Temp File" })
+            .small().ghost().w(px(28.)).px_0().track_focus(&title_focus).tab_stop(true)
+            .disabled(pending)
+            .on_click(cx.listener(move |root, _, window, cx| {
+                if window.has_active_dialog(cx) || !root.floating_workspace_host_is_current()
+                    || !root.floating_workspace_mount_is_current(key, mount, cx)
+                {
+                    return;
+                }
+                collapse.update(cx, |view, cx| {
+                    if !view.pending && view.host.window_id() == window.window_handle().window_id() {
+                        view.toggle_collapsed(mount);
+                        view.title_focus.focus(window, cx);
+                        cx.notify();
+                    }
+                });
+            })))
+        .child(title)
+        .child(Button::new("create-tempfile-close")
+            .child(Label::new("×").id("create-tempfile-close-glyph").text_size(px(20.)))
+            .accessibility_label("Close Create Temp File")
+            .small().ghost().w(px(28.)).px_0().disabled(pending)
+            .on_click(cx.listener(move |root, _, window, cx| {
+                root.close_tempfile_floating_form(key, mount, false, window, cx);
+            })));
+    let grip_color = appearance::to_hsla(palette.control_border);
+    let grip = floating_workspace::pointer_region(
+        div().id("create-tempfile-resize").absolute().right_0().bottom_0().size(px(18.))
+            .cursor(CursorStyle::ResizeUpLeftDownRight).role(Role::Button)
+            .aria_label("Resize Create Temp File").track_focus(&resize_focus).tab_index(0)
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers == Modifiers::default()
+                    && root.resize_floating_workspace_by_key(key, mount, event.keystroke.key.as_str(), window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+                let edge = bounds.bottom_right() - point(px(2.), px(2.));
+                for length in [4., 8., 12.] {
+                    let mut mark = gpui::PathBuilder::stroke(px(1.));
+                    mark.move_to(edge - point(px(length), px(0.)));
+                    mark.line_to(edge - point(px(0.), px(length)));
+                    if let Ok(mark) = mark.build() {
+                        window.paint_path(mark, grip_color);
+                    }
+                }
+            }).absolute().inset_0()),
+        resize_capture, capture_geometry, cx,
+    );
+    Some(floating_workspace::floating_frame(
+        "tempfile-create-frame".into(), "Create Temp File",
+        fitted.relative_to(root.root_scroll.bounds().origin),
+        appearance::to_hsla(palette.window_surface),
+        appearance::to_hsla(palette.control_border),
+        metrics.corner_radius, title,
+        div().relative().flex().flex_1().min_h_0().min_w_0().overflow_hidden()
+            .when(!collapsed, |body| body.child(view).children((!pending).then_some(grip))),
+    ).track_focus(&pane_focus).into_any_element())
 }
 
 #[cfg(test)]

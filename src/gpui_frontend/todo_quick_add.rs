@@ -1057,10 +1057,27 @@ impl RootWindow {
             }
             todo_quick_add_list::Event::Toggle {
                 request,
-                id: _,
-                desired_done: _,
+                id,
+                desired_done,
                 receipt,
             } => {
+                if !list_view
+                    .read(cx)
+                    .toggle_event_current(&request, &id, desired_done, window)
+                {
+                    let _ = list_view.update(cx, |list, cx| {
+                        list.finish_request(
+                            &request,
+                            Err(
+                                "Todo changed before the completion update could be applied."
+                                    .into(),
+                            ),
+                            window,
+                            cx,
+                        );
+                    });
+                    return;
+                }
                 self.run_todo_quick_add_list_write(
                     list_view,
                     request,
@@ -1074,15 +1091,48 @@ impl RootWindow {
                 id,
                 basis,
                 desired,
-                revision: _,
+                revision,
             } => {
-                if basis.entry().id != id {
+                if basis.entry().id != id
+                    || !list_view
+                        .read(cx)
+                        .edit_event_current(&request, &id, &desired, revision, window, cx)
+                {
+                    let _ = list_view.update(cx, |list, cx| {
+                        list.finish_unstarted_edit(&request, &id, &desired, revision, window, cx);
+                    });
                     return;
                 }
                 self.run_todo_quick_add_list_write(
                     list_view,
                     request,
                     move |owner, current| owner.edit_list_field(&basis, &desired, current),
+                    window,
+                    cx,
+                );
+            }
+            todo_quick_add_list::Event::LinkNote {
+                request,
+                id,
+                basis,
+                target,
+                notes_version,
+            } => {
+                if basis.entry().id != id {
+                    let _ = list_view.update(cx, |list, cx| {
+                        list.finish_request(
+                            &request,
+                            Err("Todo changed before the note link could be applied.".into()),
+                            window,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                self.run_todo_quick_add_list_write(
+                    list_view,
+                    request,
+                    move |owner, current| owner.link_note(&basis, &target, notes_version, current),
                     window,
                     cx,
                 );
@@ -1314,7 +1364,7 @@ impl RenderOnce for AttachedFrame {
                     }))
                     .child(
                         Button::new("todo-quick-add-collapse")
-                            .label(if collapsed { "▸" } else { "▾" })
+                            .label(if collapsed { "▶" } else { "▼" })
                             .accessibility_label(if collapsed {
                                 "Expand Todos"
                             } else {
@@ -1362,7 +1412,7 @@ impl RenderOnce for AttachedFrame {
                     ))
                     .child(
                         Button::new("todo-quick-add-close")
-                            .label("×")
+                            .label("✕")
                             .accessibility_label("Close Todos")
                             .small()
                             .ghost()

@@ -25,6 +25,11 @@ use note_origin::{NoteTodoHandoff, NoteTodoReveal};
 #[path = "todo_view_controls.rs"]
 mod controls;
 use controls::{TodoNotePicker, TodoPriorityDrag, TodoRowMenuReceipt};
+pub(super) use controls::TodoNoteOpenReceipt;
+
+#[path = "todo_view_note_links.rs"]
+mod note_links;
+use note_links::NoteCatalog;
 
 pub(super) const WAIT: &str = "Wait for the current Todo operation to finish.";
 
@@ -189,6 +194,7 @@ pub(super) struct TodoView {
     note_reveal_epoch: u64,
     note_reveal: Option<NoteTodoReveal>,
     note_picker: Option<TodoNotePicker>,
+    linked_note_catalog: Option<(Arc<CheckedTodoSnapshot>, Arc<NoteCatalog>)>,
     priority_drag: Option<TodoPriorityDrag>,
     pub(super) busy: bool,
     pub(super) feedback: Option<String>,
@@ -243,6 +249,7 @@ impl TodoView {
             note_reveal_epoch: 0,
             note_reveal: None,
             note_picker: None,
+            linked_note_catalog: None,
             priority_drag: None,
             busy: false,
             feedback: None,
@@ -1229,6 +1236,7 @@ impl Render for TodoView {
                 Button::new("todo-close")
                     .label("Close")
                     .small()
+                    .h(px(28.))
                     .disabled(blocked)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if close.is_current() && close.matches(&view.mount) {
@@ -1240,6 +1248,7 @@ impl Render for TodoView {
                 Button::new("todo-rehost")
                     .label(if target_popout { "Pop Out" } else { "Dock" })
                     .small()
+                    .h(px(28.))
                     .disabled(blocked)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if rehost.is_current() && rehost.matches(&view.mount) {
@@ -1273,6 +1282,7 @@ impl Render for TodoView {
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
+                    .min_h(px(28.))
                     .child(
                         div().w(px(100.)).flex_shrink_0().child(
                             Select::new(&self.sort_input)
@@ -1285,7 +1295,7 @@ impl Render for TodoView {
                     .child(Label::new("Filter")),
             )
             .child(
-                div().flex().items_center().child(
+                div().flex().items_center().mt(px(2.)).child(
                     Input::new(&self.filter)
                         .small()
                         .w(px(180.))
@@ -1297,7 +1307,8 @@ impl Render for TodoView {
                 div()
                     .border_t_1()
                     .border_color(rule_color)
-                    .pt_1()
+                    .mt(px(5.))
+                    .pt(px(6.))
                     .child(Label::new("Tasks")),
             );
         if let Some(status) = &self.feedback {
@@ -1316,6 +1327,7 @@ impl Render for TodoView {
             None => return panel.child(Label::new("Loading Todos…")).child(footer),
         };
         let snapshot = owner.snapshot();
+        let linked_notes = self.linked_notes_for(&snapshot);
         let filter = self.filter.read(cx).value();
         let sort = self.sort;
         let indices = sorted_todo_indices(&snapshot.entries, &filter, sort);
@@ -1331,7 +1343,10 @@ impl Render for TodoView {
             .min_h(px(0.))
             .max_h(px(170.))
             .overflow_y_scroll()
-            .track_scroll(&self.rows_scroll);
+            .overflow_x_scroll()
+            .track_scroll(&self.rows_scroll)
+            .vertical_scrollbar(&self.rows_scroll)
+            .horizontal_scrollbar(&self.rows_scroll);
         let draft = self.draft.as_ref();
         let draft_position =
             draft.and_then(|draft| draft_row_position(&snapshot.entries, &indices, draft.id()));
@@ -1409,6 +1424,8 @@ impl Render for TodoView {
                 focus: row_focus.clone(),
             };
             let pointer_receipt = receipt.clone();
+            let row_body = self.render_linked_row_text(entry, &receipt, linked_notes.as_deref(), can_open_menu, cx);
+            let attachments = self.render_attached_notes(entry, &receipt, linked_notes.as_deref(), can_open_menu, cx);
             let colors = appearance::current(cx).palette;
             rows = rows.child(
                 div()
@@ -1416,10 +1433,8 @@ impl Render for TodoView {
                         "todo-row-{}-{index}",
                         snapshot.generation
                     )))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .min_h(px(22.))
+                    .flex().flex_col().min_h(px(28.)).flex_shrink_0()
+                    .self_start().min_w_full()
                     .track_focus(&row_focus)
                     .tab_stop(can_open_menu)
                     .on_mouse_down(MouseButton::Right, cx.listener(move |view, event: &MouseDownEvent, window, cx| {
@@ -1444,12 +1459,13 @@ impl Render for TodoView {
                             return;
                         }
                         let visible = bounds.intersect(&viewport);
-                        let origin = point(visible.left(), visible.bottom());
+                        let origin = point(visible.left(), (bounds.top() + px(28.)).min(visible.bottom()));
                         if view.open_row_menu(receipt.clone(), origin, window, cx) {
                             window.prevent_default();
                             cx.stop_propagation();
                         }
                     }))
+                    .child(div().flex().items_center().min_h(px(28.)).px(px(4.)).gap(px(14.))
                     .child(
                         Checkbox::new(SharedString::from(format!(
                             "todo-toggle-{}-{index}",
@@ -1473,14 +1489,8 @@ impl Render for TodoView {
                             .border_color(appearance::to_hsla(colors.control_border))
                             .text_xs().child(if done { "✓" } else { "" })),
                     )
-                    .child(
-                        Label::new(entry.text.replace('\n', " "))
-                            .id(format!("todo-row-text-{index}")).text_sm().min_w_0(),
-                    )
-                    .child(Label::new(format!("p{}", entry.priority))
-                        .id(format!("todo-row-priority-{index}")).text_sm().flex_shrink_0())
-                    .children((!entry.tags.is_empty()).then(|| Label::new(format!("#{:?}", entry.tags.join(", ")))
-                        .id(format!("todo-row-tags-{index}")).text_sm().flex_shrink_0())),
+                    .child(row_body))
+                    .children(attachments),
             );
         }
         if draft_position.is_none()

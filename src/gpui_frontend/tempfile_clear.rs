@@ -67,7 +67,7 @@ impl Drop for Owner {
 #[derive(Clone)]
 pub(super) enum Origin {
     Search { generation: u64, index: usize },
-    Dashboard { card: super::dashboard::TempfilesOrigin, authority: Arc<AtomicBool> },
+    Dashboard { card: super::dashboard::TempfilesMutationOrigin, authority: Arc<AtomicBool> },
 }
 
 impl Origin {
@@ -80,9 +80,16 @@ impl Origin {
                 exact_result_is_current(&root.launcher_results, *generation, *index, query, action)
                     && current_provider(query, action, effective.as_deref(), root.enabled_capabilities.as_ref())
             }
-            Self::Dashboard { card, authority } => {
-                authority.load(Ordering::Acquire) && root.dashboard_tempfile_origin_current(card, window, cx)
+            Self::Dashboard { card, .. } => {
+                self.worker_scope_current() && root.dashboard_tempfile_origin_current(&card.card, window, cx)
             }
+        }
+    }
+
+    pub(super) fn worker_scope_current(&self) -> bool {
+        match self {
+            Self::Search { .. } => true,
+            Self::Dashboard { card, authority } => authority.load(Ordering::Acquire) && card.current(),
         }
     }
 }
@@ -168,6 +175,7 @@ impl RootWindow {
     ) {
         let Some(action) = multi_launcher::plugins::tempfile::clear_action("tmp clear") else { return; };
         let query = self.query.read(cx).value().to_string();
+        let card = self.dashboard_source.tempfile_mutation_origin(card);
         self.start_tempfile_clear_from(Origin::Dashboard { card, authority }, query, action, ActivationSource::Dashboard, window, cx);
     }
 
@@ -221,14 +229,11 @@ impl RootWindow {
         let visibility = self.root_visibility.clone();
         let admission = self.restart_admission.clone();
         let revision = request.revision;
-        let dashboard_authority = match &request.origin {
-            Origin::Search { .. } => None,
-            Origin::Dashboard { authority, .. } => Some(authority.clone()),
-        };
+        let worker_origin = request.origin.clone();
         let task = cx.background_executor().spawn(async move {
             multi_launcher::actions::tempfiles::prepare_checked_tempfile_clear_if(|| {
                 worker_lease.load(Ordering::Acquire)
-                    && dashboard_authority.as_ref().is_none_or(|live| live.load(Ordering::Acquire))
+                    && worker_origin.worker_scope_current()
                     && !admission.is_fenced()
                     && current_foreground_identity() == Some(native.identity)
                     && json_utility::native_host_current(&visibility, revision, Some(native), false)
@@ -355,11 +360,102 @@ impl RootWindow {
             let dialog_focus = dialog_focus.clone();
             let key_owner = dialog_focus.clone();
             let dashboard = matches!(&request.origin, Origin::Dashboard { .. });
-            dialog.title(if dashboard { "Clear temp files" } else { "Clear temporary files?" })
+            let preview = format!("Remove {count} direct file(s) from {path}? Nested folders and reparse entries will be kept.");
+            let theme = appearance::current(cx);
+            let metrics = theme.metrics;
+            let text = appearance::to_hsla(theme.palette.primary_text);
+            let warning = appearance::to_hsla(theme.palette.warning);
+            let error = appearance::to_hsla(theme.palette.error);
+            let border = appearance::to_hsla(theme.palette.control_border);
+            let title_fill = appearance::to_hsla(theme.palette.control_active_fill);
+            let body_padding = px(metrics.window_padding);
+            let title_height = px((metrics.row_min_height + 2.0 * metrics.window_padding).max(42.0));
+            let close = root.clone();
+            let close_lease = request.lease.clone();
+            let cancel_button = Button::new("tempfile-clear-cancel").label("Cancel").track_focus(&cancel_focus)
+                .when(dashboard, |button| button.small().h(px(metrics.row_min_height)).tab_stop(true))
+                .on_click(move |_, window, cx| {
+                    let _ = cancel.update(cx, |root, cx| {
+                        root.tempfile_clear.cancel(cancel_request.serial, &cancel_request.lease);
+                        window.close_dialog(cx);
+                        cx.notify();
+                    });
+                });
+            let confirm_button = Button::new("tempfile-clear-confirm").label(if dashboard { "Confirm" } else { "Clear" }).disabled(!valid)
+                .when(dashboard, |button| button
+                    .small()
+                    .h(px(metrics.row_min_height))
+                    .tab_stop(true)
+                    .tooltip(preview.clone()))
+                .on_click(move |_, window, cx| {
+                    let _ = accept.update(cx, |root, cx| {
+                        if !request_is_current(root, &chosen, window, &**cx)
+                            || !dialog_focus.contains_focused(window, cx)
+                            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                            || context_stack_has_primary(&window.context_stack(), "AlertDialog")
+                            || !root.tempfile_clear.claim(chosen.serial, &chosen.lease)
+                        {
+                            return;
+                        }
+                        let receipt = prepared.lock().ok().and_then(|mut receipt| receipt.take());
+                        let Some(receipt) = receipt else {
+                            root.tempfile_clear.cancel(chosen.serial, &chosen.lease);
+                            window.close_dialog(cx);
+                            root.launcher_search_error = Some("Temporary-file clear review expired; search again.".into());
+                            cx.notify();
+                            return;
+                        };
+                        window.close_dialog(cx);
+                        let weak = cx.entity().downgrade();
+                        let chosen = chosen.clone();
+                        let prepared = Arc::new(Mutex::new(Some(receipt)));
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |root, cx| {
+                                root.begin_tempfile_clear_effect(chosen, prepared, window, cx);
+                            });
+                        });
+                    });
+                });
+            let buttons = div().flex().flex_wrap().gap_2();
+            let buttons = if dashboard {
+                let emphasized = div().relative().child(confirm_button).when(valid, |button| button.child(
+                    div().absolute().left(px(2.0)).top(px(5.0)).bottom(px(5.0)).w(px(2.0)).rounded_full().bg(error),
+                ));
+                buttons.child(emphasized).child(cancel_button)
+            } else {
+                buttons.child(cancel_button).child(confirm_button)
+            };
+            let body = div()
+                .flex().flex_col().gap_2()
+                .when(dashboard, |body| body.p(body_padding).gap(px(metrics.item_spacing_y)))
+                .child(Label::new(if !valid {
+                    if dashboard {
+                        "The temporary-file result changed. Cancel and refresh."
+                    } else {
+                        "The temporary-file result changed. Cancel and search again."
+                    }.to_owned()
+                } else if dashboard {
+                    "Clear temp files".to_owned()
+                } else {
+                    preview
+                }).when(dashboard, |label| label.text_size(px(metrics.body_text_size))))
+                .when(dashboard, |body| body
+                    .child(Label::new("Triggered by dashboard")
+                        .text_size(px(metrics.small_text_size)).text_color(text.opacity(0.65)))
+                    .child(div().flex().items_center().gap(px(metrics.item_spacing_x))
+                        .child(div().size(px(7.0)).rounded_full().bg(warning))
+                        .child(Label::new("This action cannot be undone.").text_color(warning)))
+                    .child(div().mt(px(metrics.section_spacing)).mb(px(metrics.item_spacing_y)).h(px(metrics.stroke_width)).bg(border)))
+                .child(buttons);
+            dialog
+                .when(!dashboard, |dialog| dialog.title("Clear temporary files?"))
+                .when(dashboard, |dialog| dialog
+                    .centered().width(px(340.0)).overlay(false).p_0()
+                    .min_h(px(0.0)).rounded(px(metrics.corner_radius)).overflow_hidden().shadow_lg())
                 .keyboard(false)
                 .close_button(false)
                 .overlay_closable(false)
-                .child(div().track_focus(&dialog_focus)
+                .child(div().track_focus(&key_owner)
                     .capture_key_down(move |event: &KeyDownEvent, window, cx| {
                         if event.keystroke.modifiers != Modifiers::default() || !key_owner.contains_focused(window, cx) { return; }
                         let escape_key = event.keystroke.key == "escape";
@@ -386,58 +482,22 @@ impl RootWindow {
                             cx.notify();
                         });
                     })
-                    .flex().flex_col().gap_2()
-                    .child(Label::new(if valid {
-                        format!("Remove {count} direct file(s) from {path}? Nested folders and reparse entries will be kept.")
-                    } else {
-                        if dashboard {
-                            "The temporary-file result changed. Cancel and refresh."
-                        } else {
-                            "The temporary-file result changed. Cancel and search again."
-                        }.to_owned()
-                    }))
-                    .when(dashboard, |dialog| dialog
-                        .child(Label::new("Triggered by dashboard"))
-                        .child(Label::new("This action cannot be undone.")))
-                    .child(div().flex().gap_2()
-                        .child(Button::new("tempfile-clear-cancel").label("Cancel").track_focus(&cancel_focus)
-                            .on_click(move |_, window, cx| {
-                                let _ = cancel.update(cx, |root, cx| {
-                                    root.tempfile_clear.cancel(cancel_request.serial, &cancel_request.lease);
-                                    window.close_dialog(cx);
-                                    cx.notify();
-                                });
-                            }))
-                        .child(Button::new("tempfile-clear-confirm").label(if dashboard { "Confirm" } else { "Clear" }).disabled(!valid)
-                            .on_click(move |_, window, cx| {
-                                let _ = accept.update(cx, |root, cx| {
-                                    if !request_is_current(root, &chosen, window, &**cx)
-                                        || !dialog_focus.contains_focused(window, cx)
-                                        || context_stack_has_primary(&window.context_stack(), "PopupMenu")
-                                        || context_stack_has_primary(&window.context_stack(), "AlertDialog")
-                                        || !root.tempfile_clear.claim(chosen.serial, &chosen.lease)
-                                    {
-                                        return;
-                                    }
-                                    let receipt = prepared.lock().ok().and_then(|mut receipt| receipt.take());
-                                    let Some(receipt) = receipt else {
-                                        root.tempfile_clear.cancel(chosen.serial, &chosen.lease);
+                    .flex().flex_col()
+                    .when(dashboard, |dialog| dialog.child(
+                        div().relative().flex().items_center().justify_center().h(title_height).w_full().bg(title_fill)
+                            .child(Label::new("Confirm destructive action").text_size(px(metrics.heading_text_size)))
+                            .child(Button::new("dashboard-tempfile-clear-close")
+                                .accessibility_label("Close confirmation")
+                                .icon(gpui_kit::component::IconName::Close).small().ghost().tab_stop(true)
+                                .absolute().right(px(metrics.panel_padding))
+                                .on_click(move |_, window, cx| {
+                                    let _ = close.update(cx, |root, cx| {
+                                        root.tempfile_clear.cancel(serial, &close_lease);
                                         window.close_dialog(cx);
-                                        root.launcher_search_error = Some("Temporary-file clear review expired; search again.".into());
                                         cx.notify();
-                                        return;
-                                    };
-                                    window.close_dialog(cx);
-                                    let weak = cx.entity().downgrade();
-                                    let chosen = chosen.clone();
-                                    let prepared = Arc::new(Mutex::new(Some(receipt)));
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = weak.update(cx, |root, cx| {
-                                            root.begin_tempfile_clear_effect(chosen, prepared, window, cx);
-                                        });
                                     });
-                                });
-                            }))))
+                                }))))
+                    .child(body))
         });
     }
 }

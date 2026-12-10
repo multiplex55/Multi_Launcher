@@ -1,7 +1,9 @@
 use super::*;
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
-use multi_launcher::plugins::note::{self, NoteLinkMenuTarget};
+use gpui_kit::base::StyledExt as _;
+use multi_launcher::plugins::note::{self, Note, NoteLinkMenuTarget};
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
 const NOTE_LIMIT: usize = 12;
@@ -16,6 +18,155 @@ pub(super) struct TodoRowMenuReceipt {
     pub(super) filter: SharedString,
     pub(super) sort: TodoSortMode,
     pub(super) focus: FocusHandle,
+}
+
+#[derive(Clone)]
+pub(in crate::gpui_frontend) struct TodoNoteOpenReceipt {
+    view: WeakEntity<TodoView>,
+    row: TodoRowMenuReceipt,
+    source: Range<usize>,
+    host: AnyWindowHandle,
+    native: NativeWindow,
+    popout: bool,
+    visibility_revision: u64,
+    focus_lease: Arc<AtomicBool>,
+    note: Arc<Note>,
+    note_version: u64,
+    anchor: Option<String>,
+    check_anchor: bool,
+}
+
+impl TodoNoteOpenReceipt {
+    pub(in crate::gpui_frontend) fn host(&self) -> AnyWindowHandle { self.host }
+    pub(in crate::gpui_frontend) fn native(&self) -> NativeWindow { self.native }
+    pub(in crate::gpui_frontend) fn popout(&self) -> bool { self.popout }
+    pub(in crate::gpui_frontend) fn note(&self) -> &Note { &self.note }
+    pub(in crate::gpui_frontend) fn note_version(&self) -> u64 { self.note_version }
+    pub(in crate::gpui_frontend) fn anchor(&self) -> Option<&str> { self.anchor.as_deref() }
+    pub(in crate::gpui_frontend) fn check_anchor(&self) -> bool { self.check_anchor }
+    pub(in crate::gpui_frontend) fn focus_lease_current(&self) -> bool {
+        self.focus_lease.load(Ordering::Acquire)
+    }
+
+    pub(in crate::gpui_frontend) fn background_current(&self) -> bool {
+        self.row.mount.is_current()
+            && Arc::ptr_eq(&self.row.snapshot, &self.row.owner.snapshot())
+            && note::note_version() == self.note_version
+            && native_window_is_valid(self.native)
+    }
+
+    pub(in crate::gpui_frontend) fn durable_current(&self, current: impl Fn() -> bool) -> anyhow::Result<bool> {
+        self.row.owner.durable_snapshot_current(&self.row.snapshot, current)
+    }
+
+    fn row_current(&self, view: &TodoView, cx: &App) -> bool {
+        view.native == Some(self.native)
+            && view.mounted(self.host.window_id(), self.popout)
+            && view.visibility.request_revision.load(Ordering::Acquire) == self.visibility_revision
+            && view.row_menu_receipt_current(&self.row, cx)
+            && self.row.snapshot.entries.iter().find(|entry| entry.id == self.row.id)
+                .and_then(|entry| note_links::note_occurrence(&entry.text, self.source.clone()))
+                .is_some_and(|token| token.slug == self.note.slug && token.anchor == self.anchor())
+    }
+
+    pub(in crate::gpui_frontend) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        !root.restart_admission.is_fenced()
+            && self.background_current()
+            && root.todo_view.as_ref().is_some_and(|view| {
+                self.view.upgrade().is_some_and(|source| source.entity_id() == view.entity_id())
+                    && self.row_current(view.read(cx), cx)
+            })
+            && if self.popout {
+                root.todo_popup.as_ref().is_some_and(|popup| {
+                    popup.window.window_id() == self.host.window_id() && popup.native == Some(self.native)
+                })
+            } else {
+                root.root_window.is_some_and(|host| host.window_id() == self.host.window_id())
+                    && root.native_window == Some(self.native)
+            }
+    }
+
+    pub(in crate::gpui_frontend) fn foreground_current(
+        &self,
+        root: &RootWindow,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.current(root, cx)
+            && self.focus_lease_current()
+            && self.host.window_id() == window.window_handle().window_id()
+            && checked_native_window(window).ok().flatten() == Some(self.native)
+            && current_foreground_identity() == Some(self.native.identity)
+            && window.is_window_active()
+            && self.row.focus.is_focused(window)
+            && !window.has_active_dialog(cx)
+            && root.action_sheet.is_none()
+            && (self.popout || root.external_owner_is_current(Some(&self.row.focus), window, cx))
+    }
+
+    pub(in crate::gpui_frontend) fn report(&self, message: String, cx: &mut App) {
+        let _ = self.view.update(cx, |view, cx| {
+            if self.row_current(view, cx) {
+                view.feedback = Some(message);
+                cx.notify();
+            }
+        });
+    }
+}
+
+fn todo_note_click(
+    row: &TodoRowMenuReceipt,
+    source: Range<usize>,
+    token: note_links::NoteToken<'_>,
+    notes: Option<&NoteCatalog>,
+    note: Option<&Arc<Note>>,
+    check_anchor: bool,
+    cx: &mut Context<TodoView>,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let row = row.clone();
+    let expected = notes.zip(note).map(|(catalog, note)| (catalog.version, note.clone()));
+    let anchor = token.anchor.map(str::to_owned);
+    cx.listener(move |view, _, window, cx| {
+        let Some((note_version, note)) = &expected else { return; };
+        if !view.row_menu_receipt_current(&row, cx) || !view.current(window, cx) {
+            return;
+        }
+        if note::note_version() != *note_version {
+            view.feedback = Some("That note changed or is unavailable. Try opening it again.".into());
+            cx.notify();
+            return;
+        }
+        let Some(native) = view.native else { return; };
+        row.focus.focus(window, cx);
+        if !row.focus.is_focused(window) || !view.current(window, cx) {
+            return;
+        }
+        let focus_lease = Arc::new(AtomicBool::new(true));
+        let lease = focus_lease.clone();
+        let focus_guard = cx.on_blur(&row.focus, window, move |_, _, _| {
+            lease.store(false, Ordering::Release);
+        });
+        let receipt = TodoNoteOpenReceipt {
+            view: cx.weak_entity(),
+            row: row.clone(),
+            source: source.clone(),
+            host: view.host,
+            native,
+            popout: view.popout,
+            visibility_revision: view.visibility.request_revision.load(Ordering::Acquire),
+            focus_lease,
+            note: note.clone(),
+            note_version: *note_version,
+            anchor: anchor.clone(),
+            check_anchor,
+        };
+        let root = view.root.clone();
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| {
+                root.open_checked_todo_note(receipt, focus_guard, window, cx);
+            });
+        });
+    })
 }
 
 enum RowMenuIntent {
@@ -57,6 +208,92 @@ fn note_token_suffix(text: &str, slug: &str) -> Option<String> {
 }
 
 impl TodoView {
+    pub(super) fn linked_notes_for(&mut self, snapshot: &Arc<CheckedTodoSnapshot>) -> Option<Arc<NoteCatalog>> {
+        let version = note::note_version();
+        if let Some((todo, catalog)) = &self.linked_note_catalog
+            && Arc::ptr_eq(todo, snapshot) && catalog.version == version
+        {
+            return Some(catalog.clone());
+        }
+        let catalog = Arc::new(NoteCatalog::capture(&snapshot.entries, version)?);
+        self.linked_note_catalog = Some((snapshot.clone(), catalog.clone()));
+        Some(catalog)
+    }
+
+    pub(super) fn render_linked_row_text(
+        &self,
+        entry: &TodoEntry,
+        row: &TodoRowMenuReceipt,
+        notes: Option<&NoteCatalog>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = appearance::current(cx).palette;
+        let mut body = div().flex().items_center().gap(px(6.)).flex_shrink_0();
+        for word in note_links::row_words(&entry.text) {
+            let offset = word.source.start;
+            body = if let Some(token) = word.note {
+                let note = notes.and_then(|notes| notes.get(token.slug));
+                let label = token.label(note.map(|note| note.title.as_str())).into_owned();
+                let fixed_label = label.clone();
+                body.child(
+                    Button::new(format!("todo-inline-note-{offset}"))
+                        .ghost()
+                        .h(px(20.)).px_0().text_sm().flex_shrink_0()
+                        .text_color(appearance::to_hsla(colors.hyperlink))
+                        .label(label)
+                        .accessibility_label(format!("Open note {fixed_label}"))
+                        .disabled(!enabled || note.is_none())
+                        .on_click(todo_note_click(row, word.source, token, notes, note, false, cx)),
+                )
+            } else {
+                body.child(Label::new(word.text.to_owned()).id(format!("todo-word-{offset}"))
+                    .text_sm().flex_shrink_0().whitespace_nowrap())
+            };
+        }
+        body.child(Label::new(format!("p{}", entry.priority)).id("todo-priority-label").text_sm().flex_shrink_0())
+            .children((!entry.tags.is_empty()).then(|| {
+                Label::new(format!("#{:?}", entry.tags.join(", "))).id("todo-tags-label")
+                    .text_sm().flex_shrink_0().whitespace_nowrap()
+            }))
+            .into_any_element()
+    }
+
+    pub(super) fn render_attached_notes(
+        &self,
+        entry: &TodoEntry,
+        row: &TodoRowMenuReceipt,
+        notes: Option<&NoteCatalog>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let mut links = note_links::row_words(&entry.text).filter_map(|word| {
+            Some((word.source, word.note?))
+        }).peekable();
+        links.peek()?;
+        let palette = appearance::current(cx).palette;
+        let mut group = div().id("todo-attached-notes").flex().flex_col()
+            .gap_1().p_1().border_1().rounded(px(3.))
+            .border_color(appearance::to_hsla(palette.control_border))
+            .child(Label::new("Attached notes").id("todo-attached-notes-heading").text_sm());
+        for (source, token) in links {
+            let offset = source.start;
+            let note = notes.and_then(|notes| notes.get(token.slug));
+            let title = note.map_or(token.slug, |note| note.title.as_str());
+            let excerpt = note.map_or_else(|| "note not found".to_owned(), |note| {
+                note_links::attached_note_excerpt(&note.content, token.anchor)
+            });
+            group = group.child(div().flex().flex_wrap().items_center().gap(px(6.))
+                .child(Label::new(title.to_owned()).id(format!("todo-attachment-title-{offset}")).text_sm().font_semibold())
+                .child(Label::new(excerpt).id(format!("todo-attachment-excerpt-{offset}")).text_xs().min_w_0())
+                .child(Button::new(format!("todo-attachment-open-{offset}")).small().label("Open at anchor")
+                    .accessibility_label(format!("Open note {title} at referenced anchor"))
+                    .disabled(!enabled || note.is_none())
+                    .on_click(todo_note_click(row, source, token, notes, note, true, cx))));
+        }
+        Some(group.into_any_element())
+    }
+
     fn row_menu_receipt_current(
         &self,
         receipt: &TodoRowMenuReceipt,

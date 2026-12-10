@@ -214,6 +214,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::MouseGestureSettings
                 | FloatingWindowKey::TodoView
                 | FloatingWindowKey::TodoQuickAdd
+                | FloatingWindowKey::TempfileCreate
         )
     }
 
@@ -267,6 +268,17 @@ impl FloatingWorkspace {
             geometry = geometry.fit_title_only(height, available);
         } else if let Some(title) = compact_title {
             geometry = geometry.fit_compact_title(title, available);
+        } else if key == FloatingWindowKey::TempfileCreate {
+            // The stock form grows past its stored minimum to fit the labels,
+            // help and footer. The content editor uses the remaining height.
+            let content_minimum = if geometry.fitted.width < 350.0 { 218.0 } else { 204.0 };
+            geometry.fitted = fit_rect(
+                FloatingRect {
+                    height: geometry.requested.height.max(content_minimum),
+                    ..geometry.requested
+                },
+                available,
+            );
         }
         self.windows[index].client_rect = Some(geometry.fitted);
         Some(geometry)
@@ -1342,6 +1354,26 @@ mod tests {
         assert_eq!(workspace.focused_window(), Some(paths));
         assert_eq!(workspace.mounted_order(), [note, paths]);
         assert!(!workspace.begin_capture(stale, 70.0, 82.0, reopened));
+    }
+
+    #[test]
+    fn tempfile_create_narrow_content_floor_preserves_requested_size() {
+        let mut workspace = FloatingWorkspace::default();
+        let key = FloatingWindowKey::TempfileCreate;
+        let preferred = PreferredWindowSize { width: 215.0, height: 166.0 };
+        workspace.set_client_viewport(AppliedWindowSize { width: 1516.0, height: 906.0 });
+        workspace.mount(key, mount(1));
+        workspace.set_preferred_size(key, preferred);
+
+        let shown = workspace.fit_client_window(key, preferred, None).unwrap();
+        assert_eq!((shown.fitted.x, shown.fitted.y), (16.0, 16.0));
+        assert_eq!((shown.fitted.width, shown.fitted.height), (215.0, 218.0));
+        assert_eq!(shown.requested.height, 166.0);
+
+        let title = PreferredWindowSize { width: 204.0, height: 43.0 };
+        let collapsed = workspace.fit_client_window_with_compact_title(key, preferred, Some(title)).unwrap();
+        assert_eq!(collapsed.fitted.height, 43.0);
+        assert_eq!(workspace.preferred_size(key, title).height, 166.0);
     }
 
     #[test]

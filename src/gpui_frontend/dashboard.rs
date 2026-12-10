@@ -257,6 +257,7 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
 
 pub(super) struct Source {
     pub settings: multi_launcher::settings::DashboardSettings,
+    pub reduce_work_when_unfocused: bool,
     path: std::path::PathBuf,
     state: Arc<Mutex<Option<Arc<Snapshot>>>>,
     active: Arc<AtomicBool>,
@@ -288,6 +289,7 @@ impl TempfilesMutationOrigin {
 impl Source {
     pub fn start(
         settings: multi_launcher::settings::DashboardSettings,
+        reduce_work_when_unfocused: bool,
         wake: Arc<HashWakeSignal>,
     ) -> Self {
         let path =
@@ -366,6 +368,7 @@ impl Source {
         };
         Self {
             settings,
+            reduce_work_when_unfocused,
             path,
             state,
             active,
@@ -698,7 +701,9 @@ impl RootWindow {
                             && root.dashboard_source.snapshot().is_some_and(|snapshot| {
                                 (root.dashboard_timer_rows.iter().any(|row| !row.paused)
                                     && snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::Timers(_))))
-                                    || root.dashboard_ui.tempfiles.needs_tick(&snapshot)
+                                    || ((!root.dashboard_source.reduce_work_when_unfocused
+                                        || root.root_visibility.active.load(Ordering::Acquire))
+                                        && root.dashboard_ui.tempfiles.needs_tick(&snapshot))
                             });
                         if !keep {
                             root.dashboard_ticking = false;
@@ -1054,7 +1059,8 @@ impl RootWindow {
         self.dashboard_ui.todo.retain(&live_slots);
         self.dashboard_ui.tempfiles.retain(&live_slots);
         if self.dashboard_ui.tempfiles.needs_tick(&snapshot)
-            && self.root_visibility.visible.load(Ordering::Acquire) && window.is_window_active()
+            && self.root_visibility.visible.load(Ordering::Acquire)
+            && (!self.dashboard_source.reduce_work_when_unfocused || window.is_window_active())
         {
             self.dashboard_tick(cx);
         }
@@ -1095,7 +1101,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn dashboard_tempfile_mutation_revokes_on_layout_publication_before_repaint() {
+    fn dashboard_tempfile_mutations_revoke_on_layout_publication_before_repaint() {
         use super::{AtomicBool, Mutex, TempfilesMutationOrigin, TempfilesOrigin};
 
         let directory = tempfile::tempdir().unwrap();
@@ -1107,12 +1113,19 @@ mod tests {
         let snapshot = Snapshot { generation: 5, layout, slots };
         let state = Arc::new(Mutex::new(Some(Arc::new(snapshot.clone()))));
         let origin = TempfilesMutationOrigin { card, state: state.clone(), active: Arc::new(AtomicBool::new(true)) };
+        let clear_origin = super::super::tempfile_clear::Origin::Dashboard {
+            card: origin.clone(),
+            authority: Arc::new(AtomicBool::new(true)),
+        };
         assert!(origin.current());
+        assert!(clear_origin.worker_scope_current());
 
         // Publishing the replacement revokes the worker immediately, even if
         // the rendered card has not yet dropped its previous listing.
         *state.lock().unwrap() = Some(Arc::new(Snapshot { generation: 6, ..snapshot }));
         assert!(!origin.current());
+        assert!(!clear_origin.worker_scope_current());
+        assert!(super::super::tempfile_clear::Origin::Search { generation: 5, index: 0 }.worker_scope_current());
     }
 
     #[test]
@@ -1281,7 +1294,7 @@ mod tests {
         let path = dir.path().join("dashboard.json");
         let mut settings = multi_launcher::settings::DashboardSettings::default();
         settings.config_path = Some(path.to_string_lossy().into_owned());
-        let source = Source::start(settings, Arc::new(HashWakeSignal::default()));
+        let source = Source::start(settings, true, Arc::new(HashWakeSignal::default()));
         source.shutdown();
         assert!(!source.active.load(std::sync::atomic::Ordering::Acquire));
         assert!(source.worker.lock().unwrap().is_none());
@@ -1295,7 +1308,7 @@ mod tests {
         std::fs::write(&path, br#"{"slots":[{"widget":"timers","row":0,"col":0}]}"#).unwrap();
         let mut settings = multi_launcher::settings::DashboardSettings::default();
         settings.config_path = Some(path.to_string_lossy().into_owned());
-        let source = Source::start(settings, Arc::new(HashWakeSignal::default()));
+        let source = Source::start(settings, true, Arc::new(HashWakeSignal::default()));
         let wait = |predicate: &dyn Fn(&super::Snapshot) -> bool| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
@@ -1339,7 +1352,7 @@ mod tests {
         let path = dir.path().join("new-parent").join("dashboard.json");
         let mut settings = multi_launcher::settings::DashboardSettings::default();
         settings.config_path = Some(path.to_string_lossy().into_owned());
-        let source = Source::start(settings, Arc::new(HashWakeSignal::default()));
+        let source = Source::start(settings, true, Arc::new(HashWakeSignal::default()));
         let wait = |predicate: &dyn Fn(&super::Snapshot) -> bool| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {

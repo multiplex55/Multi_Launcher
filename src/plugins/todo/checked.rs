@@ -270,6 +270,27 @@ impl CheckedTodoOwner {
             .clone()
     }
 
+    /// Prove the live snapshot still matches the complete durable Todo source.
+    /// Call this off the UI thread when revalidating a published row.
+    pub fn durable_snapshot_current(
+        &self,
+        snapshot: &Arc<CheckedTodoSnapshot>,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<bool> {
+        let valid = || self.active.load(Ordering::Acquire)
+            && snapshot.actionable
+            && Arc::ptr_eq(&self.snapshot(), snapshot)
+            && current();
+        if !valid() {
+            return Ok(false);
+        }
+        let _permit = crate::common::repair_watch::require_path_read(&self.path)?;
+        let _transaction = todo_transaction_guard();
+        Ok(valid()
+            && self.read_source()?.as_ref() == snapshot.source.as_deref()
+            && valid())
+    }
+
     fn read_source(&self) -> anyhow::Result<Option<Vec<u8>>> {
         match std::fs::read(&self.path) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -803,6 +824,32 @@ impl CheckedTodoOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_todo_durable_snapshot_refuses_unpublished_changes_and_revoked_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TODO_FILE);
+        let first = r#"[{"id":"work","text":"Review @note:cedar","done":false,"opaque":1}]"#;
+        std::fs::write(&path, first).unwrap();
+        let owner = fixture(path.clone());
+        owner.refresh();
+        let snapshot = owner.snapshot();
+        assert!(owner.durable_snapshot_current(&snapshot, || true).unwrap());
+
+        let checks = std::cell::Cell::new(0);
+        assert!(!owner.durable_snapshot_current(&snapshot, || {
+            let checked = checks.get();
+            checks.set(checked + 1);
+            checked < 2
+        }).unwrap());
+        assert_eq!(checks.get(), 3);
+
+        std::fs::write(&path, first.replace(r#""opaque":1"#, r#""opaque":2"#)).unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &owner.snapshot()));
+        assert!(!owner.durable_snapshot_current(&snapshot, || true).unwrap());
+        owner.refresh();
+        assert!(owner.durable_snapshot_current(&owner.snapshot(), || true).unwrap());
+    }
 
     fn fixture(path: PathBuf) -> CheckedTodoOwner {
         CheckedTodoOwner {
