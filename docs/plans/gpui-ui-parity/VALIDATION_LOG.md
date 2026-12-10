@@ -2327,3 +2327,7 @@ The grouped frontend run `de3acd41-1f01-434c-b158-297fa4f124c9` passed all 21 se
 ## Calculation Pad shared Completions
 
 Windows Nextest run `d1eac0b9-1cb7-4530-bc83-b3260a56ee64` passed all 28 selected cases with the checked-in exit-status-preserving wrapper. Coverage includes shared UTF-8 replacement, call suffixes, comments, callback shadowing, stock editor completion and parameter hints, and checked writes for Completions, Parameter hints and Document Usage. GPUI interaction and paired visual acceptance remain open. [Stock Completions reference](evidence/visual/calculation-pad/README.md#stock-completions)
+
+## Calculation Pad Completions frontend behavior
+
+The locked launcher `FD4477301456AC850AF2E2AAF2C23510252740FC08B7E9A038CFD1DB3948D7EA` and Windows Nextest run `8fd17c2d-21f5-47a9-bec7-343396a9eae2` passed all 23 selected launcher tests. The run includes new exact replacement and caret cases plus existing Find, formatting, document ownership, close and rehost regressions. Native Windows confirmed Tab and Enter, pointer acceptance, separate Undo steps, Escape, suffix replacement, ordinary Enter with the option off, stock preference readback and GPUI Pop Out/Dock. The measured candidate styling discrepancy remains open for reconciliation. [Same-build evidence](evidence/visual/calculation-pad/README.md#paired-completions-functional-replay)
