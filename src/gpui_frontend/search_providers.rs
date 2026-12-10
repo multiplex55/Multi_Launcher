@@ -65,6 +65,18 @@ impl multi_launcher::plugin::Plugin for TodoViewBare {
         } else { Vec::new() }
     }
 }
+
+/// Route rows already projected from one checked Todo snapshot through the
+/// same membership, prefix and action filters used for stock Todo search.
+pub(super) struct TodoEditRows<'a>(pub &'a [Action]);
+
+impl multi_launcher::plugin::Plugin for TodoEditRows<'_> {
+    fn name(&self) -> &str { multi_launcher::plugin::Plugin::name(&TodoViewBare) }
+    fn description(&self) -> &str { multi_launcher::plugin::Plugin::description(&TodoViewBare) }
+    fn capabilities(&self) -> &[&str] { multi_launcher::plugin::Plugin::capabilities(&TodoViewBare) }
+    fn query_prefixes(&self) -> &[&str] { multi_launcher::plugin::Plugin::query_prefixes(&TodoViewBare) }
+    fn search(&self, _: &str) -> Vec<Action> { self.0.to_vec() }
+}
 pub(super) struct MouseGestureEdit;
 
 fn mouse_gesture_inspection_query(query: &str) -> Option<String> {

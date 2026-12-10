@@ -67,3 +67,20 @@ The launcher result below `todo edit …` appears in stock and is absent in GPUI
 - Native handoff query [egui](egui/dec10-todo-final-egui-query-after-native.jpg) [GPUI](gpui/dec10-todo-final-gpui-query-after-native.jpg)
 - GPUI [exact native Home editor](gpui/dec10-todo-final-gpui-native-home.jpg), [Dock](gpui/dec10-todo-final-gpui-docked.jpg) and [direct typed query](gpui/dec10-todo-final-gpui-typed-query.jpg)
 - GPUI [equal-label Home](gpui/dec10-todo-final-gpui-equal-label-home.jpg) and [checked Save](gpui/dec10-todo-final-gpui-equal-label-saved.jpg)
+
+### Typed Todo Edit Search reference
+
+The stock Windows replay on `930F5A5232EF747FB4E39698B5F1AEAAE90854F910D20A99615DC58F43152636` used the same distinct-label Todo fixture and the dark 1516 × 937 launcher. Typing `todo edit Review home package` showed one Todo suggestion. Enter opened the attached editor with Home's text. Pop Out retained the selection and showed priority 1 in the 362 × 292 native window. Closing left the Todo file unchanged and created no history file. [Result](egui/dec10-todo-search-egui-result.jpg) [Enter](egui/dec10-todo-search-egui-editor.jpg) [Native](egui/dec10-todo-search-egui-native.jpg)
+
+The paired stable build `99AD91A135135356D12C2016E866A73843D8035EEE5AD1E1BD796ADBEA2C2EE2` displayed the same suggestion and opened Home with Enter. GPUI Pop Out retained text, priority 1, and Home tags. With an equal-label fixture, clicking the lower Search row also opened Home with priority 1. Both GPUI Todo fixtures remained byte-identical after Close and neither created a history file. Stock shows Work above the selected Home editor while GPUI omits the ordinary task row while editing. Shared Search result border and Todo editor list density remain open for visual reconciliation.
+
+- Typed result [egui](egui/dec10-todo-search-egui-matched-result.jpg) [GPUI](gpui/dec10-todo-search-gpui-matched-result.jpg)
+- Attached editor [egui after Dock](egui/dec10-todo-search-egui-matched-editor.jpg) [GPUI after Enter](gpui/dec10-todo-search-gpui-matched-editor.jpg)
+- Native editor [egui](egui/dec10-todo-search-egui-matched-native.jpg) [GPUI](gpui/dec10-todo-search-gpui-matched-native.jpg)
+- Equal labels [egui rows](egui/dec10-todo-search-egui-duplicate-rows.jpg) [egui selected priority](egui/dec10-todo-search-egui-duplicate-home.jpg) [GPUI rows](gpui/dec10-todo-search-gpui-duplicate-rows.jpg) [GPUI selected Home](gpui/dec10-todo-search-gpui-duplicate-home.jpg)
+
+Stock `todo view` right-click on Home showed Edit Todo and Link note at the selected row. Edit Todo opened Home inline with Work above it and retained the original `todo view` query. Closing preserved the Todo bytes. GPUI currently exposes Edit as a row button. Context menu actions and exact row density remain open. [Stock row menu](egui/dec10-todo-view-egui-row-menu.jpg) [Stock inline edit](egui/dec10-todo-view-egui-row-edit.jpg)
+
+The corrected stable launcher `DCFB41AE867377A1251BBA06A2C3C7866DCDE4A269EACF8AE011610A0729316A` retained the Work row above the Home editor at 360 × 260 attached and at 362 × 292 in the native window. Opening Home from a separate 16-row fixture moved its formerly offscreen text into view while leaving two preceding rows visible. Both Todo files remained byte-identical. The ordinary GPUI row still uses a visible Edit button and a longer priority label. Right-click produced no menu and left the native capture unchanged. [Attached](gpui/dec10-todo-search-gpui-corrected-preceding-row.jpg) [Native](gpui/dec10-todo-search-gpui-corrected-native-row.jpg) [Offscreen reveal](gpui/dec10-todo-search-gpui-offscreen.jpg)
+
+The corrected Windows runner exited 0 on locked Nextest run `49a2e236-cf4e-4f85-8de7-240f8763b839`. All nine focused frontend checks passed, including duplicate-label Search, exact per-row Open, and minimal Todo draft reveal geometry.

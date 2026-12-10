@@ -304,6 +304,7 @@ enum LauncherResultOrigin {
     Note { version: u64, note: Arc<multi_launcher::plugins::note::Note> },
     NoteRemove { version: u64, note: Arc<multi_launcher::plugins::note::Note> },
     NoteNew { version: u64 },
+    TodoEdit(todo_view::TodoSearchEntry),
     CachedCommand,
     Provider(String),
 }
@@ -749,8 +750,9 @@ impl LauncherSearchCatalog {
                 }
                 let settings_result = provider == "settings" && (settings_navigation::current_provider(raw_query, &action, None, None).is_some() || dashboard_editor::current_provider(raw_query, &action, None, None));
                 let clipboard_modify_result = provider == "clipboard_modify";
+                let todo_edit_result = provider == "todo" && action.action.starts_with("todo:edit:");
                 let score = if external_launch::AssociationKind::from_provider_name(&provider)
-                    .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || paste_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_executable(&action))
+                    .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || paste_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || todo_edit_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_executable(&action))
                 {
                     let cached = CachedSearchEntry::from_action(&action);
                     multi_launcher::actions::search::score_provider_candidate(
@@ -10871,11 +10873,24 @@ impl RootWindow {
         !missing_enabled
     }
 
-    fn publish_launcher_provider_results(&mut self, query: String, raw_provider_actions: Vec<(String, Action)>, scroll_to_search: bool) {
+    fn publish_launcher_provider_results(&mut self, query: String, mut raw_provider_actions: Vec<(String, Action)>, scroll_to_search: bool) {
         self.snippets_search.request_epoch.fetch_add(1, Ordering::AcqRel);
         self.external_launch.retire_timer_before_effect();
         self.external_launch.retire_history_before_effect();
         self.tempfile_clear.retire();
+        let (todo_actions, todo_entries): (Vec<_>, HashMap<_, _>) = self
+            .project_todo_edit_rows(&query)
+            .into_iter()
+            .map(|(action, entry)| (action.clone(), (action.action.clone(), (action, entry))))
+            .unzip();
+        if !todo_actions.is_empty() {
+            raw_provider_actions.extend(search_providers::search_routed(
+                [&search_providers::TodoEditRows(&todo_actions) as &dyn multi_launcher::plugin::Plugin],
+                &query,
+                self.enabled_plugins.as_ref(),
+                self.enabled_capabilities.as_ref(),
+            ));
+        }
         let raw_provider_results_empty = raw_provider_actions.is_empty();
         let omni_projection = self.search_catalog.providers.omni.projection(&query);
         let history_projection = self.search_catalog.providers.history.projection(&query);
@@ -10922,6 +10937,7 @@ impl RootWindow {
                     timer_view::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "todo" {
                     todo_view::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                        || todo_entries.get(&action.action).is_some_and(|(projected, _)| projected == action)
                 } else if provider == "calendar" {
                     calendar_view::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "mouse_gestures" {
@@ -10987,6 +11003,11 @@ impl RootWindow {
         for result in &mut actions {
             if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "missing") {
                 result.origin = LauncherResultOrigin::Missing { index: self.missing_row_index(&query, &result.action) };
+            } else if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "todo")
+                && let Some((projected, entry)) = todo_entries.get(&result.action.action)
+                && projected == &result.action
+            {
+                result.origin = LauncherResultOrigin::TodoEdit(entry.clone());
             }
         }
         let layout = self
@@ -11998,6 +12019,10 @@ impl RootWindow {
             return;
         }
         let search_command_epoch = self.claim_search_command_epoch();
+        if let LauncherResultOrigin::TodoEdit(entry) = result.origin {
+            self.present_search_todo(entry, generation, index, search_command_epoch, window, cx);
+            return;
+        }
         if let LauncherResultOrigin::Missing { index } = &result.origin {
             if index.is_none() { return; }
             if self.missing_row_index(&query, &result.action) != *index {

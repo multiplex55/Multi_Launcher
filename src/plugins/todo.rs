@@ -352,6 +352,48 @@ pub fn todo_view_action() -> Action {
     }
 }
 
+pub fn todo_edit_filter(query: &str) -> Option<&str> {
+    crate::common::strip_prefix_ci(query.trim(), "todo edit").map(str::trim)
+}
+
+/// Project stock search rows with their source positions in the supplied entries.
+pub fn todo_edit_rows(
+    filter: &str,
+    entries: &[TodoEntry],
+    matcher: &SkimMatcherV2,
+) -> Vec<(usize, Action)> {
+    let mut rows: Vec<_> = entries.iter().enumerate().collect();
+    let tag_filter = filter.starts_with(['#', '@']);
+    if tag_filter {
+        let requested = filter.trim_start_matches(['#', '@']).to_lowercase();
+        rows.retain(|(_, entry)| {
+            !requested.is_empty()
+                && entry
+                    .tags
+                    .iter()
+                    .any(|tag| tag.to_lowercase().contains(&requested))
+        });
+    } else if !filter.is_empty() {
+        rows.retain(|(_, entry)| matcher.fuzzy_match(&entry.text, filter).is_some());
+    }
+    if filter.is_empty() || tag_filter {
+        rows.sort_by(|a, b| b.1.priority.cmp(&a.1.priority));
+    }
+    rows.into_iter()
+        .map(|(index, entry)| {
+            (
+                index,
+                Action {
+                    label: format!("{} {}", if entry.done { "[x]" } else { "[ ]" }, entry.text),
+                    desc: "Todo".into(),
+                    action: format!("todo:edit:{index}"),
+                    args: None,
+                },
+            )
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TodoSortMode { #[default] Priority, Name }
 
@@ -700,41 +742,14 @@ impl TodoPlugin {
             }
         }
 
-        const EDIT_PREFIX: &str = "todo edit";
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, EDIT_PREFIX) {
-            let filter = rest.trim();
+        if let Some(filter) = todo_edit_filter(trimmed) {
             let guard = match self.data.read() {
                 Ok(g) => g,
                 Err(_) => return Vec::new(),
             };
-            let mut entries: Vec<(usize, &TodoEntry)> = guard.iter().enumerate().collect();
-
-            let tag_filter = filter.starts_with('#') || filter.starts_with('@');
-            if tag_filter {
-                let tag = filter.trim_start_matches(['#', '@']);
-                let requested = tag.to_lowercase();
-                entries.retain(|(_, t)| {
-                    !requested.is_empty()
-                        && t.tags
-                            .iter()
-                            .any(|tg| tg.to_lowercase().contains(&requested))
-                });
-            } else if !filter.is_empty() {
-                entries.retain(|(_, t)| self.matcher.fuzzy_match(&t.text, filter).is_some());
-            }
-
-            if filter.is_empty() || tag_filter {
-                entries.sort_by(|a, b| b.1.priority.cmp(&a.1.priority));
-            }
-
-            return entries
+            return todo_edit_rows(filter, &guard, &self.matcher)
                 .into_iter()
-                .map(|(idx, t)| Action {
-                    label: format!("{} {}", if t.done { "[x]" } else { "[ ]" }, t.text.clone()),
-                    desc: "Todo".into(),
-                    action: format!("todo:edit:{idx}"),
-                    args: None,
-                })
+                .map(|(_, action)| action)
                 .collect();
         }
 
@@ -1175,79 +1190,28 @@ impl Plugin for TodoPlugin {
     }
 
     fn commands(&self) -> Vec<Action> {
-        vec![
-            Action {
-                label: "todo".into(),
-                desc: "Todo".into(),
-                action: "query:todo".into(),
-                args: None,
-            },
-            Action {
-                label: "todo add".into(),
-                desc: "Todo".into(),
-                action: "query:todo add ".into(),
-                args: None,
-            },
-            Action {
-                label: "todo list".into(),
-                desc: "Todo".into(),
-                action: "query:todo list".into(),
-                args: None,
-            },
-            Action {
-                label: "todo rm".into(),
-                desc: "Todo".into(),
-                action: "query:todo rm ".into(),
-                args: None,
-            },
-            Action {
-                label: "todo clear".into(),
-                desc: "Todo".into(),
-                action: "query:todo clear".into(),
-                args: None,
-            },
-            Action {
-                label: "todo pset".into(),
-                desc: "Todo".into(),
-                action: "query:todo pset ".into(),
-                args: None,
-            },
-            Action {
-                label: "todo tag".into(),
-                desc: "Todo".into(),
-                action: "query:todo tag ".into(),
-                args: None,
-            },
-            Action {
-                label: "todo links".into(),
-                desc: "Todo".into(),
-                action: "query:todo links ".into(),
-                args: None,
-            },
-            Action {
-                label: "todo edit".into(),
-                desc: "Todo".into(),
-                action: "query:todo edit".into(),
-                args: None,
-            },
-            Action {
-                label: "todo view".into(),
-                desc: "Todo".into(),
-                action: "query:todo view ".into(),
-                args: None,
-            },
-            Action {
-                label: "todo export".into(),
-                desc: "Todo".into(),
-                action: "query:todo export".into(),
-                args: None,
-            },
-        ]
+        todo_commands()
     }
 
     fn query_prefixes(&self) -> &[&str] {
         &["todo"]
     }
+}
+
+/// Stock Todo command suggestions in their registered order.
+pub fn todo_commands() -> Vec<Action> {
+    [
+        "todo", "todo add ", "todo list", "todo rm ", "todo clear", "todo pset ",
+        "todo tag ", "todo links ", "todo edit", "todo view ", "todo export",
+    ]
+    .into_iter()
+    .map(|query| Action {
+        label: query.trim_end().into(),
+        desc: "Todo".into(),
+        action: format!("query:{query}"),
+        args: None,
+    })
+    .collect()
 }
 
 #[cfg(test)]

@@ -28,12 +28,73 @@ use controls::{TodoNotePicker, TodoPriorityDrag};
 
 pub(super) const WAIT: &str = "Wait for the current Todo operation to finish.";
 
-struct DashboardTodoEntry {
+struct TodoEntryHandoff {
     owner: Arc<CheckedTodoOwner>,
     snapshot: Arc<CheckedTodoSnapshot>,
     basis: CheckedTodoEditBasis,
     permit: EffectPermit,
     origin_current: std::rc::Rc<dyn Fn(&RootWindow, bool, &App) -> bool>,
+    replacement_query: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct TodoSearchEntry {
+    owner: Arc<CheckedTodoOwner>,
+    snapshot: Arc<CheckedTodoSnapshot>,
+    id: String,
+}
+
+impl std::fmt::Debug for TodoSearchEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("TodoSearchEntry")
+            .field("id", &self.id)
+            .field("generation", &self.snapshot.generation)
+            .finish()
+    }
+}
+
+impl PartialEq for TodoSearchEntry {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner)
+            && Arc::ptr_eq(&self.snapshot, &other.snapshot)
+            && self.id == other.id
+    }
+}
+
+impl Eq for TodoSearchEntry {}
+
+impl TodoSearchEntry {
+    fn is_current(&self, root: &RootWindow) -> bool {
+        root.todo_edit_search_enabled()
+            && Arc::ptr_eq(&self.snapshot, &self.owner.snapshot())
+            && root.todo_owner.lock().ok().and_then(|slot| slot.clone())
+                .is_some_and(|current| current.is_ok_and(|current| Arc::ptr_eq(&current, &self.owner)))
+    }
+}
+
+fn todo_search_rows(
+    owner: Arc<CheckedTodoOwner>,
+    filter: &str,
+) -> Vec<(Action, TodoSearchEntry)> {
+    let snapshot = owner.snapshot();
+    if !snapshot.actionable {
+        return Vec::new();
+    }
+    let mut id_counts = HashMap::new();
+    for entry in snapshot.entries.iter() {
+        *id_counts.entry(entry.id.as_str()).or_insert(0usize) += 1;
+    }
+    multi_launcher::plugins::todo::todo_edit_rows(
+        filter, &snapshot.entries, &fuzzy_matcher::skim::SkimMatcherV2::default(),
+    )
+    .into_iter()
+    .filter_map(|(index, action)| {
+        let id = &snapshot.entries[index].id;
+        (!id.trim().is_empty() && id_counts.get(id.as_str()) == Some(&1)).then(|| {
+            (action, TodoSearchEntry { owner: owner.clone(), snapshot: snapshot.clone(), id: id.clone() })
+        })
+    })
+    .collect()
 }
 
 enum TodoWrite {
@@ -719,7 +780,7 @@ impl TodoView {
         cx.notify();
     }
 
-    fn dashboard_entry_error(&self, id: &str, cx: &App) -> Option<&'static str> {
+    fn entry_handoff_error(&self, id: &str, cx: &App) -> Option<&'static str> {
         if self.host_close_blocked() || self.note_picker.is_some() || self.note_handoff.is_some() {
             return Some(WAIT);
         }
@@ -729,7 +790,7 @@ impl TodoView {
         ) == EntryRequest::RefuseDirty).then_some(FINISH_EDIT)
     }
 
-    fn install_dashboard_entry(
+    fn install_handoff_entry(
         &mut self,
         owner: &Arc<CheckedTodoOwner>,
         snapshot: &Arc<CheckedTodoSnapshot>,
@@ -746,7 +807,7 @@ impl TodoView {
         {
             return false;
         }
-        if let Some(error) = self.dashboard_entry_error(&basis.entry().id, cx) {
+        if let Some(error) = self.entry_handoff_error(&basis.entry().id, cx) {
             self.feedback = Some(error.into());
             cx.notify();
             return false;
@@ -1069,6 +1130,25 @@ fn draft_row_position(entries: &[TodoEntry], indices: &[usize], id: &str) -> Opt
         .flatten()
 }
 
+fn draft_reveal_offset(
+    viewport: Bounds<Pixels>,
+    field: Bounds<Pixels>,
+    offset: Pixels,
+    max_offset: Pixels,
+) -> Pixels {
+    if viewport.size.height <= Pixels::ZERO || field.size.height <= Pixels::ZERO {
+        return offset;
+    }
+    let adjustment = if field.top() < viewport.top() || field.size.height > viewport.size.height {
+        viewport.top() - field.top()
+    } else if field.bottom() > viewport.bottom() {
+        viewport.bottom() - field.bottom()
+    } else {
+        return offset;
+    };
+    (offset + adjustment).clamp(-max_offset, Pixels::ZERO)
+}
+
 impl TodoView {
     #[inline(never)]
     fn render_draft_fields(
@@ -1223,8 +1303,9 @@ impl Render for TodoView {
             None => return panel.child(Label::new("Loading Todos…")).child(footer),
         };
         let snapshot = owner.snapshot();
-        let indices =
-            sorted_todo_indices(&snapshot.entries, &self.filter.read(cx).value(), self.sort);
+        let filter = self.filter.read(cx).value();
+        let sort = self.sort;
+        let indices = sorted_todo_indices(&snapshot.entries, &filter, sort);
         if let Some(status) = &snapshot.status {
             panel = panel.child(Label::new(status.clone()));
         }
@@ -1244,26 +1325,36 @@ impl Render for TodoView {
         if let Some(revision) = self.pending_draft_reveal.take()
             && draft.is_some_and(|draft| draft.revision == revision)
         {
-            let position = draft_position.unwrap_or(indices.len());
             let mount = self.mount.clone();
             let view = cx.entity().downgrade();
-            // ScrollHandle's item request runs before the viewport is updated in
-            // prepaint. Read the actual row and viewport from the finished frame.
+            let reveal_owner = owner.clone();
+            let reveal_snapshot = snapshot.clone();
+            // Use the painted Text field to keep preceding rows visible when
+            // the editor already starts inside the viewport.
             window.on_next_frame(move |window, cx| {
                 let _ = view.update(cx, |view, cx| {
                     if !mount.is_current()
                         || !mount.matches(&view.mount)
                         || !view.mounted(window.window_handle().window_id(), view.popout)
-                        || !view
-                            .draft
-                            .as_ref()
-                            .is_some_and(|draft| draft.revision == revision)
+                        || view.sort != sort
+                        || view.filter.read(cx).value() != filter
+                        || !Arc::ptr_eq(&reveal_snapshot, &reveal_owner.snapshot())
                     {
                         return;
                     }
-                    if let Some(row) = view.rows_scroll.bounds_for_item(position) {
-                        let mut offset = view.rows_scroll.offset();
-                        offset.y = view.rows_scroll.bounds().top() - row.top();
+                    let Some(draft) = view.draft.as_ref().filter(|draft| draft.revision == revision)
+                    else {
+                        return;
+                    };
+                    let mut offset = view.rows_scroll.offset();
+                    let target = draft_reveal_offset(
+                        view.rows_scroll.bounds(),
+                        draft.text_input().read(cx).input_bounds(),
+                        offset.y,
+                        view.rows_scroll.max_offset().y,
+                    );
+                    if target != offset.y {
+                        offset.y = target;
                         view.rows_scroll.set_offset(offset);
                         cx.notify();
                     }
@@ -1356,8 +1447,13 @@ impl Render for TodoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{TodoEntry, current_provider, draft_row_position};
+    use super::{
+        CheckedTodoEdit, CheckedTodoOwner, TodoEntry, current_provider, draft_reveal_offset,
+        draft_row_position, todo_search_rows,
+    };
+    use gpui_kit::{Bounds, point, px, size};
     use std::collections::HashSet;
+    use std::sync::Arc;
 
     #[test]
     fn todo_entry_inline_position_uses_visible_unique_identity_after_reorder() {
@@ -1377,6 +1473,22 @@ mod tests {
     }
 
     #[test]
+    fn todo_draft_reveal_preserves_visible_text_and_scrolls_only_as_needed() {
+        let bounds = |top, height| Bounds::new(point(px(0.), px(top)), size(px(180.), px(height)));
+        let viewport = bounds(100., 80.);
+        let reveal = |top, height, offset| {
+            draft_reveal_offset(viewport, bounds(top, height), px(offset), px(60.))
+        };
+        assert_eq!(reveal(132., 24., 0.), px(0.));
+        assert_eq!(reveal(132., 24., -10.), px(-10.));
+        assert_eq!(reveal(165., 24., -10.), px(-19.));
+        assert_eq!(reveal(95., 24., -10.), px(-5.));
+        assert_eq!(reveal(95., 24., -2.), px(0.));
+        assert_eq!(reveal(170., 24., -55.), px(-60.));
+        assert_eq!(reveal(110., 90., -10.), px(-20.));
+    }
+
+    #[test]
     fn view_route_requires_exact_stock_action_and_direct_search() {
         let action = multi_launcher::plugins::todo::todo_view_action();
         assert!(current_provider("ToDo view", &action, None, None));
@@ -1391,9 +1503,90 @@ mod tests {
         forged.label.push('!');
         assert!(!current_provider("todo view", &forged, None, None));
     }
+
+    #[test]
+    fn todo_edit_search_keeps_duplicate_labels_bound_to_unique_current_ids() {
+        use multi_launcher::platform::app_data::AppDataRoot;
+        use multi_launcher::plugins::todo::{TODO_FILE, todo_edit_filter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let path = dir.path().join(TODO_FILE);
+        std::fs::write(&path, r#"[
+            {"id":"a","text":"Review package","done":false,"priority":1,"tags":["Home"]},
+            {"id":"b","text":"Review package","done":false,"priority":2,"tags":["Home"]},
+            {"id":"ambiguous","text":"Review package","done":false},
+            {"id":"ambiguous","text":"Another task","done":true},
+            {"id":"","text":"Review package","done":false}
+        ]"#).unwrap();
+        let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
+        let filter = todo_edit_filter("  ToDo edit Review package ").unwrap();
+        let rows = todo_search_rows(owner.clone(), filter);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.label, "[ ] Review package");
+        assert_eq!(rows[0].0.label, rows[1].0.label);
+        assert_eq!(rows[0].0.desc, "Todo");
+        assert_eq!(rows[0].1.id, "a");
+        assert_eq!(rows[1].1.id, "b");
+        assert_ne!(rows[0].1, rows[1].1);
+        let tagged = todo_search_rows(owner.clone(), "#HOME");
+        assert_eq!(tagged[0].1.id, "b");
+        assert_eq!(tagged[1].1.id, "a");
+        assert!(todo_search_rows(owner.clone(), "@").is_empty());
+
+        let first = &rows[0].1;
+        let second = &rows[1].1;
+        let basis = owner.edit_basis(&second.snapshot, &second.id).unwrap();
+        assert_eq!(basis.entry().priority, 2);
+        owner.edit(
+            &basis,
+            &CheckedTodoEdit { text: "Reviewed package".into(), priority: 2, tags: "Home".into() },
+            || true,
+        ).unwrap();
+        assert!(owner.edit_basis(&first.snapshot, &first.id).is_none());
+        assert!(owner.edit_basis(&second.snapshot, &second.id).is_none());
+        assert_eq!(owner.edit_basis(&owner.snapshot(), "a").unwrap().entry().priority, 1);
+        owner.shutdown();
+
+        std::fs::write(&path, r#"[
+            {"id":"b","text":"Review package","done":false,"priority":2},
+            {"id":"a","text":"Review package","done":false,"priority":1}
+        ]"#).unwrap();
+        let replacement = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
+        let reordered = todo_search_rows(replacement.clone(), filter);
+        assert_eq!(rows[0].0, reordered[0].0);
+        assert_eq!(reordered[0].1.id, "b");
+        assert_ne!(rows[0].1, reordered[0].1);
+        assert!(replacement.edit_basis(&first.snapshot, &first.id).is_none());
+        replacement.shutdown();
+    }
 }
 
 impl RootWindow {
+    fn todo_edit_search_enabled(&self) -> bool {
+        self.plugin_membership_pending.is_none_or(|plugin| plugin.id() != "todo")
+            && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("todo"))
+            && multi_launcher::settings::provider_search_capability_enabled(
+                self.enabled_capabilities.as_ref(), "todo",
+            )
+    }
+
+    pub(super) fn project_todo_edit_rows(
+        &self,
+        query: &str,
+    ) -> Vec<(Action, TodoSearchEntry)> {
+        if !self.todo_edit_search_enabled() {
+            return Vec::new();
+        }
+        let effective = multi_launcher::common::query::split_action_filters(query).0;
+        let Some(filter) = multi_launcher::plugins::todo::todo_edit_filter(&effective) else {
+            return Vec::new();
+        };
+        self.todo_owner.lock().ok().and_then(|slot| slot.clone())
+            .and_then(Result::ok)
+            .map_or_else(Vec::new, |owner| todo_search_rows(owner, filter))
+    }
+
     pub(super) fn start_todo_wake(&mut self, cx: &mut Context<Self>) {
         let wake = self.todo_wake.clone();
         cx.spawn(async move |root, cx| {
@@ -1406,7 +1599,11 @@ impl RootWindow {
                             view.update(cx, |_, cx| cx.notify());
                         }
                         let query = root.query.read(cx).value().to_string();
-                        if omni_search::is_omni_query(&query)
+                        let direct_edit = root.todo_edit_search_enabled()
+                            && multi_launcher::plugins::todo::todo_edit_filter(
+                                &multi_launcher::common::query::split_action_filters(&query).0,
+                            ).is_some();
+                        if direct_edit || (omni_search::is_omni_query(&query)
                             && root
                                 .enabled_plugins
                                 .as_ref()
@@ -1416,7 +1613,7 @@ impl RootWindow {
                                 "omni_search",
                             )
                             && root.search_catalog.providers.omni.settings().include_todos
-                            && !root.external_launch.defer_notes_wake_for_omni()
+                            && !root.external_launch.defer_notes_wake_for_omni())
                         {
                             root.refresh_launcher_results_with_viewport(query, false, cx);
                         }
@@ -1444,15 +1641,55 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entry = DashboardTodoEntry {
+        let replacement_query = Some(format!("todo edit {}", basis.entry().text));
+        let entry = TodoEntryHandoff {
             owner, snapshot, basis, permit, origin_current: std::rc::Rc::new(origin_current),
+            replacement_query,
         };
         self.open_todo_view_with(Some(entry), window, cx);
     }
 
+    pub(super) fn present_search_todo(
+        &mut self,
+        entry: TodoSearchEntry,
+        generation: u64,
+        index: usize,
+        search_epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !entry.is_current(self) {
+            return;
+        }
+        let Some(basis) = entry.owner.edit_basis(&entry.snapshot, &entry.id) else {
+            return;
+        };
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        let source = entry.clone();
+        let handoff = TodoEntryHandoff {
+            owner: entry.owner,
+            snapshot: entry.snapshot,
+            basis,
+            permit,
+            replacement_query: None,
+            origin_current: std::rc::Rc::new(move |root, _, cx| {
+                root.search_command_epoch == search_epoch
+                    && source.is_current(root)
+                    && root.launcher_results.resolve_result(
+                        generation, index, &root.query.read(cx).value(),
+                    ).is_some_and(|row| {
+                        matches!(row.origin, LauncherResultOrigin::TodoEdit(current) if current == source)
+                    })
+            }),
+        };
+        self.open_todo_view_with(Some(handoff), window, cx);
+    }
+
     fn open_todo_view_with(
         &mut self,
-        mut dashboard: Option<DashboardTodoEntry>,
+        mut handoff: Option<TodoEntryHandoff>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1470,8 +1707,7 @@ impl RootWindow {
             return;
         };
         if self.todo_popup.is_some() {
-            if let Some(DashboardTodoEntry { owner, snapshot, basis, permit, origin_current }) = dashboard {
-                let query = format!("todo edit {}", basis.entry().text);
+            if let Some(TodoEntryHandoff { owner, snapshot, basis, permit, origin_current, replacement_query }) = handoff {
                 let source_query = self.query.read(cx).value();
                 let root = cx.weak_entity();
                 let source = window.window_handle();
@@ -1488,9 +1724,10 @@ impl RootWindow {
                     },
                     move |view, window, cx| {
                         let Some(native) = view.native else { return; };
-                        if !view.install_dashboard_entry(&owner, &snapshot, basis, window, cx) {
+                        if !view.install_handoff_entry(&owner, &snapshot, basis, window, cx) {
                             return;
                         }
+                        let Some(query) = replacement_query else { return; };
                         let destination = window.window_handle().window_id();
                         let view_id = cx.entity().entity_id();
                         let mount = view.mount.clone();
@@ -1544,8 +1781,8 @@ impl RootWindow {
         let view = match self.todo_view.clone() {
             Some(view) if view.read(cx).open => {
                 if !view.read(cx).rehosting {
-                    if let Some(entry) = dashboard.take() {
-                        self.install_docked_dashboard_todo(&view, entry, window, cx);
+                    if let Some(entry) = handoff.take() {
+                        self.install_docked_todo_handoff(&view, entry, window, cx);
                     }
                     self.raise_todo_workspace(window, cx);
                 }
@@ -1570,9 +1807,9 @@ impl RootWindow {
                 view
             }
         };
-        let from_dashboard = dashboard.is_some();
-        if let Some(entry) = dashboard {
-            self.install_docked_dashboard_todo(&view, entry, window, cx);
+        let has_entry = handoff.is_some();
+        if let Some(entry) = handoff {
+            self.install_docked_todo_handoff(&view, entry, window, cx);
         }
         self.raise_todo_workspace(window, cx);
         let prefers_popup = multi_launcher::settings::UtilityToolKey::parse("todo-view")
@@ -1585,7 +1822,7 @@ impl RootWindow {
             });
         if prefers_popup {
             let focus = view.read(cx).filter.focus_handle(cx);
-            if from_dashboard {
+            if has_entry {
                 focus.focus(window, cx);
             }
             let origin = utility_host::ColdUtilityOrigin {
@@ -1606,16 +1843,17 @@ impl RootWindow {
         cx.notify();
     }
 
-    fn install_docked_dashboard_todo(
+    fn install_docked_todo_handoff(
         &mut self,
         view: &Entity<TodoView>,
-        entry: DashboardTodoEntry,
+        entry: TodoEntryHandoff,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let DashboardTodoEntry { owner, snapshot, basis, permit, .. } = entry;
-        let query = format!("todo edit {}", basis.entry().text);
-        if view.update(cx, |view, cx| view.install_dashboard_entry(&owner, &snapshot, basis, window, cx)) {
+        let TodoEntryHandoff { owner, snapshot, basis, permit, replacement_query, .. } = entry;
+        if view.update(cx, |view, cx| view.install_handoff_entry(&owner, &snapshot, basis, window, cx))
+            && let Some(query) = replacement_query
+        {
             let _ = self.apply_query_set_outcome(CommandOutcome::query(query), permit, window, cx);
         }
     }
