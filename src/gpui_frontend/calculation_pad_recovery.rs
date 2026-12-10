@@ -388,6 +388,28 @@ impl Owner {
         self.operation(session) == operation
     }
 
+    fn begin_preference_storage(
+        &mut self,
+        generation: u64,
+        desired: bool,
+        session: Option<&CalculationPadSession>,
+    ) -> Option<(Operation, Option<PadRecoverySnapshot>)> {
+        if self.generation != generation || self.preference_pending != Some(desired) {
+            return None;
+        }
+        self.accept_preference(desired);
+        let operation = self.operation(session);
+        let snapshot = if desired {
+            operation
+                .document
+                .zip(session)
+                .and_then(|(identity, session)| identity.snapshot(session))
+        } else {
+            None
+        };
+        Some((operation, snapshot))
+    }
+
     fn accept_preference(&mut self, enabled: bool) {
         if self.baseline != Some(enabled) {
             self.generation = self.generation.wrapping_add(1);
@@ -547,6 +569,31 @@ mod tests {
     }
 
     #[test]
+    fn pad_remember_source_enable_ack_captures_latest_accepted_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut owner = Owner::new(&data);
+        let mut session = CalculationPadSession::new(&data);
+        owner.accept_preference(false);
+        session.replace_source("previous source").unwrap();
+        owner.preference_pending = Some(true);
+        let admitted = owner.operation(Some(&session));
+        session.replace_source("latest accepted source").unwrap();
+
+        let (written, snapshot) = owner
+            .begin_preference_storage(admitted.generation, true, Some(&session))
+            .unwrap();
+        assert!(owner.enabled());
+        assert_ne!(admitted.document, written.document);
+        assert_eq!(snapshot.unwrap().source, "latest accepted source");
+        assert!(
+            owner
+                .begin_preference_storage(admitted.generation, true, Some(&session))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn pad_remember_source_restart_flushes_the_latest_snapshot_and_disable_clears_the_queue() {
         let directory = tempfile::tempdir().unwrap();
         let data = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
@@ -701,6 +748,7 @@ impl CalculationPadView {
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
             let (enabled, loaded) = work.await;
+            let checked_preference = enabled.as_ref().ok().copied();
             let Some(editor) = weak.upgrade() else {
                 return;
             };
@@ -711,29 +759,49 @@ impl CalculationPadView {
                     || !mount.matches(&view.mount)
                     || view.host.window_id() != host.window_id()
                     || view.presentation_epoch != presentation_epoch
-                    || !view.recovery.owns(operation, view.session.as_ref())
+                    || view.recovery.generation != operation.generation
                 {
                     return;
                 }
                 settled = true;
+                let source_current = view.recovery.owns(operation, view.session.as_ref())
+                    && !view.editor.read(cx).has_active_composition()
+                    && view
+                        .session
+                        .as_ref()
+                        .and_then(CalculationPadSession::source)
+                        .is_some_and(|source| view.editor.read(cx).value().as_str() == source);
                 view.recovery.reading = false;
                 view.recovery.restoring = false;
                 match enabled {
                     Ok(enabled) => {
                         view.recovery.accept_preference(enabled);
-                        match loaded {
-                            Ok(Some(snapshot)) if enabled => {
-                                if let Some(session) = view.session.as_mut()
-                                    && let Err(error) = session.restore_recovered_document(
-                                        snapshot.source,
-                                        snapshot.options,
-                                    )
-                                {
-                                    view.recovery.set_error(error);
+                        if enabled && source_current {
+                            match loaded {
+                                Ok(Some(snapshot)) => {
+                                    if let Some(session) = view.session.as_mut() {
+                                        match session.restore_recovered_document(
+                                            snapshot.source,
+                                            snapshot.options,
+                                        ) {
+                                            Ok(true) => view.set_editor_from_session(window, cx),
+                                            Ok(false) => {}
+                                            Err(error) => view.recovery.set_error(error),
+                                        }
+                                    }
                                 }
+                                Ok(None) => {}
+                                Err(error) => view.recovery.set_error(error),
                             }
-                            Ok(_) => {}
-                            Err(error) => view.recovery.set_error(error),
+                            // Do not replace an older or malformed file merely
+                            // because its untouched fallback editor rendered.
+                            view.recovery.last_scheduled =
+                                view.session.as_ref().and_then(Identity::of);
+                        } else if enabled
+                            && view.recovery.operation(view.session.as_ref()).document
+                                == operation.document
+                        {
+                            view.recovery.last_scheduled = operation.document;
                         }
                     }
                     Err(error) => {
@@ -741,15 +809,30 @@ impl CalculationPadView {
                         view.recovery.set_error(error);
                     }
                 }
-                view.set_editor_from_session(window, cx);
                 view.finish_recovery_open_presentation(restore_popout, window, cx);
                 cx.notify();
             });
             if !settled {
                 editor.update(cx, |view, cx| {
+                    if !view.recovery.restoring || view.recovery.generation != operation.generation
+                    {
+                        return;
+                    }
                     view.recovery.reading = false;
                     view.recovery.restoring = false;
                     view.recovery.restore_attempted = false;
+                    if let Some(enabled) = checked_preference {
+                        view.recovery.accept_preference(enabled);
+                        if enabled
+                            && view.recovery.operation(view.session.as_ref()).document
+                                == operation.document
+                        {
+                            view.recovery.last_scheduled = operation.document;
+                        }
+                    }
+                    view.recovery.set_error(
+                        "the Pad window changed before the saved source could be restored",
+                    );
                     cx.notify();
                 });
             }
@@ -812,17 +895,8 @@ impl CalculationPadView {
         self.recovery.preference_pending = Some(desired);
         self.recovery.generation = self.recovery.generation.wrapping_add(1);
         self.recovery.status = None;
-        let operation = self.recovery.operation(self.session.as_ref());
-        let snapshot = if desired {
-            operation
-                .document
-                .zip(self.session.as_ref())
-                .and_then(|(identity, session)| identity.snapshot(session))
-        } else {
-            None
-        };
-        let writer = self.recovery.writer();
-        let host = receipt.host.clone();
+        let generation = self.recovery.generation;
+        let admitted_writer = self.recovery.writer();
         let watch_token = token.clone();
         let activation = cx.observe_window_activation(window, move |_, window, _| {
             if !window.is_window_active() {
@@ -830,27 +904,81 @@ impl CalculationPadView {
             }
         });
         let task = cx.background_executor().spawn(async move {
-            let acknowledgement = receiver
+            receiver
                 .recv()
                 .map_err(|error| SettingsBooleanSaveError::Store(error.to_string()))
-                .and_then(|result| result);
-            let storage = match acknowledgement.as_ref() {
-                Ok(ack) if ack.preference() == PREFERENCE && ack.value() == desired => {
+                .and_then(|result| result)
+        });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let acknowledgement = task.await;
+            drop(activation);
+            workers.acknowledge_boolean_preference_save(token.id());
+            let acknowledged_disable = !desired && acknowledgement.as_ref().is_ok_and(|ack| {
+                ack.preference() == PREFERENCE && !ack.value()
+            });
+            let storage = weak.update(cx, |view, cx| {
+                    if view.recovery.preference_pending != Some(desired)
+                        || view.recovery.generation != generation
+                    {
+                        return None;
+                    }
+                    match acknowledgement {
+                        Ok(ack) if ack.preference() == PREFERENCE && ack.value() == desired => {
+                            let session = view.open.then_some(view.session.as_ref()).flatten();
+                            let (operation, snapshot) = view
+                                .recovery
+                                .begin_preference_storage(generation, desired, session)?;
+                            cx.notify();
+                            return Some((view.recovery.writer(), operation, snapshot));
+                        }
+                        Ok(_) => {
+                            view.recovery.baseline = None;
+                            view.recovery
+                                .set_error("the saved preference acknowledgement did not match");
+                        }
+                        Err(SettingsBooleanSaveError::Conflict { actual, .. }) => {
+                            view.recovery.accept_preference(actual);
+                            view.recovery
+                                .set_error("Remember last source changed on disk");
+                        }
+                        Err(SettingsBooleanSaveError::Cancelled) => {}
+                        Err(error) => {
+                            view.recovery.baseline = None;
+                            view.recovery
+                                .set_error(format!("{error}; reopen to read the saved preference"));
+                        }
+                    }
+                    view.recovery.preference_pending = None;
+                    view.settle_format_wait(cx);
+                    cx.notify();
+                    None
+            });
+            let (writer, operation, snapshot) = match storage {
+                Ok(Some(storage)) => storage,
+                Err(_) if acknowledged_disable => {
+                    // Settings committed even though the Pad was dropped.
+                    // Its retained writer still owns the ordered clear.
+                    if let Err(error) = cx.background_executor()
+                        .spawn(async move { admitted_writer.clear() })
+                        .await
+                    {
+                        tracing::warn!(%error, "Calculation Pad recovery clear failed after the Pad closed");
+                    }
+                    return;
+                }
+                _ => return,
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
                     if desired {
                         snapshot.map_or(Ok(()), |snapshot| writer.save(snapshot))
                     } else {
                         writer.clear()
                     }
-                }
-                _ => Ok(()),
-            };
-            (acknowledgement, storage)
-        });
-        cx.spawn(async move |weak, cx| {
-            let _permit = permit;
-            let _activation = activation;
-            let (acknowledgement, storage) = task.await;
-            workers.acknowledge_boolean_preference_save(token.id());
+                })
+                .await;
             let _ = weak.update(cx, |view, cx| {
                 if view.recovery.preference_pending != Some(desired)
                     || view.recovery.generation != operation.generation
@@ -858,40 +986,10 @@ impl CalculationPadView {
                     return;
                 }
                 view.recovery.preference_pending = None;
-                if !view.recovery.owns(operation, view.session.as_ref()) || !host.matches_view(view)
-                {
-                    // The saved settings value may have committed. Do not continue
-                    // with a stale baseline or publish its result into another host.
-                    view.recovery.baseline = None;
-                    view.recovery.restore_attempted = true;
-                    view.recovery
-                        .set_error("the owning Pad changed; reopen to read the saved preference");
-                    cx.notify();
-                    return;
-                }
-                match acknowledgement {
-                    Ok(ack) if ack.preference() == PREFERENCE && ack.value() == desired => {
-                        view.recovery.accept_preference(desired);
-                        if let Err(error) = storage {
-                            view.recovery.set_error(error);
-                        } else if desired {
-                            view.recovery.last_scheduled = operation.document;
-                        }
-                    }
-                    Ok(_) => view
-                        .recovery
-                        .set_error("the saved preference acknowledgement did not match"),
-                    Err(SettingsBooleanSaveError::Conflict { actual, .. }) => {
-                        view.recovery.accept_preference(actual);
-                        view.recovery
-                            .set_error("Remember last source changed on disk");
-                    }
-                    Err(SettingsBooleanSaveError::Cancelled) => {}
-                    Err(error) => {
-                        view.recovery.baseline = None;
-                        view.recovery
-                            .set_error(format!("{error}; reopen to read the saved preference"));
-                    }
+                match result {
+                    Ok(()) if desired => view.recovery.last_scheduled = operation.document,
+                    Ok(()) => {}
+                    Err(error) => view.recovery.set_error(error),
                 }
                 view.settle_format_wait(cx);
                 cx.notify();

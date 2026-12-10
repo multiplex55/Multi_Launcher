@@ -12,6 +12,8 @@ use gpui_kit::component::button::{ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::slider::SliderValue;
 #[path = "calculation_pad_find.rs"]
 mod find;
+#[path = "calculation_pad_folds.rs"]
+mod folds;
 #[path = "calculation_pad_format.rs"]
 mod format;
 #[path = "calculation_pad_inputs.rs"]
@@ -232,6 +234,7 @@ enum ConfigMenuAction {
     ParameterHints(bool),
     Completion(bool),
     AutoCloseDelimiters(bool),
+    Fold(folds::FoldRequest),
     EditableInputs(bool),
     OutputWatches(bool),
     CopyAll,
@@ -984,6 +987,7 @@ pub(super) struct CalculationPadView {
     source_colors: SourceSyntaxColors,
     floating_body_scroll: ScrollHandle,
     split: layout::State,
+    folds: folds::PadFolds,
     rename: rename::State,
     recovery: recovery::Owner,
     attached_collapsed: bool,
@@ -1070,9 +1074,15 @@ impl CalculationPadView {
             editor,
             window,
             |view: &mut Self, editor, event: &InputEvent, window, cx| {
-                if !matches!(event, InputEvent::Change) || view.updating || view.transition_pending {
+                if !matches!(event, InputEvent::Change)
+                    || !view.open || !view.mount.is_current()
+                    || editor != &view.editor
+                    || view.updating || view.transition_pending
+                {
                     return;
                 }
+                // An edit accepted by this Textarea before the next readonly
+                // paint still belongs to the retained source.
                 view.revoke_copy();
                 let text = editor.read(cx).value().to_string();
                 let Some(session) = view.session.as_mut() else { return; };
@@ -1100,8 +1110,10 @@ impl CalculationPadView {
                             editor.set_decorations(decorations, cx);
                         });
                         view.updating = false;
+                        view.project_source_folds(cx);
                     }
                 }
+                view.refresh_source_folds(cx);
                 cx.notify();
             },
         )
@@ -1186,6 +1198,7 @@ impl CalculationPadView {
             source_colors,
             floating_body_scroll: ScrollHandle::new(),
             split: layout::State::default(),
+            folds: folds::PadFolds::default(),
             rename: rename::State::default(),
             recovery: recovery::Owner::new(&data),
             attached_collapsed: false,
@@ -1830,7 +1843,14 @@ impl CalculationPadView {
             self.auto_close_source_guard.clone(),
             cx,
         );
-        editor.update(cx, |editor, cx| editor.set_decorations(decorations, cx));
+        let (fold_candidates, collapsed_starts) = self.folds.projection();
+        let projection_applied = editor.update(cx, |editor, cx| {
+            editor.set_decorations(decorations, cx);
+            editor.set_fold_projection(fold_candidates, &collapsed_starts, cx)
+        });
+        if !projection_applied {
+            return Err("Calculation Pad folds changed before preparing its destination.".into());
+        }
         let editor_receipt = if transfer_state {
             Some(self.editor.read(cx)
                 .preflight_transfer_to(&editor.read(cx))
@@ -3205,8 +3225,8 @@ impl CalculationPadView {
 
     fn navigation_current(&self, basis: EvaluationBasis, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.current(window, cx) { return false; }
-        let composing = self.editor.update(cx, |editor, cx| editor.marked_text_range(window, cx).is_some());
-        navigation_source_is_current(self.session.as_ref(), basis, self.editor.read(cx).value().as_str(), composing)
+        let editor = self.editor.read(cx);
+        navigation_source_is_current(self.session.as_ref(), basis, editor.value().as_str(), editor.has_active_composition())
     }
     fn displayed_evaluation_has_line(&self, basis: EvaluationBasis, line: LineId) -> bool {
         self.session
@@ -3595,6 +3615,21 @@ impl CalculationPadView {
                     cx,
                 );
             }
+            ConfigMenuAction::Fold(request) => {
+                if receipt.pending.is_none()
+                    && self.navigation_current(request.basis, window, cx)
+                {
+                    let selection = self.editor.read(cx).selected_range();
+                    if self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| self.folds.apply(session, request, selection))
+                    {
+                        self.project_source_folds(cx);
+                        cx.notify();
+                    }
+                }
+            }
             ConfigMenuAction::EditableInputs(visible) => {
                 self.editable_inputs.set_visible(visible);
                 cx.notify();
@@ -3777,6 +3812,21 @@ impl CalculationPadView {
                 "Auto-close delimiters unavailable".into()
             }
         });
+        let fold_items = basis
+            .map(|basis| {
+                self.folds
+                    .rows()
+                    .iter()
+                    .map(|row| {
+                        let collapsed = self.folds.is_collapsed(row.id);
+                        (
+                            row.label.clone(),
+                            folds::FoldRequest { basis, id: row.id, collapsed: !collapsed },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let output_watches_visible = self.watches.visible();
         let editable_inputs_visible = self.editable_inputs.visible();
         let document_usage_unavailable = document_usage_status.clone().unwrap_or_else(|| {
@@ -4051,6 +4101,29 @@ impl CalculationPadView {
                             .disabled(true),
                     );
                 }
+                if !fold_items.is_empty() {
+                    menu = menu.separator();
+                    if fold_items.len() > 6 {
+                        menu = menu.max_h(px(264.0)).scrollable(true);
+                    }
+                    for (label, request) in &fold_items {
+                        let request = *request;
+                        let selected = auto_close_delimiters_selected.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label.clone())
+                                .checked(!request.collapsed)
+                                .disabled(!enabled)
+                                .icon(if request.collapsed {
+                                    gpui_kit::assets::IconName::Square
+                                } else {
+                                    gpui_kit::assets::IconName::SquareCheck
+                                })
+                                .on_click(move |_, _, _| {
+                                    selected.set(Some(ConfigMenuAction::Fold(request)));
+                                }),
+                        );
+                    }
+                }
                 menu
             });
             let copy_selected = selected_in_root.clone();
@@ -4060,6 +4133,11 @@ impl CalculationPadView {
                 .item(PopupMenuItem::new("Remember last source")
                     .disabled(!enabled || remember_source.is_none())
                     .checked(remember_source.unwrap_or(false))
+                    .icon(if remember_source == Some(true) {
+                        gpui_kit::assets::IconName::SquareCheck
+                    } else {
+                        gpui_kit::assets::IconName::Square
+                    })
                     .on_click(move |_, _, _| {
                         if let Some(remember_source) = remember_source {
                             remember_selected.set(Some(ConfigMenuAction::RememberSource(!remember_source)));
@@ -4437,7 +4515,7 @@ impl CalculationPadView {
         if session.displayed_evaluation().is_none_or(|evaluation| evaluation.basis != basis) { return; }
         let Some(location) = session.resolve_dependency_line(basis.document, basis.incarnation, line) else { return; };
         let offset = location.source_range.start;
-        self.editor.update(cx, |editor, cx| editor.set_selected_range(offset..offset, cx));
+        self.set_source_selection(offset..offset, cx);
         self.editor.focus_handle(cx).focus(window, cx);
         self.reveal_source(
             SourceRevealReceipt::Result {
@@ -4714,6 +4792,59 @@ impl CalculationPadView {
           if launched.is_err() { let _ = fallback_root.update(app, |root, cx| settle_copy_effect(root, &fallback_lease, cx)); }
         });
     }
+    fn project_source_folds(&self, cx: &mut Context<Self>) {
+        let (candidates, collapsed_starts) = self.folds.projection();
+        self.editor.update(cx, |editor, cx| {
+            editor.set_fold_projection(candidates, &collapsed_starts, cx);
+        });
+    }
+
+    fn prepare_source_fold_edit(
+        &mut self,
+        edit: folds::BoundaryEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.folds.has_collapsed()
+            || self.recovery.busy()
+            || self.rename.is_open()
+            || self.document_panel != DocumentPanel::Closed
+            || !self.editor.focus_handle(cx).is_focused(window)
+        {
+            return false;
+        }
+        let Some(basis) = self.session.as_ref().and_then(CalculationPadSession::evaluation_basis)
+        else {
+            return false;
+        };
+        if !self.navigation_current(basis, window, cx) {
+            return false;
+        }
+        let Some(source) = self.session.as_ref().and_then(CalculationPadSession::source) else {
+            return false;
+        };
+        let selection = self.editor.read(cx).selected_range();
+        let preparation = self.folds.prepare_boundary_edit(source, selection, edit);
+        if preparation == folds::EditPreparation::Expanded {
+            self.project_source_folds(cx);
+            cx.notify();
+        }
+        preparation == folds::EditPreparation::ProtectedSelection
+    }
+
+    fn refresh_source_folds(&mut self, cx: &mut Context<Self>) {
+        if self.session.as_ref().is_some_and(|session| self.folds.refresh(session)) {
+            self.project_source_folds(cx);
+        }
+    }
+
+    fn set_source_selection(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        if self.session.as_ref().is_some_and(|session| self.folds.reveal(session, range.clone())) {
+            self.project_source_folds(cx);
+        }
+        self.editor.update(cx, |editor, cx| editor.set_selected_range(range, cx));
+    }
+
     fn set_editor_from_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.rename.clear_menu();
         self.auto_close_delimiter_gate.set(false);
@@ -4735,6 +4866,8 @@ impl CalculationPadView {
             });
         self.updating = false;
         session.advance_automatic();
+        self.folds.refresh(session);
+        self.project_source_folds(cx);
     }
 
     fn apply_source_display_change(
@@ -5826,7 +5959,7 @@ impl Render for CalculationPadView {
                 ))
             } else { None }
         } else { None };
-        let separator_inset = if rename_open || document_panel_open || pending.is_some() {
+        let mut separator_inset: f32 = if rename_open || document_panel_open || pending.is_some() {
             0.0
         } else if editable_inputs_panel.is_some() || output_watches_panel.is_some() {
             7.0
@@ -5894,16 +6027,50 @@ impl Render for CalculationPadView {
                     }
                 }
             }))
+            .capture_action(cx.listener(|view, action: &gpui_kit::base::input::Enter, window, cx| {
+                if !action.secondary
+                    && view.prepare_source_fold_edit(folds::BoundaryEdit::Enter, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Backspace, window, cx| {
+                if view.prepare_source_fold_edit(folds::BoundaryEdit::Backspace, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Delete, window, cx| {
+                if view.prepare_source_fold_edit(folds::BoundaryEdit::Delete, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Undo, window, cx| {
                 if !view.recovery.busy() && !view.rename.is_open() && view.document_panel == DocumentPanel::Closed
                     && view.editor.focus_handle(cx).is_focused(window)
                     && view.current(window, cx)
                     && view.session.as_ref().is_some_and(|session| session.pending_transition().is_none()) {
                     view.revoke_copy();
+                    if view.folds.clear_collapsed() {
+                        view.project_source_folds(cx);
+                    }
                     if view.session.as_mut().is_some_and(|session| session.undo()) {
                         view.set_editor_from_session(window, cx);
                     }
                     cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .capture_action(cx.listener(|view, _: &gpui_kit::base::input::SelectAll, window, cx| {
+                if !view.recovery.busy()
+                    && !view.rename.is_open()
+                    && view.document_panel == DocumentPanel::Closed
+                    && view.editor.focus_handle(cx).is_focused(window)
+                    && view.current(window, cx)
+                    && view.session.as_ref().is_some_and(|session| session.pending_transition().is_none())
+                    && !view.editor.read(cx).has_active_composition()
+                    && view.folds.clear_collapsed()
+                {
+                    view.project_source_folds(cx);
                     cx.notify();
                 }
             }))
@@ -5913,6 +6080,9 @@ impl Render for CalculationPadView {
                     && view.current(window, cx)
                     && view.session.as_ref().is_some_and(|session| session.pending_transition().is_none()) {
                     view.revoke_copy();
+                    if view.folds.clear_collapsed() {
+                        view.project_source_folds(cx);
+                    }
                     if view.session.as_mut().is_some_and(|session| session.redo()) {
                         view.set_editor_from_session(window, cx);
                     }
@@ -5969,7 +6139,7 @@ impl Render for CalculationPadView {
             .children(dirty.then(|| Label::new("Unsaved changes").text_color(cx.theme().warning)));
         panel = panel.child(toolbar);
         if let Some(status) = self.recovery.status() {
-            panel = panel.child(Label::new(status.to_owned()).id("pad-recovery-status").text_color(cx.theme().warning));
+            panel = panel.child(Label::new(status.to_owned()).id("pad-recovery-status").text_size(px(metrics.small_text_size)).text_color(cx.theme().danger));
         }
         if let Some(message) = &self.message {
             panel = panel.child(Label::new(message.clone()));
@@ -5998,6 +6168,9 @@ impl Render for CalculationPadView {
             panel = panel.child(self.render_document_decision(receipt, cx));
         }
         if !document_panel_open && !rename_open && let Some(find) = self.find_panel(cx) {
+            if self.find.is_find_or_replace() {
+                separator_inset = (separator_inset - 11.0).max(0.0);
+            }
             panel = panel.child(find);
         }
         panel = panel.children(self.render_rename(cx));

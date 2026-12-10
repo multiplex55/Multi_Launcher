@@ -19,6 +19,8 @@ mod document;
 mod exact;
 mod find_replace;
 pub use find_replace::FindReplace;
+mod folding;
+pub use folding::{FoldRegion, fold_regions};
 mod examples;
 mod inspector;
 mod input;

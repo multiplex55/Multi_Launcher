@@ -160,8 +160,8 @@ pub(super) struct PreparedInputs {
 
 impl FindOwner {
     pub(super) fn new(window: &mut Window, cx: &mut Context<CalculationPadView>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
-        let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("Replace"));
+        let query = cx.new(|cx| InputState::new(window, cx));
+        let replacement = cx.new(|cx| InputState::new(window, cx));
         let goto_input = cx.new(|cx| InputState::new(window, cx));
         let goto_subscription = cx.subscribe_in(&goto_input, window, |view: &mut CalculationPadView, _, event: &InputEvent, window, cx| {
             match event {
@@ -215,12 +215,10 @@ impl FindOwner {
         let query = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(self.query.read(cx).value().to_string())
-                .placeholder("Find")
         });
         let replacement = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(self.replacement.read(cx).value().to_string())
-                .placeholder("Replace")
         });
         let goto_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -305,6 +303,10 @@ impl FindOwner {
 
     pub(super) fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub(super) fn is_find_or_replace(&self) -> bool {
+        self.open && !self.goto
     }
 
     pub(super) fn goto_reveal_receipt_current(
@@ -393,7 +395,7 @@ impl CalculationPadView {
             .and_then(|source| goto_range(source, &text));
         if let Some(range) = range {
             self.find.goto_error = None;
-            self.editor.update(cx, |editor, cx| editor.set_selected_range(range.start..range.start, cx));
+            self.set_source_selection(range.start..range.start, cx);
             self.editor.focus_handle(cx).focus(window, cx);
             self.reveal_goto_source(
                 receipt.basis,
@@ -556,10 +558,12 @@ impl CalculationPadView {
         {
             return;
         }
+        if !self.navigation_current(receipt.basis, window, cx) {
+            return;
+        }
         if action < 2 {
             if let Some(range) = self.find.model.navigate(action == 1) {
-                self.editor
-                    .update(cx, |editor, cx| editor.set_selected_range(range, cx));
+                self.set_source_selection(range, cx);
             }
         } else {
             self.find.model.replacement = self.find.replacement.read(cx).value().to_string();
@@ -673,15 +677,28 @@ impl CalculationPadView {
             selected: self.find.model.current,
             replacement: self.find.replacement.read(cx).value().to_string(),
         };
-        let mut panel = div()
-            .id("calculation-pad-find")
-            .flex()
-            .flex_col()
-            .gap_2()
+        let metrics = appearance::current(cx).metrics;
+        let row = || div().flex().flex_wrap().items_center()
+            .gap_x(px(6.0)).gap_y(px(4.0));
+        let button = |label, action, height| {
+            let receipt = receipt.clone();
+            Button::new(SharedString::from(format!("pad-find-{action}")))
+                .label(label)
+                .small()
+                .h(px(height))
+                .disabled(pending)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.find_action(&receipt, action, window, cx)
+                }))
+        };
+        let close_receipt = receipt.clone();
+        let query_row = row()
+            .child(Label::new("Find").text_size(px(metrics.small_text_size)))
             .child(
-                Input::new(&self.find.query)
-                    .aria_label("Find")
-                    .readonly(pending),
+                div().w(px(150.0)).max_w_full().child(
+                    Input::new(&self.find.query).small().h(px(24.0))
+                        .aria_label("Find").readonly(pending)
+                ),
             )
             .child(
                 Checkbox::new("calculation-pad-find-case")
@@ -689,93 +706,81 @@ impl CalculationPadView {
                     .checked(self.find.model.case_sensitive)
                     .disabled(pending)
                     .border_1()
-                    .border_color(appearance::to_hsla(palette.panel_surface))
-                    .focus(|style| style.border_color(appearance::to_hsla(palette.focus)))
+                    .border_color(gpui::transparent_black())
+                    .rounded(px(4.0))
+                    .focus_visible(|style| style.border_color(appearance::to_hsla(palette.focus)))
                     .on_change({
                         let receipt = receipt.clone();
                         let weak = cx.entity().downgrade();
                         move |state, _, window, app| {
                             let _ = weak.update(app, |view, cx| {
                                 if view.find_receipt_current(&receipt, window, cx) {
-                                    view.find.model.case_sensitive =
-                                        state == CheckboxState::Checked;
+                                    view.find.model.case_sensitive = state == CheckboxState::Checked;
                                     cx.notify();
                                 }
                             });
                         }
                     })
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
+                        div().flex().items_center().gap_x(px(5.0))
                             .child(
                                 CheckboxIndicator::new()
                                     .checked(self.find.model.case_sensitive)
-                                    .size(px(18.0))
-                                    .rounded(px(3.0))
+                                    .size(px(16.0))
+                                    .rounded(px(4.0))
                                     .border_1()
                                     .border_color(appearance::to_hsla(palette.control_border))
-                                    .when(self.find.model.case_sensitive, |indicator| {
-                                        indicator
-                                            .bg(appearance::to_hsla(palette.accent))
-                                            .text_color(appearance::to_hsla(palette.primary_text))
-                                    })
+                                    .bg(cx.theme().input)
                                     .items_center()
                                     .justify_center()
-                                    .child(if self.find.model.case_sensitive {
-                                        "✓"
-                                    } else {
-                                        ""
-                                    }),
+                                    .child(if self.find.model.case_sensitive { "✓" } else { "" }),
                             )
-                            .child(Label::new("Match case")),
+                            .child(Label::new("Match case").text_size(px(metrics.small_text_size))),
                     ),
             )
-            .child(Label::new(format!(
-                "{}/{}",
-                self.find.model.current.map_or(0, |index| index + 1),
-                self.find.model.matches.len()
-            )));
-        if self.find.replace {
-            panel = panel.child(
-                Input::new(&self.find.replacement)
-                    .aria_label("Replace")
-                    .readonly(pending),
-            );
-        }
-        let mut controls = div().flex().flex_wrap().gap_2();
-        for (label, action) in [
-            ("Previous", 0),
-            ("Next", 1),
-            ("Replace", 2),
-            ("Replace All", 3),
-        ] {
-            if action >= 2 && !self.find.replace {
-                continue;
-            }
-            let receipt = receipt.clone();
-            controls = controls.child(
-                Button::new(SharedString::from(format!("pad-find-{action}")))
-                    .label(label)
-                    .disabled(pending)
+            .child(button("Previous", 0, 22.0))
+            .child(button("Next", 1, 22.0))
+            .child(
+                Label::new(format!(
+                    "{}/{}",
+                    self.find.model.current.map_or(0, |index| index + 1),
+                    self.find.model.matches.len()
+                ))
+                .text_size(px(metrics.small_text_size)),
+            )
+            .child(
+                Button::new("pad-find-close")
+                    .label("Close").small().h(px(22.0)).disabled(pending)
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.find_action(&receipt, action, window, cx)
+                        if view.find_receipt_current(&close_receipt, window, cx) {
+                            view.close_find(window, cx);
+                        }
                     })),
             );
+        let mut panel = layout::inline_card(cx)
+            .id("calculation-pad-find")
+            .mt(px(3.0))
+            .self_start()
+            .max_w_full()
+            .px(px(6.0))
+            .py(px(8.0))
+            .gap_y(px(4.0))
+            .child(query_row);
+        if self.find.replace {
+            panel = panel.child(
+                row()
+                    .child(Label::new("Replace").text_size(px(metrics.small_text_size)))
+                    .child(
+                        div().w(px(150.0)).max_w_full().child(
+                            Input::new(&self.find.replacement).small().h(px(24.0))
+                                .aria_label("Replace").readonly(pending)
+                        ),
+                    )
+                    .child(button("Replace", 2, 28.0))
+                    .child(button("Replace all", 3, 28.0)),
+            );
         }
-        let close_receipt = receipt.clone();
-        controls = controls.child(
-            Button::new("pad-find-close")
-                .label("Close")
-                .disabled(pending)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.find_receipt_current(&close_receipt, window, cx) {
-                        view.close_find(window, cx);
-                    }
-                })),
-        );
-        Some(panel.child(controls).into_any_element())
+        Some(panel.into_any_element())
     }
 }
 

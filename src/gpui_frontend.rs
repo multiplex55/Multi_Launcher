@@ -19102,6 +19102,27 @@ fn activate_for_secondary_window(
 #[cfg(not(windows))]
 fn activate_for_secondary_window_if(_: &AtomicU64, _: u64, _: NativeWindow, _: Option<ForegroundIdentity>, _: &dyn Fn() -> bool) -> bool { false }
 
+gpui_kit::assets::icon_assets!(ExtraLauncherIcons, [SquareCheck]);
+
+struct LauncherAssets;
+
+impl gpui_kit::AssetSource for LauncherAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = ExtraLauncherIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut paths = assets::Assets.list(path)?;
+        paths.extend(ExtraLauncherIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
 pub(crate) fn run_foundation_window(
     startup_settings: &multi_launcher::settings::Settings,
     #[cfg(windows)] passive_invocation: multi_launcher::hotkey::launcher_invocation::InvocationConfig,
@@ -19355,7 +19376,7 @@ pub(crate) fn run_foundation_window(
     if let Err(error) = invocation.start_passive(passive_invocation, event_tx.clone()) {
         tracing::warn!(%error, "GPUI passive invocation observer unavailable");
     }
-    application().with_assets(assets::Assets).run(move |cx| {
+    application().with_assets(LauncherAssets).run(move |cx| {
         init(cx);
         note_editor::register_source_font(cx);
         let initial_appearance = appearance::system_appearance(cx.window_appearance());

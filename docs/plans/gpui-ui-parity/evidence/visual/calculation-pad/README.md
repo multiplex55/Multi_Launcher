@@ -387,3 +387,55 @@ Additional captures show [stock restart](egui/dec10-pad-recovery-final-egui-rest
 The same candidate verified the Rename corrections. Right-clicking `y` opened the right target while r1 remained active. Applying `total` no longer opened completions. Undo restored both originals, and typing `sq` afterward offered `sqrt`. The 598 × 494 dirty Close card is approximately 318 pixels wide, within about two pixels of stock. [Preserved active row](gpui/dec10-pad-recovery-final-gpui-rename-keeps-caret.jpg) · [No programmatic completions](gpui/dec10-pad-recovery-final-gpui-rename-no-completion.jpg) · [Completions after typing](gpui/dec10-pad-recovery-final-gpui-rename-typing-completes.jpg) · [Corrected dirty Close](gpui/dec10-pad-recovery-final-gpui-dirty.jpg)
 
 A separate GPUI profile used an owned directory at the expected recovery file path to trigger a write refusal. Enabling recovery reported the error. Pad Close and launcher Quit both left the dirty Source visible. After moving the owned obstruction aside, Close succeeded, the recovery record contained both exact source lines, and explicit Open restored them. [Successful retry](gpui/dec10-pad-recovery-final-gpui-retry-reopens.jpg)
+
+## Stock edits at a folded boundary
+
+On the same four-line region fixture, physical row 4 remained visible beside folded row 1. Home and Backspace on row 4 expanded the fold and removed only the preceding newline, merging with the closing marker. Undo restored the four original physical rows in their expanded state. At the folded header, End and Delete expanded the fold and removed only the newline before the body. Enter from the last visible line expanded the fold and appended a blank line.
+
+- [Backspace at row 4](egui/dec10-pad-egui-fold-backspace.jpg)
+- [Undo restores the expanded region](egui/dec10-pad-egui-fold-backspace-undo.jpg)
+- [Delete at the header](egui/dec10-pad-egui-fold-delete.jpg)
+- [Enter expands the fold](egui/dec10-pad-egui-fold-enter.jpg)
+
+## Matched folding and corrected malformed recovery
+
+Windows used the stable launcher `AE2C3F2B5CD7CDED47D566A88F6A7AE12301A4140D94528A8729AC3983E0BB6A` with matched 900 × 650 attached Pad dimensions, dark theme, and starting settings `4EAFE5697CC82BB88EAB17F623C576FB320B62370D49AC23AC94C4D04574BDED` for the four-line region fixture. The stock and GPUI Fold row hid physical rows 2–3, left 1 and 4 visible, and preserved the r2 and r4 results. Ctrl+G line 2 and Find Next both unfolded the exact hidden result. The Find fields in both modes showed a match count after typing, and pointer Next selected it. GPUI confirmed one-step Undo after the boundary Backspace, explicit Select All reveal, and preservation of visible rows 1 and 4 through native Pop Out and Dock. Compare GPUI's boundary Backspace with the dedicated stock row-4 run above.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Fold menu | [Capture](egui/dec10-pad-fold-final-egui-menu.jpg) | [Capture](gpui/dec10-pad-fold-final-gpui-menu.jpg) |
+| Physical rows 1 and 4 visible | [Capture](egui/dec10-pad-fold-final-egui-collapsed.jpg) | [Capture](gpui/dec10-pad-fold-final-gpui-collapsed.jpg) |
+| Go to hidden line 2 | [Capture](egui/dec10-pad-fold-final-egui-reveal.jpg) | [Capture](gpui/dec10-pad-fold-final-gpui-reveal.jpg) |
+| Find Next on the hidden binding | [Capture](egui/dec10-pad-fold-final-egui-find.jpg) | [Capture](gpui/dec10-pad-fold-final-gpui-find.jpg) |
+
+Additional captures show [GPUI boundary Backspace](gpui/dec10-pad-fold-final-gpui-boundary.jpg), [Undo](gpui/dec10-pad-fold-final-gpui-undo.jpg), [native fold](gpui/dec10-pad-fold-final-gpui-native.jpg), [Dock](gpui/dec10-pad-fold-final-gpui-docked.jpg) and [Select All](gpui/dec10-pad-fold-final-gpui-select-all.jpg). The stock [empty Find](egui/dec10-pad-fold-final-egui-find-empty.jpg), [typed Find](egui/dec10-pad-fold-final-egui-find-typed.jpg) and [Replace](egui/dec10-pad-fold-final-egui-replace.jpg) use a compact bordered row and a second row in Replace mode. The GPUI Find stack remains a measured visual discrepancy. A repeated destructive key on the selection spanning hidden bytes remains under correction.
+
+The same build opened two matched malformed recovery profiles (`80234D8B70FDBCC957DDF56AA2C3156D92BF2F9638C75C3663D582E4CF7A07AF` settings). Both kept the exact `not-json` bytes, SHA-256 `0C21A879C732A67910D80988DF4919D794F6A070AAB610EF865032A28046B021`, while the untouched Pad and red error were visible. Deliberate Close replaced each with an empty version 2 record, matching stock. The unchecked GPUI Remember row shows the square. The checked asset is absent in the actual app, so the next batch restores the visible enabled indicator.
+
+- [Stock recovery error](egui/dec10-pad-recovery-corrected-egui-error.jpg)
+- [Corrected GPUI recovery error](gpui/dec10-pad-recovery-corrected-gpui-error.jpg)
+- [Stock enabled checkbox](egui/dec10-pad-recovery-corrected-egui-on.jpg)
+- [GPUI missing enabled icon](gpui/dec10-pad-recovery-corrected-gpui-on.jpg)
+- [GPUI unchecked icon](gpui/dec10-pad-recovery-corrected-gpui-off.jpg)
+
+## Repeated folded edit guard and compact Find and Replace
+
+The same stable launcher `A2F739FA880DB25D500011AB0004168B596BA9B335205E8C9FA38B1EB907DF5B` opened matched 900 × 650 attached Pads with the same starting settings and four-line region. The GPUI checked-square asset appeared in both the fold and recovery rows. Dragging from visible row 1 to 4 selected across the collapsed interval. Two Delete gestures left the fold, selection, canonical source and results intact. Find Next unfolded and selected the hidden assignment. Replace All changed `x = 2` to `x = 5`, and one Source Undo restored both original results. The compact Find card in both frontends occupied y134–176. GPUI left about 11 additional pixels after the card. Tab and Space reached and toggled Match case, but only stock painted the visible focus indication before the toggle. Those two details are in the next scoped correction.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Checked fold | [Capture](egui/dec10-pad-fold-closeout-egui-checked.jpg) | [Capture](gpui/dec10-pad-fold-closeout-gpui-checked.jpg) |
+| Find | [Capture](egui/dec10-pad-fold-closeout-egui-find.jpg) | [Capture](gpui/dec10-pad-fold-closeout-gpui-find.jpg) |
+| Match case via Tab | [Capture](egui/dec10-pad-fold-closeout-egui-match-focus.jpg) | [Capture](gpui/dec10-pad-fold-closeout-gpui-match-focus.jpg) |
+| Hidden match found | [Capture](egui/dec10-pad-fold-closeout-egui-found.jpg) | [Capture](gpui/dec10-pad-fold-closeout-gpui-found.jpg) |
+| Replace | [Capture](egui/dec10-pad-fold-closeout-egui-replace.jpg) | [Capture](gpui/dec10-pad-fold-closeout-gpui-replace.jpg) |
+
+Additional captures show [the crossed selection](gpui/dec10-pad-fold-closeout-gpui-cross-selection.jpg), [the protected selection after Delete](gpui/dec10-pad-fold-closeout-gpui-cross-protected.jpg), [Space toggled Match case](gpui/dec10-pad-fold-closeout-gpui-match-checked.jpg), [Replace All](gpui/dec10-pad-fold-closeout-gpui-replaced.jpg), [Replace All Undo](gpui/dec10-pad-fold-closeout-gpui-replace-undo.jpg), and [the recovery checkbox](gpui/dec10-pad-fold-closeout-gpui-recovery-checked.jpg).
+
+## Matched Find focus and pane spacing
+
+The 900 × 650 Windows pair used the same stable build, dark settings, display and four-line source. Find and Replace place the separator at y187 and y219 respectively in both frontends. GPUI paints a focus border on Match case after Tab, and Space toggles the checkbox. The compact GPUI card is about 7 px narrower and the pane headings differ by about 2 px.
+
+- Find with keyboard focus [egui](egui/dec10-pad-find-focus-final-egui-find.jpg) [GPUI](gpui/dec10-pad-find-focus-final-gpui-find.jpg)
+- Replace [egui](egui/dec10-pad-find-focus-final-egui-replace.jpg) [GPUI](gpui/dec10-pad-find-focus-final-gpui-replace.jpg)
+- GPUI Match case [after Space](gpui/dec10-pad-find-focus-final-gpui-toggled.jpg)
