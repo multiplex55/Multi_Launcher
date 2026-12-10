@@ -63,6 +63,7 @@ pub(crate) struct LauncherClosePreferences {
 pub enum SettingsBooleanPreference {
     QueryAutocomplete,
     ShowExamples,
+    CalculationPadRememberSource,
 }
 
 impl SettingsBooleanPreference {
@@ -70,6 +71,7 @@ impl SettingsBooleanPreference {
         match self {
             Self::QueryAutocomplete => "query_autocomplete",
             Self::ShowExamples => "show_examples",
+            Self::CalculationPadRememberSource => "calculation_pad_remember_source",
         }
     }
 
@@ -77,6 +79,7 @@ impl SettingsBooleanPreference {
         match self {
             Self::QueryAutocomplete => "query autocomplete",
             Self::ShowExamples => "Show examples",
+            Self::CalculationPadRememberSource => "Remember last source",
         }
     }
 
@@ -84,6 +87,7 @@ impl SettingsBooleanPreference {
         match self {
             Self::QueryAutocomplete => settings.query_autocomplete,
             Self::ShowExamples => settings.show_examples,
+            Self::CalculationPadRememberSource => settings.calculation_pad_remember_source,
         }
     }
 }

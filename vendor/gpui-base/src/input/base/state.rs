@@ -2761,7 +2761,9 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         self.context_menu_offset = Some(offset);
-        if !self.active_selection().contains(offset) {
+        if !self.extras.preserves_selection_on_context_menu()
+            && !self.active_selection().contains(offset)
+        {
             self.move_to(offset, None, cx);
         }
 
@@ -3001,7 +3003,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         }
 
-        self.selecting = true;
+        let preserve_context_selection = event.button == MouseButton::Right
+            && self.extras.preserves_selection_on_context_menu();
+        self.selecting = !preserve_context_selection;
         let (offset, line_end_affinity, columns_past_line_end) =
             self.resolve_mouse_position(event.position);
 
@@ -3029,7 +3033,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         // Show Mouse context menu
         if event.button == MouseButton::Right {
             if self.enable_context_menu {
-                if !self.active_selection().contains(offset) {
+                if !preserve_context_selection && !self.active_selection().contains(offset) {
                     self.move_to(offset, None, cx);
                 }
                 self.pending_context_menu = Some((event.position, offset));
@@ -14956,6 +14960,13 @@ impl InputBaseState<crate::input::TextareaMode> {
     /// Display physical line numbers in this textarea's gutter.
     pub fn line_numbers(mut self, enabled: bool) -> Self {
         self.extras.line_numbers = enabled;
+        self
+    }
+
+    /// Keep the caret and selection when opening a context menu. The menu
+    /// still receives the text offset under the pointer.
+    pub fn preserve_selection_on_context_menu(mut self, enabled: bool) -> Self {
+        self.extras.preserve_selection_on_context_menu = enabled;
         self
     }
 

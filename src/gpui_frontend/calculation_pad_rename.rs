@@ -345,6 +345,7 @@ impl CalculationPadView {
         }
         match session.apply_rename(preview) {
             Ok(true) => {
+                self.completion_suppressed_revision = session.document_incarnation().zip(session.revision());
                 self.revoke_copy();
                 self.set_editor_from_session(window, cx);
                 self.close_rename(window, cx);

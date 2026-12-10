@@ -1695,6 +1695,7 @@ impl SettingsSaveWorkerRegistry {
                 .map(|settings| match preference {
                     SettingsBooleanPreference::QueryAutocomplete => settings.query_autocomplete,
                     SettingsBooleanPreference::ShowExamples => settings.show_examples,
+                    SettingsBooleanPreference::CalculationPadRememberSource => settings.calculation_pad_remember_source,
                 })
                 .map_err(|error| error.to_string());
             let _ = sender.send(result);

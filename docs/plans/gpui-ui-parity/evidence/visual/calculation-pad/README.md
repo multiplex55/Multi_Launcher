@@ -339,6 +339,8 @@ The stable launcher `49A2A60589F3AE5C4F2341CACD42785F78DC2ADD4D9B2386DBEE830D508
 - [Source retained after disable](egui/dec10-pad-egui-recovery-disable-keeps-source.jpg)
 - [Blank Pad after Discard and Open](egui/dec10-pad-egui-recovery-disabled-reopen.jpg)
 
+A separate stock profile with Remember last source enabled and the exact malformed bytes `not-json` opened a blank Pad and showed a red inline recovery error between the toolbar and Source. [Malformed recovery capture](egui/dec10-pad-egui-recovery-malformed.jpg)
+
 ## Stock Source folding
 
 The stable Windows egui launcher `49A2A60589F3AE5C4F2341CACD42785F78DC2ADD4D9B2386DBEE830D50800AE4` opened Source with four physical lines. An explicit region on lines 1–3 enclosed `x = 2`; `y = x * 3` was on line 4. Config Menu → Editor options initially showed **Fold line 1: # region Demo** unchecked. After checking it, Source showed physical lines 1 and 4 with no placeholder line. Results still showed r2 and r4. Ctrl+G to line 2 expanded the fold, revealed all four Source lines, and selected r2. GPUI implementation and paired replay remain open.
@@ -366,3 +368,22 @@ In the 598 × 494 pair, the corrected Results header and first row aligned withi
 | Keep Editing | [Capture](egui/dec10-pad-rename-final-egui-keep.jpg) | [Capture](gpui/dec10-pad-rename-final-gpui-keep.jpg) |
 
 Additional GPUI captures show [invalid-name feedback](gpui/dec10-pad-rename-final-gpui-invalid.jpg), [post-Apply completions](gpui/dec10-pad-rename-final-gpui-applied.jpg), [attached F2](gpui/dec10-pad-rename-final-gpui-f2.jpg), [native F2](gpui/dec10-pad-rename-final-gpui-native-f2.jpg), [the docked document](gpui/dec10-pad-rename-final-gpui-docked.jpg), and [Save As from dirty Close](gpui/dec10-pad-rename-final-gpui-dirty-save-as.jpg).
+
+## Paired recovery and Rename corrections
+
+Windows used the stable launcher `CDCDFE367DA82BEE4CCFF284F4AF776A3F3A10F83E56B2755B42501584F99ED5` and byte-identical starting settings (`4EAFE5697CC82BB88EAB17F623C576FB320B62370D49AC23AC94C4D04574BDED`) for the attached 900 × 650 dark Pad. In both modes, enabling Remember last source, entering `x = 7 # remember` and `x * 3`, and title-closing returned directly to Search. The two canonical version 2 snapshots held identical Source and evaluation options, with each profile retaining its own document identity. Explicit Open recovered the unnamed dirty text. With an open remembered GPUI draft, launcher Quit flushed the newly added `x + 1`. Stock reopened and evaluated that record, edited it to `x + 2`, and GPUI read that exact update on its next launch. GPUI Pop Out and Dock preserved the document. Disabling recovery persisted false and removed the recovery file while keeping open text. Dirty Close and Discard then allowed a blank Open.
+
+The malformed pair started with identical settings `80234D8B70FDBCC957DDF56AA2C3156D92BF2F9638C75C3663D582E4CF7A07AF` and exact bytes `not-json`, SHA-256 `0C21A879C732A67910D80988DF4919D794F6A070AAB610EF865032A28046B021`. Both frontends showed the same parse error above a blank Source. Stock kept the bytes while the untouched error remained open, then wrote on explicit Close. GPUI displayed amber text and automatically replaced the file with a blank valid snapshot while still open. The next correction keeps the original bytes until a deliberate edit or Close and matches the stock red inline status. The stock unchecked square and GPUI menu indicator also differ.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Default menu | [Capture](egui/dec10-pad-recovery-final-egui-default.jpg) | [Capture](gpui/dec10-pad-recovery-final-gpui-default.jpg) |
+| Explicit Open after Close | [Capture](egui/dec10-pad-recovery-final-egui-reopen.jpg) | [Capture](gpui/dec10-pad-recovery-final-gpui-reopen.jpg) |
+| Cross-mode readback | [Reads GPUI Quit snapshot](egui/dec10-pad-recovery-final-egui-reads-gpui.jpg) | [Reads stock edit](gpui/dec10-pad-recovery-final-gpui-reads-egui.jpg) |
+| Malformed file | [Capture](egui/dec10-pad-recovery-final-egui-malformed.jpg) | [Capture](gpui/dec10-pad-recovery-final-gpui-malformed.jpg) |
+
+Additional captures show [stock restart](egui/dec10-pad-recovery-final-egui-restart.jpg), [GPUI direct Close](gpui/dec10-pad-recovery-final-gpui-closed.jpg), [acknowledged GPUI setting](gpui/dec10-pad-recovery-final-gpui-enabled.jpg), [native Pad](gpui/dec10-pad-recovery-final-gpui-native.jpg), [disable retains the open draft](gpui/dec10-pad-recovery-final-gpui-disabled-retains.jpg), and [blank reopen](gpui/dec10-pad-recovery-final-gpui-disabled-blank.jpg).
+
+The same candidate verified the Rename corrections. Right-clicking `y` opened the right target while r1 remained active. Applying `total` no longer opened completions. Undo restored both originals, and typing `sq` afterward offered `sqrt`. The 598 × 494 dirty Close card is approximately 318 pixels wide, within about two pixels of stock. [Preserved active row](gpui/dec10-pad-recovery-final-gpui-rename-keeps-caret.jpg) · [No programmatic completions](gpui/dec10-pad-recovery-final-gpui-rename-no-completion.jpg) · [Completions after typing](gpui/dec10-pad-recovery-final-gpui-rename-typing-completes.jpg) · [Corrected dirty Close](gpui/dec10-pad-recovery-final-gpui-dirty.jpg)
+
+A separate GPUI profile used an owned directory at the expected recovery file path to trigger a write refusal. Enabling recovery reported the error. Pad Close and launcher Quit both left the dirty Source visible. After moving the owned obstruction aside, Close succeeded, the recovery record contained both exact source lines, and explicit Open restored them. [Successful retry](gpui/dec10-pad-recovery-final-gpui-retry-reopens.jpg)

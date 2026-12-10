@@ -9600,6 +9600,19 @@ impl RootWindow {
         accepted: AcceptedRestart,
         cx: &mut AsyncApp,
     ) {
+        let recovery = root.update(cx, |root, cx| {
+            root.calculation_pad_view.as_ref().map(|view| view.read(cx).recovery_drain())
+        }).ok().flatten();
+        if let Some(recovery) = recovery
+            && let Err(error) = cx.background_executor().spawn(async move { recovery.finish(false) }).await
+        {
+            let _ = root.update(cx, |root, cx| {
+                root.abort_settings_restart_retirement(cx);
+                root.restart_status = Some(format!("Egui restart stopped: {error}"));
+                cx.notify();
+            });
+            return;
+        }
         if let Some(session) = accepted.timer_session.clone() {
             if let Err(error) = cx.background_executor().spawn(async move { session.shutdown() }).await {
                 let _ = root.update(cx, |root, cx| { root.abort_settings_restart_retirement(cx); root.restart_status = Some(format!("Egui restart stopped because Timer teardown failed: {error}")); cx.notify(); });
@@ -15081,7 +15094,8 @@ impl RootWindow {
         if self.start_multi_manager_exit_binding_save(cx) {
             return true;
         }
-        if self.gesture_owner.is_some()
+        if self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).recovery_needs_exit_route())
+            || self.gesture_owner.is_some()
             || self.timer_session.is_some()
             || self.timer_popup.is_some()
             || !self.timer_retiring.is_empty()
@@ -15131,7 +15145,7 @@ impl RootWindow {
     }
 
     fn quit_after_xml_drain(&mut self, cx: &mut Context<Self>) {
-        if self.xml_terminal_quit { return; }
+        if self.xml_terminal_quit || self.begin_pad_recovery_exit_flush(cx) { return; }
         self.xml_terminal_quit = true;
         self.snippets_search.wake.close();
         self.gesture_wake.close();
@@ -19366,8 +19380,10 @@ pub(crate) fn run_foundation_window(
         let quit_subscription = cx.on_app_quit(move |app| {
             let mut timer = None;
             let mut gesture = None;
+            let mut pad_recovery = None;
             if let Some(root) = root_for_quit_callback.borrow().clone() {
                 let _ = root.update(app, |root, cx| {
+                    pad_recovery = root.calculation_pad_view.as_ref().map(|view| view.read(cx).recovery_shutdown_drain());
                     root.timer_wake.close();
                     timer = root.timer_session.clone();
                     root.gesture_wake.close();
@@ -19442,7 +19458,14 @@ pub(crate) fn run_foundation_window(
             // and their typed hotkey replies have settled.
             let timer_task = timer.map(|timer| app.background_executor().spawn(async move { timer.shutdown() }));
             let gesture_task = gesture.map(|gesture| app.background_executor().spawn(async move { gesture.shutdown_checked() }));
-            async move { if let Some(task) = timer_task { let _ = task.await; } if let Some(task) = gesture_task { let _ = task.await; } }
+            let recovery_task = pad_recovery.map(|recovery| app.background_executor().spawn(async move { recovery.finish(true) }));
+            async move {
+                if let Some(task) = timer_task { let _ = task.await; }
+                if let Some(task) = gesture_task { let _ = task.await; }
+                if let Some(task) = recovery_task && let Err(error) = task.await {
+                    tracing::warn!(%error, "Calculation Pad recovery shutdown failed");
+                }
+            }
         });
         subscription_sink.borrow_mut().push(quit_subscription);
 

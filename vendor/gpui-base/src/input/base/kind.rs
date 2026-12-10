@@ -99,6 +99,10 @@ pub trait InputExtras: Default + 'static {
         None
     }
 
+    fn preserves_selection_on_context_menu(&self) -> bool {
+        false
+    }
+
     /// Decoration ranges to paint, innermost collection first.
     fn decoration_layers(&self) -> Vec<&[TextDecoration]> {
         Vec::new()
@@ -408,6 +412,7 @@ impl InputModeKind for TextareaMode {
 #[derive(Default)]
 pub struct TextareaExtras {
     pub(crate) line_numbers: bool,
+    pub(crate) preserve_selection_on_context_menu: bool,
     pub(crate) line_number_gutter_background: Option<gpui::Hsla>,
     pub(crate) decorations: Vec<TextDecoration>,
     pub(crate) typed_character_handler: Option<TypedCharacterHandler>,
@@ -456,6 +461,10 @@ impl InputExtras for TextareaExtras {
 
     fn line_number_gutter_background(&self) -> Option<gpui::Hsla> {
         self.line_number_gutter_background
+    }
+
+    fn preserves_selection_on_context_menu(&self) -> bool {
+        self.preserve_selection_on_context_menu
     }
 
     fn decoration_layers(&self) -> Vec<&[TextDecoration]> {

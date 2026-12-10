@@ -1363,7 +1363,7 @@ impl CalculationPadSession {
         self.evaluation_stamp()
     }
 
-    pub(crate) fn is_view_dirty(&self) -> bool {
+    pub fn is_view_dirty(&self) -> bool {
         self.current.as_ref().is_some_and(|document| document.view != document.baseline.view)
     }
 
@@ -1845,7 +1845,7 @@ impl CalculationPadSession {
         self.restore_recovered_document(source, DocumentOptions::default())
     }
 
-    pub(crate) fn restore_recovered_document(
+    pub fn restore_recovered_document(
         &mut self,
         source: String,
         options: DocumentOptions,
@@ -2338,7 +2338,7 @@ impl CalculationPadSession {
     }
 
     /// Retire an unbound scratch only after its recovery snapshot was saved.
-    pub(crate) fn close_recovered_scratch(&mut self) -> Result<(), SessionError> {
+    pub fn close_recovered_scratch(&mut self) -> Result<(), SessionError> {
         self.ensure_no_pending()?;
         if self.current.is_none() {
             return Err(SessionError::NoActiveDocument);
