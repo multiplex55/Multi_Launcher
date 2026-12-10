@@ -5,6 +5,26 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const NOTE_LIMIT: usize = 12;
+const ROW_NOTE_LIMIT: usize = 10;
+
+#[derive(Clone)]
+pub(super) struct TodoRowMenuReceipt {
+    pub(super) owner: Arc<CheckedTodoOwner>,
+    pub(super) snapshot: Arc<CheckedTodoSnapshot>,
+    pub(super) id: String,
+    pub(super) mount: utility_mount::MountReceipt,
+    pub(super) filter: SharedString,
+    pub(super) sort: TodoSortMode,
+    pub(super) focus: FocusHandle,
+}
+
+enum RowMenuIntent {
+    Edit,
+    LinkNote {
+        target: NoteLinkMenuTarget,
+        notes_version: u64,
+    },
+}
 
 pub(super) struct TodoNotePicker {
     menu: Entity<PopupMenu>,
@@ -37,6 +57,120 @@ fn note_token_suffix(text: &str, slug: &str) -> Option<String> {
 }
 
 impl TodoView {
+    fn row_menu_receipt_current(
+        &self,
+        receipt: &TodoRowMenuReceipt,
+        cx: &App,
+    ) -> bool {
+        !self.host_close_blocked()
+            && self.note_picker.is_none()
+            && receipt.mount.is_current()
+            && receipt.mount.matches(&self.mount)
+            && self.filter.read(cx).value() == receipt.filter
+            && self.sort == receipt.sort
+            && Arc::ptr_eq(&receipt.snapshot, &receipt.owner.snapshot())
+            && self.owner.lock().ok().and_then(|slot| slot.clone())
+                .is_some_and(|owner| owner.is_ok_and(|owner| Arc::ptr_eq(&owner, &receipt.owner)))
+    }
+
+    pub(super) fn open_row_menu(
+        &mut self,
+        receipt: TodoRowMenuReceipt,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.row_menu_receipt_current(&receipt, cx) || !self.current(window, cx) {
+            return false;
+        }
+        receipt.focus.focus(window, cx);
+        if !receipt.focus.is_focused(window) || !self.current(window, cx) {
+            return false;
+        }
+        let catalog = note::note_link_menu_targets_snapshot_with_version().ok();
+        let pending = Rc::new(RefCell::new(None::<RowMenuIntent>));
+        let items = pending.clone();
+        let focus = receipt.focus.clone();
+        let max_height = (window.viewport_size().height - px(16.)).max(px(24.));
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let edit = items.clone();
+            let mut menu = menu.action_context(focus).max_h(max_height)
+                .item(PopupMenuItem::new("Edit Todo").on_click(move |_, _, _| {
+                    *edit.borrow_mut() = Some(RowMenuIntent::Edit);
+                }))
+                .separator()
+                .label("Link note");
+            if let Some((notes_version, targets)) = catalog {
+                for target in targets.iter().take(ROW_NOTE_LIMIT) {
+                    let unique = !target.slug.is_empty()
+                        && targets.iter().filter(|other| other.slug == target.slug).count() == 1;
+                    let target = target.clone();
+                    let items = items.clone();
+                    menu = menu.item(PopupMenuItem::new(format!("@note:{} {}", target.slug, target.title))
+                        .disabled(!unique).on_click(move |_, _, _| {
+                            *items.borrow_mut() = Some(RowMenuIntent::LinkNote {
+                                target: target.clone(), notes_version,
+                            });
+                        }));
+                }
+            }
+            menu
+        });
+        let view = cx.weak_entity();
+        let popup_focus = menu.focus_handle(cx);
+        let dismiss = window.subscribe(&menu, cx, move |dismissed, _: &DismissEvent, window, app| {
+            let _ = view.update(app, |view, cx| {
+                if view.note_picker.as_ref().is_none_or(|picker| picker.menu != dismissed) {
+                    return;
+                }
+                view.note_picker = None;
+                let intent = pending.borrow_mut().take();
+                let owner = cx.weak_entity();
+                let receipt = receipt.clone();
+                let popup_focus = popup_focus.clone();
+                window.on_next_frame(move |window, app| {
+                    deliver_row_menu(owner, receipt, popup_focus, intent, 2, window, app);
+                });
+                cx.notify();
+            });
+        });
+        self.priority_drag = None;
+        self.note_picker = Some(TodoNotePicker {
+            menu: menu.clone(),
+            bounds: Bounds::new(origin, size(px(0.), px(0.))),
+            _dismiss: dismiss,
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn link_note_from_row(
+        &mut self,
+        row: &TodoRowMenuReceipt,
+        target: NoteLinkMenuTarget,
+        notes_version: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if note::note_version() != notes_version {
+            self.feedback = Some("The selected note changed; open the row menu again.".into());
+            cx.notify();
+            return;
+        }
+        self.start_checked_write(
+            row.owner.clone(),
+            TodoWrite::LinkNote {
+                snapshot: row.snapshot.clone(),
+                id: row.id.clone(),
+                target,
+                notes_version,
+            },
+            window,
+            cx,
+        );
+    }
+
     fn open_note_picker(
         &mut self,
         revision: u64,
@@ -405,6 +539,53 @@ impl TodoView {
             window.prevent_default();
             cx.stop_propagation();
         }
+    }
+}
+
+fn deliver_row_menu(
+    owner: WeakEntity<TodoView>,
+    receipt: TodoRowMenuReceipt,
+    popup_focus: FocusHandle,
+    mut intent: Option<RowMenuIntent>,
+    retries: u8,
+    window: &mut Window,
+    app: &mut App,
+) {
+    let waiting = owner.update(app, |view, cx| {
+        if !view.mounted(window.window_handle().window_id(), view.popout)
+            || !view.row_menu_receipt_current(&receipt, cx)
+            || window.focused(cx).is_some_and(|focus| {
+                focus != receipt.focus && !popup_focus.contains(&focus, window)
+            })
+        {
+            return false;
+        }
+        let contexts = window.context_stack();
+        if context_stack_has_primary(&contexts, "PopupMenu") {
+            return window.focused(cx).is_some_and(|focus| popup_focus.contains(&focus, window));
+        }
+        if window.has_active_dialog(cx) || !window.is_window_active() {
+            return false;
+        }
+        receipt.focus.focus(window, cx);
+        if !receipt.focus.is_focused(window) || !view.current(window, cx) {
+            return false;
+        }
+        match intent.take() {
+            Some(RowMenuIntent::Edit) => {
+                view.begin_edit(&receipt.id, receipt.snapshot.clone(), window, cx);
+            }
+            Some(RowMenuIntent::LinkNote { target, notes_version }) => {
+                view.link_note_from_row(&receipt, target, notes_version, window, cx);
+            }
+            None => {}
+        }
+        false
+    }).unwrap_or(false);
+    if waiting && retries > 0 {
+        window.on_next_frame(move |window, app| {
+            deliver_row_menu(owner, receipt, popup_focus, intent, retries - 1, window, app);
+        });
     }
 }
 

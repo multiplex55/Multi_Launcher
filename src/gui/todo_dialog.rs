@@ -124,30 +124,7 @@ impl TodoDialog {
     }
 
     pub fn filtered_indices(entries: &[TodoEntry], filter: &str) -> Vec<usize> {
-        let mut filter = filter.trim().to_lowercase();
-        let mut negative = false;
-        if let Some(stripped) = filter.strip_prefix('!') {
-            negative = true;
-            filter = stripped.to_string();
-        }
-        entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                if filter.is_empty() {
-                    true
-                } else if filter.starts_with('#') {
-                    let tag = filter.trim_start_matches('#');
-                    let has_tag = e.tags.iter().any(|t| t.to_lowercase().contains(tag));
-                    if negative { !has_tag } else { has_tag }
-                } else {
-                    let text_match = e.text.to_lowercase().contains(&filter)
-                        || e.tags.iter().any(|t| t.to_lowercase().contains(&filter));
-                    if negative { !text_match } else { text_match }
-                }
-            })
-            .map(|(i, _)| i)
-            .collect()
+        crate::plugins::todo::quick_add_filtered_indices(entries, filter)
     }
 
     fn add_todo(&mut self) -> bool {

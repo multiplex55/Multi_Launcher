@@ -16,6 +16,10 @@ pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 150.,
 };
 const TITLE_HEIGHT: f32 = 42.;
+const COLLAPSED_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 132.,
+    height: TITLE_HEIGHT,
+};
 
 fn identity(mount: &utility_mount::MountReceipt) -> floating_workspace::MountIdentity {
     floating_workspace::MountIdentity {
@@ -78,6 +82,7 @@ pub(super) type Handler = Rc<dyn Fn(Event, &mut Window, &mut Context<TodoQuickAd
 pub(super) struct TodoQuickAdd {
     receipt: Receipt,
     revision: u64,
+    list: Entity<todo_quick_add_list::TodoQuickAddList>,
     text: Entity<InputState>,
     tags: Entity<InputState>,
     priority: Entity<InputState>,
@@ -85,6 +90,7 @@ pub(super) struct TodoQuickAdd {
     persist_tags: bool,
     collapsed: bool,
     submission: Option<Submission>,
+    preserve_filter_focus_on_success: bool,
     feedback: Option<String>,
     focus: FocusHandle,
     resize_focus: FocusHandle,
@@ -97,6 +103,7 @@ impl TodoQuickAdd {
     pub(super) fn new(
         origin: Origin,
         mount: utility_mount::MountReceipt,
+        list: Entity<todo_quick_add_list::TodoQuickAddList>,
         window: &mut Window,
         cx: &mut Context<Self>,
         handler: Handler,
@@ -119,6 +126,7 @@ impl TodoQuickAdd {
         Self {
             receipt,
             revision: 1,
+            list,
             text,
             tags,
             priority,
@@ -126,6 +134,7 @@ impl TodoQuickAdd {
             persist_tags: false,
             collapsed: false,
             submission: None,
+            preserve_filter_focus_on_success: false,
             feedback: None,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
@@ -156,7 +165,7 @@ impl TodoQuickAdd {
                         cx.notify();
                     }
                     (
-                        Field::Text | Field::Tags,
+                        Field::Text,
                         InputEvent::PressEnter {
                             secondary: false,
                             shift: false,
@@ -186,7 +195,6 @@ impl TodoQuickAdd {
                         },
                     ) => {
                         form.normalize_priority(&source, window, cx);
-                        form.submit(window, cx);
                     }
                     _ => {}
                 }
@@ -214,6 +222,7 @@ impl TodoQuickAdd {
         cx: &mut App,
     ) -> bool {
         !self.pending()
+            && !self.list.read(cx).is_busy()
             && self.receipt.mount.is_current()
             && self.receipt.host == window.window_handle().window_id()
             && !window.has_active_dialog(cx)
@@ -223,6 +232,10 @@ impl TodoQuickAdd {
 
     pub(super) fn pending(&self) -> bool {
         self.submission.is_some()
+    }
+
+    pub(super) fn blocks_close(&self, cx: &App) -> bool {
+        self.pending() || self.list.read(cx).is_busy()
     }
 
     fn normalize_priority(
@@ -253,6 +266,7 @@ impl TodoQuickAdd {
 
     fn can_submit(&self, window: &mut Window, cx: &mut App) -> bool {
         !self.pending()
+            && !self.list.read(cx).is_busy()
             && self.receipt.mount.is_current()
             && self.receipt.host == window.window_handle().window_id()
             && !window.has_active_dialog(cx)
@@ -281,6 +295,7 @@ impl TodoQuickAdd {
             return;
         };
         self.submission = Some(Submission::Queued(draft.revision));
+        self.preserve_filter_focus_on_success = false;
         self.feedback = None;
         let event = Event::Add {
             receipt: self.receipt.clone(),
@@ -292,6 +307,7 @@ impl TodoQuickAdd {
 
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.pending()
+            || self.list.read(cx).is_busy()
             || !self.receipt.mount.is_current()
             || self.receipt.host != window.window_handle().window_id()
             || window.has_active_dialog(cx)
@@ -327,6 +343,10 @@ impl TodoQuickAdd {
             .update(cx, |input, cx| input.set_value("0", window, cx));
         self.accepted_priority = 0;
         self.priority_drag.borrow_mut().take();
+        let receipt = self.receipt.clone();
+        let _ = self.list.update(cx, |list, cx| {
+            list.replace_form_receipt(receipt, window, cx);
+        });
         self.feedback = None;
         self.bump_revision();
         cx.notify();
@@ -379,6 +399,8 @@ impl TodoQuickAdd {
         }
 
         self.submission = None;
+        let restore_text_focus = !self.preserve_filter_focus_on_success;
+        self.preserve_filter_focus_on_success = false;
         match result {
             Ok(()) => {
                 self.text
@@ -392,7 +414,10 @@ impl TodoQuickAdd {
                 }
                 self.bump_revision();
                 self.feedback = None;
-                if window.is_window_active() && self.focus.contains_focused(window, cx) {
+                if restore_text_focus
+                    && window.is_window_active()
+                    && self.focus.contains_focused(window, cx)
+                {
                     self.text.focus_handle(cx).focus(window, cx);
                 }
             }
@@ -413,13 +438,55 @@ impl TodoQuickAdd {
     pub(super) fn receipt(&self) -> Receipt {
         self.receipt.clone()
     }
+
+    fn submit_from_filter(
+        &mut self,
+        receipt: &Receipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.receipt_current(receipt, window)
+            || self.collapsed
+            || self.list.read(cx).is_busy()
+            || !self.list.read(cx).filter_is_focused(window, cx)
+        {
+            return false;
+        }
+        self.submit(window, cx);
+        if self.pending() {
+            self.preserve_filter_focus_on_success = true;
+        }
+        self.pending()
+    }
+
+    fn reject_queued_add(
+        &mut self,
+        receipt: &Receipt,
+        draft: &Draft,
+        feedback: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.receipt_current(receipt, window)
+            || self.submission != Some(Submission::Queued(draft.revision))
+            || self.revision != draft.revision
+        {
+            return false;
+        }
+        self.submission = None;
+        self.preserve_filter_focus_on_success = false;
+        self.feedback = Some(feedback);
+        cx.notify();
+        true
+    }
 }
 
 impl Render for TodoQuickAdd {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.receipt.mount.is_current()
             && self.receipt.host == window.window_handle().window_id();
-        let pending = self.pending();
+        let pending = self.pending() || self.list.read(cx).is_busy();
+        let read_only = self.list.read(cx).is_read_only();
         let text_value = self.text.read(cx).value();
         let dialog_open = window.has_active_dialog(cx);
         let can_add = current
@@ -621,80 +688,84 @@ impl Render for TodoQuickAdd {
             .min_h(px(0.0))
             .overflow_y_scroll()
             .px(px(8.0))
-            .py(px(4.0))
-            .child(checkbox)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        Label::new("New Todo")
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .w(px(65.0))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        Input::new(&self.text)
-                            .aria_label("New Todo")
-                            .small()
-                            .flex_1()
-                            .min_w(px(80.0))
-                            .max_w(px(240.0))
-                            .disabled(!current || pending || dialog_open),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        Label::new("Tags")
-                            .text_size(px(13.0))
-                            .w(px(65.0))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        Input::new(&self.tags)
-                            .aria_label("Tags")
-                            .small()
-                            .flex_1()
-                            .min_w(px(80.0))
-                            .max_w(px(240.0))
-                            .disabled(!current || pending || dialog_open),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(Label::new("Priority").text_size(px(13.0)).w(px(65.0)))
+            .py(px(11.0))
+            .gap(px(6.0))
+            .when(read_only, |form| form.child(self.list.clone()))
+            .when(!read_only, |form| {
+                form.child(checkbox)
                     .child(
                         div()
-                            .relative()
-                            .w(px(40.0))
-                            .h(px(28.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
                             .child(
-                                Input::new(&self.priority)
-                                    .aria_label("Priority")
+                                Label::new("New Todo")
+                                    .text_size(px(13.0))
+                                    .w(px(64.0))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                Input::new(&self.text)
+                                    .aria_label("New Todo")
                                     .small()
+                                    .flex_1()
+                                    .min_w(px(80.0))
+                                    .max_w(px(230.0))
+                                    .disabled(!current || pending || dialog_open),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                Label::new("Tags")
+                                    .text_size(px(13.0))
+                                    .w(px(64.0))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                Input::new(&self.tags)
+                                    .aria_label("Tags")
+                                    .small()
+                                    .flex_1()
+                                    .min_w(px(80.0))
+                                    .max_w(px(230.0))
+                                    .disabled(!current || pending || dialog_open),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(Label::new("Priority").text_size(px(13.0)).w(px(64.0)))
+                            .child(
+                                div()
+                                    .relative()
                                     .w(px(40.0))
                                     .h(px(28.0))
-                                    .disabled(!current || pending || dialog_open),
+                                    .child(
+                                        Input::new(&self.priority)
+                                            .aria_label("Priority")
+                                            .small()
+                                            .w(px(40.0))
+                                            .h(px(28.0))
+                                            .disabled(!current || pending || dialog_open),
+                                    )
+                                    .child(priority_pointer_capture),
                             )
-                            .child(priority_pointer_capture),
+                            .child(add),
                     )
-                    .child(add),
-            )
-            .when_some(self.feedback.clone(), |form, feedback| {
-                form.child(
-                    Label::new(feedback)
-                        .text_size(px(12.0))
-                        .text_color(theme.danger),
-                )
+                    .when_some(self.feedback.clone(), |form, feedback| {
+                        form.child(
+                            Label::new(feedback)
+                                .text_size(px(12.0))
+                                .text_color(theme.danger),
+                        )
+                    })
+                    .child(self.list.clone())
             })
     }
 }
@@ -718,7 +789,7 @@ impl RootWindow {
                         identity(&form.receipt.mount),
                         cx,
                     )
-                    || form.pending()
+                    || form.blocks_close(cx)
             })
             || self
                 .apply_query_set_outcome(CommandOutcome::query(query), permit, window, cx)
@@ -726,6 +797,15 @@ impl RootWindow {
         {
             return;
         }
+        let owner = self
+            .todo_owner
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .and_then(Result::ok);
+        let Some(owner) = owner else {
+            return;
+        };
         let view = if let Some(view) = existing {
             let mount = self.todo_quick_add_mount.attach();
             view.update(cx, |form, cx| {
@@ -747,7 +827,25 @@ impl RootWindow {
                 });
             });
             let mount = self.todo_quick_add_mount.attach();
-            let view = cx.new(|cx| TodoQuickAdd::new(origin, mount.clone(), window, cx, handler));
+            let receipt = Receipt {
+                origin: origin.clone(),
+                mount: mount.clone(),
+                host: window.window_handle().window_id(),
+            };
+            let root = cx.weak_entity();
+            let list_handler: todo_quick_add_list::Handler = Rc::new(move |event, window, cx| {
+                let root = root.clone();
+                window.defer(cx, move |window, app| {
+                    let _ = root.update(app, |root, cx| {
+                        root.handle_todo_quick_add_list(event, window, cx);
+                    });
+                });
+            });
+            let list = cx.new(|cx| {
+                todo_quick_add_list::TodoQuickAddList::new(receipt, owner, window, cx, list_handler)
+            });
+            let view =
+                cx.new(|cx| TodoQuickAdd::new(origin, mount.clone(), list, window, cx, handler));
             self.floating_workspace
                 .mount(FLOATING_KEY, identity(&mount));
             self.todo_quick_add = Some(view.clone());
@@ -772,7 +870,7 @@ impl RootWindow {
                 let form = view.read(cx);
                 if form.receipt_current(&receipt, window)
                     && form.revision == draft_revision
-                    && !form.pending()
+                    && !form.blocks_close(cx)
                     && !window.has_active_dialog(cx)
                 {
                     self.todo_quick_add_mount.retire();
@@ -788,11 +886,27 @@ impl RootWindow {
                     {
                         return false;
                     }
+                    if form.list.read(cx).is_busy() {
+                        form.reject_queued_add(
+                            &receipt,
+                            &draft,
+                            "The Todo list is updating. Retry Add after it settles.".into(),
+                            window,
+                            cx,
+                        );
+                        return false;
+                    }
+                    let submission_focus_is_current = if form.preserve_filter_focus_on_success {
+                        form.list.read(cx).filter_is_focused(window, cx)
+                    } else {
+                        form.focus.contains_focused(window, cx)
+                    };
                     if form.draft(cx).as_ref() != Some(&draft)
-                        || !form.focus.contains_focused(window, cx)
+                        || !submission_focus_is_current
                         || !window.is_window_active()
                     {
                         form.submission = None;
+                        form.preserve_filter_focus_on_success = false;
                         form.feedback =
                             Some("Todo draft or focus changed before submission.".into());
                         cx.notify();
@@ -879,6 +993,245 @@ impl RootWindow {
             }
         }
     }
+
+    fn handle_todo_quick_add_list(
+        &mut self,
+        event: todo_quick_add_list::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form_view) = self.todo_quick_add.clone() else {
+            return;
+        };
+        let list_view = form_view.read(cx).list.clone();
+        match event {
+            todo_quick_add_list::Event::SubmitFromFilter {
+                authority,
+                filter_revision,
+            } => {
+                let todo_view_closed = self
+                    .todo_view
+                    .as_ref()
+                    .is_none_or(|view| !view.read(cx).open);
+                if !todo_view_closed
+                    || self.search_jump_mode.enabled
+                    || !window.is_window_active()
+                    || window.has_active_dialog(cx)
+                    || !self.floating_workspace_host_is_current()
+                    || !self.floating_workspace_mount_is_current(
+                        FLOATING_KEY,
+                        identity(&authority.form.mount),
+                        cx,
+                    )
+                    || !self
+                        .dashboard_source
+                        .todo_quick_add_slot_current(&authority.form.origin)
+                    || !list_view.read(cx).filter_submission_current(
+                        &authority,
+                        filter_revision,
+                        window,
+                        cx,
+                    )
+                    || !list_view.read(cx).filter_is_focused(window, cx)
+                    || !form_view.read(cx).receipt_current(&authority.form, window)
+                {
+                    return;
+                }
+                let native = self.native_window.filter(|native| {
+                    json_utility::native_host_current(
+                        &self.root_visibility,
+                        self.root_visibility
+                            .request_revision
+                            .load(Ordering::Acquire),
+                        Some(*native),
+                        false,
+                    ) && current_foreground_identity() == Some(native.identity)
+                });
+                if native.is_none() || self.restart_admission.is_fenced() {
+                    return;
+                }
+                let receipt = authority.form.clone();
+                let _ = form_view.update(cx, |form, cx| {
+                    form.submit_from_filter(&receipt, window, cx);
+                });
+            }
+            todo_quick_add_list::Event::Toggle {
+                request,
+                id: _,
+                desired_done: _,
+                receipt,
+            } => {
+                self.run_todo_quick_add_list_write(
+                    list_view,
+                    request,
+                    move |owner, current| owner.toggle(&receipt, current),
+                    window,
+                    cx,
+                );
+            }
+            todo_quick_add_list::Event::Edit {
+                request,
+                id,
+                basis,
+                desired,
+                revision: _,
+            } => {
+                if basis.entry().id != id {
+                    return;
+                }
+                self.run_todo_quick_add_list_write(
+                    list_view,
+                    request,
+                    move |owner, current| owner.edit_list_field(&basis, &desired, current),
+                    window,
+                    cx,
+                );
+            }
+            todo_quick_add_list::Event::Remove {
+                request,
+                id,
+                preimage,
+            } => {
+                if preimage.id != id {
+                    return;
+                }
+                let snapshot = request.authority.snapshot.clone();
+                self.run_todo_quick_add_list_write(
+                    list_view,
+                    request,
+                    move |owner, current| owner.remove_checked(&snapshot, &id, &preimage, current),
+                    window,
+                    cx,
+                );
+            }
+            todo_quick_add_list::Event::ClearCompleted { request, reviewed } => {
+                let snapshot = request.authority.snapshot.clone();
+                self.run_todo_quick_add_list_write(
+                    list_view,
+                    request,
+                    move |owner, current| {
+                        owner.clear_completed_checked(&snapshot, &reviewed, current)
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn run_todo_quick_add_list_write(
+        &mut self,
+        list_view: Entity<todo_quick_add_list::TodoQuickAddList>,
+        request: todo_quick_add_list::Request,
+        write: impl FnOnce(
+            Arc<multi_launcher::plugins::todo::CheckedTodoOwner>,
+            Box<dyn Fn() -> bool + Send + Sync>,
+        )
+            -> anyhow::Result<Arc<multi_launcher::plugins::todo::CheckedTodoSnapshot>>
+        + Send
+        + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receipt = request.authority.form.clone();
+        let snapshot = request.authority.snapshot.clone();
+        let root_view = self.todo_quick_add.clone();
+        let request_current = root_view.as_ref().is_some_and(|form| {
+            form.read(cx).receipt_current(&receipt, window)
+                && form.read(cx).list == list_view
+                && list_view.read(cx).request_current(&request, window)
+        });
+        let add_in_progress = root_view
+            .as_ref()
+            .is_some_and(|form| form.read(cx).pending());
+        let source_current = self
+            .dashboard_source
+            .todo_quick_add_slot_current(&receipt.origin);
+        let native = self.native_window.filter(|native| {
+            window.is_window_active()
+                && !window.has_active_dialog(cx)
+                && self.floating_workspace_host_is_current()
+                && self.floating_workspace_mount_is_current(
+                    FLOATING_KEY,
+                    identity(&receipt.mount),
+                    cx,
+                )
+                && json_utility::native_host_current(
+                    &self.root_visibility,
+                    self.root_visibility
+                        .request_revision
+                        .load(Ordering::Acquire),
+                    Some(*native),
+                    false,
+                )
+                && current_foreground_identity() == Some(native.identity)
+        });
+        let owner = self
+            .todo_owner
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .and_then(Result::ok)
+            .filter(|owner| Arc::ptr_eq(&owner.snapshot(), &snapshot));
+        let permit = self.restart_admission.admit();
+        let Some((native, owner, permit)) = native
+            .zip(owner)
+            .zip(permit)
+            .map(|((native, owner), permit)| (native, owner, permit))
+            .filter(|_| request_current && source_current && !add_in_progress)
+        else {
+            let _ = list_view.update(cx, |list, cx| {
+                list.finish_request(
+                    &request,
+                    Err(if add_in_progress {
+                        "New Todo creation is still finishing; review the row and retry.".into()
+                    } else {
+                        "Todo management is no longer available.".into()
+                    }),
+                    window,
+                    cx,
+                );
+            });
+            return;
+        };
+
+        let destination = window.window_handle();
+        let visibility = self.root_visibility.clone();
+        let visibility_revision = visibility.request_revision.load(Ordering::Acquire);
+        let source = self.dashboard_source.clone();
+        let admission = self.restart_admission.clone();
+        let worker_receipt = receipt.clone();
+        let worker_snapshot = snapshot.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = write(
+                owner.clone(),
+                Box::new(move || {
+                    worker_receipt.mount.is_current()
+                        && !admission.is_fenced()
+                        && source.todo_quick_add_slot_current(&worker_receipt.origin)
+                        && Arc::ptr_eq(&owner.snapshot(), &worker_snapshot)
+                        && json_utility::native_host_current(
+                            &visibility,
+                            visibility_revision,
+                            Some(native),
+                            false,
+                        )
+                        && current_foreground_identity() == Some(native.identity)
+                }),
+            );
+            (permit, result.map_err(|error| error.to_string()))
+        });
+        let list_view = list_view.downgrade();
+        cx.spawn(async move |_, cx| {
+            let (_permit, result) = task.await;
+            let _ = destination.update(cx, |_, window, app| {
+                let _ = list_view.update(app, |list, cx| {
+                    list.finish_request(&request, result, window, cx);
+                });
+            });
+        })
+        .detach();
+    }
 }
 
 #[derive(IntoElement)]
@@ -896,16 +1249,18 @@ impl RenderOnce for AttachedFrame {
                 let form = view.read(cx);
                 let receipt = form.receipt();
                 let collapsed = form.collapsed;
-                let pending = form.pending();
+                let pending = form.pending() || form.list.read(cx).is_busy();
                 let mount = identity(&receipt.mount);
                 if !root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx) {
                     return None;
                 }
-                let fitted = root.floating_workspace.fit_client_window(
-                    FLOATING_KEY,
-                    DEFAULT_SIZE,
-                    collapsed.then_some(TITLE_HEIGHT),
-                )?;
+                let fitted = root
+                    .floating_workspace
+                    .fit_client_window_with_compact_title(
+                        FLOATING_KEY,
+                        DEFAULT_SIZE,
+                        collapsed.then_some(COLLAPSED_SIZE),
+                    )?;
                 let movement = root.floating_workspace.reserve_capture(
                     FLOATING_KEY,
                     mount,
@@ -967,6 +1322,7 @@ impl RenderOnce for AttachedFrame {
                             })
                             .small()
                             .ghost()
+                            .text_size(px(18.0))
                             .w(px(28.))
                             .tab_stop(false)
                             .disabled(pending)
@@ -982,7 +1338,7 @@ impl RenderOnce for AttachedFrame {
                                     return;
                                 }
                                 let _ = collapse.update(cx, |form, cx| {
-                                    if !form.pending() {
+                                    if !form.pending() && !form.list.read(cx).is_busy() {
                                         form.collapsed = !form.collapsed;
                                         cx.notify();
                                     }
@@ -1010,6 +1366,7 @@ impl RenderOnce for AttachedFrame {
                             .accessibility_label("Close Todos")
                             .small()
                             .ghost()
+                            .text_size(px(18.0))
                             .w(px(28.))
                             .tab_stop(false)
                             .on_click(cx.listener(move |root, _, window, cx| {
@@ -1037,7 +1394,7 @@ impl RenderOnce for AttachedFrame {
                         "todo-quick-add-frame".into(),
                         "Todos",
                         fitted.relative_to(root.root_scroll.bounds().origin),
-                        appearance::to_hsla(self.palette.panel_surface),
+                        appearance::to_hsla(self.palette.window_surface),
                         appearance::to_hsla(self.palette.control_border),
                         self.metrics.corner_radius,
                         title,

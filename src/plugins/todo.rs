@@ -34,7 +34,8 @@ pub const TODO_FILE: &str = "todo.json";
 
 mod checked;
 pub use checked::{
-    CheckedTodoEdit, CheckedTodoEditBasis, CheckedTodoOwner, CheckedTodoReceipt, CheckedTodoSnapshot,
+    CheckedTodoEdit, CheckedTodoEditBasis, CheckedTodoListEdit, CheckedTodoOwner,
+    CheckedTodoReceipt, CheckedTodoSnapshot,
 };
 
 static TODO_VERSION: AtomicU64 = AtomicU64::new(0);
@@ -354,6 +355,32 @@ pub fn todo_view_action() -> Action {
 
 pub fn todo_edit_filter(query: &str) -> Option<&str> {
     crate::common::strip_prefix_ci(query.trim(), "todo edit").map(str::trim)
+}
+
+/// Filter the stock Todos form in storage order.
+pub fn quick_add_filtered_indices(entries: &[TodoEntry], filter: &str) -> Vec<usize> {
+    let filter = filter.trim().to_lowercase();
+    let (filter, negative) = match filter.strip_prefix('!') {
+        Some(query) => (query, true),
+        None => (filter.as_str(), false),
+    };
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            if filter.is_empty() {
+                return Some(index);
+            }
+            let matches = if filter.starts_with('#') {
+                let tag = filter.trim_start_matches('#');
+                entry.tags.iter().any(|value| value.to_lowercase().contains(tag))
+            } else {
+                entry.text.to_lowercase().contains(filter)
+                    || entry.tags.iter().any(|value| value.to_lowercase().contains(filter))
+            };
+            (matches != negative).then_some(index)
+        })
+        .collect()
 }
 
 /// Project stock search rows with their source positions in the supplied entries.

@@ -96,6 +96,7 @@ mod timer_host;
 mod timer_finished;
 mod todo_view;
 mod todo_quick_add;
+mod todo_quick_add_list;
 mod calendar_view;
 mod calendar_results;
 mod dashboard;
@@ -8643,7 +8644,10 @@ impl RootWindow {
         }
         if self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(folder_size::WAIT.into()); }
         if self.todo_view.as_ref().is_some_and(|view| view.read(cx).busy)
-            || self.todo_quick_add.as_ref().is_some_and(|view| view.read(cx).pending())
+            || self
+                .todo_quick_add
+                .as_ref()
+                .is_some_and(|view| view.read(cx).blocks_close(cx))
         { return Err(todo_view::WAIT.into()); }
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(file_lock::WAIT.into()); }
         if self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(duplicate_finder::WAIT.into()); }
@@ -15570,7 +15574,10 @@ impl RootWindow {
         if self.file_lock_retiring.iter().any(|window| window.native_window.is_none()) || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FileLock); }
         if self.todo_retiring.iter().any(|window| window.native_window.is_none())
             || self.todo_view.as_ref().is_some_and(|view| view.read(cx).host_close_blocked())
-            || self.todo_quick_add.as_ref().is_some_and(|view| view.read(cx).pending())
+            || self
+                .todo_quick_add
+                .as_ref()
+                .is_some_and(|view| view.read(cx).blocks_close(cx))
         { return Some(RootCloseBlocker::TodoView); }
         if self.folder_size_retiring.iter().any(|window| window.native_window.is_none())
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FolderSize); }

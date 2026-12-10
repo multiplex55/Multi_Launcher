@@ -24,7 +24,7 @@ use note_origin::{NoteTodoHandoff, NoteTodoReveal};
 
 #[path = "todo_view_controls.rs"]
 mod controls;
-use controls::{TodoNotePicker, TodoPriorityDrag};
+use controls::{TodoNotePicker, TodoPriorityDrag, TodoRowMenuReceipt};
 
 pub(super) const WAIT: &str = "Wait for the current Todo operation to finish.";
 
@@ -103,6 +103,12 @@ enum TodoWrite {
         basis: CheckedTodoEditBasis,
         desired: CheckedTodoEdit,
         revision: u64,
+    },
+    LinkNote {
+        snapshot: Arc<CheckedTodoSnapshot>,
+        id: String,
+        target: multi_launcher::plugins::note::NoteLinkMenuTarget,
+        notes_version: u64,
     },
 }
 
@@ -1013,7 +1019,7 @@ impl TodoView {
     ) {
         let draft_revision = match &write {
             TodoWrite::Edit { revision, .. } => Some(*revision),
-            TodoWrite::Toggle(_) => None,
+            TodoWrite::Toggle(_) | TodoWrite::LinkNote { .. } => None,
         };
         let Some(native) = self.native else {
             return;
@@ -1061,6 +1067,13 @@ impl TodoView {
             let outcome = match write {
                 TodoWrite::Toggle(receipt) => owner.toggle(&receipt, current),
                 TodoWrite::Edit { basis, desired, .. } => owner.edit(&basis, &desired, current),
+                TodoWrite::LinkNote { snapshot, id, target, notes_version } => {
+                    let same_row = || current() && Arc::ptr_eq(&owner.snapshot(), &snapshot);
+                    match owner.edit_basis(&snapshot, &id).filter(|_| same_row()) {
+                        Some(basis) => owner.link_note(&basis, &target, notes_version, same_row),
+                        None => Err(anyhow::anyhow!("Todo selection changed; refresh the list.")),
+                    }
+                }
             };
             (permit, outcome)
         });
@@ -1329,6 +1342,7 @@ impl Render for TodoView {
             let view = cx.entity().downgrade();
             let reveal_owner = owner.clone();
             let reveal_snapshot = snapshot.clone();
+            let reveal_filter = filter.clone();
             // Use the painted Text field to keep preceding rows visible when
             // the editor already starts inside the viewport.
             window.on_next_frame(move |window, cx| {
@@ -1337,7 +1351,7 @@ impl Render for TodoView {
                         || !mount.matches(&view.mount)
                         || !view.mounted(window.window_handle().window_id(), view.popout)
                         || view.sort != sort
-                        || view.filter.read(cx).value() != filter
+                        || view.filter.read(cx).value() != reveal_filter
                         || !Arc::ptr_eq(&reveal_snapshot, &reveal_owner.snapshot())
                     {
                         return;
@@ -1374,13 +1388,28 @@ impl Render for TodoView {
                 args: None,
             };
             let allowed = !blocked && owner.receipt(&snapshot, &action).is_some();
-            let edit_snapshot = snapshot.clone();
-            let edit_id = entry.id.clone();
-            let edit_mount = self.mount.clone();
             let row_snapshot = snapshot.clone();
             let mount = self.mount.clone();
             let weak = cx.entity().downgrade();
             let done = entry.done;
+            let can_open_menu = !blocked && !entry.id.trim().is_empty()
+                && snapshot.entries.iter().filter(|row| row.id == entry.id).take(2).count() == 1;
+            let row_focus = window.use_keyed_state(
+                SharedString::from(format!("todo-row-focus-{}-{index}", snapshot.generation)),
+                cx,
+                |_, cx| cx.focus_handle(),
+            ).read(cx).clone();
+            let receipt = TodoRowMenuReceipt {
+                owner: owner.clone(),
+                snapshot: snapshot.clone(),
+                id: entry.id.clone(),
+                mount: self.mount.clone(),
+                filter: filter.clone(),
+                sort,
+                focus: row_focus.clone(),
+            };
+            let pointer_receipt = receipt.clone();
+            let colors = appearance::current(cx).palette;
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!(
@@ -1388,7 +1417,39 @@ impl Render for TodoView {
                         snapshot.generation
                     )))
                     .flex()
-                    .gap_2()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_h(px(22.))
+                    .track_focus(&row_focus)
+                    .tab_stop(can_open_menu)
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                        if can_open_menu && view.open_row_menu(pointer_receipt.clone(), event.position, window, cx) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                        let modifiers = event.keystroke.modifiers;
+                        let key = event.keystroke.key.as_str();
+                        if !can_open_menu || event.is_held || !receipt.focus.is_focused(window)
+                            || modifiers.control || modifiers.alt || modifiers.platform
+                            || !((key == "f10" && modifiers.shift) || (key == "menu" && !modifiers.shift))
+                        {
+                            return;
+                        }
+                        let Some(bounds) = view.rows_scroll.bounds_for_item(position) else { return; };
+                        let viewport = view.rows_scroll.bounds();
+                        let bounds = bounds + view.rows_scroll.offset();
+                        if !bounds.intersects(&viewport) {
+                            return;
+                        }
+                        let visible = bounds.intersect(&viewport);
+                        let origin = point(visible.left(), visible.bottom());
+                        if view.open_row_menu(receipt.clone(), origin, window, cx) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(
                         Checkbox::new(SharedString::from(format!(
                             "todo-toggle-{}-{index}",
@@ -1407,30 +1468,19 @@ impl Render for TodoView {
                                 }
                             });
                         })
-                        .child(CheckboxIndicator::new().checked(done)),
+                        .child(CheckboxIndicator::new().checked(done)
+                            .size(px(16.)).rounded(px(3.)).border_1()
+                            .border_color(appearance::to_hsla(colors.control_border))
+                            .text_xs().child(if done { "✓" } else { "" })),
                     )
                     .child(
-                        Label::new(format!(
-                            "{}  ·  Priority {}  {}",
-                            entry.text,
-                            entry.priority,
-                            entry.tags.join(" ")
-                        ))
-                        .flex_1()
-                        .min_w_0(),
+                        Label::new(entry.text.replace('\n', " "))
+                            .id(format!("todo-row-text-{index}")).text_sm().min_w_0(),
                     )
-                    .child(
-                        Button::new(("todo-entry-edit-button", index))
-                            .label("Edit")
-                            .accessibility_label(format!("Edit {}", entry.text))
-                            .small()
-                            .disabled(!allowed)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if edit_mount.is_current() && edit_mount.matches(&view.mount) {
-                                    view.begin_edit(&edit_id, edit_snapshot.clone(), window, cx);
-                                }
-                            })),
-                    ),
+                    .child(Label::new(format!("p{}", entry.priority))
+                        .id(format!("todo-row-priority-{index}")).text_sm().flex_shrink_0())
+                    .children((!entry.tags.is_empty()).then(|| Label::new(format!("#{:?}", entry.tags.join(", ")))
+                        .id(format!("todo-row-tags-{index}")).text_sm().flex_shrink_0())),
             );
         }
         if draft_position.is_none()

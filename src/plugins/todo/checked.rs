@@ -1,7 +1,9 @@
 //! Profile-bound Todo snapshots and checked writes.
+mod link_note;
+
 use super::*;
 use serde_json::value::RawValue;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -92,6 +94,16 @@ pub struct CheckedTodoEdit {
     pub text: String,
     pub priority: u8,
     pub tags: String,
+}
+
+#[derive(Clone)]
+pub enum CheckedTodoListEdit {
+    Priority(u8),
+    Tags(String),
+}
+
+fn parse_tags(tags: &str) -> Vec<String> {
+    tags.split(',').map(str::trim).filter(|tag| !tag.is_empty()).map(str::to_owned).collect()
 }
 
 fn unique_edit_index(entries: &[TodoEntry], id: &str) -> Option<usize> {
@@ -437,6 +449,33 @@ impl CheckedTodoOwner {
         edit: &CheckedTodoEdit,
         current: impl Fn() -> bool,
     ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
+        self.edit_row(basis, current, |entry| {
+            entry.text.clone_from(&edit.text);
+            entry.priority = edit.priority;
+            entry.tags = parse_tags(&edit.tags);
+            add_text_note_refs(entry);
+        })
+    }
+
+    /// Change exactly the field edited in the inline Todos list.
+    pub fn edit_list_field(
+        &self,
+        basis: &CheckedTodoEditBasis,
+        edit: &CheckedTodoListEdit,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
+        self.edit_row(basis, current, |entry| match edit {
+            CheckedTodoListEdit::Priority(priority) => entry.priority = *priority,
+            CheckedTodoListEdit::Tags(tags) => entry.tags = parse_tags(tags),
+        })
+    }
+
+    fn edit_row(
+        &self,
+        basis: &CheckedTodoEditBasis,
+        current: impl Fn() -> bool,
+        mutate: impl FnOnce(&mut TodoEntry),
+    ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
         let _operation = self
             .operation_gate
             .lock()
@@ -463,16 +502,7 @@ impl CheckedTodoOwner {
         );
 
         let entry = &mut entries[index];
-        entry.text.clone_from(&edit.text);
-        entry.priority = edit.priority;
-        entry.tags = edit
-            .tags
-            .split(',')
-            .map(str::trim)
-            .filter(|tag| !tag.is_empty())
-            .map(str::to_owned)
-            .collect();
-        add_text_note_refs(entry);
+        mutate(entry);
         let unchanged = *entry == basis.entry;
         let bytes = if unchanged {
             source
@@ -480,7 +510,7 @@ impl CheckedTodoOwner {
             raw[index] = patch_edit_row(actual, &basis.entry, entry)?;
             let bytes = serde_json::to_vec_pretty(&raw)?;
             crate::common::atomic_file::save_atomic_if(&self.path, &bytes, || {
-                valid() && self.read_source().ok().flatten().as_ref() == Some(&source)
+                self.read_source().ok().flatten().as_ref() == Some(&source) && valid()
             })?;
             bytes
         };
@@ -540,9 +570,7 @@ impl CheckedTodoOwner {
         let mut entries: Vec<TodoEntry> = raw.iter()
             .map(|row| serde_json::from_str(row.get()))
             .collect::<Result<_, _>>()?;
-        let tags = tags.split(',').map(str::trim).filter(|tag| !tag.is_empty())
-            .map(str::to_owned).collect();
-        let entry = new_todo_entry(text, priority, tags, Vec::new());
+        let entry = new_todo_entry(text, priority, parse_tags(tags), Vec::new());
         raw.push(RawValue::from_string(serde_json::to_string(&entry)?)?);
         entries.push(entry);
         let bytes = serde_json::to_vec_pretty(&raw)?;
@@ -550,23 +578,130 @@ impl CheckedTodoOwner {
         crate::common::atomic_file::save_atomic_if(&self.path, &bytes, || {
             valid() && self.read_source().is_ok_and(|actual| actual == source)
         })?;
-        if valid() && self.read_source().is_ok_and(|actual| actual.as_ref() == Some(&bytes)) {
-            self.seen_loaded.store(true, Ordering::Release);
-            let mut state = self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !state.actionable || state.source.as_deref() != Some(&bytes) {
-                *state = Arc::new(CheckedTodoSnapshot {
-                    entries: Arc::from(entries),
-                    generation: state.generation.wrapping_add(1).max(1),
-                    status: None,
-                    actionable: true,
-                    source: Some(Arc::new(bytes)),
-                    writable: Arc::from(writable),
-                });
-                drop(state);
-                (self.wake)();
-            }
-        }
+        let publish = valid() && self.read_source().is_ok_and(|actual| actual.as_ref() == Some(&bytes));
+        self.settle_list_rows(entries, writable, bytes, publish);
         Ok(())
+    }
+
+    /// Remove only the uniquely identified row from the exact painted list.
+    pub fn remove_checked(
+        &self,
+        snapshot: &Arc<CheckedTodoSnapshot>,
+        id: &str,
+        preimage: &TodoEntry,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
+        self.remove_list_rows(snapshot, current, |entries| {
+            let index = unique_edit_index(entries, id)
+                .ok_or_else(|| anyhow::anyhow!("Todo entry is missing or ambiguous"))?;
+            anyhow::ensure!(
+                &entries[index] == preimage,
+                "Todo entry changed; refresh the list"
+            );
+            Ok(HashSet::from([index]))
+        })
+    }
+
+    /// Clear exactly the reviewed completed rows from the full unfiltered list.
+    pub fn clear_completed_checked(
+        &self,
+        snapshot: &Arc<CheckedTodoSnapshot>,
+        reviewed: &[TodoEntry],
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
+        self.remove_list_rows(snapshot, current, |entries| {
+            anyhow::ensure!(
+                entries.iter().filter(|entry| entry.done).eq(reviewed),
+                "Completed Todos changed; review them again"
+            );
+            Ok(entries.iter().enumerate()
+                .filter_map(|(index, entry)| entry.done.then_some(index))
+                .collect())
+        })
+    }
+
+    fn remove_list_rows(
+        &self,
+        snapshot: &Arc<CheckedTodoSnapshot>,
+        current: impl Fn() -> bool,
+        select: impl FnOnce(&[TodoEntry]) -> anyhow::Result<HashSet<usize>>,
+    ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
+        let _operation = self.operation_gate.lock()
+            .map_err(|_| anyhow::anyhow!("Todo operation unavailable"))?;
+        let _permit = crate::common::repair_watch::require_path_read(&self.path)?;
+        let _transaction = todo_transaction_guard();
+        let valid = || self.active.load(Ordering::Acquire) && current()
+            && snapshot.actionable && Arc::ptr_eq(&self.snapshot(), snapshot);
+        anyhow::ensure!(valid(), "Todo selection is no longer current");
+        let source = self.read_source()?;
+        anyhow::ensure!(
+            source.as_ref() == snapshot.source.as_deref(),
+            "Todo file changed; refresh the list"
+        );
+        let removed = select(&snapshot.entries)?;
+        if removed.is_empty() {
+            anyhow::ensure!(valid(), "Todo selection is no longer current");
+            return Ok(snapshot.clone());
+        }
+
+        let mut counts = HashMap::new();
+        for entry in snapshot.entries.iter() {
+            *counts.entry(entry.id.as_str()).or_insert(0usize) += 1;
+        }
+        anyhow::ensure!(
+            removed.iter().all(|&index| {
+                let entry = &snapshot.entries[index];
+                !entry.id.trim().is_empty()
+                    && counts.get(entry.id.as_str()) == Some(&1)
+                    && snapshot.writable.get(index) == Some(&true)
+            }),
+            "A selected Todo is ambiguous or read-only"
+        );
+        let source = source.ok_or_else(|| anyhow::anyhow!("Todo file is missing"))?;
+        let raw: Vec<Box<RawValue>> = serde_json::from_slice(&source)?;
+        let retained_raw: Vec<_> = raw.into_iter().enumerate()
+            .filter_map(|(index, row)| (!removed.contains(&index)).then_some(row))
+            .collect();
+        let entries = snapshot.entries.iter().enumerate()
+            .filter_map(|(index, entry)| (!removed.contains(&index)).then(|| entry.clone()))
+            .collect();
+        let writable = retained_raw.iter().map(|row| row_writable(row)).collect();
+        let bytes = serde_json::to_vec_pretty(&retained_raw)?;
+        crate::common::atomic_file::save_atomic_if(&self.path, &bytes, || {
+            valid() && self.read_source().is_ok_and(|actual| actual.as_ref() == Some(&source))
+        })?;
+        let publish = valid() && self.read_source().is_ok_and(|actual| actual.as_ref() == Some(&bytes));
+        Ok(self.settle_list_rows(entries, writable, bytes, publish))
+    }
+
+    fn settle_list_rows(
+        &self,
+        entries: Vec<TodoEntry>,
+        writable: Vec<bool>,
+        bytes: Vec<u8>,
+        publish: bool,
+    ) -> Arc<CheckedTodoSnapshot> {
+        let mut state = self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.actionable && state.source.as_deref() == Some(&bytes) {
+            return state.clone();
+        }
+        let next = Arc::new(CheckedTodoSnapshot {
+            entries: Arc::from(entries),
+            generation: state.generation.wrapping_add(1).max(1),
+            status: None,
+            actionable: true,
+            source: Some(Arc::new(bytes)),
+            writable: Arc::from(writable),
+        });
+        if publish {
+            self.seen_loaded.store(true, Ordering::Release);
+            *state = next.clone();
+        }
+        drop(state);
+        if publish && self.active.load(Ordering::Acquire) {
+            (self.wake)();
+        }
+        next
     }
 
     /// Reread the exact source and recheck the selected preimage at the durable rename boundary.
@@ -1020,5 +1155,89 @@ mod tests {
         owner.shutdown();
         assert!(owner.append("Retired".into(), "", 0, || true).is_err());
         assert_eq!(serde_json::from_slice::<Vec<TodoEntry>>(&std::fs::read(&path).unwrap()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn checked_quick_add_deletes_only_the_reviewed_current_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TODO_FILE);
+        let home = r#"{"id":"home","text":"Café home","done":false,"tags":["Home"],"opaque":{"stay": [1, 2]}}"#;
+        let work = r#"["work","Review work",false,3,["Work"],[]]"#;
+        let completed = r#"{"id":"completed","text":"Archived","done":true,"tags":["Home"]}"#;
+        let hidden = r#"["hidden","Archived",true,1,["Work"],[]]"#;
+        let original = format!("[{home},{completed},{hidden},{work}]");
+        std::fs::write(&path, &original).unwrap();
+        let owner = fixture(path.clone());
+        owner.refresh();
+        let snapshot = owner.snapshot();
+
+        assert_eq!(quick_add_filtered_indices(&snapshot.entries, "  CAFÉ "), [0]);
+        assert_eq!(quick_add_filtered_indices(&snapshot.entries, "#home"), [0, 1]);
+        assert_eq!(quick_add_filtered_indices(&snapshot.entries, "!#home"), [2, 3]);
+        assert_eq!(quick_add_filtered_indices(&snapshot.entries, "!"), [0, 1, 2, 3]);
+        assert!(owner.clear_completed_checked(&snapshot, &snapshot.entries[1..2], || true).is_err());
+        assert!(owner.remove_checked(&snapshot, "work", &snapshot.entries[0], || true).is_err());
+        let attempts = std::cell::Cell::new(0);
+        assert!(owner.remove_checked(&snapshot, "work", &snapshot.entries[3], || {
+            let attempt = attempts.get();
+            attempts.set(attempt + 1);
+            attempt == 0
+        }).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(Arc::ptr_eq(&snapshot, &owner.snapshot()));
+
+        let cleared = owner.clear_completed_checked(&snapshot, &snapshot.entries[1..3], || true).unwrap();
+        assert_eq!(cleared.generation, snapshot.generation + 1);
+        let read_raw = || -> Vec<Box<RawValue>> {
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        };
+        assert_eq!(read_raw().iter().map(|row| row.get()).collect::<Vec<_>>(), [home, work]);
+        assert!(owner.remove_checked(&snapshot, "work", &snapshot.entries[3], || true).is_err());
+        assert!(Arc::ptr_eq(&cleared, &owner.clear_completed_checked(&cleared, &[], || true).unwrap()));
+
+        let external_home = home.replace("[1, 2]", "[3, 4]");
+        std::fs::write(&path, format!("[{external_home},{work}]")).unwrap();
+        assert!(owner.remove_checked(&cleared, "work", &cleared.entries[1], || true).is_err());
+        owner.refresh();
+        let current = owner.snapshot();
+        let removed = owner.remove_checked(&current, "work", &current.entries[1], || true).unwrap();
+        assert_eq!(removed.entries.len(), 1);
+        assert_eq!(read_raw()[0].get(), external_home);
+        owner.refresh();
+        assert!(Arc::ptr_eq(&removed, &owner.snapshot()));
+
+        let ambiguous = format!("[{completed},{completed},{external_home}]");
+        std::fs::write(&path, &ambiguous).unwrap();
+        owner.refresh();
+        let duplicate = owner.snapshot();
+        assert!(owner.remove_checked(&duplicate, "completed", &duplicate.entries[0], || true).is_err());
+        assert!(owner.clear_completed_checked(&duplicate, &duplicate.entries[..2], || true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), ambiguous);
+    }
+
+    #[test]
+    fn checked_quick_add_inline_edits_change_only_the_selected_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TODO_FILE);
+        let target = r#"{"id":"a","text":"Keep @note:unlinked as text","done":false,"priority":2,"tags":[" padded "],"opaque":[1, 2]}"#;
+        let sibling = r#"["b","Sibling",true]"#;
+        std::fs::write(&path, format!("[{target},{sibling}]")).unwrap();
+        let owner = fixture(path.clone());
+        owner.refresh();
+        let basis = owner.edit_basis(&owner.snapshot(), "a").unwrap();
+        let priority = owner.edit_list_field(&basis, &CheckedTodoListEdit::Priority(4), || true).unwrap();
+        assert_eq!(priority.entries[0].priority, 4);
+        assert_eq!(priority.entries[0].tags, [" padded "]);
+        assert!(priority.entries[0].entity_refs.is_empty());
+        assert!(owner.edit_list_field(&basis, &CheckedTodoListEdit::Tags("stale".into()), || true).is_err());
+        let basis = owner.edit_basis(&priority, "a").unwrap();
+        let tags = owner.edit_list_field(&basis, &CheckedTodoListEdit::Tags("Home, Review, ".into()), || true).unwrap();
+        assert_eq!(tags.entries[0].tags, ["Home", "Review"]);
+        assert_eq!(tags.entries[0].priority, 4);
+        assert_eq!(tags.entries[0].text, "Keep @note:unlinked as text");
+        assert!(tags.entries[0].entity_refs.is_empty());
+        let raw: Vec<Box<RawValue>> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(raw[0].get().contains(r#""opaque":[1, 2]"#));
+        assert_eq!(raw[1].get(), sibling);
     }
 }
