@@ -195,6 +195,20 @@ impl FoldMap {
         self.candidates.dedup_by_key(|r| r.start_line);
     }
 
+    /// Install all caller-owned candidates and collapsed starts at once.
+    pub(super) fn set_projection(&mut self, mut candidates: Vec<FoldRange>, starts: &[usize]) {
+        candidates.sort_by_key(|range| range.start_line);
+        candidates.dedup_by_key(|range| range.start_line);
+        let folded: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|range| starts.contains(&range.start_line))
+            .collect();
+        self.needs_rebuild |= self.folded != folded;
+        self.candidates = candidates;
+        self.folded = folded;
+    }
+
     /// Set a fold at the given start_line (must be in candidates)
     pub(super) fn set_folded(&mut self, start_line: usize, folded: bool) {
         if folded {
@@ -291,6 +305,10 @@ impl FoldMap {
             }
         }
 
+        self.needs_rebuild = true;
+    }
+
+    pub(super) fn invalidate_projection(&mut self) {
         self.needs_rebuild = true;
     }
 

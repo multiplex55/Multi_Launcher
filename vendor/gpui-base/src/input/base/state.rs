@@ -22,7 +22,7 @@ use sum_tree::Bias;
 use unicode_segmentation::*;
 
 use super::{
-    DiagnosticSet, DisplayMap, FoldPlaceholderRenderer, InputContextMenuCapabilities,
+    DiagnosticSet, DisplayMap, FoldPlaceholderRenderer, FoldRange, InputContextMenuCapabilities,
     InputEditorStyle, InputHighlighterFactory, MASK_CHAR, MaskPattern, NativeMenu, NumberStep,
     WrappingIndent,
     blink_cursor::BlinkCursor,
@@ -1474,6 +1474,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.is_multi_line() || !self.is_editable() || self.undo_manager.is_ignoring()
             || self.ime_marked_range.is_some() || self.ime_original_text.is_some()
             || range.is_empty() || range.end > self.text.len() || range.len() != replacement.len()
+            || self.edit_hits_fold(&range)
             || !replacement.bytes().all(|byte| byte == b' ' || byte.is_ascii_graphic())
             || !self.text.is_char_boundary(range.start)
             || !self.text.is_char_boundary(range.end) || self.normalize_token_range(range.clone()) != range
@@ -1517,6 +1518,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.is_multi_line() || !self.is_editable() || self.undo_manager.is_ignoring()
             || self.ime_marked_range.is_some() || self.ime_original_text.is_some()
             || range.start > range.end || range.end > self.text.len()
+            || self.edit_hits_fold(&range)
             || !self.text.is_char_boundary(range.start) || !self.text.is_char_boundary(range.end)
             || self.normalize_token_range(range.clone()) != range
         { return false; }
@@ -1552,6 +1554,10 @@ impl<M: InputModeKind> InputBaseState<M> {
     ) {
         let text: SharedString = text.into();
         self.with_edits_allowed(|this| {
+            if !this.is_code_editor() && !this.display_map.folded_ranges().is_empty() {
+                // Full programmatic replacement invalidates source-owned folds.
+                this.display_map.clear_folds();
+            }
             this.undo_manager.set_pending_intent(EditIntent::Atomic);
             let range = 0..this.text.chars().map(|c| c.len_utf16()).sum();
             this.replace_text_in_range_silent(Some(range), &text, window, cx);
@@ -2312,6 +2318,12 @@ impl<M: InputModeKind> InputBaseState<M> {
             selection.start = start;
             selection.end = end;
             new_selections.push(selection);
+        }
+        if new_selections
+            .iter()
+            .any(|sel| self.edit_hits_fold(&(sel.start..sel.end)))
+        {
+            return;
         }
         // Capture the user's selections before expanding or merging deletion
         // ranges. The edit ranges cannot reconstruct their original carets.
@@ -3400,9 +3412,32 @@ impl<M: InputModeKind> InputBaseState<M> {
             .filter(|sel| !sel.is_empty())
             .collect();
         selections.sort_by_key(|sel| sel.start);
+        let hidden = self.textarea_hidden_ranges();
         selections
             .iter()
-            .map(|sel| self.text.slice(*sel).to_string())
+            .map(|sel| {
+                if hidden.is_empty() {
+                    return self.text.slice(*sel).to_string();
+                }
+                let mut visible = String::new();
+                let mut start = sel.start;
+                for gap in &hidden {
+                    if gap.end <= start {
+                        continue;
+                    }
+                    if gap.start >= sel.end {
+                        break;
+                    }
+                    if start < gap.start {
+                        visible.push_str(&self.text.slice(start..gap.start).to_string());
+                    }
+                    start = gap.end;
+                }
+                if start < sel.end {
+                    visible.push_str(&self.text.slice(start..sel.end).to_string());
+                }
+                visible
+            })
             .collect()
     }
 
@@ -3422,7 +3457,12 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub(super) fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_copyable() {
+        if !self.is_copyable()
+            || self
+                .selections
+                .iter()
+                .any(|sel| self.edit_hits_fold(&(sel.start..sel.end)))
+        {
             return;
         }
 
@@ -4195,6 +4235,10 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// If offset falls on a hidden (folded) line, clamp backward to the end of
     /// the fold header line (last visible position before the fold).
     fn clamp_offset_to_visible_backward(&self, offset: usize) -> usize {
+        let visible = self.clamp_textarea_offset_to_visible(offset);
+        if visible != offset {
+            return visible;
+        }
         let line = self.text.offset_to_point(offset).row;
         if self.display_map.is_buffer_line_hidden(line) {
             for fold in self.display_map.folded_ranges() {
@@ -4209,6 +4253,13 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// If offset falls on a hidden (folded) line, clamp forward to the start of
     /// the fold end line (first visible position after the fold).
     fn clamp_offset_to_visible_forward(&self, offset: usize) -> usize {
+        if let Some(gap) = self.textarea_gap_at(offset) {
+            return if gap.end == self.text.len() && self.textarea_fold_hides_eof() {
+                self.clamp_offset_to_visible_backward(offset)
+            } else {
+                gap.end
+            };
+        }
         let line = self.text.offset_to_point(offset).row;
         if self.display_map.is_buffer_line_hidden(line) {
             for fold in self.display_map.folded_ranges() {
@@ -4218,6 +4269,64 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         }
         offset
+    }
+
+    fn textarea_hidden_ranges(&self) -> Vec<Range<usize>> {
+        let mut hidden: Vec<Range<usize>> = Vec::new();
+        if self.is_code_editor() {
+            return hidden;
+        }
+        for fold in self.display_map.folded_ranges() {
+            let start = self.text.line_start_offset(fold.start_line + 1);
+            let end = self.text.line_start_offset(fold.end_line);
+            if let Some(last) = hidden.last_mut().filter(|last| start <= last.end) {
+                last.end = last.end.max(end);
+            } else if start < end {
+                hidden.push(start..end);
+            }
+        }
+        hidden
+    }
+
+    fn textarea_gap_at(&self, offset: usize) -> Option<Range<usize>> {
+        self.textarea_hidden_ranges().into_iter().find(|gap| {
+            gap.contains(&offset)
+                || (gap.end == offset
+                    && offset == self.text.len()
+                    && self.textarea_fold_hides_eof())
+        })
+    }
+
+    fn textarea_fold_hides_eof(&self) -> bool {
+        self.display_map
+            .folded_ranges()
+            .iter()
+            .any(|fold| fold.end_line == self.text.lines_len())
+    }
+
+    fn edit_hits_fold(&self, edit: &Range<usize>) -> bool {
+        !self.undo_manager.is_ignoring()
+            && self.textarea_hidden_ranges().iter().any(|gap| {
+                if edit.is_empty() {
+                    gap.start <= edit.start && edit.start <= gap.end
+                } else {
+                    edit.start < gap.end && gap.start < edit.end
+                }
+            })
+    }
+
+    fn adjust_folds_for_edit(&mut self, old_text: &Rope, range: &Range<usize>, new_text: &str) {
+        if self.is_code_editor() {
+            self.display_map.adjust_folds_for_edit(old_text, range, new_text);
+        } else {
+            self.display_map.adjust_textarea_folds_for_edit(old_text, range, new_text);
+        }
+    }
+
+    pub(super) fn clamp_textarea_offset_to_visible(&self, offset: usize) -> usize {
+        self.textarea_gap_at(offset).map_or(offset, |gap| {
+            self.cursor_boundary(previous_grapheme_boundary(&self.text, gap.start), Bias::Left)
+        })
     }
 
     /// Clip a cursor/selection offset without splitting a CRLF newline. This does
@@ -4642,6 +4751,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.is_editable() || edits.is_empty() {
             return;
         }
+        if edits.iter().any(|(range, _)| self.edit_hits_fold(range)) {
+            self.undo_manager.take_pending_intent();
+            return;
+        }
 
         // Every edit invalidates provider responses for the previous document,
         // including deletion and indentation which do not trigger completion.
@@ -4732,8 +4845,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             );
 
             // Incremental, single-range updates must run per edit.
-            self.display_map
-                .adjust_folds_for_edit(&old_text, range, new_text);
+            self.adjust_folds_for_edit(&old_text, range, new_text);
             self.display_map
                 .on_text_changed(&self.text, range, &Rope::from(*new_text), cx);
 
@@ -5020,6 +5132,14 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             .unwrap_or(self.selected_range());
         let range = self.normalize_token_range(range);
 
+        if self.edit_hits_fold(&range)
+            || (range_utf16.is_none()
+                && !ends_composition
+                && self.selections.iter().any(|sel| self.edit_hits_fold(&(sel.start..sel.end))))
+        {
+            return;
+        }
+
         let limited_text = self.limit_replacement(&range, new_text);
         if !new_text.is_empty()
             && limited_text.is_empty()
@@ -5204,8 +5324,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             diagnostics.reset(&self.text)
         }
         // Adjust folds before updating wrap map: remove overlapping folds and shift others
-        self.display_map
-            .adjust_folds_for_edit(&old_text, &range, new_text);
+        self.adjust_folds_for_edit(&old_text, &range, new_text);
         self.display_map
             .on_text_changed(&self.text, &range, &Rope::from(new_text), cx);
 
@@ -5275,19 +5394,6 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         }
         let selection_before = *self.active_selection();
 
-        let starts_composition = self.ime_marked_range.is_none();
-        if starts_composition {
-            // Even a canceled preedit separates the typing gestures on either
-            // side; its no-op transaction must not reconnect those gestures.
-            self.undo_manager.break_transaction_coalescing();
-            self.undo_manager.begin_transaction();
-        }
-
-        // Collapse any extra cursors so we never leave stale secondary cursors behind.
-        self.selections.remove_all_but_active();
-
-        M::reset_language_features(self);
-
         // See the same NOTE in `replace_text_in_range`.
         let new_text = if self.replaying_history {
             Cow::Borrowed(new_text)
@@ -5305,6 +5411,22 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             }))
             .unwrap_or(self.selected_range());
         let range = self.normalize_token_range(range);
+
+        if self.edit_hits_fold(&range) {
+            return;
+        }
+
+        let starts_composition = self.ime_marked_range.is_none();
+        if starts_composition {
+            // Even a canceled preedit separates the typing gestures on either
+            // side; its no-op transaction must not reconnect those gestures.
+            self.undo_manager.break_transaction_coalescing();
+            self.undo_manager.begin_transaction();
+        }
+
+        // Collapse any extra cursors so we never leave stale secondary cursors behind.
+        self.selections.remove_all_but_active();
+        M::reset_language_features(self);
 
         let new_text = self.limit_replacement(&range, new_text);
         let auto_closed_pairs_before = self.mode.auto_closed_pairs().clone();
@@ -5339,8 +5461,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             diagnostics.reset(&self.text)
         }
         // Adjust folds before updating wrap map: remove overlapping folds and shift others
-        self.display_map
-            .adjust_folds_for_edit(&old_text, &range, new_text);
+        self.adjust_folds_for_edit(&old_text, &range, new_text);
         self.display_map
             .on_text_changed(&self.text, &range, &Rope::from(new_text), cx);
 
@@ -8638,6 +8759,85 @@ mod tests {
             })
         });
         assert_eq!(seen.get(), Some((11, Some(2))));
+    }
+
+    #[gpui::test]
+    fn textarea_context_menu_can_preserve_an_outside_selection(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        cx.update(crate::init);
+        let view = InputView::build_textarea(cx, |state| {
+            state
+                .default_value("hello world")
+                .preserve_selection_on_context_menu(true)
+        });
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let seen = Rc::new(Cell::new(None));
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.set_selected_range(1..3, cx);
+                let weak = cx.weak_entity();
+                let seen = seen.clone();
+                state.on_context_menu(Rc::new(move |_, _, _, _, cx| {
+                    let input = weak.upgrade().unwrap();
+                    let input = input.read(cx);
+                    seen.set(Some((input.selected_range(), input.context_menu_offset())));
+                }));
+                state.handle_right_click_menu(point(px(0.), px(0.)), 8, window, cx);
+            });
+        });
+        assert_eq!(seen.take(), Some((1..3, Some(8))));
+    }
+
+    #[gpui::test]
+    fn textarea_fold_projection_handles_nested_crlf_ranges_through_eof(cx: &mut TestAppContext) {
+        let original = "日\r\nfirst\r\n第二\r\nlast";
+        let view = InputView::build_textarea(cx, move |state| state.default_value(original));
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|_, cx| {
+            view.input.update(cx, |state, cx| {
+                state.set_selected_range(original.len()..original.len(), cx);
+                let folds = vec![FoldRange::new(0, 4), FoldRange::new(1, 3)];
+                assert!(state.set_fold_projection(folds.clone(), &[0, 1], cx));
+                assert_eq!(state.cursor(), "日".len());
+                assert_eq!(state.next_boundary(state.cursor()), state.cursor());
+                assert_eq!(state.display_map.display_row_count(), 1);
+                assert_eq!(state.value().as_ref(), original);
+                assert!(state.set_fold_projection(folds, &[1], cx));
+                assert!(state.display_map.is_buffer_line_hidden(2));
+                assert!(!state.display_map.is_buffer_line_hidden(3));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn textarea_fold_projection_protects_hidden_edits_and_clipboard(cx: &mut TestAppContext) {
+        let original = "header\n雪\ntail";
+        let view = InputView::build_textarea(cx, move |state| state.default_value(original));
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                assert!(state.set_fold_projection(vec![FoldRange::new(0, 2)], &[0], cx));
+                state.select_all(window, cx);
+                assert_eq!(state.selected_texts(), vec!["header\ntail"]);
+                state.replace_text_in_range(None, "replacement", window, cx);
+                state.replace_and_mark_text_in_range(None, "仮", None, window, cx);
+                state.cut(&Cut, window, cx);
+                assert!(state.marked_text_range(window, cx).is_none());
+                assert_eq!(state.value().as_ref(), original);
+                assert_eq!(state.selected_range(), 0..original.len());
+                let after_gap = original.find("tail").unwrap();
+                state.set_selected_range(after_gap..after_gap, cx);
+                state.replace_text_in_range(None, ">", window, cx);
+                assert_eq!(state.value().as_ref(), original);
+                state.set_selected_range(0..0, cx);
+                state.replace_text_in_range(None, ">", window, cx);
+                assert_eq!(state.value().as_ref(), ">header\n雪\ntail");
+                assert!(state.display_map.is_folded_at(0));
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value().as_ref(), original);
+            });
+        });
     }
 
     #[gpui::test]
@@ -15073,6 +15273,39 @@ impl InputBaseState<crate::input::TextareaMode> {
         let mut offset = self.scroll_offset();
         offset.y = (-top).clamp(minimum, px(0.));
         self.set_scroll_offset(offset, cx);
+    }
+
+    /// Project caller-owned physical line folds without modifying the document.
+    /// Headers stay visible; the end line is the first visible row after a
+    /// fold. Use the physical line count as the end to hide through EOF.
+    /// Returns false while composition is active or if any range is invalid.
+    pub fn set_fold_projection(
+        &mut self,
+        candidates: Vec<FoldRange>,
+        collapsed_starts: &[usize],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let line_count = self.text.lines_len();
+        if self.ime_marked_range.is_some()
+            || self.ime_original_text.is_some()
+            || candidates.iter().any(|range| {
+                range.end_line > line_count || range.end_line.saturating_sub(range.start_line) < 2
+            })
+        {
+            return false;
+        }
+        self.display_map.set_fold_projection(candidates, collapsed_starts);
+        let mut selections: Vec<_> = self.selections.iter().copied().collect();
+        for selection in &mut selections {
+            selection.start = self.clamp_offset_to_visible_backward(selection.start);
+            selection.end = self.clamp_offset_to_visible_backward(selection.end);
+        }
+        self.selections.replace_all(selections);
+        self.selections.merge_overlapping();
+        self.mode.update_auto_grow(&self.display_map);
+        self.last_selected_range = None;
+        cx.notify();
+        true
     }
 
     pub fn set_auto_grow(&mut self, min_rows: usize, max_rows: usize, cx: &mut Context<Self>) {

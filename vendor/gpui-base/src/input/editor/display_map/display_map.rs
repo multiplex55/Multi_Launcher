@@ -134,6 +134,12 @@ impl DisplayMap {
         self.rebuild_fold_projection();
     }
 
+    /// Replace the caller-owned fold projection atomically.
+    pub(crate) fn set_fold_projection(&mut self, candidates: Vec<FoldRange>, starts: &[usize]) {
+        self.fold_map.set_projection(candidates, starts);
+        self.rebuild_fold_projection();
+    }
+
     /// Set a fold at the given start_line (must be in candidates)
     pub fn set_folded(&mut self, start_line: usize, folded: bool) {
         self.fold_map.set_folded(start_line, folded);
@@ -190,6 +196,32 @@ impl DisplayMap {
 
         self.fold_map
             .adjust_folds_for_edit(edit_start_line, edit_end_line, line_delta);
+    }
+
+    pub(crate) fn adjust_textarea_folds_for_edit(
+        &mut self,
+        old_text: &Rope,
+        range: &Range<usize>,
+        new_text: &str,
+    ) {
+        if self.fold_map.fold_candidates().is_empty() {
+            return;
+        }
+        let start_line = old_text.offset_to_point(range.start).row;
+        let end_line = old_text.offset_to_point(range.end).row;
+        if start_line == end_line
+            && !new_text.contains('\n')
+            && !self
+                .folded_ranges()
+                .iter()
+                .any(|fold| fold.start_line < start_line && start_line < fold.end_line)
+        {
+            // Editing within a visible line preserves its physical fold
+            // boundaries, but can change how it wraps.
+            self.fold_map.invalidate_projection();
+        } else {
+            self.adjust_folds_for_edit(old_text, range, new_text);
+        }
     }
 
     /// Incrementally update fold candidates after a text edit.
