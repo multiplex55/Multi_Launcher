@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::dashboard::config::DashboardConfig;
 use multi_launcher::dashboard::widgets::{
-    NoteOpenMode, QuickToolsWidget, RecentNoteRow, RecentNotesConfig, project_recent_notes,
+    NoteOpenMode, QuickToolsWidget, RecentNoteRow, RecentNotesConfig, TempfilesConfig, project_recent_notes,
     recent_note_modified_ts,
 };
 use multi_launcher::plugins::note::{self, Note};
@@ -12,6 +12,8 @@ use multi_launcher::dashboard::{
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 mod todo;
+mod tempfiles;
+pub(super) use tempfiles::Origin as TempfilesOrigin;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(super) enum SlotIdentity {
@@ -33,6 +35,7 @@ pub(super) enum Widget {
     Timers(ActiveTimersConfig),
     RecentNotes(RecentNotesConfig),
     Todo(multi_launcher::dashboard::widgets::TodoWidgetConfig),
+    Tempfiles(TempfilesConfig),
     QuickTools {
         config: QuickToolsConfig,
         actions: Vec<QuickTool>,
@@ -71,6 +74,7 @@ pub(super) struct UiState {
     recent_notes_target: Option<(u64, u64)>,
     recent_notes: Option<RecentNotesSnapshot>,
     todo: todo::UiState,
+    tempfiles: tempfiles::UiState,
 }
 
 struct RecentNotesSnapshot {
@@ -184,6 +188,9 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
                 "todo" => Widget::Todo(todo::configured_card(&slot.settings)),
+                "tempfiles" => Widget::Tempfiles(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
                 "quick_tools" => {
                     let config: QuickToolsConfig =
                         serde_json::from_value(slot.settings.clone()).unwrap_or_default();
@@ -256,6 +263,26 @@ pub(super) struct Source {
     wake: Arc<HashWakeSignal>,
     sender: SyncSender<()>,
     worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Clone)]
+pub(super) struct TempfilesMutationOrigin {
+    pub card: TempfilesOrigin,
+    state: Arc<Mutex<Option<Arc<Snapshot>>>>,
+    active: Arc<AtomicBool>,
+}
+
+impl TempfilesMutationOrigin {
+    pub(super) fn current(&self) -> bool {
+        let snapshot = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.active.load(Ordering::Acquire)
+            && snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.generation == self.card.generation
+                    && snapshot.slots.iter().any(|slot| {
+                        slot.identity == self.card.slot && matches!(&slot.widget, Widget::Tempfiles(_))
+                    })
+            })
+    }
 }
 
 impl Source {
@@ -353,6 +380,10 @@ impl Source {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(super) fn tempfile_mutation_origin(&self, card: TempfilesOrigin) -> TempfilesMutationOrigin {
+        TempfilesMutationOrigin { card, state: self.state.clone(), active: self.active.clone() }
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -605,6 +636,7 @@ impl RootWindow {
     pub(super) fn invalidate_dashboard_actions(&mut self) {
         self.dashboard_epoch = self.dashboard_epoch.wrapping_add(1);
         self.dashboard_ui.todo.cancel_pending();
+        self.dashboard_ui.tempfiles.cancel_pending();
     }
 
     fn dashboard_action_current(
@@ -664,12 +696,10 @@ impl RootWindow {
                         let keep = root.root_visibility.visible.load(Ordering::Acquire)
                             && root.dashboard_body_owned(cx)
                             && root.dashboard_source.snapshot().is_some_and(|snapshot| {
-                                snapshot
-                                    .slots
-                                    .iter()
-                                    .any(|slot| matches!(&slot.widget, Widget::Timers(_)))
-                            })
-                            && root.dashboard_timer_rows.iter().any(|row| !row.paused);
+                                (root.dashboard_timer_rows.iter().any(|row| !row.paused)
+                                    && snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::Timers(_))))
+                                    || root.dashboard_ui.tempfiles.needs_tick(&snapshot)
+                            });
                         if !keep {
                             root.dashboard_ticking = false;
                         }
@@ -842,6 +872,10 @@ impl RootWindow {
                 Widget::Todo(_) => {
                     live_slots.insert(slot.identity.clone());
                     card = card.child(todo::TodoCard::new(cx.weak_entity(), slot.clone(), snapshot.generation, epoch, revision));
+                }
+                Widget::Tempfiles(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    card = card.child(self.dashboard_tempfile_tile(slot, config, generation, epoch, revision, window, cx));
                 }
                 Widget::RecentNotes(config) => {
                     live_slots.insert(slot.identity.clone());
@@ -1018,6 +1052,12 @@ impl RootWindow {
             .slots
             .retain(|key, _| live_slots.contains(key));
         self.dashboard_ui.todo.retain(&live_slots);
+        self.dashboard_ui.tempfiles.retain(&live_slots);
+        if self.dashboard_ui.tempfiles.needs_tick(&snapshot)
+            && self.root_visibility.visible.load(Ordering::Acquire) && window.is_window_active()
+        {
+            self.dashboard_tick(cx);
+        }
         self.dashboard_ui
             .focuses
             .retain(|key, _| live_focuses.contains(key));
@@ -1053,6 +1093,27 @@ mod tests {
     };
     use multi_launcher::dashboard::{DashboardLayout, WidgetRegistry};
     use std::sync::Arc;
+
+    #[test]
+    fn dashboard_tempfile_mutation_revokes_on_layout_publication_before_repaint() {
+        use super::{AtomicBool, Mutex, TempfilesMutationOrigin, TempfilesOrigin};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[{"id":"temp","widget":"tempfiles","row":0,"col":0}]}"#).unwrap();
+        let layout = DashboardLayout::load(&path, &WidgetRegistry::with_defaults()).unwrap();
+        let slots = project(&layout);
+        let card = TempfilesOrigin { slot: slots[0].identity.clone(), generation: 5, epoch: 1, revision: 1, listing: 1 };
+        let snapshot = Snapshot { generation: 5, layout, slots };
+        let state = Arc::new(Mutex::new(Some(Arc::new(snapshot.clone()))));
+        let origin = TempfilesMutationOrigin { card, state: state.clone(), active: Arc::new(AtomicBool::new(true)) };
+        assert!(origin.current());
+
+        // Publishing the replacement revokes the worker immediately, even if
+        // the rendered card has not yet dropped its previous listing.
+        *state.lock().unwrap() = Some(Arc::new(Snapshot { generation: 6, ..snapshot }));
+        assert!(!origin.current());
+    }
 
     #[test]
     fn recent_note_receipt_rejects_stale_layout_request_version_and_row() {

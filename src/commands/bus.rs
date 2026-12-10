@@ -75,6 +75,28 @@ impl CommandBus {
         let invocation = CommandInvocation { command: Command::Storage(super::StorageCommand::TempfileOpen), original_action: action.clone(), query_override: None, source };
         handle_checked_headless_effect(preferences, &invocation, result)
     }
+    /// Complete a file Open bound to an exact Dashboard listing receipt.
+    pub fn complete_checked_dashboard_tempfile_open(
+        &self,
+        row: &crate::actions::tempfiles::ListedTempFile,
+        preferences: LauncherRunPreferences,
+        result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        let action = &row.action;
+        let Ok(command @ Command::Storage(super::StorageCommand::TempfileOpenFile(_))) = super::parse_action(action) else {
+            return Err(CommandError::new("launcher", "Invalid checked Dashboard temporary file Open"));
+        };
+        if !row.is_dashboard_open() {
+            return Err(CommandError::new("launcher", "Invalid checked Dashboard temporary file receipt"));
+        }
+        let invocation = CommandInvocation {
+            command,
+            original_action: action.clone(),
+            query_override: Some(action.label.clone()),
+            source: ActivationSource::Dashboard,
+        };
+        handle_checked_headless_effect(preferences, &invocation, result)
+    }
     /// Complete an already opened checked temporary file without repeating its effect.
     pub fn complete_checked_tempfile_new(&self, command: super::StorageCommand, action: &Action,
         source: ActivationSource, preserve_command: bool, preferences: LauncherRunPreferences,
@@ -422,6 +444,29 @@ mod tests {
         assert!(CommandBus.complete_checked_tempfile_open(&action, ActivationSource::Enter, prefs, Err(anyhow::anyhow!("cancelled"))).is_err());
         let mut changed = action.clone(); changed.label.push('!');
         assert!(CommandBus.complete_checked_tempfile_open(&changed, ActivationSource::Enter, prefs, Ok(())).is_err());
+    }
+
+    #[test]
+    fn dashboard_tempfile_open_finalizer_requires_exact_open_receipt() {
+        use super::{CommandBus, LauncherRunPreferences};
+        use crate::actions::tempfiles::list_dashboard_checked_in;
+        use crate::commands::HistoryPolicy;
+
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("temp_Café.txt"), b"contents").unwrap();
+        let (mut open, remove, _, _) = list_dashboard_checked_in(folder.path(), || true)
+            .unwrap().remove(0).into_parts();
+        let preferences = LauncherRunPreferences {
+            clear_query_after_run: false,
+            hide_after_run: false,
+            refocus: true,
+        };
+        let outcome = CommandBus.complete_checked_dashboard_tempfile_open(&open, preferences, Ok(())).unwrap();
+        assert_eq!(outcome.history, HistoryPolicy::Record);
+        assert!(CommandBus.complete_checked_dashboard_tempfile_open(&open, preferences, Err(anyhow::anyhow!("changed file"))).is_err());
+        assert!(CommandBus.complete_checked_dashboard_tempfile_open(&remove, preferences, Ok(())).is_err());
+        open.action.label.push('!');
+        assert!(CommandBus.complete_checked_dashboard_tempfile_open(&open, preferences, Ok(())).is_err());
     }
 
     #[test]

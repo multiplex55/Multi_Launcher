@@ -114,20 +114,138 @@ pub struct ListedTempFile {
     resolved_path: PathBuf,
 }
 
+impl ListedTempFile {
+    pub(crate) fn is_dashboard_open(&self) -> bool {
+        matches!(self.operation, ListedOperation::Open)
+            && self.action == dashboard_open_action(
+                &self.path,
+                &dashboard_alias_for(&self.path).unwrap_or_else(|| dashboard_file_name(&self.path)),
+            )
+    }
+}
+
 #[derive(Clone)]
 enum ListedOperation { Open, Remove, Alias(String) }
+
+enum ListProjection {
+    SearchList(String),
+    SearchRemove(String),
+    SearchAlias(String, String),
+    Dashboard,
+}
+
+impl ListProjection {
+    fn matches(&self, path: &Path) -> bool {
+        let search_name = || {
+            path.extension()
+                .filter(|extension| extension.eq_ignore_ascii_case("txt"))?;
+            path.file_name()?.to_str()
+        };
+        match self {
+            Self::SearchList(filter) | Self::SearchRemove(filter) => {
+                search_name().is_some_and(|name| name.to_lowercase().contains(filter))
+            }
+            Self::SearchAlias(file, _) => search_name().is_some_and(|name| name == file),
+            Self::Dashboard => true,
+        }
+    }
+}
+
+/// Dashboard presentation and both receipts for a single observed file.
+pub struct ListedDashboardTempFile {
+    open: ListedTempFile,
+    remove: ListedTempFile,
+    file_name: String,
+    display_name: String,
+}
+
+impl ListedDashboardTempFile {
+    /// Returns Open, Remove, the file name, and the displayed alias or file name.
+    pub fn into_parts(self) -> (ListedTempFile, ListedTempFile, String, String) {
+        (self.open, self.remove, self.file_name, self.display_name)
+    }
+}
+
+/// List regular Dashboard files and bind both actions to the same observed file
+/// and directory identities. This scan does not create missing storage.
+pub fn list_dashboard_checked_in(
+    dir: &Path,
+    current: impl Fn() -> bool,
+) -> anyhow::Result<Vec<ListedDashboardTempFile>> {
+    let rows = scan_checked_in(dir, ListProjection::Dashboard, &current)?;
+    let rows = rows
+        .into_iter()
+        .map(|mut open| {
+            let file_name = dashboard_file_name(&open.path);
+            let display_name = dashboard_alias_for(&open.path).unwrap_or_else(|| file_name.clone());
+            let mut remove = open.clone();
+            remove.operation = ListedOperation::Remove;
+            remove.action = dashboard_remove_action(&open.path, &display_name);
+            open.action = dashboard_open_action(&open.path, &display_name);
+            ListedDashboardTempFile { open, remove, file_name, display_name }
+        })
+        .collect();
+    anyhow::ensure!(current(), "Temp file search was superseded");
+    Ok(rows)
+}
+
+pub(crate) fn dashboard_file_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+pub(crate) fn dashboard_open_action(path: &Path, name: &str) -> crate::actions::Action {
+    crate::actions::Action {
+        label: format!("Open {name}"),
+        desc: "Tempfile".into(),
+        action: format!("tempfile:open:{}", path.to_string_lossy()),
+        args: None,
+    }
+}
+
+pub(crate) fn dashboard_remove_action(path: &Path, name: &str) -> crate::actions::Action {
+    let mut action = crate::plugins::tempfile::remove_action(path);
+    action.label = format!("Remove {name}");
+    action
+}
+
+pub(crate) fn dashboard_alias_for(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let remainder = stem.strip_prefix("temp_")?;
+    if remainder.is_empty() {
+        return None;
+    }
+    if remainder.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let alias = if let Some((base, suffix)) = remainder.rsplit_once('_') {
+        if !base.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            base
+        } else {
+            remainder
+        }
+    } else {
+        remainder
+    };
+    Some(alias.to_string())
+}
 
 /// Scan without creating a missing storage directory. The caller owns query
 /// generation and can revoke the scan between entries.
 pub fn list_checked_in(dir: &Path, query: &str, current: impl Fn() -> bool) -> anyhow::Result<Vec<ListedTempFile>> {
-    enum Projection { List(String), Remove(String), Alias(String, String) }
     let projection = if let Some(filter) = crate::plugins::tempfile::remove_filter(query) {
-        Projection::Remove(filter)
+        ListProjection::SearchRemove(filter)
     } else if let Some((file, alias)) = crate::plugins::tempfile::alias_parts(query) {
-        Projection::Alias(file.to_owned(), alias.to_owned())
+        ListProjection::SearchAlias(file.to_owned(), alias.to_owned())
     } else if let Some(filter) = crate::plugins::tempfile::list_filter(query) {
-        Projection::List(filter)
+        ListProjection::SearchList(filter)
     } else { return Ok(Vec::new()); };
+    scan_checked_in(dir, projection, &current)
+}
+
+fn scan_checked_in(dir: &Path, projection: ListProjection, current: &dyn Fn() -> bool) -> anyhow::Result<Vec<ListedTempFile>> {
     anyhow::ensure!(current(), "Temp file search was superseded");
     let metadata = match std::fs::symlink_metadata(dir) {
         Ok(metadata) => metadata,
@@ -152,15 +270,8 @@ pub fn list_checked_in(dir: &Path, query: &str, current: impl Fn() -> bool) -> a
         anyhow::ensure!(current(), "Temp file search was superseded");
         anyhow::ensure!(root_matches(dir, root_identity, &canonical), "Temp file storage changed during search");
         let entry = entry?;
-        let name = entry.file_name();
-        let path = dir.join(&name);
-        let Some(name_text) = name.to_str() else { continue; };
-        let matches = match &projection {
-            Projection::List(filter) | Projection::Remove(filter) => name_text.to_lowercase().contains(filter),
-            Projection::Alias(file, _) => name_text == file,
-        };
-        if !matches
-            || !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("txt")) { continue; }
+        let path = dir.join(entry.file_name());
+        if !projection.matches(&path) { continue; }
         let Ok(metadata) = std::fs::symlink_metadata(&path) else { continue; };
         if !metadata.file_type().is_file() || is_reparse(&metadata) { continue; }
         #[cfg(windows)]
@@ -192,12 +303,12 @@ pub fn list_checked_in(dir: &Path, query: &str, current: impl Fn() -> bool) -> a
         #[cfg(not(windows))]
         if !same_published_file(&file, &path) { continue; }
         let (action, operation) = match &projection {
-            Projection::List(_) => (crate::plugins::tempfile::list_action(&path), ListedOperation::Open),
-            Projection::Remove(_) => (crate::plugins::tempfile::remove_action(&path), ListedOperation::Remove),
-            Projection::Alias(file, alias) => (crate::plugins::tempfile::alias_action(&path, file, alias), ListedOperation::Alias(alias.clone())),
+            ListProjection::SearchList(_) | ListProjection::Dashboard => (crate::plugins::tempfile::list_action(&path), ListedOperation::Open),
+            ListProjection::SearchRemove(_) => (crate::plugins::tempfile::remove_action(&path), ListedOperation::Remove),
+            ListProjection::SearchAlias(file, alias) => (crate::plugins::tempfile::alias_action(&path, file, alias), ListedOperation::Alias(alias.clone())),
         };
         rows.push(ListedTempFile { action, operation, path, file_identity: identity, root_path: dir.to_owned(), root_identity, root_resolved: canonical.clone(), #[cfg(windows)] resolved_path, #[cfg(unix)] _root_hold: root_file.clone(), #[cfg(unix)] _file_hold: Arc::new(file) });
-        if matches!(projection, Projection::Alias(..)) { break; }
+        if matches!(projection, ListProjection::SearchAlias(..)) { break; }
     }
     anyhow::ensure!(current(), "Temp file search was superseded");
     anyhow::ensure!(root_matches(dir, root_identity, &canonical), "Temp file storage changed during search");
@@ -564,6 +675,66 @@ mod checked_creation_tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action, crate::plugins::tempfile::list_action(&root.path().join("Café.txt")));
         assert!(list_checked_in(root.path(), "tmp list", || false).is_err());
+    }
+
+    #[test]
+    fn dashboard_tempfile_list_pairs_same_identity_and_uses_stock_display_name() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        assert!(list_dashboard_checked_in(&missing, || true).unwrap().is_empty());
+        assert!(!missing.exists());
+        let path = root.path().join("temp_Café_12.md");
+        std::fs::write(&path, b"file").unwrap();
+        std::fs::create_dir(root.path().join("skip.txt")).unwrap();
+        assert!(list_checked_in(root.path(), "tmp list", || true).unwrap().is_empty());
+        assert!(list_dashboard_checked_in(root.path(), || false).is_err());
+        let mut rows = list_dashboard_checked_in(root.path(), || true).unwrap();
+        assert_eq!(rows.len(), 1);
+        let (open, remove, file_name, display_name) = rows.remove(0).into_parts();
+        assert_eq!(file_name, "temp_Café_12.md");
+        assert_eq!(display_name, "Café");
+        assert_eq!(open.action.label, "Open Café");
+        assert_eq!(remove.action.label, "Remove Café");
+        assert!(matches!(open.operation, ListedOperation::Open));
+        assert!(matches!(remove.operation, ListedOperation::Remove));
+        assert_eq!(open.path, path);
+        assert_eq!(remove.path, open.path);
+        assert_eq!(remove.file_identity, open.file_identity);
+        assert_eq!(remove.root_identity, open.root_identity);
+        assert_eq!(dashboard_alias_for(Path::new("temp_120.txt")), None);
+        assert_eq!(dashboard_alias_for(Path::new("temp_Café_12x.txt")).as_deref(), Some("Café_12x"));
+        assert_eq!(dashboard_alias_for(Path::new("Temp_Café_12.txt")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_tempfile_pair_rejects_replacement_and_removes_only_fresh_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("temp_Café.md");
+        let sibling = root.path().join("other.txt");
+        std::fs::write(&path, b"original").unwrap();
+        std::fs::write(&sibling, b"sibling").unwrap();
+        let pair = || {
+            list_dashboard_checked_in(root.path(), || true)
+                .unwrap()
+                .into_iter()
+                .map(ListedDashboardTempFile::into_parts)
+                .find(|(_, _, name, _)| name == "temp_Café.md")
+                .unwrap()
+        };
+        let (open, remove, _, _) = pair();
+        let moved = root.path().join("retained.md");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let result = open_listed_with(&open, &|| true, |_, _| panic!("replacement must not launch")).unwrap();
+        assert!(matches!(result, CreateAndOpenOutcome::Published { reason: PublishedReason::Changed, .. }));
+        assert!(mutate_listed_with_effect(&remove, || true, || panic!("replacement must not claim mutation")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        let (_, fresh_remove, _, _) = pair();
+        mutate_listed_with_effect(&fresh_remove, || true, || true).unwrap();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&moved).unwrap(), b"original");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"sibling");
     }
 
     #[test]

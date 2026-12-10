@@ -5,12 +5,16 @@ use super::{
     submit_background_refresh,
 };
 use crate::actions::Action;
+use crate::actions::tempfiles::{
+    dashboard_alias_for, dashboard_file_name, dashboard_open_action, dashboard_remove_action,
+};
 use crate::dashboard::dashboard::{DashboardContext, WidgetActivation};
 use crate::plugins::tempfile::list_files;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
+use super::render::RefreshSchedule;
 
 fn default_limit() -> usize {
     8
@@ -20,7 +24,7 @@ fn default_refresh_interval() -> f32 {
     10.0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TempfilesConfig {
     #[serde(default = "default_limit")]
     pub limit: usize,
@@ -46,6 +50,50 @@ impl Default for TempfilesConfig {
     }
 }
 
+impl TempfilesConfig {
+    pub fn refresh_interval(&self) -> Duration {
+        Duration::from_secs_f32(self.refresh_interval_secs.max(1.0))
+    }
+
+    fn schedule(&self) -> RefreshSchedule {
+        refresh_schedule(
+            self.refresh_interval(),
+            self.refresh_mode,
+            self.manual_refresh_only,
+            self.refresh_throttle_secs,
+        )
+    }
+
+    pub fn refresh_due(&self, elapsed: Duration, requested: bool) -> bool {
+        self.refresh_wait(elapsed, requested) == Some(Duration::ZERO)
+    }
+
+    pub fn refresh_wait(&self, elapsed: Duration, requested: bool) -> Option<Duration> {
+        let schedule = self.schedule();
+        let interval = match (requested, schedule.mode) {
+            (true, RefreshMode::Throttled) => schedule.throttle,
+            (true, _) => Duration::ZERO,
+            (false, RefreshMode::Manual) => return None,
+            (false, _) => schedule.effective_interval(),
+        };
+        Some(interval.saturating_sub(elapsed))
+    }
+
+    pub fn refresh_tooltip(&self) -> String {
+        let schedule = self.schedule();
+        match schedule.mode {
+            RefreshMode::Manual => "Manual refresh only.".to_string(),
+            RefreshMode::Throttled => {
+                format!("Minimum refresh interval {:.0}s.", schedule.throttle.as_secs_f32())
+            }
+            RefreshMode::Auto => format!(
+                "Cached for {:.0}s. Refresh to update the tempfile list immediately.",
+                self.refresh_interval_secs
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TempfileEntry {
     path: PathBuf,
@@ -63,7 +111,7 @@ pub struct TempfilesWidget {
 
 impl TempfilesWidget {
     pub fn new(cfg: TempfilesConfig) -> Self {
-        let interval = Duration::from_secs_f32(cfg.refresh_interval_secs.max(1.0));
+        let interval = cfg.refresh_interval();
         Self {
             cfg,
             cache: TimedCache::new(Vec::new(), interval),
@@ -107,12 +155,8 @@ impl TempfilesWidget {
         })
     }
 
-    fn refresh_interval(&self) -> Duration {
-        Duration::from_secs_f32(self.cfg.refresh_interval_secs.max(1.0))
-    }
-
     fn update_interval(&mut self) {
-        self.cache.set_interval(self.refresh_interval());
+        self.cache.set_interval(self.cfg.refresh_interval());
     }
 
     fn maybe_refresh(&mut self, ctx: &DashboardContext<'_>, repaint: &egui::Context) {
@@ -121,15 +165,9 @@ impl TempfilesWidget {
             self.error = error;
             self.cache.refresh(|data| *data = entries);
         }
-        let schedule = refresh_schedule(
-            self.refresh_interval(),
-            self.cfg.refresh_mode,
-            self.cfg.manual_refresh_only,
-            self.cfg.refresh_throttle_secs,
-        );
         if run_refresh_schedule(
             ctx,
-            schedule,
+            self.cfg.schedule(),
             &mut self.refresh_pending,
             &mut self.cache.last_refresh,
         ) {
@@ -167,12 +205,8 @@ impl TempfilesWidget {
         let entries = files
             .into_iter()
             .map(|path| {
-                let file_name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                let alias = Self::alias_for(&path);
+                let file_name = dashboard_file_name(&path);
+                let alias = dashboard_alias_for(&path);
                 TempfileEntry {
                     path,
                     file_name,
@@ -181,27 +215,6 @@ impl TempfilesWidget {
             })
             .collect();
         (entries, None)
-    }
-
-    fn alias_for(path: &Path) -> Option<String> {
-        let stem = path.file_stem()?.to_str()?;
-        let remainder = stem.strip_prefix("temp_")?;
-        if remainder.is_empty() {
-            return None;
-        }
-        if remainder.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let alias = if let Some((base, suffix)) = remainder.rsplit_once('_') {
-            if !base.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
-                base
-            } else {
-                remainder
-            }
-        } else {
-            remainder
-        };
-        Some(alias.to_string())
     }
 
     fn add_action() -> Action {
@@ -222,23 +235,6 @@ impl TempfilesWidget {
         }
     }
 
-    fn remove_action(path: &Path, name: &str) -> Action {
-        Action {
-            label: format!("Remove {name}"),
-            desc: "Tempfile".into(),
-            action: format!("tempfile:remove:{}", path.to_string_lossy()),
-            args: None,
-        }
-    }
-
-    fn open_action(path: &Path, name: &str) -> Action {
-        Action {
-            label: format!("Open {name}"),
-            desc: "Tempfile".into(),
-            action: format!("tempfile:open:{}", path.to_string_lossy()),
-            args: None,
-        }
-    }
 }
 
 impl Default for TempfilesWidget {
@@ -341,7 +337,7 @@ impl Widget for TempfilesWidget {
                                 || "Open".into(),
                                 2,
                             ) {
-                                let action = Self::open_action(&entry.path, display_name);
+                                let action = dashboard_open_action(&entry.path, display_name);
                                 clicked = Some(WidgetAction {
                                     query_override: Some(action.label.clone()),
                                     action,
@@ -356,7 +352,7 @@ impl Widget for TempfilesWidget {
                                 || "Clear".into(),
                                 3,
                             ) {
-                                let action = Self::remove_action(&entry.path, display_name);
+                                let action = dashboard_remove_action(&entry.path, display_name);
                                 clicked = Some(WidgetAction {
                                     query_override: Some(action.label.clone()),
                                     action,
@@ -380,26 +376,7 @@ impl Widget for TempfilesWidget {
     }
 
     fn header_ui(&mut self, ui: &mut egui::Ui, ctx: &DashboardContext<'_>) -> Option<WidgetAction> {
-        let schedule = refresh_schedule(
-            self.refresh_interval(),
-            self.cfg.refresh_mode,
-            self.cfg.manual_refresh_only,
-            self.cfg.refresh_throttle_secs,
-        );
-        let tooltip = match schedule.mode {
-            RefreshMode::Manual => "Manual refresh only.".to_string(),
-            RefreshMode::Throttled => {
-                format!(
-                    "Minimum refresh interval {:.0}s.",
-                    schedule.throttle.as_secs_f32()
-                )
-            }
-            RefreshMode::Auto => format!(
-                "Cached for {:.0}s. Refresh to update the tempfile list immediately.",
-                self.cfg.refresh_interval_secs
-            ),
-        };
-        let response = ui.small_button("Refresh").on_hover_text(tooltip);
+        let response = ui.small_button("Refresh").on_hover_text(self.cfg.refresh_tooltip());
         if jump_response_clicked(
             ui,
             ctx,
@@ -411,5 +388,28 @@ impl Widget for TempfilesWidget {
             self.refresh_pending = true;
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, RefreshMode, TempfilesConfig};
+
+    #[test]
+    fn dashboard_tempfile_refresh_obeys_stock_manual_and_throttled_settings() {
+        let mut config = TempfilesConfig {
+            manual_refresh_only: true,
+            refresh_interval_secs: 2.0,
+            refresh_throttle_secs: 5.0,
+            ..TempfilesConfig::default()
+        };
+        assert_eq!(config.refresh_wait(Duration::from_secs(30), false), None);
+        assert!(config.refresh_due(Duration::ZERO, true));
+        config.refresh_mode = RefreshMode::Throttled;
+        assert!(!config.refresh_due(Duration::from_secs(4), true));
+        assert!(config.refresh_due(Duration::from_secs(5), false));
+        config.refresh_mode = RefreshMode::Auto;
+        config.manual_refresh_only = false;
+        assert!(config.refresh_due(Duration::from_secs(2), false));
     }
 }

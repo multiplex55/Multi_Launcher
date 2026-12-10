@@ -40,6 +40,10 @@ impl Owner {
         self.current(serial, lease) && self.claimed
     }
 
+    pub(super) fn review_active(&self) -> bool {
+        self.active && self.lease.as_ref().is_some_and(|lease| lease.load(Ordering::Acquire))
+    }
+
     pub(super) fn cancel(&mut self, serial: u64, lease: &Arc<AtomicBool>) {
         if self.serial != serial || !self.lease.as_ref().is_some_and(|current| Arc::ptr_eq(current, lease)) { return; }
         self.active = false;
@@ -61,10 +65,32 @@ impl Drop for Owner {
 }
 
 #[derive(Clone)]
+pub(super) enum Origin {
+    Search { generation: u64, index: usize },
+    Dashboard { card: super::dashboard::TempfilesOrigin, authority: Arc<AtomicBool> },
+}
+
+impl Origin {
+    pub(super) fn current(&self, root: &RootWindow, query: &str, action: &Action, window: &Window, cx: &App) -> bool {
+        match self {
+            Self::Search { generation, index } => {
+                let effective = plugin_editor::effective_membership(
+                    root.enabled_plugins.as_ref(), root.plugin_membership_pending,
+                );
+                exact_result_is_current(&root.launcher_results, *generation, *index, query, action)
+                    && current_provider(query, action, effective.as_deref(), root.enabled_capabilities.as_ref())
+            }
+            Self::Dashboard { card, authority } => {
+                authority.load(Ordering::Acquire) && root.dashboard_tempfile_origin_current(card, window, cx)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Request {
     serial: u64,
-    generation: u64,
-    index: usize,
+    origin: Origin,
     query: String,
     action: Action,
     source: ActivationSource,
@@ -102,10 +128,6 @@ fn request_is_current(
     window: &Window,
     cx: &gpui_kit::App,
 ) -> bool {
-    let effective = plugin_editor::effective_membership(
-        root.enabled_plugins.as_ref(),
-        root.plugin_membership_pending,
-    );
     root.tempfile_clear.current(request.serial, &request.lease)
         && !root.restart_admission.is_fenced()
         && window.is_window_active()
@@ -120,19 +142,7 @@ fn request_is_current(
             false,
         )
         && root.query.read(cx).value().as_str() == request.query
-        && exact_result_is_current(
-            &root.launcher_results,
-            request.generation,
-            request.index,
-            &request.query,
-            &request.action,
-        )
-        && current_provider(
-            &request.query,
-            &request.action,
-            effective.as_deref(),
-            root.enabled_capabilities.as_ref(),
-        )
+        && request.origin.current(root, &request.query, &request.action, window, cx)
 }
 
 impl RootWindow {
@@ -146,17 +156,36 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let effective = plugin_editor::effective_membership(
-            self.enabled_plugins.as_ref(),
-            self.plugin_membership_pending,
-        );
+        self.start_tempfile_clear_from(Origin::Search { generation, index }, query, action, source, window, cx);
+    }
+
+    pub(super) fn start_dashboard_tempfile_clear(
+        &mut self,
+        card: super::dashboard::TempfilesOrigin,
+        authority: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action) = multi_launcher::plugins::tempfile::clear_action("tmp clear") else { return; };
+        let query = self.query.read(cx).value().to_string();
+        self.start_tempfile_clear_from(Origin::Dashboard { card, authority }, query, action, ActivationSource::Dashboard, window, cx);
+    }
+
+    fn start_tempfile_clear_from(
+        &mut self,
+        origin: Origin,
+        query: String,
+        action: Action,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.external_launch.operation_pending()
             || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !window.is_window_active()
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-            || !exact_result_is_current(&self.launcher_results, generation, index, &query, &action)
-            || !current_provider(&query, &action, effective.as_deref(), self.enabled_capabilities.as_ref())
+            || !origin.current(self, &query, &action, window, cx)
         {
             return;
         }
@@ -166,8 +195,7 @@ impl RootWindow {
         let Some((serial, lease)) = self.tempfile_clear.begin() else { return; };
         let request = Request {
             serial,
-            generation,
-            index,
+            origin,
             query,
             action,
             source,
@@ -193,9 +221,14 @@ impl RootWindow {
         let visibility = self.root_visibility.clone();
         let admission = self.restart_admission.clone();
         let revision = request.revision;
+        let dashboard_authority = match &request.origin {
+            Origin::Search { .. } => None,
+            Origin::Dashboard { authority, .. } => Some(authority.clone()),
+        };
         let task = cx.background_executor().spawn(async move {
             multi_launcher::actions::tempfiles::prepare_checked_tempfile_clear_if(|| {
                 worker_lease.load(Ordering::Acquire)
+                    && dashboard_authority.as_ref().is_none_or(|live| live.load(Ordering::Acquire))
                     && !admission.is_fenced()
                     && current_foreground_identity() == Some(native.identity)
                     && json_utility::native_host_current(&visibility, revision, Some(native), false)
@@ -265,8 +298,12 @@ impl RootWindow {
             cx.notify();
             return;
         };
+        let catalog = match &request.origin {
+            Origin::Search { .. } => Arc::new(AtomicBool::new(true)),
+            Origin::Dashboard { authority, .. } => authority.clone(),
+        };
         let guard = external_launch::OmniGuard {
-            catalog: Arc::new(AtomicBool::new(true)),
+            catalog,
             lease: request.lease.clone(),
             effect_gate: Arc::new(external_launch::EffectGate::default()),
             visibility: self.root_visibility.clone(),
@@ -279,8 +316,7 @@ impl RootWindow {
             receipt,
             guard,
             request.serial,
-            request.generation,
-            request.index,
+            request.origin,
             request.query,
             request.source,
             window,
@@ -318,7 +354,8 @@ impl RootWindow {
             let cancel_focus = cancel_focus.clone();
             let dialog_focus = dialog_focus.clone();
             let key_owner = dialog_focus.clone();
-            dialog.title("Clear temporary files?")
+            let dashboard = matches!(&request.origin, Origin::Dashboard { .. });
+            dialog.title(if dashboard { "Clear temp files" } else { "Clear temporary files?" })
                 .keyboard(false)
                 .close_button(false)
                 .overlay_closable(false)
@@ -353,8 +390,15 @@ impl RootWindow {
                     .child(Label::new(if valid {
                         format!("Remove {count} direct file(s) from {path}? Nested folders and reparse entries will be kept.")
                     } else {
-                        "The temporary-file result changed. Cancel and search again.".to_owned()
+                        if dashboard {
+                            "The temporary-file result changed. Cancel and refresh."
+                        } else {
+                            "The temporary-file result changed. Cancel and search again."
+                        }.to_owned()
                     }))
+                    .when(dashboard, |dialog| dialog
+                        .child(Label::new("Triggered by dashboard"))
+                        .child(Label::new("This action cannot be undone.")))
                     .child(div().flex().gap_2()
                         .child(Button::new("tempfile-clear-cancel").label("Cancel").track_focus(&cancel_focus)
                             .on_click(move |_, window, cx| {
@@ -364,7 +408,7 @@ impl RootWindow {
                                     cx.notify();
                                 });
                             }))
-                        .child(Button::new("tempfile-clear-confirm").label("Clear").disabled(!valid)
+                        .child(Button::new("tempfile-clear-confirm").label(if dashboard { "Confirm" } else { "Clear" }).disabled(!valid)
                             .on_click(move |_, window, cx| {
                                 let _ = accept.update(cx, |root, cx| {
                                     if !request_is_current(root, &chosen, window, &**cx)
