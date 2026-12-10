@@ -683,6 +683,7 @@ fn todo_rows(
             .join(" ");
         rows = rows.child(
             div()
+                .id(format!("dashboard-todo-row-{index}"))
                 .flex()
                 .items_center()
                 .gap_2()

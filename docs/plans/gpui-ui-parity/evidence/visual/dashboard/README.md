@@ -36,3 +36,15 @@ The corrected startup executable (SHA-256 `B85078DAE4A977276103B808E8A9E84DFE34B
 The final menu correction (SHA-256 `E3E292C61EAF91C41EDBD23D40E62512A6DB622EA377C533A56EBF4BAF02F781`, over `e9e6c70a1`) applied Done after the popup closed. Beta was the only visible row and the summary stayed at one of two done. [Selecting Work with Done still active](gpui/todo-work-done.jpg) left zero of one done and no rows to show. These session filters left the Todo file byte-identical. Stock's per-row Open editor, widget-specific Properties and Jump Mode remain open.
 
 Locked `fast-dev` Nextest run `7347722e-ee6b-4b0f-9d7e-99e31bf644cc` passed both selected library tests. The Dashboard projection test verified totals across status filters and original row indices. The checked toggle test verified exact mutation in both directions, sibling preservation and stale-target refusal.
+
+### Multiple Todo rows with Windows accessibility
+
+The December 10 stable launcher SHA-256 `F8952497F605A4F7E96371551844612247BC7D66C20C443FB1A6EB201183C5B6` used a disposable Todo file SHA-256 `F94797242D684D00D3669A0D2BF7F20158C4F325B2EBE5B73C455F9614021353`. The two open tasks had the same label and distinct IDs, tags and priorities. Stock rendered both rows. Clicking the lower Home row opened Work in View Todos with the label-based Search text. The Todo file remained byte-identical. Stock passes the Dashboard snapshot index to a fresh Todo View read. Use distinct labels for ordinary paired acceptance and exact IDs for the duplicate-label safety check.
+
+The matching GPUI launcher exited during native startup with accessibility active. A diagnostic rerun confirmed the pinned GPUI duplicate node assertion. The startup regression is scoped separately from the per-row Open feature.
+
+- [Stock card](egui/dec10-dashboard-todo-row-egui-list.jpg)
+- [Clicked Home and saw Work](egui/dec10-dashboard-todo-row-egui-mis-target.jpg)
+- [Stock Search text](egui/dec10-dashboard-todo-row-egui-query.jpg)
+
+The repaired launcher SHA-256 `EA6F19C9536A9E0E47BF69C8488B49625BEB0DBB5CA436AFF0CF062D3E46C528` displayed both rows and closed cleanly. The GPUI launch log recorded accessibility activation. The same Todo file and settings began both runs. [Stock](egui/dec10-dashboard-todo-row-egui-aligned.jpg) [GPUI](gpui/dec10-dashboard-todo-row-gpui-aligned.jpg)
