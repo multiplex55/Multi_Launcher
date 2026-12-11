@@ -9,6 +9,7 @@ use multi_launcher::mkmacro::{
 
 mod action_draft;
 mod diagnostics;
+mod outline;
 mod authoring;
 pub(super) mod children;
 mod floating;
@@ -78,6 +79,7 @@ fn update_delay(
 const FILTER: usize = 0;
 const NAME: usize = 1;
 const FOLDER_NAME: usize = 2;
+const OUTLINE_FILTER: usize = 6;
 type FieldPair = (Entity<InputState>, InputTransferReceipt);
 
 #[derive(Clone)]
@@ -259,7 +261,8 @@ pub(super) struct Manager {
     action_editor: Option<Entity<children::Pane>>,
     status: Option<String>,
     pending: Option<Arc<()>>,
-    fields: [Entity<InputState>; 6],
+    fields: [Entity<InputState>; 7],
+    outline: outline::Outline,
     folder_operation: Option<folders::Operation>,
     collapsed_folders: std::collections::BTreeSet<u64>,
     folder_confirm_focus: FocusHandle,
@@ -332,7 +335,11 @@ impl Manager {
             action_editor: None,
             status: None,
             pending: None,
-            fields: std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx))),
+            fields: std::array::from_fn(|index| cx.new(|cx| {
+                let state = InputState::new(window, cx);
+                if index == OUTLINE_FILTER { state.placeholder("Filter outline") } else { state }
+            })),
+            outline: Default::default(),
             folder_operation: None,
             collapsed_folders: Default::default(),
             folder_confirm_focus: cx.focus_handle(),
@@ -1165,9 +1172,12 @@ impl Manager {
             return Err("The macro editor destination changed.".into());
         }
         let mut prepared = Vec::new();
-        for source in self.manager_inputs() {
+        for (index, source) in self.manager_inputs().into_iter().enumerate() {
             let value = source.read(cx).value();
-            let target = cx.new(|cx| InputState::new(window, cx).default_value(value));
+            let target = cx.new(|cx| {
+                let state = InputState::new(window, cx).default_value(value);
+                if index == OUTLINE_FILTER { state.placeholder("Filter outline") } else { state }
+            });
             let receipt = source
                 .read(cx)
                 .preflight_transfer_to(target.read(cx))
@@ -1333,15 +1343,19 @@ impl Manager {
         div()
             .id("mkmacro-list-actions")
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
-            .child(self.button(
-                "mkmacro-duplicate",
-                "Duplicate",
-                blocked,
-                cx,
-                |view, window, cx| view.duplicate_draft(window, cx),
-            ))
+            .child(
+                self.button(
+                    "mkmacro-duplicate",
+                    "Duplicate",
+                    blocked,
+                    cx,
+                    |view, window, cx| view.duplicate_draft(window, cx),
+                )
+                .small(),
+            )
             .child(
                 self.button(
                     "mkmacro-delete",
@@ -1350,6 +1364,7 @@ impl Manager {
                     cx,
                     |view, window, cx| view.request_delete(window, cx),
                 )
+                .small()
                 .track_focus(&self.delete_trigger_focus),
             )
             .into_any_element()
@@ -1423,7 +1438,8 @@ impl Manager {
         }
         div()
             .w(px(220.))
-            .flex_shrink_0()
+            .min_w(px(if self.outline.open { 104. } else { 178. }))
+            .flex_shrink(2.)
             .flex()
             .flex_col()
             .gap_2()
@@ -1520,6 +1536,7 @@ impl Manager {
             .when(self.property_presentation.show_sections(), |area| {
                 area.child(self.playback_properties_view(item, locked, cx))
             });
+        let inline_diagnostics = self.inline_diagnostics(item.id);
         let flat = step_fields::flat_step_rows(&item.steps);
         let table = div()
             .id("mkmacro-steps-table")
@@ -1612,11 +1629,10 @@ impl Manager {
                         format!("{mode} {}", payload.text.lines().next().unwrap_or_default()),
                     )
                 }
-                action if action.block_marker().is_some() => (
+                action => (
                     multi_launcher::gui::mkmacro_dialog::action_catalog::action_name(action),
                     multi_launcher::gui::mkmacro_dialog::action_catalog::action_details(action),
                 ),
-                _ => ("Other action", String::new()),
             };
             if let Some(disclosure) = &projection.block
                 && disclosure.collapsed
@@ -1656,7 +1672,17 @@ impl Manager {
             };
             let text = format!("{annotations}{label}{text}");
             let row = self.step_row(
-                item.id, step, projection, kind, text, status, locked, flat, breakpoints_locked, cx,
+                item.id,
+                step,
+                projection,
+                kind,
+                text,
+                status,
+                inline_diagnostics.step_badge(self, step.id, cx),
+                locked,
+                flat,
+                breakpoints_locked,
+                cx,
             );
             let id = step.id;
             rows = rows.child(
@@ -1697,6 +1723,7 @@ impl Manager {
             )
             .child(self.runtime_inspector(cx))
             .children(self.diagnostics_panel(cx))
+            .children(inline_diagnostics.macro_notices(cx))
             .child(
                 table.child(
                     div()
@@ -2090,7 +2117,8 @@ impl Manager {
             .min_h(px(0.))
             .gap_3()
             .child(list)
-            .child(properties)
+            .child(div().flex().flex_col().flex_1().min_w(px(409.)).min_h(px(0.)).child(properties))
+            .children((!self.draft.macros.is_empty()).then(|| self.outline_rail(cx)))
             .into_any_element()
     }
 }
@@ -2129,6 +2157,7 @@ impl Render for Manager {
         self.step_folds.reconcile(&self.draft, &self.step_table_epoch);
         self.sync_step_rows(window, cx);
         self.refresh_diagnostics(cx);
+        self.refresh_outline(cx);
         self.collapsed_folders
             .retain(|id| self.draft.folders.iter().any(|folder| folder.id == *id));
         let notice = self

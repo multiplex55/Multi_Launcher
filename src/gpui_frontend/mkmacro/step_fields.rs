@@ -711,6 +711,15 @@ Normal Run and macro hotkeys ignore breakpoints."
                     .id("value")
                     .when(single_line, |label| label.w_full().min_w_0().truncate()),
             );
+        Self::finish_step_cell(cell, receipt, commands, cx)
+    }
+
+    fn finish_step_cell(
+        cell: Stateful<Div>,
+        receipt: &RowReceipt,
+        commands: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if !commands {
             return cell.into_any_element();
         }
@@ -737,6 +746,8 @@ Normal Run and macro hotkeys ignore breakpoints."
         action: &str,
         step: &MkStep,
         projection: step_folding::Row,
+        diagnostic: Option<AnyElement>,
+        commands: bool,
         locked: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -744,6 +755,7 @@ Normal Run and macro hotkeys ignore breakpoints."
         let tooltip = title.clone();
         let marker = matches!(step.action.block_marker(),
             Some(multi_launcher::mkmacro::MkBlockMarker::Else | multi_launcher::mkmacro::MkBlockMarker::Close(_)));
+        let content_has_disclosure = projection.block.is_some();
         let mut content = div().flex().items_center().gap(px(2.));
         if let Some(disclosure) = projection.block {
             let receipt = receipt.clone();
@@ -781,7 +793,8 @@ Normal Run and macro hotkeys ignore breakpoints."
                     })),
             );
         }
-        StepColumn::Action
+        let caption_min = if diagnostic.is_some() && content_has_disclosure { 8. } else { 18. };
+        let cell = StepColumn::Action
             .size_cell(div().id("step-action"))
             .overflow_hidden()
             .tooltip(move |_, cx| {
@@ -791,18 +804,18 @@ Normal Run and macro hotkeys ignore breakpoints."
                 div()
                     .flex()
                     .flex_1()
-                    .min_w(px(18.))
+                    .min_w(px(caption_min))
                     .child(div().w(px((projection.depth.min(7) * 4) as f32)))
                     .child(
                         Label::new(title)
                             .id("value")
                             .flex_1()
-                            .min_w(px(18.))
+                            .min_w(px(caption_min))
                             .truncate()
                             .when(marker, |label| label.font_weight(FontWeight::SEMIBOLD)),
                     ),
-            ))
-            .into_any_element()
+            ).children(diagnostic));
+        Self::finish_step_cell(cell, receipt, commands, cx)
     }
 
     #[inline(never)]
@@ -814,6 +827,7 @@ Normal Run and macro hotkeys ignore breakpoints."
         action: &str,
         detail: String,
         status: &str,
+        diagnostic: Option<AnyElement>,
         locked: bool,
         flat: bool,
         breakpoints_locked: bool,
@@ -831,7 +845,7 @@ Normal Run and macro hotkeys ignore breakpoints."
             cx,
         );
         let striped = projection.visible_index % 2 == 0;
-        let action = if flat {
+        let action = if flat && diagnostic.is_none() {
             Self::step_cell(
                 "step-action",
                 StepColumn::Action,
@@ -841,7 +855,9 @@ Normal Run and macro hotkeys ignore breakpoints."
                 cx,
             )
         } else {
-            self.structured_action_cell(&receipt, action, step, projection, locked, cx)
+            self.structured_action_cell(
+                &receipt, action, step, projection, diagnostic, commands, locked, cx,
+            )
         };
         let detail = Self::step_cell(
             "step-detail",

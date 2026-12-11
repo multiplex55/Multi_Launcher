@@ -1,6 +1,6 @@
 use super::*;
 use multi_launcher::mkmacro::{
-    DiagnosticSeverity, MkDiagnostic, MonitorValidation, ValidationContext, analyze_document,
+    DiagnosticScope, DiagnosticSeverity, MkDiagnostic, MonitorValidation, ValidationContext, analyze_document,
     monitor_descriptors, validate_document_with_context,
 };
 use std::collections::BTreeMap;
@@ -15,6 +15,10 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    pub(super) fn revision(&self) -> &Arc<()> {
+        &self.revision
+    }
+
     pub(super) fn replace(&mut self, document: MkMacroDocument) {
         self.document = document;
         self.revision = Arc::new(());
@@ -196,6 +200,206 @@ impl ResultSet {
 
     fn current(&self, draft: &Draft) -> bool {
         Arc::ptr_eq(&self.revision, &draft.revision)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct InlineDiagnostics<'a> {
+    result: Option<&'a ResultSet>,
+    macro_rows: Vec<&'a Entry>,
+    step_rows: BTreeMap<u64, Vec<&'a Entry>>,
+}
+
+fn inline_severity(severity: DiagnosticSeverity, cx: &App) -> (&'static str, gpui::Hsla) {
+    let palette = appearance::current(cx).palette;
+    match severity {
+        DiagnosticSeverity::Fatal => ("Error", appearance::to_hsla(palette.error)),
+        DiagnosticSeverity::Warning => ("Warning", appearance::to_hsla(palette.warning)),
+    }
+}
+
+impl<'a> InlineDiagnostics<'a> {
+    fn from_result(result: Option<&'a ResultSet>, draft: &Draft, macro_id: u64) -> Self {
+        let mut inline = Self::default();
+        let Some(result) = result.filter(|result| result.current(draft)) else {
+            return inline;
+        };
+        inline.result = Some(result);
+        for entry in result.rows.iter() {
+            let finding = &entry.diagnostic;
+            if finding.scope != DiagnosticScope::Macro || finding.macro_id != macro_id {
+                continue;
+            }
+            if let Some(step_id) = finding.step_id {
+                inline.step_rows.entry(step_id).or_default().push(entry);
+            } else {
+                inline.macro_rows.push(entry);
+            }
+        }
+        inline
+    }
+
+    pub(super) fn step_badge(
+        &self,
+        view: &Manager,
+        step_id: u64,
+        cx: &mut Context<Manager>,
+    ) -> Option<AnyElement> {
+        let rows = self.step_rows.get(&step_id)?;
+        let first = rows.iter().find(|row| row.diagnostic.severity == DiagnosticSeverity::Fatal)
+            .unwrap_or(&rows[0]);
+        let (label, color) = inline_severity(first.diagnostic.severity, cx);
+        let findings = rows.iter().map(|row| row.tooltip.as_str()).collect::<Vec<_>>().join("\n\n");
+        let tooltip = format!("{label}\n{findings}");
+        let preferred_width = if first.diagnostic.severity == DiagnosticSeverity::Fatal { 34. } else { 52. };
+        let receipt = InlineBadgeReceipt {
+            macro_id: first.diagnostic.macro_id,
+            step_id,
+            mount: view.mount.clone(),
+            table_epoch: view.step_table_epoch.clone(),
+            result: self.result?.clone(),
+        };
+        let disabled = !view.authoring_unblocked()
+            || view.preserves_numeric_text(cx)
+            || view.pending_playback_value(cx);
+        Some(div()
+            .id("mkmacro-step-diagnostic")
+            .flex()
+            .items_center()
+            .w(px(preferred_width))
+            .min_w(px(9.))
+            .overflow_hidden()
+            .tooltip(move |_, cx| {
+                cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())).into()
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new("mkmacro-step-diagnostic-label")
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .h(px(20.))
+                    .px(px(0.))
+                    .accessibility_label(label)
+                    .tab_stop(!disabled)
+                    .disabled(disabled)
+                    .child(
+                        canvas(
+                            move |bounds, window, _| {
+                                let shape = |text: SharedString, window: &mut Window| {
+                                    let run = gpui::TextRun {
+                                        len: text.len(),
+                                        font: window.text_style().font(),
+                                        color,
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    };
+                                    window.text_system().shape_line(text, px(13.), &[run], None)
+                                };
+                                let line = shape(label.into(), window);
+                                if line.width() <= bounds.size.width {
+                                    line
+                                } else {
+                                    shape("!".into(), window)
+                                }
+                            },
+                            |bounds, line, window, cx| {
+                                let _ = line.paint(
+                                    bounds.origin, bounds.size.height, gpui::TextAlign::Left,
+                                    None, window, cx,
+                                );
+                            },
+                        )
+                        .w_full()
+                        .h(px(20.)),
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.reveal_inline_diagnostic(&receipt, window, cx);
+                    })),
+            )
+            .into_any_element())
+    }
+
+    pub(super) fn macro_notices(&self, cx: &App) -> Option<AnyElement> {
+        (!self.macro_rows.is_empty()).then(|| {
+            div().id("mkmacro-macro-diagnostic-notices")
+                .w_full()
+                .min_h(px(0.))
+                .max_h(px(44.))
+                .overflow_y_scroll()
+                .child(div().flex().flex_col().w_full().children(
+                    self.macro_rows.iter().enumerate().map(|(index, entry)| {
+                        let (label, color) = inline_severity(entry.diagnostic.severity, cx);
+                        let tooltip = entry.tooltip.clone();
+                        div()
+                            .id(("mkmacro-macro-diagnostic", index as u64))
+                            .w_full()
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())).into()
+                            })
+                            .child(Label::new(format!("{label} · {}", entry.diagnostic.message))
+                                .id("mkmacro-macro-diagnostic-label")
+                                .text_size(px(13.)).text_color(color)
+                                .w_full().min_w(px(0.)).truncate())
+                    }),
+                ))
+                .into_any_element()
+        })
+    }
+}
+
+impl Manager {
+    pub(super) fn inline_diagnostics(&self, macro_id: u64) -> InlineDiagnostics<'_> {
+        InlineDiagnostics::from_result(self.diagnostics.result.as_ref(), &self.draft, macro_id)
+    }
+}
+
+struct InlineBadgeReceipt {
+    macro_id: u64,
+    step_id: u64,
+    mount: utility_mount::MountReceipt,
+    table_epoch: Arc<()>,
+    result: ResultSet,
+}
+
+impl Manager {
+    fn reveal_inline_diagnostic(
+        &mut self,
+        receipt: &InlineBadgeReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected != Some(receipt.macro_id)
+            || !Arc::ptr_eq(&receipt.table_epoch, &self.step_table_epoch)
+            || !self.live(&receipt.mount, window)
+            || self.field_host != window.window_handle().window_id()
+            || !self.authoring_unblocked()
+            || window.has_active_dialog(cx)
+            || window.has_active_prompt()
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            || self.preserves_numeric_text(cx)
+            || self.pending_playback_value(cx)
+            || !receipt.result.current(&self.draft)
+            || !self.diagnostics.result.as_ref().is_some_and(|current| {
+                Arc::ptr_eq(&current.rows, &receipt.result.rows)
+            })
+        {
+            return;
+        }
+        let Some((macro_index, Some(step_index))) =
+            resolve_source(&self.draft, receipt.macro_id, Some(receipt.step_id))
+        else {
+            return;
+        };
+        let steps = &self.draft.macros[macro_index].steps;
+        if !self.step_folds.project(receipt.macro_id, steps, step_fields::flat_step_rows(steps))
+            .iter().any(|projection| projection.source_index == step_index)
+        {
+            return;
+        }
+        self.reveal_diagnostic_row((receipt.macro_id, receipt.step_id), window, cx);
+        cx.notify();
     }
 }
 
@@ -571,6 +775,65 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_inline_diagnostics_use_exact_macro_step_and_current_revision() {
+        let mut draft = Draft::default();
+        let entry = |scope, macro_id, step_id, severity| Entry {
+            diagnostic: MkDiagnostic {
+                scope,
+                macro_id,
+                step_id,
+                severity,
+                code: "test",
+                message: "witness".into(),
+                target_macro_id: None,
+                cycle_path: Vec::new(),
+            },
+            summary: String::new(),
+            tooltip: "witness\nCode: test".into(),
+        };
+        let result = ResultSet {
+            revision: draft.revision.clone(),
+            rows: vec![
+                entry(
+                    DiagnosticScope::Macro,
+                    7,
+                    Some(31),
+                    DiagnosticSeverity::Warning,
+                ),
+                entry(DiagnosticScope::Macro, 7, None, DiagnosticSeverity::Fatal),
+                entry(
+                    DiagnosticScope::Macro,
+                    9,
+                    Some(31),
+                    DiagnosticSeverity::Fatal,
+                ),
+                entry(
+                    DiagnosticScope::Document,
+                    7,
+                    None,
+                    DiagnosticSeverity::Fatal,
+                ),
+            ]
+            .into(),
+            environment_pending: false,
+        };
+        let visible = InlineDiagnostics::from_result(Some(&result), &draft, 7);
+        assert_eq!(visible.macro_rows.len(), 1);
+        assert_eq!(
+            visible.macro_rows[0].diagnostic.severity,
+            DiagnosticSeverity::Fatal
+        );
+        assert_eq!(visible.step_rows.len(), 1);
+        let step = &visible.step_rows[&31];
+        assert_eq!(step.len(), 1);
+        assert_eq!(step[0].diagnostic.severity, DiagnosticSeverity::Warning);
+        assert!(visible.step_rows.get(&32).is_none());
+        draft.replace(MkMacroDocument::default());
+        let stale = InlineDiagnostics::from_result(Some(&result), &draft, 7);
+        assert!(stale.macro_rows.is_empty() && stale.step_rows.is_empty());
+    }
 
     #[::core::prelude::v1::test]
     fn mkmacro_environment_refresh_rechecks_real_assets_and_retires_changed_sources() {
