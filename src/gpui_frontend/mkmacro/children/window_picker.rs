@@ -3,6 +3,8 @@ use multi_launcher::mkmacro::{
     MkWindowMatcher, validation::validate_window_matcher, windows::WindowCandidate,
 };
 
+mod screen;
+
 const WIDTH: f32 = 720.;
 const HEIGHT: f32 = 600.;
 const TITLE_HEIGHT: f32 = 43.;
@@ -26,9 +28,9 @@ const CRITERIA: [&str; 4] = [
     "Class",
 ];
 
-#[derive(Clone, Copy)]
 enum Phase {
     List,
+    ScreenPick(screen::ScreenPick),
     Preview,
 }
 
@@ -348,6 +350,15 @@ impl Picker {
         else {
             return;
         };
+        self.preview_candidate(row, window, cx);
+    }
+
+    fn preview_candidate(
+        &mut self,
+        row: WindowCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let exe = row.executable.trim();
         let executable = exe
             .rsplit(['/', '\\'])
@@ -372,7 +383,11 @@ impl Picker {
         self.preview_scroll = ScrollHandle::new();
         self.focus_index = None;
         self.error = None;
-        self.focus.focus(window, cx);
+        if window.is_window_active() {
+            self.focus.focus(window, cx);
+        } else {
+            self.focus_pending = true;
+        }
         cx.notify();
     }
 
@@ -396,6 +411,7 @@ impl Picker {
         let parent_host = self.destination.host;
         let picker_host = self.host;
         let popout = self.popout;
+        let restore_parent_activation = window.is_window_active();
         let root = self.root.clone();
         self.transition = true;
         window.defer(cx, move |window, app| {
@@ -454,7 +470,7 @@ impl Picker {
             let _ = root.update(app, |_, cx| cx.notify());
             if popout {
                 window.remove_window();
-                if matches!(returned, Ok(Ok(true))) {
+                if restore_parent_activation && matches!(returned, Ok(Ok(true))) {
                     let _ = parent_host.update(app, |_, window, _| window.activate_window());
                 }
             }
@@ -504,6 +520,10 @@ impl Picker {
         self.observe_inputs(cx);
         self.host = window.window_handle();
         self.window_mount = self.window_owner.attach();
+        if matches!(self.phase, Phase::ScreenPick(_)) {
+            self.phase = Phase::List;
+            self.error = None;
+        }
         self.focus_pending = true;
         self.transition = false;
         cx.notify();
@@ -625,8 +645,10 @@ impl Picker {
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Button {
         Button::new(id)
-            .label(label)
+            .accessibility_label(label)
+            .child(div().text_size(px(13.)).child(label))
             .small()
+            .h(px(28.))
             .disabled(!enabled)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.current(window, cx) {
@@ -653,6 +675,17 @@ impl Picker {
                     .min_w(px(0.))
                     .child(label)
             }))
+    }
+
+    fn footer(&self, cx: &App) -> gpui::Div {
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .pt_1()
+            .border_t_1()
+            .border_color(cx.theme().border)
     }
 
     fn list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -716,13 +749,23 @@ impl Picker {
                     .accessibility_id("mkmacro-picker-search")
                     .w_full(),
             )
-            .child(div().flex().child(self.button(
-                "refresh",
-                "Refresh",
-                !self.loading,
-                cx,
-                |view, _, cx| view.refresh(cx),
-            )))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        self.button("refresh", "Refresh", !self.loading, cx, |view, _, cx| {
+                            view.refresh(cx)
+                        }),
+                    )
+                    .child(self.button(
+                        "pick-from-screen",
+                        "Pick From Screen",
+                        true,
+                        cx,
+                        |view, window, cx| view.arm_screen_pick(window, cx),
+                    )),
+            )
             .child(
                 div()
                     .id("mkmacro-picker-column-headings")
@@ -730,9 +773,7 @@ impl Picker {
             )
             .child(rows)
             .child(
-                div()
-                    .flex()
-                    .gap_1()
+                self.footer(cx)
                     .child(self.button(
                         "choose",
                         "Choose Selected Window",
@@ -767,12 +808,15 @@ impl Picker {
                 .border_1()
                 .border_color(border)
                 .when(checked, |square| square.bg(accent).text_color(foreground))
+                .flex()
                 .items_center()
                 .justify_center()
+                .text_size(px(12.))
                 .child(if checked { "✓" } else { "" });
             fields = fields.child(
                 div()
                     .id(("mkmacro-picker-criterion-wrapper", index as u64))
+                    .h(px(56.))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -791,6 +835,9 @@ impl Picker {
                                             if view.current(window, cx) {
                                                 view.criteria[index] =
                                                     state == CheckboxState::Checked;
+                                                if index == 2 && view.criteria[2] {
+                                                    view.criteria[1] = false;
+                                                }
                                                 cx.notify();
                                             }
                                         });
@@ -798,11 +845,15 @@ impl Picker {
                             )
                             .child(
                                 Label::new(label)
-                                    .id(("mkmacro-picker-criterion-label", index as u64)),
+                                    .id(("mkmacro-picker-criterion-label", index as u64))
+                                    .text_size(px(13.)),
                             ),
                     )
                     .child(
                         Input::new(&self.input[index + 1])
+                            .small()
+                            .h(px(24.))
+                            .text_size(px(13.))
                             .accessibility_id(format!("mkmacro-picker-criterion-{index}"))
                             .w_full(),
                     ),
@@ -825,20 +876,23 @@ impl Picker {
                     .gap_2()
                     .overflow_y_scroll()
                     .track_scroll(&self.preview_scroll)
-                    .child(Label::new("Window Target").id("mkmacro-picker-preview-heading"))
+                    .child(
+                        Label::new("Window Target")
+                            .id("mkmacro-picker-preview-heading")
+                            .text_size(px(16.)),
+                    )
                     .child(fields.flex_shrink_0())
                     .child(
                         Label::new(format!("Process path: {}", self.process_path))
-                            .id("mkmacro-picker-process-path"),
+                            .id("mkmacro-picker-process-path")
+                            .text_size(px(13.)),
                     )
                     .children(error.as_ref().map(|message| {
                         Label::new(message.clone()).id("mkmacro-picker-validation")
                     })),
             )
             .child(
-                div()
-                    .flex()
-                    .gap_1()
+                self.footer(cx)
                     .child(
                         self.button("back", "Back / Retry", true, cx, |view, window, cx| {
                             view.phase = Phase::List;
@@ -881,9 +935,9 @@ impl Render for Picker {
             if let Some(index) = self.focus_index.take() {
                 self.input[index].focus_handle(cx).focus(window, cx);
             } else {
-                match self.phase {
+                match &self.phase {
                     Phase::List => self.input[0].focus_handle(cx).focus(window, cx),
-                    Phase::Preview => self.focus.focus(window, cx),
+                    Phase::ScreenPick(_) | Phase::Preview => self.focus.focus(window, cx),
                 }
             }
         }
@@ -894,8 +948,9 @@ impl Render for Picker {
         {
             self.focus_index = Some(index);
         }
-        let body = match self.phase {
+        let body = match &self.phase {
             Phase::List => self.list(cx),
+            Phase::ScreenPick(_) => self.screen_pick_view(cx),
             Phase::Preview => self.preview(cx),
         };
         div()
@@ -908,6 +963,7 @@ impl Render for Picker {
             .size_full()
             .min_h(px(0.))
             .p_2()
+            .pb(px(12.))
             .gap_1()
             .capture_action(
                 cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {

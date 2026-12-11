@@ -439,6 +439,11 @@ fn key_state() -> Keys {
     Keys::default()
 }
 
+pub(super) fn pointer_and_escape_buttons() -> (bool, bool) {
+    let keys = key_state();
+    (keys.left, keys.escape)
+}
+
 fn keyboard_position(action: PositionAction, space: CoordinateSpace) -> Result<MkPoint, String> {
     if action == PositionAction::Cancel {
         return Err("Position capture cancelled.".into());
@@ -448,7 +453,7 @@ fn keyboard_position(action: PositionAction, space: CoordinateSpace) -> Result<M
 }
 
 #[cfg(windows)]
-fn pointer_sample() -> Result<(MkPoint, usize), String> {
+pub(super) fn pointer_sample() -> Result<(MkPoint, usize), String> {
     use windows::Win32::{
         Foundation::POINT,
         UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetCursorPos, WindowFromPoint},
@@ -467,7 +472,7 @@ fn pointer_sample() -> Result<(MkPoint, usize), String> {
 }
 
 #[cfg(not(windows))]
-fn pointer_sample() -> Result<(MkPoint, usize), String> {
+pub(super) fn pointer_sample() -> Result<(MkPoint, usize), String> {
     Err("Position capture is available only on Windows.".into())
 }
 
