@@ -1163,6 +1163,7 @@ enum EditorIntent {
     Start,
     Next,
     CancelRun,
+    CancelReadyRun,
 }
 
 impl PasteSequencesView {
@@ -1314,6 +1315,8 @@ impl PasteSequencesView {
             EditorIntent::Start => self.start_playback(window, cx),
             EditorIntent::Next => self.control_playback(runtime::Control::Next, cx),
             EditorIntent::CancelRun => self.control_playback(runtime::Control::Cancel, cx),
+            // The button must supply the exact prepared playback it displayed.
+            EditorIntent::CancelReadyRun => return,
             EditorIntent::Rehost => {
                 self.restore_focus = window.focused(cx).filter(|focus| {
                     self.draft.name.focus_handle(cx) == *focus
@@ -1339,10 +1342,10 @@ impl PasteSequencesView {
     ) -> AnyElement {
         let receipt = self.receipt();
         let draft = self.draft.name.entity_id();
-        let run = matches!(intent, EditorIntent::Next | EditorIntent::CancelRun | EditorIntent::RunOnce | EditorIntent::Run)
+        let run = matches!(intent, EditorIntent::Next | EditorIntent::CancelRun | EditorIntent::CancelReadyRun | EditorIntent::RunOnce | EditorIntent::Run)
             .then(|| self.playback_generation(cx));
         let ready = match (&self.preview, intent) {
-            (preview::DraftPreview::Ready { identity, .. }, EditorIntent::Start) =>
+            (preview::DraftPreview::Ready { identity, .. }, EditorIntent::Start | EditorIntent::CancelReadyRun) =>
                 Some(identity.clone()),
             _ => None,
         };
@@ -1358,7 +1361,13 @@ impl PasteSequencesView {
                     && ready.as_ref().is_none_or(|ready| runtime::same_ready(&view.preview, ready))
                     && confirmation.as_ref().is_none_or(|shown| RemoveConfirmation::is_shown(shown, view.remove_confirmation.as_ref()))
                 {
-                    view.apply_intent(intent, window, cx);
+                    if matches!(intent, EditorIntent::CancelReadyRun) {
+                        if let (Some(ready), Some(Some(generation))) = (&ready, run) {
+                            view.cancel_ready_playback(ready, generation, window, cx);
+                        }
+                    } else {
+                        view.apply_intent(intent, window, cx);
+                    }
                 }
             }))
             .into_any_element()
@@ -1700,13 +1709,14 @@ impl PasteSequencesView {
         let run_disabled = self.draft.steps.is_empty() || self.ready_run_generation(cx).is_none();
         let run_once = self.button("paste-run-once", "Run Once", run_disabled, EditorIntent::RunOnce, cx);
         let run = self.button("paste-run", "Run", run_disabled, EditorIntent::Run, cx);
-        let (can_start, can_next, can_cancel, run_status) = self.playback_controls(cx);
+        let (can_start, can_next, can_cancel, ready_cancel, run_status) = self.playback_controls(cx);
         let named_preparing = self.root.upgrade().is_some_and(|root| {
             root.read(cx).named_paste.as_ref().is_some_and(named_run::NamedRun::preparing_in_editor)
         });
         let start = self.button("paste-start", "Start", !can_start, EditorIntent::Start, cx);
         let next = self.button("paste-next", "Next", !can_next, EditorIntent::Next, cx);
-        let cancel_run = self.button("paste-cancel-run", "Cancel Run", !can_cancel, EditorIntent::CancelRun, cx);
+        let cancel_run = self.button("paste-cancel-run", "Cancel Run", !can_cancel && !ready_cancel,
+            if ready_cancel { EditorIntent::CancelReadyRun } else { EditorIntent::CancelRun }, cx);
         let cancel = self.button(
             "paste-cancel-editor",
             "Cancel Editor",

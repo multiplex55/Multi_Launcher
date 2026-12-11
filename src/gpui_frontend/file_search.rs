@@ -17,6 +17,7 @@ mod filename_columns;
 mod floating;
 mod form;
 mod matching_modes;
+mod result_navigation;
 mod metadata_filters;
 mod refinement;
 mod request_filters;
@@ -2646,7 +2647,22 @@ impl Render for FileSearchView {
                     }
                 }),
             )
+            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::MoveUp, window, cx| {
+                if this.handle_result_direction(result_navigation::Direction::Previous, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::MoveDown, window, cx| {
+                if this.handle_result_direction(result_navigation::Direction::Next, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_result_arrow(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "enter" && event.keystroke.modifiers == Modifiers::default()
                     && !event.is_held && !this.rehosting {
                     let focused = this.visible_rows().map(|position| this.refinement.original_index(position))

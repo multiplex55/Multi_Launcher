@@ -5,6 +5,7 @@ use floating_workspace::{
 
 const TITLE_HEIGHT: f32 = 43.0;
 const COLLAPSED_WIDTH: f32 = 169.0;
+const DIAGNOSTICS_DISCLOSURE_GROWTH: f32 = 29.0;
 
 pub(in crate::gpui_frontend) const KEY: FloatingWindowKey = FloatingWindowKey::FileSearch;
 pub(in crate::gpui_frontend) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -179,6 +180,7 @@ pub(in crate::gpui_frontend) fn render_current_frame(
     let search = view.read(cx);
     let collapsed = search.collapsed;
     let expanded = search.mode_preferences.filters_expanded();
+    let diagnostics_expanded = search.diagnostics.expanded();
     let workspace_origin = root.root_scroll.bounds().origin;
     let workspace = &mut root.floating_workspace;
     // Stock Filters grows the attached surface to the bottom of the reference
@@ -187,6 +189,11 @@ pub(in crate::gpui_frontend) fn render_current_frame(
         let viewport = workspace.client_viewport_for(KEY)?;
         PreferredWindowSize {
             height: viewport.height.clamp(DEFAULT_SIZE.height, MAX_SIZE.height),
+            ..DEFAULT_SIZE
+        }
+    } else if diagnostics_expanded {
+        PreferredWindowSize {
+            height: DEFAULT_SIZE.height + DIAGNOSTICS_DISCLOSURE_GROWTH,
             ..DEFAULT_SIZE
         }
     } else {

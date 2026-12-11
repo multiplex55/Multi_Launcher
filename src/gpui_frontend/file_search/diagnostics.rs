@@ -48,6 +48,10 @@ impl DiagnosticsState {
         self.status = SearchStatus::Running;
     }
 
+    pub(super) fn expanded(&self) -> bool {
+        self.open
+    }
+
     pub(super) fn is_current_open(&self, revision: u64) -> bool {
         self.open && self.epoch.load(Ordering::Acquire) == revision
     }
@@ -171,7 +175,7 @@ impl FileSearchView {
                     .flex_col()
                     .items_start()
                     .gap(px(4.0))
-                    .pl(px(27.0));
+                    .pl(px(18.0));
                 let visibility_revision = self.root.upgrade().map(|root| {
                     root.read(cx)
                         .root_visibility
@@ -209,6 +213,8 @@ impl FileSearchView {
                     let mount = mount.clone();
                     controls = controls.child(
                         Button::new(id)
+                            .h(px(28.0))
+                            .px_2()
                             .tab_stop(true)
                             .track_focus(&focus)
                             .label(label)
@@ -257,6 +263,7 @@ impl FileSearchView {
             )
             .child(
                 Self::search_choice("file-search-diagnostics", false, cx)
+                    .px(px(3.0))
                     .tab_stop(true)
                     .track_focus(&toggle_focus)
                     .label(toggle_label)

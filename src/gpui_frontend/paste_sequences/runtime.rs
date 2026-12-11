@@ -362,12 +362,15 @@ impl PasteSequencesView {
             && root.can_start_named_paste()).then_some(root.paste_playback.generation)
     }
 
-    pub(super) fn playback_controls(&self, cx: &App) -> (bool, bool, bool, String) {
+    pub(super) fn playback_controls(&self, cx: &App) -> (bool, bool, bool, bool, String) {
         let Some(root) = self.root.upgrade() else {
-            return (false, false, false, self.preview.run_status().into());
+            return (false, false, false, false, self.preview.run_status().into());
         };
         let state = root.read(cx);
         let runtime = &state.paste_playback;
+        if self.preview.was_cancelled() && runtime.can_start() {
+            return (false, false, false, false, self.preview.run_status().into());
+        }
         let ready = match &self.preview {
             preview::DraftPreview::Ready { content, .. } => content.playback.as_ref(),
             _ => None,
@@ -402,7 +405,57 @@ impl PasteSequencesView {
         if let Some(error) = runtime.error {
             status.push_str(&format!(" · {error}"));
         }
-        (can_start, runtime.can_control(Control::Next), runtime.can_control(Control::Cancel), status)
+        (
+            can_start,
+            runtime.can_control(Control::Next),
+            runtime.can_control(Control::Cancel),
+            ready.is_some() && runtime.can_start(),
+            status,
+        )
+    }
+
+    pub(super) fn cancel_ready_playback(
+        &mut self,
+        identity: &Arc<()>,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.draft_blocked() || self.suspended
+            || self.editor_host != window.window_handle().window_id()
+            || !window.is_window_active() || window.has_active_dialog(cx)
+            || !self.owns_focus(window, cx)
+        {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else { return; };
+        let state = root.read(cx);
+        let host = self.host.window_id();
+        let native = if self.popout {
+            state.paste_sequences_popup.as_ref()
+                .filter(|popup| popup.window.window_id() == host && popup.native == self.native)
+                .and_then(|popup| popup.native)
+        } else {
+            state.native_window.filter(|_| {
+                state.root_window.is_some_and(|root| root.window_id() == host)
+                    && state.floating_workspace.mounted_identity(FLOATING_KEY)
+                        .is_some_and(|mount| self.floating_mount_is_current(mount))
+            })
+        };
+        if !state.paste_sequences.as_ref().is_some_and(|view| view.entity_id() == cx.entity_id())
+            || state.paste_playback.generation != generation
+            || !state.paste_playback.can_start()
+            || !native.is_some_and(|native| native_window_is_valid(native)
+                && current_foreground_identity() == Some(native.identity))
+        {
+            return;
+        }
+        self.reconcile_preview(cx);
+        if self.preview.cancel_ready(identity) {
+            self.defer_retire_preparation(cx);
+            self.clear_autostart_retry();
+            cx.notify();
+        }
     }
 
     pub(super) fn start_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {

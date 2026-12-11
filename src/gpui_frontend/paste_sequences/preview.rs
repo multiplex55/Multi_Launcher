@@ -48,6 +48,7 @@ pub(super) enum DraftPreview {
         content: ReferencePreviewReady,
         scroll: ScrollHandle,
         identity: Arc<()>,
+        cancelled: bool,
     },
     Preparing {
         token: Arc<()>,
@@ -67,7 +68,21 @@ impl DraftPreview {
             content,
             scroll: ScrollHandle::new(),
             identity: Arc::new(()),
+            cancelled: false,
         }
+    }
+
+    pub(super) fn was_cancelled(&self) -> bool {
+        matches!(self, Self::Ready { cancelled: true, .. })
+    }
+
+    pub(super) fn cancel_ready(&mut self, expected: &Arc<()>) -> bool {
+        let Self::Ready { identity, content, cancelled, .. } = self else { return false; };
+        if !take_prepared_for_cancel(identity, expected, &mut content.playback) {
+            return false;
+        }
+        *cancelled = true;
+        true
     }
 
     pub(super) fn preparing(&self) -> bool {
@@ -101,6 +116,7 @@ impl DraftPreview {
 
     pub(super) fn run_status(&self) -> &'static str {
         match self {
+            Self::Ready { cancelled: true, .. } => "Run status: Cancelled",
             Self::Ready { content, .. } if content.playback.is_some() =>
                 "Run status: Ready; no text has been pasted",
             Self::Ready { .. } => "Run status: Idle",
@@ -115,6 +131,15 @@ impl DraftPreview {
             _ => None,
         }
     }
+}
+
+fn take_prepared_for_cancel<T>(identity: &mut Arc<()>, expected: &Arc<()>, token: &mut Option<T>) -> bool {
+    if !Arc::ptr_eq(identity, expected) || token.take().is_none() {
+        return false;
+    }
+    // Reject any late autostart delivery tied to the old Ready preview.
+    *identity = Arc::new(());
+    true
 }
 
 impl PasteSequencesView {
@@ -433,6 +458,23 @@ mod tests {
     }
 
     #[test]
+    fn ready_cancel_takes_only_the_current_prepared_token_and_rotates_its_identity() {
+        let issued = Arc::new(());
+        let mut current = issued.clone();
+        let successor = Arc::new(());
+        let mut prepared = Some("ready");
+        assert!(!super::take_prepared_for_cancel(&mut current, &successor, &mut prepared));
+        assert_eq!(prepared, Some("ready"));
+        assert!(super::take_prepared_for_cancel(&mut current, &issued, &mut prepared));
+        assert!(!Arc::ptr_eq(&current, &issued));
+        assert!(prepared.is_none());
+        assert!(!super::take_prepared_for_cancel(&mut current, &issued, &mut prepared));
+        let mut idle = DraftPreview::Idle;
+        assert!(!idle.cancel_ready(&issued));
+        assert_eq!(idle.run_status(), "Run status: Idle");
+    }
+
+    #[test]
     fn paste_reference_preparing_rejects_retired_or_replaced_completion() {
         let draft = SequenceDraft::new("Draft", vec![Step::clipboard_history_reference("Record")]);
         let original = Arc::new(());
@@ -474,6 +516,7 @@ mod tests {
             },
             scroll: ScrollHandle::new(),
             identity: std::sync::Arc::new(()),
+            cancelled: false,
         };
 
         assert!(!preview.reconcile(Ok(draft.clone())));
