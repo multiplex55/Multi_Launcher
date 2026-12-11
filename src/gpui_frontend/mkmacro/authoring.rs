@@ -55,10 +55,13 @@ impl Manager {
         if self.preserves_numeric_text(cx) {
             return;
         }
-        self.sync_description_draft(cx);
         let Some(id) = self.selected.filter(|_| self.authoring_unblocked()) else {
             return;
         };
+        if !self.settle_playback_values(window, cx) {
+            return;
+        }
+        self.sync_description_draft(cx);
         match duplicate_macro(&mut self.draft, id) {
             Ok(Some(copy)) => {
                 self.status = None;

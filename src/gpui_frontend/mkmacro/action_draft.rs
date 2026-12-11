@@ -911,7 +911,7 @@ mod tests {
     #[test]
     fn mkmacro_mouse_drag_defaults_and_edits_endpoints_independently() {
         use super::{CLICK_COUNT, CLICK_X, CLICK_Y, DragEndpoint, ClickTarget,
-            MkClickWithinRegionPayload, ScreenRect, MkCoordinateTarget, MkMouseButton, MkMouseDragPayload, MkPoint};
+            MkCoordinateTarget, MkMouseButton, MkMouseDragPayload, MkPoint};
         let point = MkCoordinateTarget::Screen { point: MkPoint::default() };
         let stock = MkAction::MouseDrag(MkMouseDragPayload {
             from: point.clone(), to: point, button: MkMouseButton::Left, duration_ms: 400,

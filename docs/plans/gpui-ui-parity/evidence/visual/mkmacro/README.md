@@ -259,3 +259,9 @@ Stock opens with [compact properties](egui/dec11-mkmacro-egui-playback-compact.j
 
 - The final stable pair opened the [stock rectangle controls](egui/dec11-mkmacro-egui-region-default-final.jpg) and [GPUI controls](gpui/dec11-mkmacro-gpui-region-default-final.jpg). The same shield drag returned (1210,740,110,95) in [stock](egui/dec11-mkmacro-egui-region-selected-final.jpg) and [GPUI](gpui/dec11-mkmacro-gpui-region-selected-final.jpg), including all four digits of X. Both showed the same four outline strips on Preview.
 - GPUI [Escape](gpui/dec11-mkmacro-gpui-region-escape-final.jpg) retired the shield and left the editor and default rectangle intact. Paired authoring set Right, 2 clicks and 3 pixels padding in [stock](egui/dec11-mkmacro-egui-region-edited-final.jpg) and [GPUI](gpui/dec11-mkmacro-gpui-region-edited-final.jpg). The values survived GPUI [Pop Out](gpui/dec11-mkmacro-gpui-region-native-final.jpg), Dock and [cold reopen](gpui/dec11-mkmacro-gpui-region-cold-final.jpg).
+
+### Macro Properties Playback authoring
+
+- The paired cold reopen showed 125 percent, 23 ms and 7 px in [stock](egui/dec11-mkmacro-egui-playback-values-corrected.jpg) and [GPUI](gpui/dec11-mkmacro-gpui-playback-values-corrected.jpg). The final layout kept all digits visible at the [three upper limits](gpui/dec11-mkmacro-gpui-playback-limits-corrected.jpg).
+- The [speed rail drag](gpui/dec11-mkmacro-gpui-playback-slider-final.jpg) updated the numeric field. [Pop Out](gpui/dec11-mkmacro-gpui-playback-native-first.jpg) and Dock retained pending values. Switching to the [other macro](gpui/dec11-mkmacro-gpui-playback-witness-first.jpg) preserved its defaults. [Discard](gpui/dec11-mkmacro-gpui-playback-discard-final.jpg) left the saved bytes intact.
+- The settled region action appears on one line and exposes the [complete tooltip](gpui/dec11-mkmacro-gpui-region-action-truncated.jpg).

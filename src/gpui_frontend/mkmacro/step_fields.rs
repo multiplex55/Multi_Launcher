@@ -329,8 +329,8 @@ impl Manager {
         commands: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let details = id == "step-detail";
-        let tooltip = (details && !value.is_empty()).then(|| SharedString::from(value.clone()));
+        let single_line = matches!(id, "step-action" | "step-detail");
+        let tooltip = (single_line && !value.is_empty()).then(|| SharedString::from(value.clone()));
         let cell = div()
             .id(id)
             .w(px(width))
@@ -342,7 +342,7 @@ impl Manager {
                 })
             })
             .child(
-                Label::new(value).id("value").when(details, |label| {
+                Label::new(value).id("value").when(single_line, |label| {
                     label.w_full().min_w_0().truncate()
                 }),
             );

@@ -78,6 +78,9 @@ impl Manager {
         {
             return;
         }
+        if !self.settle_playback_values(window, cx) {
+            return;
+        }
         self.sync_description_draft(cx);
         if let Some(macro_id) = create_macro_in_folder(&mut self.draft, id) {
             if let Some(folder) = id {

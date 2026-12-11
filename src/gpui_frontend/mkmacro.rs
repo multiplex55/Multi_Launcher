@@ -13,6 +13,7 @@ pub(super) mod children;
 mod floating;
 mod folders;
 pub(super) mod playback;
+mod playback_properties;
 mod step_fields;
 pub(super) use children::{CATALOG_KEY, EDITOR_KEY};
 pub(super) use floating::{DEFAULT_SIZE, FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
@@ -91,6 +92,7 @@ impl DescriptionReceipt {
 enum ManagerFocus {
     Input(usize),
     Description,
+    PlaybackSlider,
     StepTable,
 }
 
@@ -236,6 +238,7 @@ pub(super) struct Manager {
     description: Entity<TextareaState>,
     description_subscription: Option<Subscription>,
     show_sections: bool,
+    playback_properties: playback_properties::Properties,
     child: Child,
     close_prompt: bool,
     delete_confirmation: Option<Arc<authoring::DeleteConfirmation>>,
@@ -250,7 +253,7 @@ pub(super) struct Manager {
     action_editor: Option<Entity<children::Pane>>,
     status: Option<String>,
     pending: Option<Arc<()>>,
-    fields: [Entity<InputState>; 3],
+    fields: [Entity<InputState>; 6],
     folder_operation: Option<folders::Operation>,
     collapsed_folders: std::collections::BTreeSet<u64>,
     folder_confirm_focus: FocusHandle,
@@ -301,6 +304,7 @@ impl Manager {
             description,
             description_subscription: None,
             show_sections: false,
+            playback_properties: Default::default(),
             child: Child::None,
             close_prompt: false,
             delete_confirmation: None,
@@ -404,6 +408,7 @@ impl Manager {
 
     pub(super) fn dirty(&self, cx: &App) -> bool {
         self.has_pending_numeric_text()
+            || self.pending_playback_value(cx)
             || self.selected().is_some_and(|item| {
                 item.description != self.description.read(cx).value().to_string()
             })
@@ -455,6 +460,7 @@ impl Manager {
         self.selected = selected;
         self.description_epoch = Arc::new(());
         self.watch_description(cx);
+        self.install_playback_properties(true, window, cx);
         let name = self
             .selected()
             .map(|item| item.name.clone())
@@ -483,6 +489,11 @@ impl Manager {
                 }
                 ManagerFocus::Description => {
                     self.description.focus_handle(cx).focus(window, cx);
+                }
+                ManagerFocus::PlaybackSlider => {
+                    if let Some(focus) = &self.playback_properties.slider_focus {
+                        focus.focus(window, cx);
+                    }
                 }
                 ManagerFocus::StepTable if self.step_selection.is_some() => {
                     self.step_table_focus.focus(window, cx);
@@ -742,11 +753,14 @@ impl Manager {
         .detach();
     }
 
-    fn save(&mut self, closing: bool, cx: &mut Context<Self>) {
+    fn save(&mut self, closing: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || self.fenced() {
             return;
         }
         self.sync_description_draft(cx);
+        if !self.settle_playback_values(window, cx) {
+            return;
+        }
         if !self.rows_valid(cx) {
             self.status = Some("Correct the invalid step settings before saving.".into());
             cx.notify();
@@ -1000,6 +1014,8 @@ impl Manager {
             Some(ManagerFocus::StepTable)
         } else if self.description.focus_handle(cx).is_focused(window) {
             Some(ManagerFocus::Description)
+        } else if self.playback_properties.slider_focus.as_ref().is_some_and(|focus| focus.is_focused(window)) {
+            Some(ManagerFocus::PlaybackSlider)
         } else {
             self.manager_inputs()
                 .iter()
@@ -1226,6 +1242,7 @@ impl Manager {
         self.transfer = None;
         self.field_host = window.window_handle().window_id();
         self.watch(cx);
+        self.install_playback_properties(false, window, cx);
         Ok(())
     }
 
@@ -1363,7 +1380,10 @@ impl Manager {
                         self.child != Child::None || self.close_prompt || pending_number,
                         cx,
                         move |view, window, cx| {
-                            if !view.preserves_numeric_text(cx) {
+                            if !view.preserves_numeric_text(cx)
+                                && view.draft.macros.iter().any(|item| item.id == id)
+                                && view.settle_playback_values(window, cx)
+                            {
                                 view.sync_description_draft(cx);
                                 view.select(Some(id), window, cx);
                             }
@@ -1433,7 +1453,11 @@ impl Manager {
             .upgrade()
             .and_then(|root| root.read(cx).mkmacro_playback.snapshot())
             .filter(|snapshot| snapshot.macro_id == Some(item.id));
-        area = area.child(self.identity_properties(item, locked, cx));
+        area = area
+            .child(self.identity_properties(item, locked, cx))
+            .when(self.show_sections, |area| {
+                area.child(self.playback_properties_view(item, locked, cx))
+            });
         let flat = step_fields::flat_step_rows(&item.steps);
         let mut table = div()
             .id("mkmacro-steps-table")
@@ -1884,7 +1908,7 @@ impl Manager {
                                 "Save",
                                 !self.rows_valid(cx),
                                 cx,
-                                |view, _, cx| view.save(true, cx),
+                                |view, window, cx| view.save(true, window, cx),
                             ))
                             .child(self.button(
                                 "mkmacro-close-discard",
@@ -1949,7 +1973,7 @@ impl Manager {
                 "Save",
                 scoped || self.baseline.is_none() || !self.dirty(cx) || !self.rows_valid(cx),
                 cx,
-                |view, _, cx| view.save(false, cx),
+                |view, window, cx| view.save(false, window, cx),
             ))
             .child(self.button(
                 "mkmacro-add-action",
@@ -2007,10 +2031,13 @@ impl Render for Manager {
                 .into_any_element();
         }
         if !self.rehosting {
+            self.ensure_playback_host(window, cx);
             if self.step_table_focus.is_focused(window) {
                 self.prior_focus = Some(ManagerFocus::StepTable);
             } else if self.description.focus_handle(cx).is_focused(window) {
                 self.prior_focus = Some(ManagerFocus::Description);
+            } else if self.playback_properties.slider_focus.as_ref().is_some_and(|focus| focus.is_focused(window)) {
+                self.prior_focus = Some(ManagerFocus::PlaybackSlider);
             } else if let Some(index) = self
                 .manager_inputs()
                 .iter()

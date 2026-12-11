@@ -188,6 +188,9 @@ impl Manager {
         let Some(permit) = self.admission.admit() else {
             return;
         };
+        if !self.settle_playback_values(window, cx) {
+            return;
+        }
         self.sync_description_draft(cx);
         let kind = match PreparedExplicitRun::required_kind(&self.draft, id) {
             Ok(kind) => kind,
