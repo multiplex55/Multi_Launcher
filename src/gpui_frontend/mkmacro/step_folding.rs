@@ -121,6 +121,21 @@ impl Folds {
         rows
     }
 
+    pub(super) fn expand_ancestors(&mut self, macro_id: u64, steps: &[MkStep], target: usize) {
+        if !self.collapsed.keys().any(|(owner, _)| *owner == macro_id) {
+            return;
+        }
+        let analysis = analyze_structure(steps);
+        for block in &analysis.blocks {
+            if block.opener_index < target
+                && target <= block.closer_index
+                && self.collapsed.get(&(macro_id, block.opener_id)) == Some(&BlockIdentity::from(block))
+            {
+                self.collapsed.remove(&(macro_id, block.opener_id));
+            }
+        }
+    }
+
     pub(super) fn toggle(&mut self, macro_id: u64, steps: &[MkStep], issued: &Disclosure) -> bool {
         if !has_unique_ids(steps) {
             return false;
@@ -211,6 +226,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 1, 4, 5, 6, 7]
         );
+    }
+
+    #[test]
+    fn mkmacro_diagnostic_navigation_expands_only_the_target_ancestors() {
+        let steps = steps([
+            MkAction::If(MkCondition::All { conditions: vec![] }),
+            MkAction::RepeatStart { count: 2 },
+            MkAction::Delay(Default::default()),
+            MkAction::RepeatEnd,
+            MkAction::EndIf,
+            MkAction::RepeatStart { count: 2 },
+            MkAction::Delay(Default::default()),
+            MkAction::RepeatEnd,
+        ]);
+        let mut folds = Folds::default();
+        let rows = folds.project(7, &steps, false);
+        for index in [1, 0, 5] {
+            assert!(folds.toggle(7, &steps, rows[index].block.as_ref().unwrap()));
+        }
+        folds.expand_ancestors(8, &steps, 2);
+        assert_eq!(folds.project(7, &steps, false).len(), 2);
+        folds.expand_ancestors(7, &steps, 2);
+        let visible = folds.project(7, &steps, false).into_iter().map(|row| row.source_index).collect::<Vec<_>>();
+        assert_eq!(visible, [0, 1, 2, 3, 4, 5]);
     }
 
     #[test]

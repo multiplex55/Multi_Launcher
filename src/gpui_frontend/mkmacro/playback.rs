@@ -267,7 +267,7 @@ impl Manager {
                 if !view.pending.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, &operation)) { return None; }
                 view.pending = None;
                 if saved {
-                    view.draft = baseline.document().as_ref().clone();
+                    view.draft.replace(baseline.document().as_ref().clone());
                     view.observed = Some(baseline.document().clone());
                 }
                 view.baseline = Some(baseline);

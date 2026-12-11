@@ -1,0 +1,698 @@
+use super::*;
+use multi_launcher::mkmacro::{
+    DiagnosticSeverity, MkDiagnostic, MonitorValidation, ValidationContext, analyze_document,
+    monitor_descriptors, validate_document_with_context,
+};
+use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
+
+/// Owns the authoring document and invalidates its analysis whenever a caller
+/// acquires mutable access. Read-only UI work does not scan or hash the draft.
+#[derive(Default)]
+pub(super) struct Draft {
+    document: MkMacroDocument,
+    revision: Arc<()>,
+}
+
+impl Draft {
+    pub(super) fn replace(&mut self, document: MkMacroDocument) {
+        self.document = document;
+        self.revision = Arc::new(());
+    }
+}
+
+impl Deref for Draft {
+    type Target = MkMacroDocument;
+
+    fn deref(&self) -> &Self::Target {
+        &self.document
+    }
+}
+
+impl DerefMut for Draft {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.revision = Arc::new(());
+        &mut self.document
+    }
+}
+
+struct Entry {
+    diagnostic: MkDiagnostic,
+    summary: String,
+    tooltip: String,
+}
+
+#[derive(Default)]
+pub(super) struct Diagnostics {
+    pending: Option<Arc<()>>,
+    result: Option<ResultSet>,
+    environment: Option<Arc<Environment>>,
+    refresh: Option<RefreshRequest>,
+    refreshing: bool,
+    expanded: bool,
+    opening: Arc<()>,
+    scroll: gpui_kit::UniformListScrollHandle,
+}
+
+#[derive(Clone)]
+struct ResultSet {
+    revision: Arc<()>,
+    rows: Arc<[Entry]>,
+    environment_pending: bool,
+}
+
+struct Environment {
+    document: MkMacroDocument,
+    findings: Vec<MkDiagnostic>,
+}
+
+impl Environment {
+    fn check(document: MkMacroDocument, store: &MkMacroStore, semantic: &[MkDiagnostic]) -> Self {
+        let monitors = monitor_descriptors();
+        let findings = validate_document_with_context(
+            &document,
+            ValidationContext {
+                asset_root: Some(&store.asset_root()),
+                monitors: match &monitors {
+                    Ok(monitors) => MonitorValidation::Available(monitors),
+                    Err(_) => MonitorValidation::EnumerationFailed,
+                },
+            },
+        )
+        .into_iter()
+        .filter(|finding| !semantic.contains(finding))
+        .collect();
+        Self { document, findings }
+    }
+
+    fn visible_in<'a>(
+        &'a self,
+        document: &'a MkMacroDocument,
+    ) -> impl Iterator<Item = MkDiagnostic> + 'a {
+        let exact = self.document == *document;
+        self.findings
+            .iter()
+            .filter(move |finding| {
+                exact || same_diagnostic_source(&self.document, document, finding)
+            })
+            .cloned()
+    }
+}
+
+fn same_diagnostic_source(
+    old: &MkMacroDocument,
+    current: &MkMacroDocument,
+    finding: &MkDiagnostic,
+) -> bool {
+    let Some((old_macro, old_step)) = resolve_source(old, finding.macro_id, finding.step_id) else {
+        return false;
+    };
+    let Some((macro_index, step_index)) =
+        resolve_source(current, finding.macro_id, finding.step_id)
+    else {
+        return false;
+    };
+    match (old_step, step_index) {
+        (Some(a), Some(b)) => {
+            old.macros[old_macro].steps[a].action == current.macros[macro_index].steps[b].action
+        }
+        (None, None) => old.macros[old_macro] == current.macros[macro_index],
+        _ => false,
+    }
+}
+
+struct RefreshRequest {
+    mount: utility_mount::MountReceipt,
+    host: WindowId,
+    revision: Arc<()>,
+    store: Arc<MkMacroStore>,
+    draft: MkMacroDocument,
+}
+
+impl RefreshRequest {
+    fn owned_by(&self, view: &Manager) -> bool {
+        view.mounted(self.host, view.popout)
+            && !view.rehosting
+            && self.mount.matches(&view.mount)
+            && Arc::ptr_eq(&self.revision, &view.draft.revision)
+            && view
+                .store
+                .as_ref()
+                .is_some_and(|store| Arc::ptr_eq(store, &self.store))
+    }
+}
+
+impl ResultSet {
+    #[cfg(test)]
+    fn analyze(document: MkMacroDocument, revision: Arc<()>) -> Self {
+        let semantic = analyze_document(&document).diagnostics;
+        Self::assemble(&document, revision, semantic, None)
+    }
+
+    fn assemble(
+        document: &MkMacroDocument,
+        revision: Arc<()>,
+        mut findings: Vec<MkDiagnostic>,
+        environment: Option<&Environment>,
+    ) -> Self {
+        let environment_pending = environment.is_some_and(|checked| checked.document != *document);
+        if let Some(environment) = environment {
+            for finding in environment.visible_in(document) {
+                if !findings.contains(&finding) {
+                    findings.push(finding);
+                }
+            }
+        }
+        let names: BTreeMap<_, _> = document
+            .macros
+            .iter()
+            .map(|item| (item.id, &item.name))
+            .collect();
+        let rows = findings
+            .into_iter()
+            .map(|diagnostic| {
+                let severity = match diagnostic.severity {
+                    DiagnosticSeverity::Fatal => "Error",
+                    DiagnosticSeverity::Warning => "Warning",
+                };
+                let owner = names
+                    .get(&diagnostic.macro_id)
+                    .map_or("Document", |name| name.as_str());
+                let summary = format!("{severity} · {owner}: {}", diagnostic.message);
+                let tooltip = format!("{}\nCode: {}", diagnostic.message, diagnostic.code);
+                Entry {
+                    diagnostic,
+                    summary,
+                    tooltip,
+                }
+            })
+            .collect();
+        Self {
+            revision,
+            rows,
+            environment_pending,
+        }
+    }
+
+    fn current(&self, draft: &Draft) -> bool {
+        Arc::ptr_eq(&self.revision, &draft.revision)
+    }
+}
+
+fn resolve_source(
+    document: &MkMacroDocument,
+    macro_id: u64,
+    step_id: Option<u64>,
+) -> Option<(usize, Option<usize>)> {
+    let mut owners = document
+        .macros
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.id == macro_id && macro_id != 0);
+    let (macro_index, item) = owners.next()?;
+    if owners.next().is_some() {
+        return None;
+    }
+    let Some(step_id) = step_id else {
+        return Some((macro_index, None));
+    };
+    let mut steps = item
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| step.id == step_id && step_id != 0);
+    let (step_index, _) = steps.next()?;
+    steps
+        .next()
+        .is_none()
+        .then_some((macro_index, Some(step_index)))
+}
+
+impl Manager {
+    pub(super) fn can_refresh_environment(&self) -> bool {
+        self.authoring_unblocked()
+            && self.store.is_some()
+            && self.diagnostics.refresh.is_none()
+            && !self.diagnostics.refreshing
+    }
+
+    fn environment_request(&self) -> Option<RefreshRequest> {
+        Some(RefreshRequest {
+            mount: self.mount.clone(),
+            host: self.host.window_id(),
+            revision: self.draft.revision.clone(),
+            store: self.store.as_ref()?.clone(),
+            draft: self.draft.clone(),
+        })
+    }
+
+    pub(super) fn request_environment_refresh(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_refresh_environment()
+            || !self.live(&self.mount, window)
+            || self.field_host != window.window_handle().window_id()
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || window.has_active_prompt()
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+        {
+            return;
+        }
+        self.diagnostics.refresh = self.environment_request();
+        self.refresh_diagnostics(cx);
+        cx.notify();
+    }
+
+    pub(super) fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if self.baseline.is_none() || self.rehosting || self.diagnostics.pending.is_some() {
+            return;
+        }
+        let refresh = self
+            .diagnostics
+            .refresh
+            .take()
+            .filter(|request| request.owned_by(self));
+        // Like stock, the first check on open captures the current environment.
+        let refresh = refresh.or_else(|| {
+            self.diagnostics
+                .environment
+                .is_none()
+                .then(|| self.environment_request())
+                .flatten()
+        });
+        if refresh.is_none()
+            && self
+                .diagnostics
+                .result
+                .as_ref()
+                .is_some_and(|result| result.current(&self.draft))
+        {
+            return;
+        }
+        let mount = self.mount.clone();
+        let host = self.host.window_id();
+        let previous_environment = self.diagnostics.environment.clone();
+        let (draft, revision, store) = match refresh {
+            Some(request) => (request.draft, request.revision, Some(request.store)),
+            None => (self.draft.clone(), self.draft.revision.clone(), None),
+        };
+        let checked_store = store.clone();
+        let token = Arc::new(());
+        self.diagnostics.refreshing = store.is_some();
+        self.diagnostics.pending = Some(token.clone());
+        cx.spawn(async move |manager, cx| {
+            let (result, fresh_environment) = cx
+                .background_executor()
+                .spawn(async move {
+                    let semantic = analyze_document(&draft).diagnostics;
+                    match store {
+                        Some(store) => {
+                            let environment =
+                                Arc::new(Environment::check(draft, &store, &semantic));
+                            let result = ResultSet::assemble(
+                                &environment.document,
+                                revision,
+                                semantic,
+                                Some(&environment),
+                            );
+                            (result, Some(environment))
+                        }
+                        None => (
+                            ResultSet::assemble(
+                                &draft,
+                                revision,
+                                semantic,
+                                previous_environment.as_deref(),
+                            ),
+                            None,
+                        ),
+                    }
+                })
+                .await;
+            let _ = manager.update(cx, |view, cx| {
+                if !view
+                    .diagnostics
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(pending, &token))
+                {
+                    return;
+                }
+                view.diagnostics.pending = None;
+                view.diagnostics.refreshing = false;
+                if view.mounted(host, view.popout)
+                    && !view.rehosting
+                    && mount.matches(&view.mount)
+                    && result.current(&view.draft)
+                    && checked_store.is_none_or(|checked| {
+                        view.store
+                            .as_ref()
+                            .is_some_and(|store| Arc::ptr_eq(store, &checked))
+                    })
+                {
+                    if let Some(environment) = fresh_environment {
+                        view.diagnostics.environment = Some(environment);
+                    }
+                    view.diagnostics.result = Some(result);
+                }
+                // Coalesce intervening edits and any queued Refresh checks into
+                // the next render's one immutable request.
+                if view.open {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn navigate_diagnostic(
+        &mut self,
+        index: usize,
+        issued: &ResultSet,
+        opening: &Arc<()>,
+        mount: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.diagnostics.expanded
+            || !Arc::ptr_eq(opening, &self.diagnostics.opening)
+            || !self.live(mount, window)
+            || self.field_host != window.window_handle().window_id()
+            || !self.authoring_unblocked()
+            || window.has_active_dialog(cx)
+            || window.has_active_prompt()
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            || self.preserves_numeric_text(cx)
+            || self.pending_playback_value(cx)
+            || !issued.current(&self.draft)
+            || !self
+                .diagnostics
+                .result
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&current.rows, &issued.rows))
+        {
+            return;
+        }
+        let Some(entry) = issued.rows.get(index) else {
+            return;
+        };
+        let macro_id = entry.diagnostic.macro_id;
+        let step_id = entry.diagnostic.step_id;
+        let Some((macro_index, step_index)) = resolve_source(&self.draft, macro_id, step_id) else {
+            return;
+        };
+        if self.selected != Some(macro_id) {
+            if self
+                .selected()
+                .is_some_and(|item| item.description != self.description.read(cx).value().as_str())
+            {
+                // Preserve the current text and wait for diagnostics for that draft.
+                self.sync_description_draft(cx);
+                cx.notify();
+                return;
+            }
+            self.select(Some(macro_id), window, cx);
+        }
+        if let (Some(step_id), Some(step_index)) = (step_id, step_index) {
+            self.step_folds.expand_ancestors(
+                macro_id,
+                &self.draft.macros[macro_index].steps,
+                step_index,
+            );
+            self.reveal_diagnostic_row((macro_id, step_id), window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn diagnostics_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let result = self.diagnostics.result.as_ref()?;
+        let notice = (result.current(&self.draft) && result.environment_pending).then(|| {
+            Label::new("External image and monitor checks need refresh.")
+                .id("mkmacro-environment-pending")
+                .text_size(px(13.))
+                .text_color(appearance::to_hsla(
+                    appearance::current(cx).palette.primary_text,
+                ))
+        });
+        if result.rows.is_empty() {
+            return notice.map(IntoElement::into_any_element);
+        }
+        let expanded = self.diagnostics.expanded;
+        let title = format!("Diagnostics ({})", result.rows.len());
+        let mount = self.mount.clone();
+        let header_mount = mount.clone();
+        let enabled = self.authoring_unblocked() && result.current(&self.draft);
+        let palette = appearance::current(cx).palette;
+        let error = appearance::to_hsla(palette.error);
+        let warning = appearance::to_hsla(palette.warning);
+        let mut panel = div()
+            .id("mkmacro-diagnostics")
+            .flex()
+            .flex_col()
+            .min_h(px(24.))
+            .w_full()
+            .child(
+                Button::new("mkmacro-diagnostics-toggle")
+                    .small()
+                    .ghost()
+                    .self_start()
+                    .h(px(24.))
+                    .px(px(4.))
+                    .label(format!("{} {title}", if expanded { "▼" } else { "▶" }))
+                    .accessibility_label(title)
+                    .tab_stop(true)
+                    .disabled(!self.authoring_unblocked())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.live(&header_mount, window)
+                            && view.authoring_unblocked()
+                            && !window.has_active_dialog(cx)
+                            && !window.has_active_prompt()
+                            && view.diagnostics.expanded == expanded
+                        {
+                            view.diagnostics.expanded = !expanded;
+                            view.diagnostics.opening = Arc::new(());
+                            cx.notify();
+                        }
+                    })),
+            );
+        if expanded {
+            let result = result.clone();
+            let count = result.rows.len();
+            let owner = cx.weak_entity();
+            let opening = self.diagnostics.opening.clone();
+            let list =
+                gpui_kit::uniform_list("mkmacro-diagnostics-rows", count, move |range, _, _| {
+                    range
+                        .filter_map(|index| {
+                            let entry = result.rows.get(index)?;
+                            let tooltip = entry.tooltip.clone();
+                            let owner = owner.clone();
+                            let issued = result.clone();
+                            let handler_mount = mount.clone();
+                            let opening = opening.clone();
+                            let color = match entry.diagnostic.severity {
+                                DiagnosticSeverity::Fatal => error,
+                                DiagnosticSeverity::Warning => warning,
+                            };
+                            Some(
+                                div()
+                                    .id(("mkmacro-diagnostic-row", index as u64))
+                                    .h(px(22.))
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                tooltip.clone(),
+                                            )
+                                        })
+                                        .into()
+                                    })
+                                    .child(
+                                        Button::new("mkmacro-diagnostic-source")
+                                            .ghost()
+                                            .small()
+                                            .h(px(22.))
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .justify_start()
+                                            .px(px(4.))
+                                            .disabled(!enabled || entry.diagnostic.macro_id == 0)
+                                            .accessibility_label(entry.summary.clone())
+                                            .child(
+                                                Label::new(entry.summary.clone())
+                                                    .id("mkmacro-diagnostic-caption")
+                                                    .text_size(px(13.))
+                                                    .text_color(color)
+                                                    .w_full()
+                                                    .min_w(px(0.))
+                                                    .truncate(),
+                                            )
+                                            .on_click(move |_, window, app| {
+                                                let _ = owner.update(app, |view, cx| {
+                                                    view.navigate_diagnostic(
+                                                        index,
+                                                        &issued,
+                                                        &opening,
+                                                        &handler_mount,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    ),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .track_scroll(&self.diagnostics.scroll)
+                .min_h(px(0.))
+                .h(px((count.saturating_mul(22)).min(150) as f32))
+                .w_full();
+            panel = panel.child(
+                div()
+                    .id("mkmacro-diagnostics-scroll")
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .min_h(px(0.))
+                    .w_full()
+                    .child(list)
+                    .vertical_scrollbar(&self.diagnostics.scroll),
+            );
+        }
+        Some(panel.children(notice).into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_environment_refresh_rechecks_real_assets_and_retires_changed_sources() {
+        use multi_launcher::mkmacro::{MkImagePayload, MkImageRef, MkWaitOptions};
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let mut document = MkMacroDocument::default();
+        let macro_id = add_macro(&mut document).unwrap();
+        document.macros[0].steps.push(MkStep {
+            id: 47,
+            enabled: true,
+            breakpoint: false,
+            repeat: 1,
+            delay_after_ms: 0,
+            metadata: Default::default(),
+            on_error: Default::default(),
+            action: MkAction::ImageFind(MkImagePayload {
+                image: MkImageRef::from_filename("witness.png"),
+                wait: MkWaitOptions {
+                    timeout_ms: 500,
+                    poll_interval_ms: 20,
+                },
+                region: Default::default(),
+                tolerance: 0,
+                alpha: Default::default(),
+                return_point: Default::default(),
+                not_found_policy: Default::default(),
+                outputs: Default::default(),
+            }),
+        });
+        let semantic = analyze_document(&document).diagnostics;
+        assert!(
+            !semantic
+                .iter()
+                .any(|finding| finding.code == "reference_image_missing")
+        );
+        let checked = Environment::check(document.clone(), &store, &semantic);
+        assert!(checked.findings.iter().any(|finding| {
+            finding.macro_id == macro_id
+                && finding.step_id == Some(47)
+                && finding.code == "reference_image_missing"
+        }));
+
+        let mut renamed = document.clone();
+        renamed.macros[0].name = "Renamed".into();
+        let merged = ResultSet::assemble(&renamed, Arc::new(()), semantic.clone(), Some(&checked));
+        assert!(merged.environment_pending);
+        assert!(
+            merged
+                .rows
+                .iter()
+                .any(|row| row.diagnostic.code == "reference_image_missing")
+        );
+        renamed.macros[0].steps[0].action = MkAction::Delay(Default::default());
+        assert!(
+            !checked
+                .visible_in(&renamed)
+                .any(|finding| finding.code == "reference_image_missing")
+        );
+
+        std::fs::create_dir_all(store.asset_root()).unwrap();
+        image::RgbaImage::new(1, 1)
+            .save(store.asset_root().join("witness.png"))
+            .unwrap();
+        let refreshed = Environment::check(document, &store, &semantic);
+        assert!(
+            !refreshed
+                .findings
+                .iter()
+                .any(|finding| finding.code == "reference_image_missing")
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_diagnostics_analyze_undeployed_draft_and_resolve_exact_step() {
+        let mut document = MkMacroDocument::default();
+        let id = add_macro(&mut document).unwrap();
+        document.macros[0].steps.push(MkStep {
+            id: 47,
+            enabled: true,
+            breakpoint: false,
+            repeat: 0,
+            delay_after_ms: 0,
+            metadata: Default::default(),
+            on_error: Default::default(),
+            action: MkAction::Delay(Default::default()),
+        });
+        let result = ResultSet::analyze(document.clone(), Arc::new(()));
+        assert!(result.rows.iter().any(|row| {
+            row.diagnostic.macro_id == id
+                && row.diagnostic.step_id == Some(47)
+                && row.tooltip.contains(row.diagnostic.code)
+        }));
+        assert_eq!(resolve_source(&document, id, Some(47)), Some((0, Some(0))));
+        let copy = document.macros[0].steps[0].clone();
+        document.macros[0].steps.push(copy);
+        assert_eq!(resolve_source(&document, id, Some(47)), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_diagnostics_reject_old_revisions_and_ambiguous_sources() {
+        let mut draft = Draft::default();
+        let result = ResultSet::analyze(draft.clone(), draft.revision.clone());
+        assert!(result.current(&draft));
+        let _read = draft.macros.len();
+        assert!(result.current(&draft));
+        draft.replace(
+            serde_json::from_value(serde_json::json!({
+                "macros": [
+                    { "id": 11, "name": "First", "steps": [] },
+                    { "id": 22, "name": "Second", "steps": [] }
+                ]
+            }))
+            .unwrap(),
+        );
+        assert!(!result.current(&draft));
+        assert_eq!(resolve_source(&draft, 22, None), Some((1, None)));
+        assert_eq!(resolve_source(&draft, 22, Some(50)), None);
+        let result = ResultSet::analyze(draft.clone(), draft.revision.clone());
+        draft.macros[0].id = 22;
+        assert!(!result.current(&draft));
+        assert_eq!(resolve_source(&draft, 22, None), None);
+        assert_eq!(resolve_source(&draft, 0, None), None);
+    }
+}

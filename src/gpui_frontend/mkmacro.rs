@@ -8,6 +8,7 @@ use multi_launcher::mkmacro::{
 };
 
 mod action_draft;
+mod diagnostics;
 mod authoring;
 pub(super) mod children;
 mod floating;
@@ -236,7 +237,8 @@ pub(super) struct Manager {
     observed: Option<Arc<MkMacroDocument>>,
     refresh_epoch: Arc<()>,
     description_epoch: Arc<()>,
-    draft: MkMacroDocument,
+    draft: diagnostics::Draft,
+    diagnostics: diagnostics::Diagnostics,
     selected: Option<u64>,
     description: Entity<TextareaState>,
     description_subscription: Option<Subscription>,
@@ -308,7 +310,8 @@ impl Manager {
             observed: None,
             refresh_epoch: Arc::new(()),
             description_epoch: Arc::new(()),
-            draft: MkMacroDocument::default(),
+            draft: Default::default(),
+            diagnostics: Default::default(),
             selected: None,
             description,
             description_subscription: None,
@@ -363,7 +366,9 @@ impl Manager {
                 cx.observe(field, move |view, field, cx| {
                     if index == NAME && view.authoring_unblocked() {
                         let value = field.read(cx).value().to_string();
-                        if let Some(item) = view.selected_mut() {
+                        if view.selected().is_some_and(|item| item.name != value)
+                            && let Some(item) = view.selected_mut()
+                        {
                             item.name = value;
                         }
                     }
@@ -392,7 +397,9 @@ impl Manager {
                     return;
                 }
                 let description = field.read(cx).value().to_string();
-                if assign_macro_description(&mut view.draft, receipt.macro_id, &description) {
+                if view.selected().is_some_and(|item| item.description != description)
+                    && assign_macro_description(&mut view.draft, receipt.macro_id, &description)
+                {
                     cx.notify();
                 }
             }));
@@ -406,7 +413,9 @@ impl Manager {
             return;
         };
         let description = self.description.read(cx).value().to_string();
-        let _ = assign_macro_description(&mut self.draft, macro_id, &description);
+        if self.selected().is_some_and(|item| item.description != description) {
+            let _ = assign_macro_description(&mut self.draft, macro_id, &description);
+        }
     }
 
     pub(super) fn mounted(&self, id: WindowId, popout: bool) -> bool {
@@ -429,7 +438,7 @@ impl Manager {
             || self
                 .baseline
                 .as_ref()
-                .is_some_and(|baseline| baseline.document().as_ref() != &self.draft)
+                .is_some_and(|baseline| baseline.document().as_ref() != &*self.draft)
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -642,7 +651,7 @@ impl Manager {
                             .update(cx, |root, _| root.mkmacro_store = Some(store.clone()));
                         view.store = Some(store.clone());
                         view.observed = Some(store.snapshot());
-                        view.draft = baseline.document().as_ref().clone();
+                        view.draft.replace(baseline.document().as_ref().clone());
                         view.step_table_epoch = Arc::new(());
                         view.baseline = Some(baseline);
                         view.status = None;
@@ -756,7 +765,7 @@ impl Manager {
                             );
                         }
                         Ok(fresh) => {
-                            view.draft = fresh.document().as_ref().clone();
+                            view.draft.replace(fresh.document().as_ref().clone());
                             view.step_table_epoch = Arc::new(());
                             view.baseline = Some(fresh);
                             view.select(view.selected, window, cx);
@@ -821,7 +830,7 @@ impl Manager {
                 let committed = result.is_ok();
                 match result {
                     Ok(saved) => {
-                        view.draft = saved.document().as_ref().clone();
+                        view.draft.replace(saved.document().as_ref().clone());
                         view.step_table_epoch = Arc::new(());
                         view.observed = Some(saved.document().clone());
                         view.baseline = Some(saved);
@@ -1455,6 +1464,7 @@ impl Manager {
                         .id("mkmacro-properties-empty"),
                 ))
                 .child(self.runtime_inspector(cx))
+                .children(self.diagnostics_panel(cx))
                 .into_any_element();
         };
         let breakpoint_header_color =
@@ -1686,6 +1696,7 @@ impl Manager {
                     .vertical_scrollbar(&self.property_scroll),
             )
             .child(self.runtime_inspector(cx))
+            .children(self.diagnostics_panel(cx))
             .child(
                 table.child(
                     div()
@@ -2031,6 +2042,13 @@ impl Manager {
             .gap_1()
             .child(self.rehost_button(cx))
             .child(self.button(
+                "mkmacro-refresh-checks",
+                "Refresh checks",
+                !self.can_refresh_environment(),
+                cx,
+                |view, window, cx| view.request_environment_refresh(window, cx),
+            ).tooltip("Check external image files and connected monitors"))
+            .child(self.button(
                 "mkmacro-save",
                 "Save",
                 scoped || self.baseline.is_none() || !self.dirty(cx) || !self.rows_valid(cx),
@@ -2110,6 +2128,7 @@ impl Render for Manager {
         }
         self.step_folds.reconcile(&self.draft, &self.step_table_epoch);
         self.sync_step_rows(window, cx);
+        self.refresh_diagnostics(cx);
         self.collapsed_folders
             .retain(|id| self.draft.folders.iter().any(|folder| folder.id == *id));
         let notice = self

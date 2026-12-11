@@ -383,6 +383,17 @@ fn exact_step(
 }
 
 impl Manager {
+    pub(super) fn reveal_diagnostic_row(&mut self, key: RowId, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_selection.replace([key.1]);
+        self.step_selection_epoch = Arc::new(());
+        self.step_reveal = Some(RowReveal {
+            row: self.step_row_receipt(key),
+            selection_epoch: self.step_selection_epoch.clone(),
+        });
+        self.prior_focus = Some(ManagerFocus::StepTable);
+        self.step_table_focus.focus(window, cx);
+    }
+
     fn step_row_receipt(&self, key: RowId) -> RowReceipt {
         RowReceipt {
             key,
