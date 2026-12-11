@@ -2,6 +2,7 @@ use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 
 mod floating;
+mod replacement;
 
 const WIDTH: f32 = 820.;
 const HEIGHT: f32 = 540.;
@@ -15,7 +16,9 @@ const MAX_SIZE: PreferredWindowSize = PreferredWindowSize { width: 2400., height
 pub(super) struct Find {
     pane: Option<Entity<Pane>>,
     retained_query: String,
+    retained_replacement: String,
     menu_epoch: Rc<std::cell::Cell<u64>>,
+    menu_trigger: Rc<RefCell<Option<FindMenuTrigger>>>,
     host_error: Option<String>,
     source: RefCell<Option<Matches>>,
     pub(super) reveal: Option<Arc<()>>,
@@ -25,6 +28,7 @@ pub(super) struct Find {
 enum Mode {
     Find,
     Jump,
+    Replace,
 }
 
 #[derive(Clone)]
@@ -91,7 +95,7 @@ impl Find {
         let needle = query.trim().to_lowercase();
         let indices = if needle.is_empty() {
             match mode {
-                Mode::Find => Arc::default(),
+                Mode::Find | Mode::Replace => Arc::default(),
                 Mode::Jump => (0..rows.rows.len()).collect::<Vec<_>>().into(),
             }
         } else {
@@ -117,6 +121,13 @@ impl Find {
             .as_ref()
             .is_some_and(|pane| pane.entity_id() == id)
     }
+}
+
+struct FindMenuTrigger {
+    opening: u64,
+    host: WindowId,
+    mount: utility_mount::MountReceipt,
+    focus: Option<FocusHandle>,
 }
 
 struct FindMenuCommand {
@@ -146,7 +157,7 @@ impl FindMenuCommand {
             if context_stack_has_primary(&window.context_stack(), "PopupMenu") {
                 return self.popup_focus.is_some() && self.popup_focus == focus;
             }
-            if focus == self.return_focus || view.owns_focus(window, cx) {
+            if focus == self.return_focus {
                 view.open_step_search(self.mode, window, cx);
             }
             false
@@ -173,11 +184,13 @@ pub(super) struct Pane {
     epoch: Arc<()>,
     navigation: Arc<()>,
     focus_query: bool,
+    focus_replacement: bool,
     escape_composition_press: bool,
     focus: FocusHandle,
     query: Entity<InputState>,
+    replacement: replacement::Replace,
     results_scroll: gpui_kit::UniformListScrollHandle,
-    subscription: Option<Subscription>,
+    subscriptions: Vec<Subscription>,
     _owner_subscription: Option<Subscription>,
 }
 
@@ -188,6 +201,7 @@ impl Pane {
         attached_host: AnyWindowHandle,
         mode: Mode,
         text: &str,
+        replacement: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -212,11 +226,13 @@ impl Pane {
             epoch: Arc::new(()),
             navigation: Arc::new(()),
             focus_query: true,
+            focus_replacement: false,
             escape_composition_press: false,
             focus: cx.focus_handle(),
             query,
+            replacement: replacement::Replace::new(replacement, window, cx),
             results_scroll: Default::default(),
-            subscription: None,
+            subscriptions: Vec::new(),
             _owner_subscription: owner_subscription,
         };
         pane.observe(cx);
@@ -224,7 +240,16 @@ impl Pane {
     }
 
     fn observe(&mut self, cx: &mut Context<Self>) {
-        self.subscription = Some(cx.observe(&self.query, |_, _, cx| cx.notify()));
+        self.subscriptions = [&self.query, &self.replacement.input].into_iter()
+            .map(|input| cx.subscribe(input, |pane, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    pane.replacement.reset_preview();
+                    cx.notify();
+                } else if matches!(event, InputEvent::Focus | InputEvent::Blur) {
+                    cx.notify();
+                }
+            }))
+            .collect();
     }
 
     fn adopt(
@@ -234,26 +259,27 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.host.window_id() != window.window_handle().window_id() {
-            let text = self.query.read(cx).value();
-            let query = cx.new(|cx| InputState::new(window, cx).default_value(text));
-            let transfer = self
-                .query
-                .read(cx)
-                .preflight_transfer_to(query.read(cx))
-                .map_err(|error| format!("Could not transfer the Step Search query: {error:?}."))?;
-            let transfer = self
-                .query
-                .read(cx)
-                .validate_transfer_to(query.read(cx), transfer)
-                .map_err(|error| format!("The Step Search query changed during transfer: {error:?}."))?;
-            self.query
-                .update(cx, |old, cx| {
-                    query.update(cx, |new, cx| {
-                        new.apply_prevalidated_transfer_from(old, transfer, cx)
+            let mut prepared = Vec::new();
+            for source in [&self.query, &self.replacement.input] {
+                let text = source.read(cx).value();
+                let target = cx.new(|cx| InputState::new(window, cx).default_value(text));
+                let transfer = source.read(cx).preflight_transfer_to(target.read(cx))
+                    .map_err(|error| format!("Could not transfer Step Search inputs: {error:?}."))?;
+                let transfer = source.read(cx).validate_transfer_to(target.read(cx), transfer)
+                    .map_err(|error| format!("Step Search inputs changed during transfer: {error:?}."))?;
+                prepared.push((source.clone(), target, transfer));
+            }
+            let mut installed = Vec::with_capacity(2);
+            for (source, target, receipt) in prepared {
+                source.update(cx, |source, cx| {
+                    target.update(cx, |target, cx| {
+                        target.apply_prevalidated_transfer_from(source, receipt, cx)
                     })
-                })
-                .map_err(|error| format!("Could not transfer the Step Search query: {error:?}."))?;
-            self.query = query;
+                }).map_err(|error| format!("Could not transfer Step Search inputs: {error:?}."))?;
+                installed.push(target);
+            }
+            self.query = installed[0].clone();
+            self.replacement.input = installed[1].clone();
             self.host = window.window_handle();
             self.observe(cx);
         }
@@ -274,7 +300,12 @@ impl Pane {
             && window.is_window_active()
             && manager.find.has_pane(id)
             && manager.search_parent_ready(cx)
-            && !self.query.read(cx).has_active_composition()
+            && !self.inputs_composing(cx)
+    }
+
+    fn inputs_composing(&self, cx: &App) -> bool {
+        self.query.read(cx).has_active_composition()
+            || (self.mode == Mode::Replace && self.replacement.input.read(cx).has_active_composition())
     }
 
     fn navigate(
@@ -380,6 +411,7 @@ impl Pane {
         let root = self.root.clone();
         let parent_mount = manager.read(cx).mount.clone();
         let query = self.query.read(cx).value().to_string();
+        let replacement = self.replacement.input.read(cx).value().to_string();
         let host = self.host;
         let native = self.native;
         let pane = cx.weak_entity();
@@ -412,6 +444,7 @@ impl Pane {
                     return None;
                 }
                 view.find.retained_query = query;
+                view.find.retained_replacement = replacement;
                 if !after_jump {
                     view.find.reveal = None;
                 }
@@ -461,7 +494,8 @@ impl Pane {
         let Some(owner) = self.manager.upgrade() else {
             return;
         };
-        if !search_window_clear(window, cx)
+        if self.replacement.is_pending()
+            || !search_window_clear(window, cx)
             || !self.admitted(owner.read(cx), cx.entity_id(), window, cx)
         {
             return;
@@ -470,6 +504,8 @@ impl Pane {
         let epoch = self.epoch.clone();
         let old = self.host;
         let was_native = self.native;
+        self.focus_replacement = self.mode == Mode::Replace
+            && self.replacement.input.focus_handle(cx).is_focused(window);
         self.transitioning = true;
         cx.notify();
         window.defer(cx, move |source, app| {
@@ -520,7 +556,7 @@ impl Pane {
         if !self.focus.contains_focused(window, cx) || !search_window_clear(window, cx) {
             return false;
         }
-        if self.query.read(cx).has_active_composition() {
+        if self.inputs_composing(cx) {
             self.escape_composition_press = true;
             return false;
         }
@@ -538,7 +574,10 @@ impl Pane {
     }
 
     fn advance(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.focus.contains_focused(window, cx) || !search_window_clear(window, cx) {
+        if self.mode == Mode::Replace
+            || !self.focus.contains_focused(window, cx)
+            || !search_window_clear(window, cx)
+        {
             return false;
         }
         let Some(manager) = self.manager.upgrade() else {
@@ -673,8 +712,10 @@ fn reveal_find(
             if view.mode != mode {
                 view.mode = mode;
                 view.navigation = Arc::new(());
+                view.replacement.reset_preview();
             }
             view.focus_query = true;
+            view.focus_replacement = false;
             if cross_host {
                 window.activate_window();
             }
@@ -744,12 +785,38 @@ fn open_native(pane: &Entity<Pane>, app: &mut App) -> Result<(), String> {
     }
 }
 
+fn search_input(
+    input: &Entity<InputState>,
+    label: &'static str,
+    disabled: bool,
+    window: &Window,
+    cx: &App,
+) -> Input {
+    let palette = appearance::current(cx).palette;
+    let border = if input.focus_handle(cx).is_focused(window) {
+        palette.focus
+    } else {
+        palette.control_border
+    };
+    Styled::h(
+        Input::new(input)
+            .small()
+            .focus_bordered(false)
+            .bg(appearance::to_hsla(palette.window_surface))
+            .border_color(appearance::to_hsla(border))
+            .text_size(px(13.))
+            .aria_label(label)
+            .disabled(disabled),
+        px(24.),
+    )
+}
+
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(manager) = self.manager.upgrade() else {
             return Empty.into_any_element();
         };
-        let (disabled, matches, primary, macro_name, query_empty, host_error) = {
+        let (disabled, matches, primary, macro_name, query_empty, host_error, replacement_stale) = {
             let owner = manager.read(cx);
             if self.host.window_id() != window.window_handle().window_id()
                 || !owner.find.has_pane(cx.entity_id())
@@ -759,7 +826,12 @@ impl Render for Pane {
             let query = self.query.read(cx).value();
             (
                 self.transitioning || !owner.search_parent_ready(cx),
-                owner.find.matches(&owner.draft, owner.selected, query.as_str(), self.mode),
+                owner.find.matches(
+                    &owner.draft,
+                    owner.selected,
+                    if self.mode == Mode::Replace { "" } else { query.as_str() },
+                    self.mode,
+                ),
                 owner.step_selection.primary,
                 owner.selected().map_or_else(
                     || "No macro selected".to_owned(),
@@ -767,11 +839,16 @@ impl Render for Pane {
                 ),
                 query.as_str().trim().is_empty(),
                 owner.find.host_error.clone(),
+                self.replacement_preview_stale(owner, cx),
             )
         };
         if self.focus_query && window.is_window_active() && !disabled {
             self.focus_query = false;
-            self.query.focus_handle(cx).focus(window, cx);
+            if self.mode == Mode::Replace && self.focus_replacement {
+                self.replacement.input.focus_handle(cx).focus(window, cx);
+            } else {
+                self.query.focus_handle(cx).focus(window, cx);
+            }
         }
         let position = matches
             .indices
@@ -864,6 +941,10 @@ impl Render for Pane {
         );
         let palette = appearance::current(cx).palette;
         let muted = cx.theme().muted_foreground;
+        let replacing = self.mode == Mode::Replace;
+        let query_label = if replacing { "Find text" } else { "Search" };
+        let replace_body = replacing.then(|| self.replacement_body(replacement_stale, disabled, window, cx));
+        let native_replace_height = (window.viewport_size().height - px(8.)).max(px(0.));
         div().id("mkmacro-step-search").role(Role::Group).aria_label("Step Search")
             .track_focus(&self.focus)
             .relative().size_full().min_h(px(0.)).flex().flex_col()
@@ -897,32 +978,35 @@ impl Render for Pane {
             }))
             .child(div().flex().flex_col().min_h(px(0.)).max_h_full().p_2().gap(px(3.))
                 .when(!self.native, |content| content.flex_1())
+                .when(self.native && replacing, |content| content.max_h(native_replace_height))
                 .when(self.native, |content| content
                     .bg(appearance::to_hsla(palette.window_surface))
                     .rounded(px(5.))
                     .border_1()
                     .border_color(appearance::to_hsla(palette.control_border)))
                 .child(Button::new("mkmacro-find-rehost").small().h(px(28.)).self_start()
-                    .label(if self.native { "Dock" } else { "Pop Out" }).disabled(disabled)
+                    .label(if self.native { "Dock" } else { "Pop Out" }).disabled(disabled || self.replacement.is_pending())
                     .on_click(cx.listener(|pane, _, window, cx| pane.rehost(window, cx))))
                 .child(Label::new(format!("Current macro: {macro_name}")).id("mkmacro-find-current")
                     .text_size(px(13.)).line_height(px(16.)))
-                .child(Label::new("Search").id("mkmacro-find-search-label")
+                .child(Label::new(query_label).id("mkmacro-find-search-label")
                     .text_size(px(13.)).line_height(px(16.)))
-                .child(Styled::h(Input::new(&self.query).small().text_size(px(13.)).aria_label("Search").disabled(disabled), px(24.)))
+                .child(search_input(&self.query, query_label, disabled, window, cx))
+                .children(replace_body)
+                .when(!replacing, |content| content
                 .child(Label::new("Search types, details, annotations, variables, text, and Call targets.").id("mkmacro-find-help").text_sm().text_color(muted))
                 .child(div().flex().items_center().gap_1()
                     .child(Label::new(count).id("mkmacro-find-count").text_size(px(13.)))
                     .child(button("mkmacro-find-previous", "Previous", false, cx))
                     .child(button("mkmacro-find-next", "Next", true, cx)))
                 .when(query_empty && self.mode == Mode::Find, |p| p.child(Label::new("Enter text to find matching steps.").id("mkmacro-find-empty").text_sm().text_color(muted)))
-                .children(host_error.map(|error| Label::new(error).id("mkmacro-find-host-error")
-                    .text_color(appearance::to_hsla(palette.error))))
                 .child(div().id("mkmacro-find-results-scroll").relative().flex().flex_col()
                     .h(results_height).min_h(px(0.))
                     .child(rows.track_scroll(&self.results_scroll).min_h(px(0.)).flex_1())
-                    .vertical_scrollbar(&self.results_scroll))
-                .child(close("mkmacro-find-close", "Close", cx).self_start()))
+                    .vertical_scrollbar(&self.results_scroll)))
+                .children(host_error.map(|error| Label::new(error).id("mkmacro-find-host-error")
+                    .text_color(appearance::to_hsla(palette.error))))
+                .child(close("mkmacro-find-close", if replacing { "Cancel" } else { "Close" }, cx).self_start()))
             .into_any_element()
     }
 }
@@ -944,23 +1028,56 @@ impl Manager {
     pub(super) fn step_search_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let owner = cx.weak_entity();
         let mount = self.mount.clone();
+        let enabled = self.search_parent_ready(cx);
         let menu_epoch = self.find.menu_epoch.clone();
+        let menu_trigger = self.find.menu_trigger.clone();
         let selected = self.selected;
-        Button::new("mkmacro-step-search-menu")
+        let record_focus = {
+            let mount = mount.clone();
+            let menu_epoch = menu_epoch.clone();
+            let menu_trigger = menu_trigger.clone();
+            let owner = owner.clone();
+            move |window: &mut Window, app: &mut App| {
+                if !enabled || !window.is_window_active() || !search_window_clear(window, app)
+                    || !owner.upgrade().is_some_and(|owner| {
+                        let view = owner.read(app);
+                        view.live(&mount, window) && view.selected == selected
+                            && view.search_parent_ready(app)
+                    })
+                {
+                    return;
+                }
+                *menu_trigger.borrow_mut() = Some(FindMenuTrigger {
+                    opening: menu_epoch.get(),
+                    host: window.window_handle().window_id(),
+                    mount: mount.clone(),
+                    focus: window.focused(app),
+                });
+            }
+        };
+        let keyboard_focus = record_focus.clone();
+        let dismiss_trigger = menu_trigger.clone();
+        let button = Button::new("mkmacro-step-search-menu")
             .small()
             .label("Edit steps")
-            .disabled(!self.search_parent_ready(cx))
-            .dropdown_menu(move |menu, window, app| {
-                let opening = menu_epoch.get().wrapping_add(1);
-                let return_focus = window.focused(app);
+            .disabled(!enabled)
+            .dropdown_menu(move |menu, window, _| {
+                let previous_opening = menu_epoch.get();
+                let opening = previous_opening.wrapping_add(1);
                 menu_epoch.set(opening);
+                let trigger = menu_trigger.borrow_mut().take().filter(|trigger| {
+                    trigger.opening == previous_opening
+                        && trigger.mount.matches(&mount)
+                        && trigger.host == window.window_handle().window_id()
+                });
                 let mut menu = menu;
-                for (label, mode) in [("Find  Ctrl+F", Mode::Find), ("Jump to Step  Ctrl+G", Mode::Jump)] {
+                for (label, mode) in [("Find  Ctrl+F", Mode::Find), ("Replace  Ctrl+H", Mode::Replace), ("Jump to Step  Ctrl+G", Mode::Jump)] {
                     let owner = owner.clone();
                     let mount = mount.clone();
-                    let return_focus = return_focus.clone();
+                    let return_focus = trigger.as_ref().map(|trigger| trigger.focus.clone());
                     menu = menu.item(
                         PopupMenuItem::new(label).on_click(move |_, window, app| {
+                            let Some(return_focus) = return_focus.clone() else { return; };
                             let command = FindMenuCommand {
                                 owner: owner.clone(),
                                 mount: mount.clone(),
@@ -968,7 +1085,7 @@ impl Manager {
                                 mode,
                                 opening,
                                 popup_focus: window.focused(app),
-                                return_focus: return_focus.clone(),
+                                return_focus,
                             };
                             window.on_next_frame(move |window, app| command.deliver(2, window, app));
                         }),
@@ -976,6 +1093,21 @@ impl Manager {
                 }
                 menu
             })
+            .on_open_change(move |open, _, _| {
+                if !open {
+                    dismiss_trigger.borrow_mut().take();
+                }
+            });
+        div().id("mkmacro-step-search-menu-trigger").flex()
+            .capture_any_mouse_down(move |event, window, app| {
+                if event.button == MouseButton::Left {
+                    record_focus(window, app);
+                }
+            })
+            .capture_action(move |_: &gpui_kit::base::actions::Confirm, window, app| {
+                keyboard_focus(window, app);
+            })
+            .child(button)
             .into_any_element()
     }
 
@@ -1025,7 +1157,8 @@ impl Manager {
         };
         let owner = cx.weak_entity();
         let query = self.find.retained_query.clone();
-        let pane = cx.new(|cx| Pane::new(owner.clone(), root.clone(), attached_host, mode, &query, window, cx));
+        let replacement = self.find.retained_replacement.clone();
+        let pane = cx.new(|cx| Pane::new(owner.clone(), root.clone(), attached_host, mode, &query, &replacement, window, cx));
         self.find.pane = Some(pane.clone());
         let source = window.window_handle().window_id();
         let mount = self.mount.clone();
@@ -1078,6 +1211,7 @@ impl Manager {
         if let Some(pane) = self.find.pane.take() {
             let state = pane.read(cx);
             self.find.retained_query = state.query.read(cx).value().to_string();
+            self.find.retained_replacement = state.replacement.input.read(cx).value().to_string();
             let native = state.native;
             let host = state.host;
             let root = state.root.clone();
@@ -1099,7 +1233,7 @@ impl Manager {
     }
 
     pub(super) fn open_jump_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.owns_focus(window, cx) {
+        if self.step_table_focus.is_focused(window) || self.focus.is_focused(window) {
             self.open_step_search(Mode::Jump, window, cx);
         }
     }
@@ -1119,11 +1253,12 @@ impl Manager {
             return false;
         }
         let mods = event.keystroke.modifiers;
-        if event.keystroke.key == "f"
+        if matches!(event.keystroke.key.as_str(), "f" | "h")
             && mods == (Modifiers { control: true, ..Modifiers::default() })
         {
             if !event.is_held {
-                self.open_step_search(Mode::Find, window, cx);
+                let mode = if event.keystroke.key == "h" { Mode::Replace } else { Mode::Find };
+                self.open_step_search(mode, window, cx);
             }
             return true;
         }
