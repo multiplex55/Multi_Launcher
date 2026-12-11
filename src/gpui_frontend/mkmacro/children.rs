@@ -64,6 +64,7 @@ impl Receipt {
 struct Editor {
     payload: action_draft::Payload,
     payload_field_count: usize,
+    repeat_intent: Option<repeat_authoring::Intent>,
     fields: Vec<Entity<InputState>>,
     text: Option<Entity<TextareaState>>,
     comment: Entity<TextareaState>,
@@ -122,7 +123,7 @@ enum CoordinateSelector {
 enum Action {
     Open(action_draft::Kind),
     Close,
-    Apply(MkAction, step_fields::Common, action_draft::StepSettings),
+    Apply(MkAction, step_fields::Common, action_draft::StepSettings, Option<repeat_authoring::Intent>),
 }
 
 #[derive(Clone)]
@@ -254,6 +255,7 @@ impl Pane {
         payload: action_draft::Payload,
         common: step_fields::Common,
         settings: action_draft::StepSettings,
+        repeat_intent: Option<repeat_authoring::Intent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -292,6 +294,7 @@ impl Pane {
         pane.editor = Some(Editor {
             payload,
             payload_field_count,
+            repeat_intent,
             fields,
             text,
             comment,
@@ -650,8 +653,18 @@ impl Pane {
                 }
                 match action {
                     Action::Open(kind) => manager.begin_action(None, kind, window, cx),
-                    Action::Apply(payload, common, settings) => {
-                        manager.apply_action(receipt, payload, common, settings, cx)
+                    Action::Apply(payload, common, settings, repeat_intent) => {
+                        if let Err(error) = manager.apply_action(receipt, payload, common, settings, repeat_intent, cx) {
+                            if let Some(pane) = manager.action_editor.as_ref() {
+                                pane.update(cx, |pane, cx| {
+                                    if let Some(editor) = pane.editor.as_mut() {
+                                        editor.error = Some(error);
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                            return;
+                        }
                     }
                     Action::Close => manager.dismiss_child(cx),
                 }
@@ -722,9 +735,10 @@ impl Pane {
                 (payload, common, settings)
             })
         });
+        let repeat_intent = editor.repeat_intent.clone();
         match result {
             Ok((payload, common, settings)) => {
-                self.deliver(Action::Apply(payload, common, settings), window, cx)
+                self.deliver(Action::Apply(payload, common, settings, repeat_intent), window, cx)
             }
             Err(error) => {
                 editor.error = Some(error.into());
@@ -759,7 +773,7 @@ impl Pane {
                 ),
             )
             .children(
-                [(0u64, "Keyboard & Text"), (2, "Mouse"), (1, "Timing")]
+                [(0u64, "Keyboard & Text"), (2, "Mouse"), (1, "Timing"), (3, "Logic")]
                     .into_iter()
                     .filter_map(|(index, heading)| {
                         let actions = action_draft::Kind::ALL
@@ -1608,6 +1622,14 @@ impl Pane {
                     self.mouse_drag_fields(cx)
                 } else if let action_draft::Payload::ClickWithinRegion(payload) = &delay.payload {
                     self.region_fields(payload, cx)
+                } else if matches!(delay.payload, action_draft::Payload::Repeat(_)) {
+                    let digits = delay.fields[0].read(cx).value().as_str().chars().take(7).count();
+                    div().id("mkmacro-repeat-count").flex().items_center().gap_1()
+                        .child(Label::new("Repeat count").id("mkmacro-repeat-count-label").text_size(px(13.)))
+                        .child(div().w(px(40. + 8. * digits.saturating_sub(3) as f32))
+                            .child(Input::new(&delay.fields[0]).small().h(px(28.)).text_size(px(13.))
+                                .aria_label("Repeat count").disabled(disabled)))
+                        .into_any_element()
                 } else if matches!(delay.payload, action_draft::Payload::MouseButton { .. }) {
                     self.mouse_button_fields(cx)
                 } else {

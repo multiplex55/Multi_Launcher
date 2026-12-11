@@ -3776,3 +3776,7 @@ Matched Browse and Meta captures verify the centered title, stock window surface
 ## P0.09 Consolidated Windows reconciliation
 
 The paired Windows pass compared Quick Notes Browse and Meta, Note Details, Links, Aliases, Backlinks, Render, Split and attached/native interactions. The [consolidated evidence](evidence/visual/note-editor/README.md#p009-consolidated-windows-reconciliation) records the verified corrections and open G12 criteria. Continue the prioritized daily-driver pass and keep the Notes visual follow-ups under G12. [Windowing](DAILY_DRIVER_WINDOWING.md) · [Execution directive](EXECUTION_DIRECTIVE.md)
+
+## G19 retained Step Search Replace and Repeat authoring
+
+Step Search Replace previews exact affected fields in the current draft and applies one field or the candidate through checked ownership. Repeat authors a complete block through the canonical mutation layer and edits the exact opener in the retained Action Editor. Paired Windows replay verified both save paths and cold GPUI readback. The compact Replace footer, stock Repeat catalog and marker commands, and wider G19 acceptance remain open. [Replace](VALIDATION_LOG.md#mkmacro-step-search-replace-and-exact-draft-application) · [Repeat](VALIDATION_LOG.md#mkmacro-repeat-authoring)

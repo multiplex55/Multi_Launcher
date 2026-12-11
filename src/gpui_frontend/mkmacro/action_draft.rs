@@ -72,10 +72,11 @@ pub(super) enum Kind {
     MouseDown,
     MouseUp,
     ClickWithinRegion,
+    Repeat,
 }
 
 impl Kind {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -89,6 +90,7 @@ impl Kind {
         Self::MouseDown,
         Self::MouseUp,
         Self::MouseScroll,
+        Self::Repeat,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -105,6 +107,7 @@ impl Kind {
             Self::MouseDown => 9,
             Self::MouseUp => 10,
             Self::ClickWithinRegion => 12,
+            Self::Repeat => 13,
         }
     }
     pub fn name(self) -> &'static str {
@@ -122,6 +125,7 @@ impl Kind {
             Self::MouseDown => "Mouse Down",
             Self::MouseUp => "Mouse Up",
             Self::ClickWithinRegion => "Click Within Region",
+            Self::Repeat => "Repeat",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -139,6 +143,7 @@ impl Kind {
             MkAction::MouseDown(_) => Some(Self::MouseDown),
             MkAction::MouseUp(_) => Some(Self::MouseUp),
             MkAction::ClickWithinRegion(_) => Some(Self::ClickWithinRegion),
+            MkAction::RepeatStart { .. } => Some(Self::Repeat),
             _ => None,
         }
     }
@@ -178,6 +183,7 @@ impl Kind {
             }),
             Self::MouseDown => MkAction::MouseDown(MkMouseButton::Left),
             Self::MouseUp => MkAction::MouseUp(MkMouseButton::Left),
+            Self::Repeat => MkAction::RepeatStart { count: 5 },
             Self::ClickWithinRegion => MkAction::ClickWithinRegion(MkClickWithinRegionPayload {
                 rect: ScreenRect::new(0, 0, 100, 100),
                 button: MkMouseButton::Left,
@@ -189,6 +195,7 @@ impl Kind {
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay => "Timing",
+            Self::Repeat => "Logic",
             Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
             Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
         }
@@ -597,6 +604,7 @@ pub(super) enum Payload {
     MouseMove(MouseMoveDraft),
     MouseDrag(MouseDragDraft),
     ClickWithinRegion(MkClickWithinRegionPayload),
+    Repeat(u32),
     MouseButton {
         edge: MouseButtonEdge,
         button: MkMouseButton,
@@ -634,6 +642,7 @@ impl Payload {
             MkAction::MouseMove(payload) => Self::MouseMove(MouseMoveDraft::new(&payload)),
             MkAction::MouseDrag(payload) => Self::MouseDrag(MouseDragDraft::new(&payload)),
             MkAction::ClickWithinRegion(payload) => Self::ClickWithinRegion(payload),
+            MkAction::RepeatStart { count } => Self::Repeat(count),
             MkAction::MouseDown(button) => Self::MouseButton { edge: MouseButtonEdge::Down, button },
             MkAction::MouseUp(button) => Self::MouseButton { edge: MouseButtonEdge::Up, button },
             _ => return None,
@@ -663,6 +672,7 @@ impl Payload {
             Self::MouseClick { draft, clicks } => draft.values(*clicks),
             Self::MouseMove(draft) => draft.values(),
             Self::MouseDrag(draft) => draft.values(),
+            Self::Repeat(count) => vec![count.to_string()],
             Self::ClickWithinRegion(payload) => [
                 payload.rect.x.to_string(),
                 payload.rect.y.to_string(),
@@ -698,6 +708,7 @@ impl Payload {
                     | Kind::MouseDown
                     | Kind::MouseUp
                     | Kind::ClickWithinRegion
+                    | Kind::Repeat
                     | Kind::MouseMove
                     | Kind::MouseDrag => {
                         return Err("The action type changed.");
@@ -727,6 +738,17 @@ impl Payload {
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
             Self::MouseDrag(draft) => draft.compose(fields),
+            Self::Repeat(_) => {
+                let [count] = fields else {
+                    return Err("Repeat count field changed.");
+                };
+                let count = region_number(
+                    count,
+                    1..=multi_launcher::mkmacro::editor_mutation::MAX_REPEAT_BLOCK_COUNT,
+                    "Repeat count must be a whole number from 1 to 1,000,000.",
+                )?;
+                Ok(MkAction::RepeatStart { count })
+            }
             Self::ClickWithinRegion(payload) => {
                 let [x, y, width, height, clicks, padding] = fields else {
                     return Err("Click Within Region fields changed.");
@@ -801,6 +823,23 @@ pub(super) fn compose_region_rect([x, y, width, height]: [&str; 4]) -> Result<Sc
     let rect = ScreenRect::new(coordinate(x)?, coordinate(y)?, dimension(width)?, dimension(height)?);
     rect.validate_capture().map_err(|_| "The screen rectangle is invalid.")?;
     Ok(rect)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_repeat_action_draft_keeps_count_defaults_and_bounds() {
+    assert_eq!(Kind::Repeat.category(), "Logic");
+    assert!(Kind::Repeat.matches_query("repeat"));
+    let default = Kind::Repeat.default_action();
+    assert_eq!(default, MkAction::RepeatStart { count: 5 });
+    let draft = Payload::from_action(default.clone()).unwrap();
+    assert_eq!(draft.values(), ["5"]);
+    assert_eq!(draft.compose(["5"]), Ok(default));
+    assert_eq!(draft.compose(["1000000"]), Ok(MkAction::RepeatStart { count: 1_000_000 }));
+    for invalid in ["", "0", "-1", "1000001", "2.5"] {
+        assert!(draft.compose([invalid]).is_err());
+    }
+    assert!(Kind::of(&MkAction::RepeatEnd).is_none());
 }
 
 #[cfg(test)]
@@ -1346,6 +1385,7 @@ mod tests {
                 | Kind::MouseDown
                 | Kind::MouseUp
                     | Kind::ClickWithinRegion
+                    | Kind::Repeat
                 | Kind::MouseMove
                     | Kind::MouseDrag => {
                     unreachable!()

@@ -18,6 +18,7 @@ pub(super) mod playback;
 mod playback_properties;
 mod properties_presentation;
 mod runtime_inspector;
+mod repeat_authoring;
 mod step_fields;
 mod step_folding;
 mod step_search;
@@ -912,6 +913,18 @@ impl Manager {
             return;
         };
         let macro_id = item.id;
+        let repeat_intent = if action == action_draft::Kind::Repeat {
+            match self.begin_repeat_intent(item, step) {
+                Ok(intent) => Some(intent),
+                Err(error) => {
+                    self.status = Some(error);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let (payload, common, settings) = if let Some(id) = step {
             let Some(step) = item.steps.iter().find(|step| step.id == id) else {
                 return;
@@ -946,7 +959,7 @@ impl Manager {
         let owner = cx.weak_entity();
         let root = self.root.clone();
         self.action_editor = Some(cx.new(|cx| {
-            children::Pane::editor(owner, root, receipt, payload, common, settings, window, cx)
+            children::Pane::editor(owner, root, receipt, payload, common, settings, repeat_intent, window, cx)
         }));
         self.child = phase;
         if let Some(pane) = self.action_editor.as_ref().map(Entity::downgrade) {
@@ -966,39 +979,40 @@ impl Manager {
         payload: MkAction,
         common: step_fields::Common,
         settings: action_draft::StepSettings,
+        repeat_intent: Option<repeat_authoring::Intent>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
         let Child::Editor { step, .. } = preview.origin else {
-            return;
+            return Ok(());
         };
         if !preview.matches(self.selected, self.child) {
-            return;
+            return Ok(());
         }
+        if matches!(&payload, MkAction::RepeatStart { .. }) || repeat_intent.is_some() {
+            self.apply_repeat_intent(
+                step, repeat_intent, repeat_authoring::authored_step(payload, common, settings),
+            )?;
+            self.step_table_epoch = Arc::new(());
+            self.dismiss_child(cx);
+            cx.notify();
+            return Ok(());
+        }
+
         let Some(item) = self.selected_mut() else {
-            return;
+            return Ok(());
         };
         if let Some(id) = step {
             let Some(step) = item.steps.iter_mut().find(|step| {
                 step.id == id
                     && action_draft::Kind::of(&step.action) == action_draft::Kind::of(&payload)
             }) else {
-                return;
+                return Ok(());
             };
             step.action = payload;
             common.apply(step);
             settings.apply(step);
         } else {
-            let mut new_step = MkStep {
-                id: 0,
-                enabled: true,
-                breakpoint: false,
-                repeat: common.repeat,
-                delay_after_ms: common.delay,
-                on_error: Default::default(),
-                metadata: Default::default(),
-                action: payload,
-            };
-            settings.apply(&mut new_step);
+            let new_step = repeat_authoring::authored_step(payload, common, settings);
             let added_index = item.steps.len();
             item.steps.push(new_step);
             repair_ids(&mut self.draft);
@@ -1014,6 +1028,7 @@ impl Manager {
         self.step_table_epoch = Arc::new(());
         self.dismiss_child(cx);
         cx.notify();
+        Ok(())
     }
 
     pub(super) fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {

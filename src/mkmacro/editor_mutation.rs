@@ -179,6 +179,121 @@ pub fn apply_mouse_scroll_notches(
     Ok(())
 }
 
+pub const MAX_REPEAT_BLOCK_COUNT: u32 = 1_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepeatBlockReceipt {
+    /// Physical order. These are the two rows the authoring UI selects.
+    pub boundary_ids: [u64; 2],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepeatBlockError {
+    InvalidMacro(u64),
+    InvalidOpener,
+    InvalidCount,
+    InvalidSelection,
+    InvalidStructure,
+    InvalidCandidate(String),
+    IdExhausted,
+}
+
+impl std::fmt::Display for RepeatBlockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidMacro(id) => write!(f, "Macro {id} is missing or ambiguous"),
+            Self::InvalidOpener => f.write_str("The authored action is not a Repeat opener"),
+            Self::InvalidCount => write!(f, "Repeat count must be from 1 to {MAX_REPEAT_BLOCK_COUNT}"),
+            Self::InvalidSelection => f.write_str("Repeat wrapping requires one contiguous selection in physical order"),
+            Self::InvalidStructure => f.write_str("The selection cuts through an existing block boundary or the macro has malformed structure"),
+            Self::InvalidCandidate(message) => f.write_str(message),
+            Self::IdExhausted => f.write_str("Two fresh step IDs are unavailable"),
+        }
+    }
+}
+impl std::error::Error for RepeatBlockError {}
+
+/// Append an empty Repeat pair or wrap the exact contiguous rows supplied in
+/// physical order. Existing marker pairs and their Else boundaries must remain
+/// well formed. Assign both IDs while retaining the authored opener settings.
+pub fn insert_repeat_block(
+    document: &mut MkMacroDocument,
+    macro_id: u64,
+    selected_step_ids: &[u64],
+    mut opener: MkStep,
+) -> Result<RepeatBlockReceipt, RepeatBlockError> {
+    let MkAction::RepeatStart { count } = &opener.action else {
+        return Err(RepeatBlockError::InvalidOpener);
+    };
+    if !(1..=MAX_REPEAT_BLOCK_COUNT).contains(count) {
+        return Err(RepeatBlockError::InvalidCount);
+    }
+    let mut targets = document.macros.iter().enumerate()
+        .filter(|(_, item)| macro_id != 0 && item.id == macro_id);
+    let (macro_index, original) = targets.next().ok_or(RepeatBlockError::InvalidMacro(macro_id))?;
+    if targets.next().is_some() {
+        return Err(RepeatBlockError::InvalidMacro(macro_id));
+    }
+
+    let steps = &original.steps;
+    let structure = analyze_structure(steps);
+    if unique_ids(steps).is_err() || steps.iter().any(|step| step.id == 0)
+        || !structure.diagnostics.is_empty()
+    {
+        return Err(RepeatBlockError::InvalidStructure);
+    }
+    let first = if let Some(first_id) = selected_step_ids.first() {
+        steps.iter().position(|step| step.id == *first_id).ok_or(RepeatBlockError::InvalidSelection)?
+    } else {
+        steps.len()
+    };
+    let last = first.checked_add(selected_step_ids.len()).ok_or(RepeatBlockError::InvalidSelection)?;
+    if !steps.get(first..last).is_some_and(|selected| {
+        selected.iter().map(|step| step.id).eq(selected_step_ids.iter().copied())
+    }) {
+        return Err(RepeatBlockError::InvalidSelection);
+    }
+
+    // When the existing and inserted markers have the same kind, a cut
+    // can appear balanced by pairing an old opener with the new closer.
+    // Compare the selected markers to their original pairs before insertion.
+    if steps[first..last].iter().any(|step| {
+        step.action.is_block_marker() && !structure.block_for_marker(step.id)
+            .is_some_and(|block| first <= block.opener_index && block.closer_index < last)
+    }) {
+        return Err(RepeatBlockError::InvalidStructure);
+    }
+
+    let last_used = document.macros.iter().flat_map(|item| &item.steps)
+        .map(|step| step.id).max().unwrap_or(0);
+    let closer = last_used.checked_add(2).ok_or(RepeatBlockError::IdExhausted)?;
+    opener.id = closer - 1;
+    let boundary_ids = [opener.id, closer];
+    let ending = MkStep {
+        id: closer,
+        enabled: true,
+        breakpoint: false,
+        repeat: 1,
+        delay_after_ms: 0,
+        on_error: Default::default(),
+        metadata: Default::default(),
+        action: MkAction::RepeatEnd,
+    };
+    let mut candidate = document.clone();
+    let candidate_steps = &mut candidate.macros[macro_index].steps;
+    candidate_steps.insert(last, ending);
+    candidate_steps.insert(first, opener);
+    // Evaluate the authored macro with real document references. Singleton
+    // compile would incorrectly report valid calls to sibling macros missing.
+    if let Some(error) = super::validate_document(&candidate, None).into_iter().find(|diagnostic| {
+        diagnostic.macro_id == macro_id && diagnostic.severity == super::DiagnosticSeverity::Fatal
+    }) {
+        return Err(RepeatBlockError::InvalidCandidate(error.message));
+    }
+    document.macros[macro_index].steps = std::mem::take(&mut candidate.macros[macro_index].steps);
+    Ok(RepeatBlockReceipt { boundary_ids })
+}
+
 /// Append a same-folder draft copy with fresh local step identities and no shortcut.
 pub fn duplicate_macro(document: &mut MkMacroDocument, id: u64) -> Result<Option<u64>, MutationError> {
     let Some(source) = document.macros.iter().find(|item| item.id == id) else { return Ok(None); };
@@ -894,6 +1009,115 @@ mod tests {
             step(70, MkAction::EndIf),
             delay(80),
         ]
+    }
+
+    fn repeat_document(steps: Vec<MkStep>) -> (MkMacroDocument, u64) {
+        let mut document = MkMacroDocument::default();
+        let selected = create_macro_in_folder(&mut document, None).unwrap();
+        create_macro_in_folder(&mut document, None).unwrap();
+        document.macros[0].steps = steps;
+        document.macros[1].steps = vec![delay(300_000)];
+        (document, selected)
+    }
+
+    fn repeat_opener(count: u32) -> MkStep {
+        step(987, MkAction::RepeatStart { count })
+    }
+
+    #[test]
+    fn repeat_block_append_allocates_checked_document_wide_boundary_ids() {
+        let (mut document, selected) = repeat_document(vec![delay(9)]);
+        let before = document.clone();
+        let mut opener = repeat_opener(MAX_REPEAT_BLOCK_COUNT);
+        opener.metadata.label = "Tight sequence".into();
+        opener.metadata.comment = "Retain authored opener details".into();
+        opener.metadata.bookmarked = true;
+        let receipt = insert_repeat_block(&mut document, selected, &[], opener.clone()).unwrap();
+        assert_eq!(receipt.boundary_ids, [300_001, 300_002]);
+        assert_eq!(document.macros[1], before.macros[1]);
+        let rows = &document.macros[0].steps;
+        assert_eq!(rows[0], before.macros[0].steps[0]);
+        opener.id = receipt.boundary_ids[0];
+        assert_eq!(rows[1], opener);
+        assert_eq!(rows[2].action, MkAction::RepeatEnd);
+        assert!(rows[2].enabled && !rows[2].breakpoint);
+        assert_eq!((rows[2].repeat, rows[2].delay_after_ms), (1, 0));
+        assert_eq!(rows[2].metadata, Default::default());
+        assert_eq!(rows[2].on_error, Default::default());
+    }
+
+    #[test]
+    fn repeat_block_wraps_a_complete_nested_unit_or_rows_inside_one_branch() {
+        let original = nested();
+        let (mut document, selected) = repeat_document(original.clone());
+        let receipt = insert_repeat_block(&mut document, selected, &[10, 20, 30, 40, 50, 60, 70], repeat_opener(5)).unwrap();
+        let rows = &document.macros[0].steps;
+        assert_eq!(rows[0], original[0]);
+        assert_eq!(&rows[2..9], &original[1..8]);
+        assert_eq!(rows[10], original[8]);
+        assert_eq!([rows[1].id, rows[9].id], receipt.boundary_ids);
+        let receipt = insert_repeat_block(&mut document, selected, &[30], repeat_opener(1)).unwrap();
+        let rows = &document.macros[0].steps;
+        let analysis = analyze_structure(rows);
+        assert!(analysis.diagnostics.is_empty());
+        assert_eq!(analysis.containing_block(30).unwrap().opener_id, receipt.boundary_ids[0]);
+    }
+
+    #[test]
+    fn repeat_block_validates_the_candidate_with_real_macro_references() {
+        use crate::mkmacro::MkCallMacroPayload;
+
+        let (mut document, selected) = repeat_document(vec![step(9, MkAction::Break)]);
+        let before = document.clone();
+        let error = insert_repeat_block(&mut document, selected, &[], repeat_opener(5)).unwrap_err();
+        assert_eq!(error, RepeatBlockError::InvalidCandidate("Break/Continue requires an enclosing loop".into()));
+        assert_eq!(document, before);
+        // Wrapping the control row itself gives it a valid loop scope.
+        assert!(insert_repeat_block(&mut document, selected, &[9], repeat_opener(5)).is_ok());
+
+        let (mut document, selected) = repeat_document(vec![delay(9)]);
+        let callee_id = document.macros[1].id;
+        document.macros[0].steps[0].action = MkAction::CallMacro(MkCallMacroPayload {
+            macro_id: callee_id,
+            ..Default::default()
+        });
+        assert!(insert_repeat_block(&mut document, selected, &[9], repeat_opener(5)).is_ok());
+        document.macros.remove(1);
+        let before = document.clone();
+        assert!(matches!(
+            insert_repeat_block(&mut document, selected, &[], repeat_opener(5)),
+            Err(RepeatBlockError::InvalidCandidate(_)),
+        ));
+        assert_eq!(document, before);
+    }
+
+    #[test]
+    fn repeat_block_rejects_cut_noncontiguous_stale_or_overflow_atomically() {
+        let (mut document, selected) = repeat_document(nested());
+        let before = document.clone();
+        for ids in [&[40, 50][..], &[10][..], &[20][..], &[40][..]] {
+            assert_eq!(insert_repeat_block(&mut document, selected, ids, repeat_opener(5)), Err(RepeatBlockError::InvalidStructure));
+            assert_eq!(document, before);
+        }
+        for ids in [&[90, 30][..], &[30, 20][..], &[300_000][..]] {
+            assert_eq!(insert_repeat_block(&mut document, selected, ids, repeat_opener(5)), Err(RepeatBlockError::InvalidSelection));
+            assert_eq!(document, before);
+        }
+        for count in [0, MAX_REPEAT_BLOCK_COUNT + 1] {
+            assert_eq!(insert_repeat_block(&mut document, selected, &[], repeat_opener(count)), Err(RepeatBlockError::InvalidCount));
+            assert_eq!(document, before);
+        }
+        assert_eq!(insert_repeat_block(&mut document, selected, &[], delay(5)), Err(RepeatBlockError::InvalidOpener));
+        assert_eq!(document, before);
+        document.macros[1].steps[0].id = u64::MAX - 1;
+        let before = document.clone();
+        assert_eq!(insert_repeat_block(&mut document, selected, &[], repeat_opener(5)), Err(RepeatBlockError::IdExhausted));
+        assert_eq!(document, before);
+        assert_eq!(insert_repeat_block(&mut document, 0, &[], repeat_opener(5)), Err(RepeatBlockError::InvalidMacro(0)));
+        document.macros[1].id = selected;
+        let before = document.clone();
+        assert_eq!(insert_repeat_block(&mut document, selected, &[], repeat_opener(5)), Err(RepeatBlockError::InvalidMacro(selected)));
+        assert_eq!(document, before);
     }
 
     #[test]
