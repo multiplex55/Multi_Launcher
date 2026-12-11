@@ -4,6 +4,7 @@ use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::timer_session::{TimerKind, TimerRow, TimerSession};
 mod authoring;
 mod picker;
+mod scrub;
 mod floating;
 pub(super) const WAIT: &str = "Wait for the Timer or Alarm operation to finish.";
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
@@ -112,6 +113,7 @@ pub(super) struct TimerView {
     picker_seconds: Entity<InputState>,
     _picker_subs: Vec<Subscription>,
     picker_parts: picker::Parts,
+    picker_scrub: Option<scrub::PickerScrub>,
     picker_projection: [String; 3],
     observed_duration: Option<String>,
     label: Entity<InputState>,
@@ -179,6 +181,7 @@ impl TimerView {
             picker_seconds: inputs.seconds,
             _picker_subs: picker_subs,
             picker_parts: picker::Parts::default(),
+            picker_scrub: None,
             picker_projection: Default::default(),
             observed_duration: None,
             label: inputs.label,
@@ -214,6 +217,7 @@ impl TimerView {
         }
         self.collapsed = false;
         self.picker_parts = picker::Parts::default();
+        self.picker_scrub = None;
         self.picker_projection = Default::default();
         self.observed_duration = None;
         self.duration.update(cx, |input, cx| input.set_value("", window, cx));
@@ -400,14 +404,26 @@ impl TimerView {
         let current = self.duration.read(cx).value().to_string();
         let text = if self.alarm { picker::alarm_text(parts, &current) } else { Some(picker::timer_text(parts)) };
         let Some(text) = text else { if report { self.feedback = Some("Enter a valid alarm date and time first.".into()); cx.notify(); } return false; };
+        self.commit_picker_projection(parts, [hours, minutes, seconds], text, window, cx);
+        true
+    }
+
+    fn commit_picker_projection(
+        &mut self,
+        parts: picker::Parts,
+        values: [String; 3],
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.picker_parts = parts;
-        self.picker_projection = [hours, minutes, seconds];
+        self.picker_projection = values;
         self.observed_duration = Some(text.clone());
         self.duration.update(cx, |input, cx| input.set_value(text, window, cx));
         self.feedback = None;
         cx.notify();
-        true
     }
+
     fn picker_changed(&self, cx: &App) -> bool {
         picker::fields_changed(&self.picker_projection, [self.picker_hours.read(cx).value().as_str(),
             self.picker_minutes.read(cx).value().as_str(), self.picker_seconds.read(cx).value().as_str()], self.alarm)

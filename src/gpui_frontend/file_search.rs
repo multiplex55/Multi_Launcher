@@ -3,23 +3,27 @@ use super::*;
 use gpui_kit::{KeyUpEvent, base::Selectable};
 use multi_launcher::file_search::{
     coordinator::SearchCoordinator,
-    matching::filename_match_quality_label,
     model::{
         ContentFileResult, ContentMatch, FileKind, FileSearchResultKey, FilenameResult, PathIdentity,
-        SearchBackend, SearchDiagnostic, SearchEvent, SearchId, SearchKind, SearchResult, SearchStatus,
+        SearchEvent, SearchId, SearchKind, SearchResult, SearchStatus,
     },
-    request::{RequestInput, RootScope, build_request},
+    request::{RequestInput, RootScope},
     settings::FileSearchSettings,
 };
 
+mod diagnostics;
+mod export_results;
+mod filename_columns;
 mod floating;
 mod form;
 mod matching_modes;
+mod metadata_filters;
 mod refinement;
 mod request_filters;
 
 static NEXT_FILE_SEARCH_INSTANCE: AtomicU64 = AtomicU64::new(1);
 mod row_menu;
+mod result_sort;
 pub(super) use floating::{
     DEFAULT_SIZE as FLOATING_DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE as FLOATING_MAX_SIZE,
     MIN_SIZE as FLOATING_MIN_SIZE, render_current_frame,
@@ -142,6 +146,14 @@ impl SelectionReceipt {
     }
 }
 
+fn manual_arrival_defers_entry_focus(
+    rehosting: bool, manual: bool, destination: Option<&utility_mount::MountReceipt>,
+    current: &utility_mount::MountReceipt,
+) -> bool {
+    rehosting && manual
+        && destination.is_some_and(|mount| mount.is_current() && mount.matches(current))
+}
+
 fn installed_preview_source_current(
     installed_source: Option<&SelectionReceipt>,
     current_child: bool,
@@ -187,12 +199,14 @@ fn match_excerpt(found: &ContentMatch) -> String {
     excerpt
 }
 
-fn append_content_rows(rows: &mut Vec<ContentRow>, occurrences: &mut HashMap<(PathIdentity, usize, usize, usize), usize>, file: ContentFileResult) {
+fn append_content_rows(rows: &mut Vec<ContentRow>, occurrences: &mut HashMap<(PathIdentity, usize, usize, usize), usize>, mut file: ContentFileResult) -> result_sort::ContentGroup {
     let identity = PathIdentity::from_path(&file.path);
     let heading = format!("{} — {} · {} matches{}", file.file_name, file.path.display(), file.total_matches,
         if file.truncated { " (per-file limit reached)" } else { "" });
     let group_start = rows.len();
-    for found in file.matches {
+    let matches = std::mem::take(&mut file.matches);
+    let count = matches.len();
+    for found in matches {
         let count = occurrences.entry((identity.clone(), found.line_number, found.byte_start, found.byte_end)).or_default();
         let occurrence = *count;
         *count = count.saturating_add(1);
@@ -200,6 +214,7 @@ fn append_content_rows(rows: &mut Vec<ContentRow>, occurrences: &mut HashMap<(Pa
             byte_start: found.byte_start, byte_end: found.byte_end, occurrence };
         rows.push(ContentRow { path: file.path.clone(), key, found, heading: heading.clone(), group_start });
     }
+    result_sort::ContentGroup { file, count }
 }
 
 struct SearchSource {
@@ -266,6 +281,9 @@ pub(super) struct FileSearchView {
     pub(super) popout: bool,
     pub(super) rehosting: bool,
     pub(super) presentation_error: Option<String>,
+    pub(super) host_rehost_error: Option<String>,
+    manual_rehost: bool,
+    manual_destination_focus: Option<(utility_mount::MountReceipt, Option<FocusHandle>)>,
     pub(super) geometry_error: Option<String>,
     pub(super) activation_revision: Arc<AtomicU64>,
     pending_popup_typed: Option<(ScopedReceipt, utility_mount::MountReceipt, Arc<AtomicBool>, Arc<AtomicBool>)>,
@@ -313,10 +331,13 @@ pub(super) struct FileSearchView {
     active: Option<SearchId>,
     validating: bool,
     status: String,
+    diagnostics: diagnostics::DiagnosticsState,
+    export_state: export_results::ExportState,
+    filename_columns: filename_columns::ColumnState,
     file_lock_error: Option<(SelectionReceipt, String)>,
-    backend: Option<SearchBackend>,
     results: Vec<FilenameResult>,
     content_rows: Vec<ContentRow>,
+    content_groups: Vec<result_sort::ContentGroup>,
     content_files: usize,
     content_total_matches: usize,
     content_occurrences: HashMap<(PathIdentity, usize, usize, usize), usize>,
@@ -325,7 +346,6 @@ pub(super) struct FileSearchView {
     selection_revision: u64,
     page: usize,
     results_scroll: ScrollHandle,
-    truncated: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -383,7 +403,7 @@ impl FileSearchView {
         let mut view = Self {
             open: true,
             owner: cx.entity_id(),
-            popout: false, rehosting: false, presentation_error: None, geometry_error: None,
+            popout: false, rehosting: false, presentation_error: None, host_rehost_error: None, manual_rehost: false, manual_destination_focus: None, geometry_error: None,
             activation_revision: Arc::new(AtomicU64::new(0)), pending_popup_typed: None, mount_owner, mount_receipt, host, native,
             outer_scroll: ScrollHandle::new(),
             collapsed: false, title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
@@ -426,11 +446,14 @@ impl FileSearchView {
             generation: 0,
             active: None,
             validating: false,
-            status: "Enter filename text, then search.".into(),
+            status: String::new(),
+            diagnostics: diagnostics::DiagnosticsState::new(cx),
+            export_state: export_results::ExportState::new(cx.focus_handle()),
+            filename_columns: filename_columns::ColumnState::default(),
             file_lock_error: None,
-            backend: None,
             results: Vec::new(),
             content_rows: Vec::new(),
+            content_groups: Vec::new(),
             content_files: 0,
             content_total_matches: 0,
             content_occurrences: HashMap::new(),
@@ -439,7 +462,6 @@ impl FileSearchView {
             selection_revision: 0,
             page: 0,
             results_scroll: ScrollHandle::new(),
-            truncated: false,
             _subscriptions: subscriptions,
         };
         let subscription = view.subscribe_refinement(cx);
@@ -468,6 +490,10 @@ impl FileSearchView {
         self.retire_explorer();
         self.pending_popup_typed = None;
         self.mount_receipt = self.mount_owner.attach();
+        self.filename_columns.cancel_resize();
+        self.manual_destination_focus = self.manual_rehost.then(|| {
+            (self.mount_receipt.clone(), window.focused(cx))
+        });
         self.host = host;
         self.native = native;
         self.focus = cx.focus_handle();
@@ -515,19 +541,54 @@ impl FileSearchView {
         subscriptions.push(self.subscribe_refinement(cx));
         self._subscriptions = subscriptions;
     }
+    fn manual_arrival_owns_initial_focus(&self) -> bool {
+        manual_arrival_defers_entry_focus(
+            self.rehosting, self.manual_rehost,
+            self.manual_destination_focus.as_ref().map(|(mount, _)| mount),
+            &self.mount_receipt,
+        )
+    }
+
     pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.manual_arrival_owns_initial_focus() { return; }
         if self.mount_receipt.is_current() && self.host.window_id() == window.window_handle().window_id() {
             if !self.popout && self.collapsed {
                 self.collapsed = false;
                 cx.notify();
             }
-            if !self.restore_filter_rehost_focus(window, cx) {
-                self.term.focus_handle(cx).focus(window, cx);
-            }
+            self.term.focus_handle(cx).focus(window, cx);
         }
     }
+    pub(super) fn complete_host_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_rehost_error.take().is_some() {
+            cx.notify();
+        }
+        if std::mem::take(&mut self.manual_rehost) {
+            // The stock manual transition lands on the pane rather than
+            // redirecting the first keystroke to an editor in the new host.
+            if self.manual_destination_focus.take().is_some_and(|(mount, focus)| {
+                mount.is_current() && mount.matches(&self.mount_receipt)
+                    && focus == window.focused(cx)
+            }) && self.is_mounted_in(window.window_handle().window_id(), self.popout)
+                && window.is_window_active() && !window.has_active_dialog(cx)
+            {
+                self.focus.focus(window, cx);
+            }
+            self.settle_preview_focus_baseline(window, cx);
+        } else {
+            self.settle_host_focus(window, cx);
+        }
+    }
+
     pub(super) fn settle_host_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The shown native shell requests interim focus before after_popout;
+        // likewise the launcher can reapply its docked top-pane focus.
+        if self.manual_arrival_owns_initial_focus() { return; }
         self.focus_host(window, cx);
+        self.settle_preview_focus_baseline(window, cx);
+    }
+
+    fn settle_preview_focus_baseline(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.preview_needs_baseline {
             let baseline = window.focused(cx);
             if let Some(child) = self.preview.clone().filter(|_| self.preview_popup.is_some()) {
@@ -559,7 +620,30 @@ impl FileSearchView {
         });
     }
     pub(super) fn host_native(&self) -> Option<NativeWindow> { self.native }
-    pub(super) fn host_focus_is_exact(&self, window: &Window, cx: &App) -> bool {
+    pub(super) fn focus_dock_destination(
+        &mut self, destination: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        if !destination.is_current() || !destination.matches(&self.mount_receipt)
+            || !self.is_mounted_in(window.window_handle().window_id(), false)
+            || self.admission.is_fenced() || window.has_active_dialog(cx)
+        {
+            return false;
+        }
+        if self.manual_rehost {
+            if !self.manual_arrival_owns_initial_focus() { return false; }
+            if !self.focus.is_focused(window) {
+                if !self.manual_destination_focus.as_ref().is_some_and(|(mount, arrival)| {
+                    mount.matches(destination) && *arrival == window.focused(cx)
+                }) {
+                    return false;
+                }
+                // The transport verifies native activation after this focus
+                // delivery. A manual Dock must acknowledge the neutral pane.
+                self.focus.focus(window, cx);
+            }
+            return self.focus.is_focused(window);
+        }
+        self.focus_host(window, cx);
         self.term.focus_handle(cx).is_focused(window)
     }
     pub(super) fn set_host_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
@@ -584,15 +668,17 @@ impl FileSearchView {
         }
     }
     pub(super) fn host_effect_pending(&self, cx: &App) -> bool {
-        self.form.picker_pending || self.explorer_pending || self.preview_host_pending || self.preview_retiring.iter().any(|item| item.native_window.is_none())
+        self.form.picker_pending || self.explorer_pending || self.export_state.pending || self.preview_host_pending
+            || self.preview_retiring.iter().any(|item| item.native_window.is_none())
             || self.preview.as_ref().is_some_and(|preview| preview.read(cx).effect_pending())
     }
     pub(super) fn request_rehost(&mut self, popout: bool, cx: &mut Context<Self>) {
-        self.request_rehost_with_filter_focus(popout, None, cx);
+        self.request_rehost_from(popout, false, cx);
     }
 
-    fn request_rehost_with_filter_focus(&mut self, popout: bool, focus: Option<request_filters::Field>, cx: &mut Context<Self>) {
-        if !self.open || self.rehosting || self.form.picker_pending || self.preview_host_pending || self.explorer_pending || self.admission.is_fenced() || self.popout == popout || !self.mount_receipt.is_current() { return; }
+    fn request_rehost_from(&mut self, popout: bool, manual: bool, cx: &mut Context<Self>) {
+        if !self.open || self.rehosting || self.form.picker_pending || self.preview_host_pending || self.explorer_pending
+            || self.export_state.pending || self.admission.is_fenced() || self.popout == popout || !self.mount_receipt.is_current() { return; }
         if !self.settle_request_filter_inputs(cx) { return; }
         let filter = self.filter.read(cx);
         if filter.preflight_transfer_to(filter).is_err() {
@@ -611,7 +697,7 @@ impl FileSearchView {
             source, foreground_authorized: native_window_is_valid(source) && current_foreground_identity() == Some(source.identity),
             visibility_revision,
         });
-        self.prepare_filter_rehost_focus(focus);
+        self.manual_rehost = manual;
         self.retire_explorer();
         self.set_host_rehosting(true, cx);
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
@@ -622,6 +708,7 @@ impl FileSearchView {
     }
 
     fn invalidate(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.invalidate_export_projection();
         self.set_page(0, cx);
         self.generation = self.generation.wrapping_add(1).max(1);
         if self.active.take().is_some() {
@@ -634,12 +721,12 @@ impl FileSearchView {
         self.request_filters.applied = None;
         self.results.clear();
         self.content_rows.clear();
+        self.content_groups.clear();
         self.refinement.reset_results();
         self.content_files = 0;
         self.content_total_matches = 0;
         self.content_occurrences.clear();
-        self.truncated = false;
-        self.backend = None;
+        self.diagnostics.reset();
         self.status = message.to_owned();
     }
 
@@ -772,6 +859,7 @@ impl FileSearchView {
 
     fn update_selection(&mut self, selected: Option<usize>) -> bool {
         if self.selected == selected { return false; }
+        self.invalidate_export_projection();
         self.retire_explorer();
         self.selection_revision = self.selection_revision.wrapping_add(1);
         self.selected = selected;
@@ -804,7 +892,8 @@ impl FileSearchView {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rehosting || self.form.picker_pending || self.explorer_pending || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
+        if self.rehosting || self.form.picker_pending || self.explorer_pending || self.export_state.pending
+            || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
             || self.root.upgrade().is_some_and(|root| root.read(cx).external_launch.auxiliary_effect_pending()) { return; }
         if self.popout {
             let _ = self.root.update(cx, |root, cx| root.drain_file_search_geometry(cx, true));
@@ -1827,6 +1916,14 @@ impl FileSearchView {
         cx.notify();
     }
 
+    fn cancel_search(&mut self, cx: &mut Context<Self>) {
+        if self.validating {
+            self.invalidate("Search cancelled.", cx);
+        } else if self.running() {
+            self.coordinator.cancel_active();
+        }
+    }
+
     fn running(&self) -> bool {
         self.validating
             || (self.active.is_some() && self.coordinator.active_status() == SearchStatus::Running)
@@ -1855,7 +1952,7 @@ impl FileSearchView {
         if !held.unwrap_or(self.escape_waiting_for_release) {
             if self.running() {
                 self.escape_waiting_for_release = true;
-                self.invalidate("Search cancelled.", cx);
+                self.cancel_search(cx);
                 cx.notify();
             } else {
                 self.close(window, cx);
@@ -1895,6 +1992,7 @@ impl FileSearchView {
         {
             return;
         }
+        if !self.metadata_allows_search(self.kind, cx) { return; }
         let source = SearchSource { term: self.term.read(cx).value().to_string(),
             scope: self.form.scope, roots: self.directory_draft(cx), kind: self.kind, expected_root: None };
         self.start_source(source, cx);
@@ -1917,6 +2015,7 @@ impl FileSearchView {
         let Some(source) = typed_source(draft, canonical_root, self.form.scope, self.directory_draft(cx)) else {
             self.status = "The search directory is unavailable; enter the query again.".into(); cx.notify(); return;
         };
+        if !self.metadata_allows_search(source.kind, cx) { return; }
         self.open = true;
         self.collapsed = false;
         self.kind = source.kind;
@@ -1932,6 +2031,19 @@ impl FileSearchView {
             cx.notify();
             return;
         };
+        let submitted_filters = self.request_filters.draft.clone();
+        // Capture the instant and local timezone at acceptance, before root
+        // validation or first-mount preference resolution can delay the worker.
+        let metadata = match submitted_filters.metadata.capture(
+            source.kind, self.settings.max_content_search_file_size_bytes.max(1),
+        ) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.request_filters.metadata_submission_error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
         self.invalidate("Validating search roots…", cx);
         self.validating = true;
         let generation = self.generation;
@@ -1940,7 +2052,6 @@ impl FileSearchView {
         let options = self.form.match_options;
         let matching_modes = self.mode_preferences.draft;
         self.applied_matching_modes = Some(matching_modes);
-        let submitted_filters = self.request_filters.draft.clone();
         let unresolved_root = (!self.request_filters.loaded).then(|| self.root.clone());
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -1950,14 +2061,17 @@ impl FileSearchView {
             let task = cx.background_executor().spawn(async move {
                 let mut preferences = settings.ui_preferences.clone();
                 matching_modes.apply(&mut preferences);
-                let filters = unresolved_settings_path.as_deref()
-                    .and_then(|path| request_filters::Criteria::load(path).ok())
-                    .unwrap_or(submitted_filters);
+                let mut filters = submitted_filters;
+                if let Some(path) = unresolved_settings_path.as_deref() {
+                    // The startup typed settings already supplied the submitted
+                    // criteria. Resolve only the exclusion leaf's raw presence.
+                    filters.resolve_directory_override(path);
+                }
                 filters.apply(&mut preferences);
                 let explicit = expected_root.is_some().then(|| roots.first().cloned()).flatten();
                 let request = if explicit.as_ref().is_some_and(|root| checked_directory_identity(root).is_none()) {
                     Err(multi_launcher::file_search::request::RequestError::EmptyDirectoryRoots)
-                } else { build_request(&RequestInput {
+                } else { metadata_filters::build_submitted_request(&RequestInput {
                     text: &term,
                     kind,
                     scope,
@@ -1967,7 +2081,7 @@ impl FileSearchView {
                     excluded_directory_names: filters.directories(&settings.excluded_directory_names),
                     settings: &settings,
                     preferences: &preferences,
-                }) };
+                }, metadata) };
                 (request, permit, expected_root, explicit, filters)
             });
             let (request, permit, expected_root, explicit, filters) = task.await;
@@ -1991,11 +2105,12 @@ impl FileSearchView {
                                 this.form.scope = RootScope::Directory;
                                 this.restore_directory_rows(vec![explicit], window, cx);
                             }
+                            this.diagnostics.begin(request.max_results);
                             let id = this
                                 .coordinator
                                 .start_search_with_retirement_guard(request, permit);
                             this.active = Some(id);
-                            this.status = "Searching…".into();
+                            this.status.clear();
                             cx.notify();
                             true
                         }
@@ -2030,69 +2145,37 @@ impl FileSearchView {
         }
         let events = self.coordinator.drain_current_events_bounded(EVENT_BATCH);
         let changed = !events.is_empty();
+        if events.iter().any(|event| matches!(event, SearchEvent::Result { .. })) {
+            self.invalidate_export_projection();
+        }
         let previous_count = self.row_count();
+        let mut finalized = false;
         for event in events {
+            if Some(multi_launcher::file_search::coordinator::event_id(&event)) != self.active {
+                continue;
+            }
+            self.diagnostics.record(&event, self.kind);
             match event {
-                SearchEvent::Started { backend, .. } => {
-                    self.backend = Some(backend);
-                    self.status = format!("Searching with {backend:?}…")
-                }
-                SearchEvent::BackendFallback { to, reason, .. } => {
-                    self.backend = Some(to);
-                    self.status = format!("Using {to:?}: {reason}")
-                }
                 SearchEvent::Result {
                     result: SearchResult::Filename(row),
                     ..
                 } => self.results.push(row),
                 SearchEvent::Result { result: SearchResult::ContentFile(file), .. } => {
-                    self.truncated |= file.truncated;
                     self.content_files = self.content_files.saturating_add(1);
                     self.content_total_matches = self.content_total_matches.saturating_add(file.total_matches);
-                    append_content_rows(&mut self.content_rows, &mut self.content_occurrences, file);
-                }
-                SearchEvent::Progress { progress, .. } => {
-                    self.truncated |= progress.global_truncated;
-                    let noun = if self.kind == SearchKind::Content { "matching files" } else { "results" };
-                    self.status = format!("Searching… {} files scanned, {} {noun}", progress.files_scanned, progress.results_found);
-                }
-                SearchEvent::Diagnostic { diagnostic, .. } => {
-                    self.truncated |= matches!(
-                        &diagnostic,
-                        SearchDiagnostic::FilenameResultsTruncated { .. }
-                            | SearchDiagnostic::GlobalMatchedFilesTruncated { .. }
-                            | SearchDiagnostic::PerFileContentTruncated { .. }
-                    );
-                    self.status = format!("Search: {diagnostic:?}");
+                    self.content_groups.push(append_content_rows(&mut self.content_rows, &mut self.content_occurrences, file));
                 }
                 SearchEvent::Completed { .. } => {
-                    let backend = self
-                        .backend
-                        .map(|backend| format!(" · {backend:?}"))
-                        .unwrap_or_default();
-                    let limit = if self.truncated {
-                        " (limit reached)"
-                    } else {
-                        ""
-                    };
-                    self.status = match self.kind {
-                        SearchKind::Filename => format!("Completed{backend} · {} results{limit}", self.row_count()),
-                        SearchKind::Content => format!("Completed{backend} · {} matching files · {} of {} matches returned{limit}",
-                            self.content_files, self.content_rows.len(), self.content_total_matches),
-                    };
+                    self.finalize_sorted_results(cx);
+                    finalized = true;
                 }
-                SearchEvent::Cancelled { .. } => {
-                    self.invalidate("Search cancelled.", cx);
-                    cx.notify();
-                    return false;
-                }
-                SearchEvent::Failed { error, .. } => {
-                    self.status = format!("Search failed: {error}")
-                }
+                _ => {}
             }
         }
         if changed {
-            self.refinement.append(previous_count, self.kind, &self.results, &self.content_rows);
+            if !finalized {
+                self.refinement.append(previous_count, self.kind, &self.results, &self.content_rows);
+            }
             cx.notify();
         }
         self.coordinator.active_status() == SearchStatus::Running
@@ -2164,6 +2247,7 @@ impl FileSearchView {
                     .flatten(),
             )
             .children(self.render_search_open_actions(selected_receipt, cx))
+            .child(self.render_export_menu(cx))
             .when(self.popout, |toolbar| toolbar.child(self.render_search_close(cx)))
             .into_any_element()
     }
@@ -2223,7 +2307,7 @@ impl FileSearchView {
             Button::new("file-search-start")
                 .tab_stop(true)
                 .label("Search")
-                    .disabled(running || self.form.picker_pending)
+                    .disabled(running || self.form.picker_pending || self.metadata_error_for(self.kind).is_some())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if start_mount.is_current()
                         && this.is_mounted_in(window.window_handle().window_id(), this.popout)
@@ -2242,7 +2326,7 @@ impl FileSearchView {
                         && this.is_mounted_in(window.window_handle().window_id(), this.popout)
                         && !this.rehosting
                     {
-                        this.invalidate("Search cancelled.", cx);
+                        this.cancel_search(cx);
                         cx.notify();
                     }
                 }))
@@ -2371,25 +2455,18 @@ impl FileSearchView {
     fn render_search_rehost(&self, cx: &mut Context<Self>) -> AnyElement {
         let pop_out = !self.popout;
         let rehost_mount = self.mount_receipt.clone();
-        let button = Button::new("file-search-rehost")
+        Button::new("file-search-rehost")
             .label(if pop_out { "Pop Out" } else { "Dock" })
             .small()
             .disabled(self.rehosting || self.explorer_pending || self.form.picker_pending)
-            .on_click(cx.listener(move |this, event, window, cx| {
-                let focus = this.take_filter_pointer_focus();
+            .on_click(cx.listener(move |this, _, window, cx| {
                 if rehost_mount.is_current()
                     && this.is_mounted_in(window.window_handle().window_id(), !pop_out)
                 {
-                    this.request_rehost_with_filter_focus(
-                        pop_out, if matches!(event, ClickEvent::Mouse(_)) { focus } else { None }, cx,
-                    );
+                    this.request_rehost_from(pop_out, true, cx);
                 }
-            }));
-        div().flex().capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-            if event.button == MouseButton::Left {
-                this.remember_filter_focus_before_pointer_rehost(window, cx);
-            }
-        })).child(button).into_any_element()
+            }))
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -2407,51 +2484,28 @@ impl FileSearchView {
     }
 
     #[inline(never)]
-    fn filename_columns(name: SharedString, directory: SharedString, quality: SharedString) -> AnyElement {
-        div()
-            .flex()
-            .items_center()
-            .w_full()
-            .min_w(px(0.0))
-            .gap_2()
-            .child(Self::filename_cell(name).flex_basis(px(0.0)).flex_grow(3.0))
-            .child(Self::filename_cell(directory).flex_basis(px(0.0)).flex_grow(5.0))
-            .child(Self::filename_cell(quality).w(px(96.0)).flex_shrink_0())
-            .into_any_element()
-    }
-
-    fn filename_cell(value: SharedString) -> Div {
-        div().min_w(px(0.0)).text_ellipsis().child(value)
-    }
-
-    #[inline(never)]
     fn render_search_results(&self, visible: std::ops::Range<usize>, cx: &mut Context<Self>) -> AnyElement {
         let generation = self.generation;
         let active = self.active;
         let refinement_revision = self.refinement.revision();
         let filename_mode = self.kind == SearchKind::Filename;
         let show_filename_header = filename_mode && !visible.is_empty();
+        let filename_layout = filename_mode.then(|| self.filename_column_layout());
         let rows = if filename_mode {
             visible.map(|position| {
                 let index = self.refinement.original_index(position);
                 let row = &self.results[index];
                 let row_focus = self.filename_focus.get(&index).cloned();
                 let label = format!("{}  —  {}", row.file_name, row.path.display());
-                let directory = row.parent_directory.as_ref()
-                    .map(|directory| directory.display().to_string()).unwrap_or_default();
+                let layout = filename_layout.as_ref().expect("filename layout");
                 let button = Button::new(SharedString::from(format!(
                     "file-search-result-{generation}-{index}"
                 )))
                 .accessibility_label(format!("File search result: {label}"))
                 .ghost()
                 .w_full()
-                .min_w(px(0.0))
                 .px_2()
-                .child(Self::filename_columns(
-                    row.file_name.clone().into(),
-                    directory.into(),
-                    filename_match_quality_label(row.match_quality).into(),
-                ))
+                .child(layout.render_row(row))
                 .tab_stop(true)
                 .selected(self.selected == Some(index))
                 .when_some(row_focus, |button, focus| button.track_focus(&focus))
@@ -2474,7 +2528,7 @@ impl FileSearchView {
                         }
                     }
                 }) });
-                self.render_row_menu_target(button, position, index, cx)
+                self.render_row_menu_target(button, position, index, Some(layout.width()), cx)
             })
             .collect::<Vec<_>>()
         } else {
@@ -2511,36 +2565,49 @@ impl FileSearchView {
                     .when_some(heading, |row, heading| {
                         row.child(Label::new(heading).id(("file-search-content-heading", index)))
                     })
-                    .child(self.render_row_menu_target(button, position, index, cx))
+                    .child(self.render_row_menu_target(button, position, index, None, cx))
                     .into_any_element()
             }).collect::<Vec<_>>()
         };
-        div()
+        let viewport = div()
             .id("file-search-results")
             .flex()
             .flex_col()
+            .w_full()
+            .min_w(px(0.0))
             .max_h(px(300.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.results_scroll)
-            .when(show_filename_header, |table| {
-                table.child(
-                    div()
-                        .id("file-search-filename-columns")
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_1()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(Self::filename_columns(
-                            "Name".into(),
-                            "Directory".into(),
-                            "Match quality".into(),
-                        )),
-                )
-            })
-            .children(rows)
-            .vertical_scrollbar(&self.results_scroll)
-            .into_any_element()
+            .track_scroll(&self.results_scroll);
+        if let Some(layout) = &filename_layout {
+            // ScrollHandle measures and reveals immediate children. Give
+            // the header and every row the same extent without nesting them.
+            let viewport = viewport.overflow_scroll()
+                .when(show_filename_header, |table| {
+                    table.child(
+                        div()
+                            .id("file-search-filename-columns")
+                            .flex_shrink_0()
+                            .w(px(layout.width()))
+                            .min_w_full()
+                            .px_2()
+                            .py_1()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.render_filename_column_header(layout, cx)),
+                    )
+                })
+                .children(rows);
+            // The scrollbar overlay stays fixed outside the translated content.
+            let bars = gpui_kit::component::scroll::Scrollbar::new(&self.results_scroll)
+                .viewport_from_layout();
+            div().relative().w_full().min_w(px(0.0))
+                .child(viewport)
+                .child(div().absolute().inset_0().child(bars))
+                .into_any_element()
+        } else {
+            viewport.overflow_y_scroll().children(rows)
+                .vertical_scrollbar(&self.results_scroll)
+                .into_any_element()
+        }
     }
 }
 
@@ -2638,8 +2705,18 @@ impl Render for FileSearchView {
             .child(self.render_result_refinement(cx))
             .child(self.render_matching_filters(cx))
             .when_some(self.presentation_error.clone(), |pane, error| pane.child(Label::new(error)))
+            .when_some(self.host_rehost_error.clone(), |pane, error| {
+                pane.child(Label::new(error).id("file-search-host-rehost-error"))
+            })
             .when_some(self.geometry_error.clone(), |pane, error| pane.child(Label::new(error)))
-            .child(Label::new(if self.explorer_pending { "Opening in Explorer…".to_owned() } else { self.status.clone() }).id("file-search-status"))
+            .child(self.render_search_diagnostics(cx))
+            .when(self.explorer_pending || !self.status.is_empty(), |pane| {
+                pane.child(Label::new(if self.explorer_pending {
+                    "Opening in Explorer\u{2026}".to_owned()
+                } else {
+                    self.status.clone()
+                }).id("file-search-feedback"))
+            })
             .when(self.refinement.active(), |pane| pane.child(Label::new(
                 format!("Filter shows {shown} of {} returned {}", self.row_count(),
                     if self.kind == SearchKind::Filename { "results" } else { "matches" }),
@@ -2679,6 +2756,7 @@ impl Render for FileSearchView {
                         ),
                 )
             })
+            .when(self.kind == SearchKind::Filename, |pane| pane.child(self.render_filename_columns_menu(cx)))
             .child(self.render_search_results(visible, cx))
             .children(self.file_lock_error.as_ref().map(|(_, message)| Label::new(message.clone())))
             .when_some(selected_path, |pane, path| {
@@ -2686,6 +2764,9 @@ impl Render for FileSearchView {
                     .child(Label::new(path).id("file-search-selected-path"))
             })
             .children(self.row_menu_feedback(cx))
+            .when_some(self.export_state.feedback.clone(), |pane, message| {
+                pane.child(Label::new(message).id("file-search-export-feedback"))
+            })
             .children(row_menu)
     }
 }
@@ -3165,6 +3246,19 @@ mod typed_tests {
         assert!(excerpt.chars().count() <= 182);
         assert!(excerpt.contains("éneedle"));
         assert!(excerpt.starts_with('…') && excerpt.ends_with('…'));
+    }
+
+    #[test]
+    fn file_search_manual_rehost_defers_only_interim_focus_for_current_destination() {
+        use super::{manual_arrival_defers_entry_focus, utility_mount};
+        let owner = utility_mount::MountOwner::default();
+        let source = owner.attach();
+        let destination = owner.attach();
+        assert!(manual_arrival_defers_entry_focus(true, true, Some(&destination), &destination));
+        assert!(!manual_arrival_defers_entry_focus(true, false, Some(&destination), &destination));
+        assert!(!manual_arrival_defers_entry_focus(false, true, Some(&destination), &destination));
+        assert!(!manual_arrival_defers_entry_focus(true, true, Some(&source), &destination));
+        assert!(!manual_arrival_defers_entry_focus(true, true, None, &destination));
     }
 
     #[test]

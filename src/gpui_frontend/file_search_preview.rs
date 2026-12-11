@@ -248,6 +248,23 @@ impl FileSearchPreview {
     pub(super) fn native_matches(&self, native: NativeWindow) -> bool { self.native == Some(native) }
     pub(super) fn host(&self) -> WindowId { self.host.window_id() }
     pub(super) fn receipt(&self) -> &file_search::SelectionReceipt { &self.receipt }
+
+    pub(in crate::gpui_frontend) fn remap_sorted_source(
+        &mut self, previous: &file_search::SelectionReceipt, current: file_search::SelectionReceipt,
+        found: &multi_launcher::file_search::model::ContentMatch,
+    ) -> bool {
+        if self.receipt != *previous
+            || previous.content_key.is_none() || current.content_key.is_none()
+            || self.found.as_ref() != Some(found)
+            || previous.path != current.path
+            || previous.owner != current.owner
+            || previous.search != current.search
+            || previous.generation != current.generation
+        { return false; }
+        self.revoke_effect_lease();
+        self.receipt = current;
+        true
+    }
     fn current_root_revision(&self) -> Option<u64> {
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
         json_utility::native_host_current(&self.visibility, revision, self.native, false).then_some(revision)

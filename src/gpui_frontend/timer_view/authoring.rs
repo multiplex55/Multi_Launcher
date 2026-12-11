@@ -176,23 +176,13 @@ impl TimerView {
         let palette = appearance::current(cx).palette;
         let field_fill = appearance::to_hsla(palette.window_surface);
         let body_label = |id: &'static str, label: &'static str| Label::new(label).id(id).text_sm();
-        let number = |id: &'static str, label: &'static str, accessibility: &'static str, input: &Entity<InputState>| {
+        let number = |field: scrub::Field, id: &'static str, label: &'static str, accessibility: &'static str, input: &Entity<InputState>| {
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .child(body_label(id, label))
-                .child(
-                    div().w(px(40.0)).child(
-                        Input::new(input)
-                            .small()
-                            .h(px(28.0))
-                            .px(px(4.0))
-                            .text_align(gpui::TextAlign::Center)
-                            .readonly(picker_disabled)
-                            .aria_label(accessibility),
-                    ),
-                )
+                .child(self.render_picker_number(field, input, accessibility, picker_disabled, cx))
                 .into_any_element()
         };
         let rehost = Button::new("timer-rehost")
@@ -260,6 +250,7 @@ impl TimerView {
                     .items_center()
                     .gap(px(6.0))
                     .child(number(
+                        scrub::Field::Hours,
                         "timer-hours-caption",
                         if self.alarm { "Hour" } else { "Hours" },
                         if self.alarm {
@@ -270,6 +261,7 @@ impl TimerView {
                         &inputs.hours,
                     ))
                     .child(number(
+                        scrub::Field::Minutes,
                         "timer-minutes-caption",
                         if self.alarm { "Minute" } else { "Minutes" },
                         if self.alarm {
@@ -281,6 +273,7 @@ impl TimerView {
                     ))
                     .when(!self.alarm, |row| {
                         row.child(number(
+                            scrub::Field::Seconds,
                             "timer-seconds-caption",
                             "Seconds",
                             "Timer seconds",

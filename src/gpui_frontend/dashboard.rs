@@ -10,6 +10,8 @@ use multi_launcher::plugins::note::{self, Note};
 use multi_launcher::dashboard::{
     ActiveTimersConfig, DashboardLayout, QuickToolsConfig, WidgetAction, WidgetRegistry,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 mod todo;
@@ -88,6 +90,7 @@ pub(super) struct Snapshot {
 #[derive(Default)]
 pub(super) struct UiState {
     slots: HashMap<SlotIdentity, ScrollHandle>,
+    clipboard_scrollbar_dragging: HashMap<SlotIdentity, Rc<Cell<bool>>>,
     clipboard_history_scroll: HashMap<SlotIdentity, ScrollHandle>,
     focuses: HashMap<(SlotIdentity, usize, usize), ToolFocus>,
     recent_notes_request: u64,
@@ -962,6 +965,12 @@ impl RootWindow {
         .detach();
     }
 
+    fn retire_clipboard_scrollbar_drags(&self) {
+        for drag_in_progress in self.dashboard_ui.clipboard_scrollbar_dragging.values() {
+            drag_in_progress.set(false);
+        }
+    }
+
     pub(super) fn render_dashboard(
         &mut self,
         width: f32,
@@ -969,7 +978,11 @@ impl RootWindow {
         window: &Window,
         cx: &Context<Self>,
     ) -> (Option<AnyElement>, Option<DashboardJumpDraft>) {
-        if !self.dashboard_body_owned(cx) { return (None, None); }
+        let body_owned = self.dashboard_body_owned(cx);
+        if !body_owned || !self.root_visibility.visible.load(Ordering::Acquire) {
+            self.retire_clipboard_scrollbar_drags();
+        }
+        if !body_owned { return (None, None); }
         let jump = self.dashboard_source.snapshot().and_then(|snapshot| {
             let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
             self.begin_dashboard_pinned_jump(snapshot.generation, self.dashboard_epoch, revision, window)
@@ -992,6 +1005,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(snapshot) = self.dashboard_source.snapshot() else {
+            self.retire_clipboard_scrollbar_drags();
             return div()
                 .id("dashboard-body")
                 .role(Role::Group)
@@ -1125,10 +1139,15 @@ impl RootWindow {
                 Widget::ClipboardSnippets(config) => {
                     live_slots.insert(slot.identity.clone());
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    let drag_in_progress = self.dashboard_ui.clipboard_scrollbar_dragging
+                        .entry(slot.identity.clone())
+                        .or_insert_with(|| Rc::new(Cell::new(false)))
+                        .clone();
+                    if slot.overflow == OverflowMode::Clip { drag_in_progress.set(false); }
                     live_clipboard_history.insert(slot.identity.clone());
                     let history_scroll = self.dashboard_ui.clipboard_history_scroll.entry(slot.identity.clone()).or_default().clone();
                     let foreground = appearance::to_hsla(appearance::current(cx).palette.primary_text);
-                    card = card.child(clipboard_history::card_viewport(slot.overflow, &scroll, slot_index, foreground, [
+                    card = card.child(clipboard_history::card_viewport(slot.overflow, &scroll, &drag_in_progress, slot_index, foreground, [
                         self.dashboard_clipboard_history_tile(slot, config, generation, epoch, revision, &history_scroll, cx),
                         self.dashboard_clipboard_snippets_tile(slot, config, generation, epoch, revision, cx),
                         system_snapshot::tile(config, system_snapshot.as_deref(), cx),
@@ -1390,6 +1409,11 @@ impl RootWindow {
         self.dashboard_ui
             .slots
             .retain(|key, _| live_slots.contains(key));
+        for (key, drag_in_progress) in &self.dashboard_ui.clipboard_scrollbar_dragging {
+            if !live_clipboard_history.contains(key) { drag_in_progress.set(false); }
+        }
+        self.dashboard_ui.clipboard_scrollbar_dragging
+            .retain(|key, _| live_clipboard_history.contains(key));
         self.dashboard_ui.clipboard_history_scroll.retain(|key, _| live_clipboard_history.contains(key));
         self.dashboard_ui.todo.retain(&live_slots);
         self.dashboard_ui.tempfiles.retain(&live_slots);

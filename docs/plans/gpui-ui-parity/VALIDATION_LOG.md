@@ -8,6 +8,18 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### File Search sorting, export and manual Pop Out
+
+The locked stable launcher `76E9CD7828CEF08352D0350748CC6FAA00220C7B1DF87BC298B589C9111302A9` linked in 2m 47s. The first test compile exited 101 on an untyped test map. After the test-only type annotation, Windows Nextest `78382cba-b64c-4fa1-b1b3-1a55d970b51b` passed all 11 selected tests with exit 0. The suite included sort identity through deduplication, checked preference and export transactions, metadata timing and the interim focus guard.
+
+Paired Windows replay verified Filename Size largest, Content Modified newest, retained exact Preview during sort, and byte-for-byte refined TSV output. GPUI's native picker accepted keyboard activation and Escape cancellation. Pop Out ignored unclaimed typing as stock does. Dock then failed because the root acknowledged only Search-input focus. The reviewed neutral-pane acknowledgement requires a native replay before this checkpoint can close. Screenshots also exposed malformed sort caption arrows and a wrapping Type row. [Sort evidence](evidence/visual/file-search/README.md#stock-filename-and-content-sort) [Export evidence](evidence/visual/file-search/README.md#stock-export-menu)
+
+### File Search metadata, Timer picker scrub and Clipboard capture
+
+The locked stable launcher `8FA8623865B44F1F1C35A589B83F47D9C3168EDAF97C9F04E3B873E1A6924E57` linked in 2m 37s. Corrected Windows Nextest `82d12e92-9913-4b28-9ada-2a4266451b9a` passed all 10 selected launcher tests with exit 0, including fixed-clock metadata capture, checked filter writes, exact large hour arithmetic and Alarm date retention. The initial targeted check exited 101 on the new scrub import, and the import correction passed in 24.07s.
+
+Paired native Date and Size produced matching result counts on the same corpus. GPUI verified valid and invalid drafts, Timer scrub and click editing, and Clipboard outside release and Dashboard remount. The controller's rapid 40-pixel drag changed stock by 10 and GPUI by 40. Source uses the same nominal unit speed; a paced physical comparison remains open. The attempted neutral File Search rehost still sent a plain test character to Search in both host directions. A reviewed correction suppresses the premature focus callbacks and awaits a new launcher. [Metadata screenshots](evidence/visual/file-search/README.md#stock-date-modified-and-file-size) [Timer and Alarm](evidence/visual/timer/README.md#paired-sound-spacing-and-stock-picker-scrub)
+
 ### File Search Type and compact Windows hosts
 
 The locked stable launcher `E26467306A023F93BAA7F4BCFEC8B2F251469D15F73F40D5B6121F5560F83203` linked in 2m 37s. Corrected Windows Nextest `ef09a97d-c0cd-40a1-9127-d83ea95c33d6` passed all 12 selected launcher tests with exit 0. This includes exact filter settlement, checked conflict handling, attached expansion and manual size, earlier matching and request behavior, Timer geometry and nested Clipboard wheel handoff.
@@ -2523,3 +2535,11 @@ Locked fast-dev launcher `7BB77E251A567E7A91343F293CD6D903E61F571248F014972D6AA9
 ## Dashboard stable System metrics and native keyboard reconciliation
 
 Locked fast-dev launcher `8D1A0B8D543279D502CD1B767D6A413002E74405B5D1F4929309A9AE3C5C089F` passed the binary type check in 1 min 20 s and linked in 4 min 15 s. Corrected Nextest `f4a587d9-76f3-4e63-bc32-710d7e6f7523` returned exit 0 with all 9 selected launcher tests passing, 1,124 skipped and 3.070 s execution after 1 min 57 s building. Matched Windows replay confirmed the System metrics with accessibility active and no duplicate node panic, neutral Reset and explicit keyboard confirmation, long Fill focus reveal/wrap and independent Dashboard Jump focus and activation. [Windows evidence](evidence/visual/dashboard/README.md#stable-system-metrics-reset-focus-and-expanded-jump)
+
+### File Search Dock acknowledgement and Filename Columns
+
+Stable fast-dev launcher SHA-256 `64467B7CB4B25CB96699F51F26DBCB921990AE693064EBFB4DCF484E679BE426`. Corrected Windows Nextest `b2a37234-375a-4003-aac8-7fc56d8cef3e` passed all 11 selected launcher tests with exit 0. Native GPUI verified bare command input focus, neutral manual rehosting in each direction, the corrected root Dock acknowledgement and the exact retained query. In the paired Filename Columns run, GPUI exposed Type, Size and Modified, retained a resized Name column and the selected result through Pop Out and Dock, and reset to three columns. Stock exposed the last column by clicking the horizontal track. GPUI failed to reveal that column before the revised overflow patch. [Dock evidence](evidence/visual/file-search/README.md#corrected-manual-dock-and-pop-out)
+
+### File Search horizontal overflow and Diagnostics
+
+Stable fast-dev launcher SHA-256 `3521F76C7CF0AE8A1CDABF6F13DC448146C8205466F9140B1AE31EF15C32F21D` linked in 15m 31s. Corrected Windows Nextest `b94e6d2a-baa1-4759-bd85-0196292e4dfd` exited 0 with 12 selected tests passing in 7.430 s. Paired Windows captures confirm the horizontal overflow with Modified header and values and both frontends reporting the truncated Content run. GPUI returned to Name by thumb drag and exposed the labelled Copy action to Windows accessibility. Stock supports Down selection and retained automatic disclosure growth. Both findings are queued in the next correction build. GPUI Diagnostics Copy effects are still open. [Paired captures](evidence/visual/file-search/README.md#matched-filename-overflow-and-truncated-content-diagnostics) · [Paste Sequences native baseline](evidence/visual/paste-sequences/README.md#matched-ready-cancel-baseline)

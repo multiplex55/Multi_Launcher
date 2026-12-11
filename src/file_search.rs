@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod coordinator;
+pub mod diagnostics;
 pub mod discovery;
 pub mod error;
 pub mod everything;

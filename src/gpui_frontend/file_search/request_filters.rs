@@ -1,8 +1,8 @@
 //! Authored Type, extension and directory-exclusion filters.
 use super::*;
-use gpui_kit::component::radio::RadioGroup;
+use gpui_kit::component::radio::{Radio, RadioGroup};
 use multi_launcher::file_search::{
-    model::FileTypeFilter, predicate::SizeMode, settings::FileSearchUiPreferences,
+    model::FileTypeFilter, predicate::{MetadataPreferences, SizeMode}, settings::{FileSearchColumn, FileSearchContentSort, FileSearchFilenameSort, FileSearchUiPreferences},
 };
 use serde_json::Value;
 
@@ -12,6 +12,11 @@ pub(super) struct Criteria {
     include: Vec<String>,
     exclude: Vec<String>,
     directories: Option<Vec<String>>,
+    pub(super) metadata: MetadataPreferences,
+    pub(super) filename_sort: FileSearchFilenameSort,
+    pub(super) content_sort: FileSearchContentSort,
+    pub(super) filename_columns: Vec<FileSearchColumn>,
+    pub(super) filename_widths: std::collections::BTreeMap<FileSearchColumn, u32>,
 }
 
 impl Criteria {
@@ -21,6 +26,11 @@ impl Criteria {
             include: prefs.included_extensions.clone(),
             exclude: prefs.excluded_extensions.clone(),
             directories: None,
+            metadata: prefs.metadata.clone(),
+            filename_sort: prefs.filename_sort,
+            content_sort: prefs.content_sort,
+            filename_columns: prefs.visible_columns.clone(),
+            filename_widths: prefs.column_widths.clone(),
         }
     }
 
@@ -43,6 +53,11 @@ impl Criteria {
         prefs.file_type_filter = self.kind;
         prefs.included_extensions.clone_from(&self.include);
         prefs.excluded_extensions.clone_from(&self.exclude);
+        prefs.metadata.clone_from(&self.metadata);
+        prefs.filename_sort = self.filename_sort;
+        prefs.content_sort = self.content_sort;
+        prefs.visible_columns.clone_from(&self.filename_columns);
+        prefs.column_widths.clone_from(&self.filename_widths);
     }
 
     pub(super) fn directories(&self, inherited: &[String]) -> Vec<String> {
@@ -78,14 +93,20 @@ impl Criteria {
         Self::read(settings.plugin_settings.get("file_search"))
     }
 
+    pub(super) fn resolve_directory_override(&mut self, path: &str) {
+        if let Ok(saved) = Self::load(path) {
+            self.directories = saved.directories;
+        }
+    }
+
     pub(super) fn differs_for(
         &self,
         other: &Self,
         kind: SearchKind,
-        size_active: bool,
         inherited: &[String],
     ) -> bool {
-        (kind == SearchKind::Filename && !size_active && self.kind != other.kind)
+        (kind == SearchKind::Filename && self.metadata.size.mode == SizeMode::Any && self.kind != other.kind)
+            || self.metadata.semantic() != other.metadata.semantic()
             || self.include != other.include
             || self.exclude != other.exclude
             || self.directories(inherited) != other.directories(inherited)
@@ -101,10 +122,11 @@ fn normalize_extensions(text: &str) -> Vec<String> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Field {
+enum Field {
     Include,
     Exclude,
     Directory(usize),
+    Metadata(metadata_filters::TextField),
 }
 
 struct Inputs {
@@ -112,6 +134,7 @@ struct Inputs {
     include: Entity<InputState>,
     exclude: Entity<InputState>,
     directories: Vec<Entity<InputState>>,
+    metadata: [Entity<InputState>; 4],
     _subscriptions: Vec<Subscription>,
 }
 
@@ -121,6 +144,7 @@ impl Inputs {
             Field::Include => Some(&self.include),
             Field::Exclude => Some(&self.exclude),
             Field::Directory(index) => self.directories.get(index),
+            Field::Metadata(field) => self.metadata.get(field as usize),
         }
     }
 
@@ -135,7 +159,8 @@ impl Inputs {
                 .iter()
                 .enumerate()
                 .map(|(index, input)| (Field::Directory(index), input)),
-        )
+        ).chain(metadata_filters::TextField::ALL.into_iter().zip(&self.metadata)
+            .map(|(field, input)| (Field::Metadata(field), input)))
     }
 }
 
@@ -144,11 +169,12 @@ pub(super) struct FilterState {
     committed: Criteria,
     pub(super) loaded: bool,
     pub(super) applied: Option<Criteria>,
+    pub(super) date_open: bool,
+    pub(super) size_open: bool,
+    pub(super) metadata_submission_error: Option<String>,
     saving: bool,
     queued: Option<EffectPermit>,
     inputs: Option<Inputs>,
-    pointer_focus: Option<Field>,
-    rehost_focus: Option<(utility_mount::MountReceipt, Field)>,
     error: Option<String>,
 }
 
@@ -160,11 +186,12 @@ impl FilterState {
             draft,
             loaded: false,
             applied: None,
+            date_open: false,
+            size_open: false,
+            metadata_submission_error: None,
             saving: false,
             queued: None,
             inputs: None,
-            pointer_focus: None,
-            rehost_focus: None,
             error: None,
         }
     }
@@ -205,6 +232,19 @@ fn patch(
     write_leaf!(kind, "file_type_filter");
     write_leaf!(include, "included_extensions");
     write_leaf!(exclude, "excluded_extensions");
+    write_leaf!(filename_sort, "filename_sort");
+    write_leaf!(content_sort, "content_sort");
+    write_leaf!(filename_columns, "visible_columns");
+    let date_current = expected.metadata.date != desired.metadata.date && current.metadata.date == expected.metadata.date;
+    let size_current = expected.metadata.size != desired.metadata.size && current.metadata.size == expected.metadata.size;
+    if date_current || size_current {
+        let mut metadata = leaves.get("metadata").cloned().unwrap_or_else(|| serde_json::json!({}));
+        let map = metadata.as_object_mut().expect("validated metadata object");
+        if date_current { metadata_filters::write_record(map, "date", &desired.metadata.date)?; }
+        if size_current { metadata_filters::write_record(map, "size", &desired.metadata.size)?; }
+        leaves.insert("metadata".into(), metadata);
+        changed = true;
+    }
     if expected.directories != desired.directories && current.directories == expected.directories {
         if let Some(values) = &desired.directories {
             leaves.insert(
@@ -230,14 +270,14 @@ fn reconcile(
 ) -> bool {
     let mut conflict = false;
     macro_rules! merge_leaf {
-        ($field:ident) => {
-            if (saved.$field != written.$field && saved.$field != draft.$field)
-                || (expected.$field != written.$field && saved.$field == expected.$field)
+        ($($field:ident).+) => {
+            if (saved.$($field).+ != written.$($field).+ && saved.$($field).+ != draft.$($field).+)
+                || (expected.$($field).+ != written.$($field).+ && saved.$($field).+ == expected.$($field).+)
             {
-                conflict |= expected.$field != draft.$field;
-                draft.$field = saved.$field.clone();
-            } else if draft.$field == written.$field {
-                draft.$field = saved.$field.clone();
+                conflict |= expected.$($field).+ != draft.$($field).+;
+                draft.$($field).+ = saved.$($field).+.clone();
+            } else if draft.$($field).+ == written.$($field).+ {
+                draft.$($field).+ = saved.$($field).+.clone();
             }
         };
     }
@@ -245,6 +285,12 @@ fn reconcile(
     merge_leaf!(include);
     merge_leaf!(exclude);
     merge_leaf!(directories);
+    merge_leaf!(filename_sort);
+    merge_leaf!(content_sort);
+    merge_leaf!(filename_columns);
+    merge_leaf!(filename_widths);
+    merge_leaf!(metadata.date);
+    merge_leaf!(metadata.size);
     conflict
 }
 
@@ -266,9 +312,13 @@ impl FileSearchView {
             let _ = owner.update(cx, |view, cx| {
                 match result {
                     Ok(criteria) => {
+                        let changed_sort = result_sort::active_sort_changed(
+                            &view.request_filters.draft, &criteria, view.kind,
+                        );
                         view.request_filters.committed = criteria.clone();
                         view.request_filters.draft = criteria;
                         view.request_filters.loaded = true;
+                        if changed_sort { view.resort_completed_results(cx); }
                     }
                     Err(error) => {
                         view.request_filters.error =
@@ -306,67 +356,20 @@ impl FileSearchView {
             .iter()
             .map(|input| input.read(cx).value().to_string())
             .collect();
-        let desired = self.request_filters.draft.clone().settle_text(
+        let mut desired = self.request_filters.draft.clone().settle_text(
             inputs.include.read(cx).value().as_str(),
             inputs.exclude.read(cx).value().as_str(),
             names,
             &self.settings.excluded_directory_names,
         );
+        for (field, input) in metadata_filters::TextField::ALL.into_iter().zip(&inputs.metadata) {
+            *field.text_mut(&mut desired.metadata) = input.read(cx).value().to_string();
+        }
         if self.presentation_error.as_deref() == Some(COMPOSING) {
             self.presentation_error = None;
             cx.notify();
         }
         self.author_request_filters(desired, cx);
-        true
-    }
-
-    pub(super) fn remember_filter_focus_before_pointer_rehost(
-        &mut self,
-        window: &Window,
-        cx: &App,
-    ) {
-        self.request_filters.pointer_focus = self
-            .request_filters
-            .inputs
-            .as_ref()
-            .filter(|inputs| inputs.mount.is_current() && inputs.mount.matches(&self.mount_receipt))
-            .and_then(|inputs| {
-                inputs
-                    .fields()
-                    .find(|(_, input)| input.focus_handle(cx).is_focused(window))
-            })
-            .map(|(field, _)| field);
-    }
-
-    pub(super) fn take_filter_pointer_focus(&mut self) -> Option<Field> {
-        self.request_filters.pointer_focus.take()
-    }
-
-    pub(super) fn prepare_filter_rehost_focus(&mut self, focus: Option<Field>) {
-        self.request_filters.rehost_focus = focus.map(|field| (self.mount_receipt.clone(), field));
-    }
-
-    pub(super) fn restore_filter_rehost_focus(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some((source, field)) = self.request_filters.rehost_focus.take() else {
-            return false;
-        };
-        if source.matches(&self.mount_receipt) || !self.mode_preferences.filters_expanded() {
-            return false;
-        }
-        let Some(input) = self
-            .request_filters
-            .inputs
-            .as_ref()
-            .filter(|inputs| inputs.mount.is_current() && inputs.mount.matches(&self.mount_receipt))
-            .and_then(|inputs| inputs.field(field))
-        else {
-            return false;
-        };
-        input.focus_handle(cx).focus(window, cx);
         true
     }
 
@@ -406,6 +409,7 @@ impl FileSearchView {
         let include_text = criteria.include.join(", ");
         let exclude_text = criteria.exclude.join(", ");
         let exclusions = criteria.directories(&self.settings.excluded_directory_names);
+        let metadata = criteria.metadata.clone();
         let mut subscriptions = Vec::new();
         let include =
             self.make_filter_input(Field::Include, include_text, window, cx, &mut subscriptions);
@@ -424,11 +428,15 @@ impl FileSearchView {
                 )
             })
             .collect();
+        let metadata = metadata_filters::TextField::ALL.map(|field| {
+            self.make_filter_input(Field::Metadata(field), field.text(&metadata).to_owned(), window, cx, &mut subscriptions)
+        });
         let fresh = Inputs {
             mount: self.mount_receipt.clone(),
             include,
             exclude,
             directories,
+            metadata,
             _subscriptions: subscriptions,
         };
         if let Some(previous) = previous {
@@ -466,6 +474,9 @@ impl FileSearchView {
     ) -> Entity<InputState> {
         let input = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
+            if let Field::Metadata(field) = field {
+                input = input.character_limit(field.character_limit());
+            }
             input.set_value(value, window, cx);
             input
         });
@@ -481,11 +492,7 @@ impl FileSearchView {
                         .request_filters
                         .inputs
                         .as_ref()
-                        .is_some_and(|inputs| match field {
-                            Field::Include => &inputs.include == input,
-                            Field::Exclude => &inputs.exclude == input,
-                            Field::Directory(index) => inputs.directories.get(index) == Some(input),
-                        })
+                        .is_some_and(|inputs| inputs.field(field) == Some(input))
                 {
                     return;
                 }
@@ -497,6 +504,7 @@ impl FileSearchView {
                 match field {
                     Field::Include => changed.include = normalize_extensions(&text),
                     Field::Exclude => changed.exclude = normalize_extensions(&text),
+                    Field::Metadata(field) => *field.text_mut(&mut changed.metadata) = text,
                     Field::Directory(index) => {
                         let mut dirs = changed.directories(&view.settings.excluded_directory_names);
                         if dirs[index] == text {
@@ -512,15 +520,20 @@ impl FileSearchView {
         input
     }
 
-    fn author_request_filters(&mut self, desired: Criteria, cx: &mut Context<Self>) {
+    pub(super) fn author_request_filters(&mut self, desired: Criteria, cx: &mut Context<Self>) {
         if desired == self.request_filters.draft {
             return;
         }
         let Some(permit) = self.admission.admit() else {
             return;
         };
+        if self.request_filters.draft.metadata != desired.metadata {
+            self.request_filters.metadata_submission_error = None;
+        }
+        let changed_sort = result_sort::active_sort_changed(&self.request_filters.draft, &desired, self.kind);
         self.request_filters.draft = desired;
         self.request_filters.error = None;
+        if changed_sort { self.resort_completed_results(cx); }
         self.request_filters.queued = Some(permit);
         self.flush_request_filters(cx);
         cx.notify();
@@ -580,7 +593,11 @@ impl FileSearchView {
                         let draft = state.draft.clone();
                         let conflict = reconcile(&expected, &written, &saved, &mut state.draft);
                         state.committed = saved.clone();
-                        if state.draft != draft {
+                        let changed_sort = result_sort::active_sort_changed(&draft, &state.draft, view.kind);
+                        view.filename_columns.reconcile_widths(&draft.filename_widths, &state.draft.filename_widths);
+                        if state.draft.metadata != draft.metadata || state.draft.include != draft.include
+                            || state.draft.exclude != draft.exclude || state.draft.directories != draft.directories
+                        {
                             state.inputs = None;
                         }
                         if conflict {
@@ -591,6 +608,7 @@ impl FileSearchView {
                         let _ = view.root.update(cx, |root, _| {
                             saved.apply(&mut root.file_search_settings.ui_preferences)
                         });
+                        if changed_sort { view.resort_completed_results(cx); }
                         view.flush_request_filters(cx);
                     }
                     Err(error) => {
@@ -610,26 +628,32 @@ impl FileSearchView {
             return Empty.into_any_element();
         };
         let options = [
-            (FileTypeFilter::FilesOnly, "Files"),
-            (FileTypeFilter::DirectoriesOnly, "Directories"),
-            (FileTypeFilter::FilesAndDirectories, "Files and directories"),
+            (FileTypeFilter::FilesOnly, "Files", 48.0),
+            (FileTypeFilter::DirectoriesOnly, "Directories", 90.0),
+            (FileTypeFilter::FilesAndDirectories, "Files and directories", 145.0),
         ];
-        let size_active = self.settings.ui_preferences.metadata.size.mode != SizeMode::Any;
+        let size_active = self.request_filters.draft.metadata.size.mode != SizeMode::Any;
         let blocked = self.rehosting || self.form.picker_pending;
         let mount = self.mount_receipt.clone();
         let criteria = state.draft.clone();
         let kind = criteria.kind;
         let types = RadioGroup::horizontal("file-search-type")
-            .selected_index(options.iter().position(|(value, _)| *value == kind))
-            .children(options.iter().map(|(_, label)| *label))
+            .flex_1().min_w_0()
+            .selected_index(options.iter().position(|(value, _, _)| *value == kind))
+            // Kit's wrapping line measures its children before shrinking them.
+            // Use compact widths for the fixed captions so a third option does
+            // not break away solely because the radio label fills its parent.
+            .children(options.iter().map(|(_, label, width)| {
+                Radio::from(*label).gap(px(4.0)).w(px(*width)).flex_shrink_0()
+            }))
             .disabled(blocked || self.kind != SearchKind::Filename || size_active)
             .on_change(cx.listener(move |view, index, window, cx| {
                 if view.kind == SearchKind::Filename
-                    && view.settings.ui_preferences.metadata.size.mode == SizeMode::Any
+                    && view.request_filters.draft.metadata.size.mode == SizeMode::Any
                     && view.mode_preferences.filters_expanded()
                     && view.request_filters.draft.kind == kind
                     && view.form_gesture_current(&mount, window, cx)
-                    && let Some((kind, _)) = options.get(*index)
+                    && let Some((kind, _, _)) = options.get(*index)
                 {
                     let mut draft = view.request_filters.draft.clone();
                     draft.kind = *kind;
@@ -652,8 +676,16 @@ impl FileSearchView {
                 )
         };
         let mut panel = div().flex().flex_col().gap(px(5.0))
-            .child(div().flex().flex_wrap().items_center().gap(px(6.0)).child(Label::new("Type")).child(types)
-                .when(size_active, |row| row.child(Label::new("Files only while File Size is active; your type preference is retained."))))
+            .child(div().flex().flex_wrap().items_center().gap(px(6.0))
+                .child(div().flex().items_center().gap(px(6.0)).w(px(346.0)).max_w_full().flex_shrink_0()
+                    .child(Label::new("Type").id("file-search-type-label").text_size(px(13.0)).flex_shrink_0())
+                    .child(types))
+                .when(size_active, |row| row.child(
+                    Label::new("Files only while File Size is active; your type preference is retained.")
+                        .id("file-search-type-size-hint").text_size(px(12.5)).line_height(px(16.0))
+                        .max_w_full()
+                )))
+            .child(self.render_metadata_sections(cx))
             .child(extension_row("Include extensions", &inputs.include))
             .child(extension_row("Exclude extensions", &inputs.exclude))
             .child(Label::new("Excluded directories"));
@@ -739,6 +771,10 @@ impl FileSearchView {
         panel.child(actions).into_any_element()
     }
 
+    pub(super) fn metadata_input(&self, field: metadata_filters::TextField) -> Option<&Entity<InputState>> {
+        self.request_filters.inputs.as_ref()?.field(Field::Metadata(field))
+    }
+
     pub(super) fn request_filters_error(&self) -> Option<&str> {
         self.request_filters.error.as_deref()
     }
@@ -781,6 +817,104 @@ mod tests {
         );
         assert_eq!(preferences.included_extensions, ["rs", "txt"]);
         assert_eq!(preferences.excluded_extensions, ["bak"]);
+    }
+
+    #[test]
+    fn file_search_metadata_date_size_update_preserves_conflicting_and_opaque_leaves() {
+        use multi_launcher::file_search::predicate::{DateMode, SizeMode};
+        let mut plugin = json!({"ui_preferences": {"metadata": {
+            "date": {"mode": "yesterday", "future_date": true},
+            "size": {"mode": "any", "future_size": 5},
+            "future_metadata": ["preserve"]
+        }}});
+        let expected = Criteria::from_preferences(&FileSearchUiPreferences::default());
+        let mut written = expected.clone();
+        written.metadata.date.mode = DateMode::Today;
+        written.metadata.size.mode = SizeMode::Between;
+        written.metadata.size.lower = "1".into();
+        written.metadata.size.upper = "2".into();
+        let (saved, changed) = patch(&expected, &written, &mut plugin).unwrap();
+        assert!(changed);
+        assert_eq!(saved.metadata.date.mode, DateMode::Yesterday);
+        assert_eq!(saved.metadata.size, written.metadata.size);
+        let persisted = &plugin["ui_preferences"]["metadata"];
+        assert_eq!(persisted["date"]["future_date"], true);
+        assert_eq!(persisted["size"]["future_size"], 5);
+        assert_eq!(persisted["future_metadata"], json!(["preserve"]));
+        let mut queued = written.clone();
+        queued.metadata.size.upper = "3".into();
+        assert!(reconcile(&expected, &written, &saved, &mut queued));
+        assert_eq!(queued.metadata.date.mode, DateMode::Yesterday);
+        assert_eq!(queued.metadata.size.upper, "3");
+    }
+
+    #[test]
+    fn file_search_metadata_search_captures_rolling_time_and_inclusive_size_with_retained_type() {
+        use multi_launcher::file_search::{
+            model::SearchKind, predicate::{DateMode, SizeMode, SizePredicate},
+            request::{RequestInput, RootScope}, settings::FileSearchSettings,
+        };
+        let corpus = tempfile::tempdir().unwrap();
+        let settings = FileSearchSettings::default();
+        let mut draft = Criteria::from_preferences(&settings.ui_preferences);
+        draft.kind = FileTypeFilter::DirectoriesOnly;
+        draft.metadata.date.mode = DateMode::Last24Hours;
+        draft.metadata.size.mode = SizeMode::Between;
+        draft.metadata.size.lower = "1".into();
+        draft.metadata.size.upper = "2".into();
+        let mut preferences = settings.ui_preferences.clone();
+        draft.apply(&mut preferences);
+        let seconds = 1_800_000_000;
+        let pressed = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+        let captured = draft.metadata.resolve_at(
+            pressed, None, SearchKind::Filename, settings.max_content_search_file_size_bytes,
+        ).unwrap();
+        let search = super::metadata_filters::build_submitted_request(&RequestInput {
+            text: "fixture", kind: SearchKind::Filename, scope: RootScope::Directory,
+            custom_roots: vec![corpus.path().to_owned()], case_sensitive: false, include_hidden: false,
+            excluded_directory_names: Vec::new(), settings: &settings, preferences: &preferences,
+        }, captured).unwrap();
+        assert_eq!(search.file_type_filter, FileTypeFilter::FilesOnly);
+        assert_eq!(draft.kind, FileTypeFilter::DirectoriesOnly);
+        let date = search.metadata.date.unwrap();
+        assert!(date.end_inclusive);
+        assert_eq!(date.end, std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds as u64));
+        assert_eq!(date.end.duration_since(date.start).unwrap().as_secs(), 86_400);
+        draft.metadata.size.upper = "10".into();
+        assert_eq!(search.metadata.size, Some(SizePredicate::Between(1, 2)));
+    }
+
+    #[test]
+    fn file_search_column_visibility_write_keeps_latest_authored_widths_and_sort() {
+        use multi_launcher::file_search::settings::FileSearchColumn;
+        let before = Criteria::from_preferences(&FileSearchUiPreferences::default());
+        let mut desired = before.clone();
+        desired.filename_columns.push(FileSearchColumn::Modified);
+        let mut plugin = json!({"ui_preferences": {
+            "column_widths": {"directory": 312, "modified": 150},
+            "filename_sort": "size_largest", "opaque": 19
+        }});
+        let (saved, changed) = patch(&before, &desired, &mut plugin).unwrap();
+        assert!(changed);
+        assert_eq!(saved.filename_columns, desired.filename_columns);
+        assert_eq!(saved.filename_widths.get(&FileSearchColumn::Directory), Some(&312));
+        assert_eq!(plugin["ui_preferences"]["filename_sort"], "size_largest");
+        assert_eq!(plugin["ui_preferences"]["opaque"], 19);
+    }
+
+    #[test]
+    fn file_search_sort_preferences_keep_mode_leaves_and_external_edits_independent() {
+        use multi_launcher::file_search::settings::{FileSearchContentSort, FileSearchFilenameSort};
+        let before = Criteria::from_preferences(&FileSearchUiPreferences::default());
+        let mut desired = before.clone();
+        desired.filename_sort = FileSearchFilenameSort::FilenameDescending;
+        desired.content_sort = FileSearchContentSort::MatchCountDescending;
+        let mut plugin = json!({"ui_preferences": {"filename_sort": "size_largest", "metadata": {"opaque": 42}}});
+        let (saved, changed) = patch(&before, &desired, &mut plugin).unwrap();
+        assert!(changed);
+        assert_eq!(saved.filename_sort, FileSearchFilenameSort::SizeLargest);
+        assert_eq!(saved.content_sort, FileSearchContentSort::MatchCountDescending);
+        assert_eq!(plugin["ui_preferences"]["metadata"]["opaque"], 42);
     }
 
     #[test]

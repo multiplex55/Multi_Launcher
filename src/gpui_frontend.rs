@@ -21812,9 +21812,11 @@ pub(crate) fn run_foundation_window(
                                     utility_focus_delivered = root.focus_mkmacro_dock(receipt, window, cx);
                                 } else if let Some((receipt, key)) = mkmacro_child {
                                     utility_focus_delivered = root.focus_mkmacro_child_dock(key, receipt, window, cx);
-                                } else if let Some(view) = file_search_view {
+                                } else if let (Some(view), Some(receipt)) = (file_search_view, file_search_receipt) {
                                     root.raise_file_search_workspace(window, cx);
-                                    utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.host_focus_is_exact(window, cx) });
+                                    utility_focus_delivered = view.update(cx, |tool, cx| {
+                                        tool.focus_dock_destination(receipt, window, cx)
+                                    });
                                 } else if let (Some(view), Some(receipt)) = (file_preview_view, file_search_receipt) {
                                     if let Some((staged, mount)) = root.sync_file_preview_workspace(cx)
                                         && staged.entity_id() == view.entity_id()

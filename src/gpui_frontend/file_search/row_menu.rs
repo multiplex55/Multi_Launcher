@@ -103,6 +103,7 @@ impl FileSearchView {
         button: impl IntoElement,
         position: usize,
         index: usize,
+        table_width: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mount = self.mount_receipt.clone();
@@ -110,6 +111,7 @@ impl FileSearchView {
         let search = self.active;
         div()
             .flex_shrink_0()
+            .when_some(table_width, |row, width| row.w(px(width)).min_w_full())
             .child(button)
             .on_mouse_down(
                 MouseButton::Right,

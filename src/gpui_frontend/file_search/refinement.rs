@@ -10,6 +10,20 @@ pub(super) struct Refinement {
 }
 
 impl Refinement {
+    pub(super) fn prior_selection(&self) -> Option<usize> {
+        self.restore_selection
+    }
+
+    pub(super) fn reorder_results(
+        &mut self, restored_selection: Option<usize>, kind: SearchKind,
+        filename: &[FilenameResult], content: &[ContentRow],
+    ) {
+        self.revision = self.revision.wrapping_add(1);
+        self.restore_selection = restored_selection;
+        self.filtered.clear();
+        self.append(0, kind, filename, content);
+    }
+
     pub(super) fn active(&self) -> bool {
         !self.query.is_empty()
     }
@@ -255,6 +269,7 @@ impl FileSearchView {
         if !self.refinement.set_query(query, self.selected) {
             return;
         }
+        self.invalidate_export_projection();
         self.refinement
             .append(0, self.kind, &self.results, &self.content_rows);
         let selected = self.refinement.apply_selection(self.selected);

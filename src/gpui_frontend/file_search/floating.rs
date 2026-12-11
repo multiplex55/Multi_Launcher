@@ -70,7 +70,7 @@ impl FileSearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.owns_focus(window, cx) {
+        if !self.manual_arrival_owns_initial_focus() && !self.owns_focus(window, cx) {
             if self.collapsed {
                 self.title_focus.focus(window, cx);
             } else {

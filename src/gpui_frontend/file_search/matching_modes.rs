@@ -1,8 +1,7 @@
 use super::*;
-use gpui_kit::component::radio::RadioGroup;
+use gpui_kit::component::radio::{Radio, RadioGroup};
 use multi_launcher::file_search::{
     model::{ContentMatchMode, FilenameMatchMode},
-    predicate::{DateMode, SizeMode},
     settings::FileSearchUiPreferences,
 };
 use serde_json::Value;
@@ -326,11 +325,7 @@ impl FileSearchView {
             .flex()
             .flex_col()
             .gap(px(5.0))
-            .child(
-                Label::new(metadata_summary(&self.settings.ui_preferences))
-                    .id("file-search-metadata-summary")
-                    .text_sm(),
-            )
+            .child(self.render_metadata_summary(cx))
             .child(
                 Button::new("file-search-filters-disclosure")
                     .label(if expanded {
@@ -359,7 +354,13 @@ impl FileSearchView {
                     })),
             );
         if expanded {
-            filters = filters.child(self.render_matching_choices(cx)).child(self.render_request_filters(cx));
+            let border = appearance::to_hsla(appearance::current(cx).palette.control_border);
+            let divider = || div().ml(px(17.0)).h(px(1.0)).flex_shrink_0().bg(border);
+            filters = filters.child(self.render_matching_choices(cx))
+                .child(divider())
+                .child(self.render_result_sort_choices(cx))
+                .child(divider())
+                .child(self.render_request_filters(cx));
         }
         if self
             .applied_matching_modes
@@ -368,7 +369,6 @@ impl FileSearchView {
                 self.request_filters.draft.differs_for(
                     applied,
                     self.kind,
-                    self.settings.ui_preferences.metadata.size.mode != SizeMode::Any,
                     &self.settings.excluded_directory_names,
                 )
             })
@@ -439,29 +439,34 @@ impl FileSearchView {
                         .flex_wrap()
                         .gap(px(6.0))
                         .child(
-                            RadioGroup::horizontal("file-search-content-matching")
-                                .selected_index(
-                                    CONTENT_MODES
-                                        .iter()
-                                        .position(|(mode, _)| *mode == modes.content),
-                                )
-                                .children(CONTENT_MODES.iter().map(|(_, label)| *label))
-                                .disabled(blocked)
-                                .on_change(cx.listener(move |view, index, window, cx| {
-                                    if let Some((content, _)) = CONTENT_MODES.get(*index) {
-                                        view.change_matching_modes(
-                                            SearchKind::Content,
-                                            &mount,
-                                            modes,
-                                            MatchingModes {
-                                                content: *content,
-                                                ..modes
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                })),
+                            div().w(px(231.0)).max_w_full().flex_none().child(
+                                RadioGroup::horizontal("file-search-content-matching")
+                                    .w_full().min_w_0()
+                                    .selected_index(
+                                        CONTENT_MODES
+                                            .iter()
+                                            .position(|(mode, _)| *mode == modes.content),
+                                    )
+                                    .children(CONTENT_MODES.iter().zip([104.0, 112.0]).map(|((_, label), width)| {
+                                        Radio::from(*label).gap(px(4.0)).w(px(width)).flex_shrink_0()
+                                    }))
+                                    .disabled(blocked)
+                                    .on_change(cx.listener(move |view, index, window, cx| {
+                                        if let Some((content, _)) = CONTENT_MODES.get(*index) {
+                                            view.change_matching_modes(
+                                                SearchKind::Content,
+                                                &mount,
+                                                modes,
+                                                MatchingModes {
+                                                    content: *content,
+                                                    ..modes
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
                         )
                         .child(
                             Checkbox::new("file-search-whole-word")
@@ -522,33 +527,6 @@ impl FileSearchView {
             .child(controls)
             .into_any_element()
     }
-}
-
-fn metadata_summary(prefs: &FileSearchUiPreferences) -> String {
-    let date = &prefs.metadata.date;
-    let size = &prefs.metadata.size;
-    let date = match date.mode {
-        DateMode::Any => "Any".into(),
-        DateMode::Today => "Today".into(),
-        DateMode::Yesterday => "Yesterday".into(),
-        DateMode::Last24Hours => "Last 24 hours (rolling)".into(),
-        DateMode::Last7Days => "Last 7 days (rolling)".into(),
-        DateMode::Last30Days => "Last 30 days (rolling)".into(),
-        DateMode::Custom => format!("{}–{}", date.start.trim(), date.end.trim()),
-    };
-    let size = match size.mode {
-        SizeMode::Any => "Any".into(),
-        SizeMode::Empty => "Empty".into(),
-        SizeMode::SmallerThan => format!("< {} {:?}", size.upper.trim(), size.unit),
-        SizeMode::LargerThan => format!("> {} {:?}", size.lower.trim(), size.unit),
-        SizeMode::Between => format!(
-            "{}–{} {:?}",
-            size.lower.trim(),
-            size.upper.trim(),
-            size.unit
-        ),
-    };
-    format!("Date Modified: {date}  File Size: {size}")
 }
 
 #[cfg(test)]

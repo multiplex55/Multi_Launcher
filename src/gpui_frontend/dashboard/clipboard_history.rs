@@ -1,6 +1,6 @@
 //! Watched, read-only Dashboard Clipboard History and exact row copy receipts.
 use super::*;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use multi_launcher::clipboard_modify::clipboard::ClipboardBackend;
 use multi_launcher::common::json_watch::{JsonWatcher, watch_json};
 use multi_launcher::common::persistence::LoadState;
@@ -142,7 +142,39 @@ const THIN_THUMB: f32 = 2.0;
 const HOVERED_THUMB: f32 = 10.0;
 const THIN_THUMB_OPACITY: f32 = 0.6;
 
-fn clipboard_scrollbar(scroll: &ScrollHandle, foreground: Hsla) -> Scrollbar {
+#[derive(Clone)]
+struct ClipboardDragScrollHandle {
+    scroll: ScrollHandle,
+    drag_in_progress: Rc<Cell<bool>>,
+}
+
+impl ScrollbarHandle for ClipboardDragScrollHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.scroll.bounds()
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        self.scroll.offset()
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.scroll.set_offset(offset);
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        (self.scroll.max_offset() + self.scroll.bounds().size.into()).into()
+    }
+
+    fn start_drag(&self) {
+        self.drag_in_progress.set(true);
+    }
+
+    fn end_drag(&self) {
+        self.drag_in_progress.set(false);
+    }
+}
+
+fn clipboard_scrollbar<H: ScrollbarHandle + Clone>(scroll: &H, foreground: Hsla) -> Scrollbar {
     // Match the stock floating thumb at rest and on thumb hover/drag.
     // Track width, inset and minimum length also affect hit testing.
     Scrollbar::new(scroll).viewport_from_layout().styles(|styles| {
@@ -154,7 +186,7 @@ fn clipboard_scrollbar(scroll: &ScrollHandle, foreground: Hsla) -> Scrollbar {
 }
 
 pub(super) fn card_viewport(
-    overflow: OverflowMode, scroll: &ScrollHandle, slot_index: usize, foreground: Hsla,
+    overflow: OverflowMode, scroll: &ScrollHandle, drag_in_progress: &Rc<Cell<bool>>, slot_index: usize, foreground: Hsla,
     content: [AnyElement; 3],
 ) -> Stateful<Div> {
     let panel = div().id(("dashboard-clipboard-body", slot_index)).relative()
@@ -166,20 +198,28 @@ pub(super) fn card_viewport(
     }
     let always = overflow == OverflowMode::Scroll;
     let hover_group = SharedString::from(format!("dashboard-clipboard-scroll-{slot_index}"));
+    let drag_aware_scroll = ClipboardDragScrollHandle {
+        scroll: scroll.clone(),
+        drag_in_progress: drag_in_progress.clone(),
+    };
     let max_offset = scroll.max_offset();
-    let mut bars = clipboard_scrollbar(scroll, foreground);
+    let mut bars = clipboard_scrollbar(&drag_aware_scroll, foreground);
     let resting_thumb = foreground.opacity(THIN_THUMB_OPACITY);
     if always {
         bars = bars.mode(ScrollbarMode::Always);
     }
+    let is_dragging = drag_in_progress.get();
     let mut scrollbar_overlay = div().absolute().inset_0();
     if always {
-        // The stock floating thumb is visible while the card is hovered,
-        // including during a drag, and disappears when the pointer leaves.
-        // Keep the active scrollbar's wider hit target and scrolling behavior.
-        scrollbar_overlay = scrollbar_overlay
-            .opacity(0.0)
-            .group_hover(hover_group.clone(), |overlay| overlay.opacity(1.0));
+        // Keep the thumb visible over the body and during a captured drag that
+        // crosses the card edge; hide it once the drag ends outside the card.
+        if is_dragging {
+            scrollbar_overlay = scrollbar_overlay.opacity(1.0);
+        } else {
+            scrollbar_overlay = scrollbar_overlay
+                .opacity(0.0)
+                .group_hover(hover_group.clone(), |overlay| overlay.opacity(1.0));
+        }
     }
     scrollbar_overlay = scrollbar_overlay.child(bars);
     panel.group(hover_group.clone())
