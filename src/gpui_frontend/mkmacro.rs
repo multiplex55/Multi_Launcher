@@ -15,6 +15,7 @@ mod folders;
 pub(super) mod playback;
 mod playback_properties;
 mod properties_presentation;
+mod runtime_inspector;
 mod step_fields;
 pub(super) use children::{CATALOG_KEY, EDITOR_KEY};
 pub(super) use floating::{DEFAULT_SIZE, FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
@@ -239,6 +240,7 @@ pub(super) struct Manager {
     description: Entity<TextareaState>,
     description_subscription: Option<Subscription>,
     property_presentation: properties_presentation::Presentation,
+    runtime_inspector_open: bool,
     playback_properties: playback_properties::Properties,
     child: Child,
     close_prompt: bool,
@@ -309,6 +311,7 @@ impl Manager {
             description,
             description_subscription: None,
             property_presentation,
+            runtime_inspector_open: false,
             playback_properties: Default::default(),
             child: Child::None,
             close_prompt: false,
@@ -1448,13 +1451,37 @@ impl Manager {
                     Label::new("Select a macro to edit its properties and steps.")
                         .id("mkmacro-properties-empty"),
                 ))
+                .child(self.runtime_inspector(cx))
                 .into_any_element();
         };
+        let breakpoint_header_color =
+            appearance::to_hsla(appearance::current(cx).palette.primary_text);
         let cells = |id: ElementId, values: [String; 8]| {
             let mut row = div().id(id).flex().items_center().gap_1();
             for (column, value) in step_fields::StepColumn::ALL.into_iter().zip(values) {
                 let heading = SharedString::from(value);
                 let tooltip = heading.clone();
+                let heading_id = ("mkmacro-step-cell", column as u64);
+                let content = if cfg!(windows) && matches!(column, step_fields::StepColumn::Breakpoint) {
+                    div()
+                        .id(heading_id)
+                        .role(Role::Group)
+                        .aria_label(heading)
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .child(step_fields::breakpoint_outline(breakpoint_header_color))
+                        .into_any_element()
+                } else {
+                    Label::new(heading)
+                        .id(heading_id)
+                        .text_size(px(13.))
+                        .w_full()
+                        .min_w(px(0.))
+                        .truncate()
+                        .into_any_element()
+                };
                 row = row.child(
                     column
                         .size_cell(div().id(("mkmacro-step-heading", column as u64)))
@@ -1463,14 +1490,7 @@ impl Manager {
                             cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()))
                                 .into()
                         })
-                        .child(
-                            Label::new(heading)
-                                .id(("mkmacro-step-cell", column as u64))
-                                .text_size(px(13.))
-                                .w_full()
-                                .min_w(px(0.))
-                                .truncate(),
-                        ),
+                        .child(content),
                 );
             }
             row.w_full().pr(px(step_fields::STEP_EDIT_WIDTH + step_fields::STEP_EDIT_GAP))
@@ -1648,6 +1668,7 @@ impl Manager {
                     .child(properties)
                     .vertical_scrollbar(&self.property_scroll),
             )
+            .child(self.runtime_inspector(cx))
             .child(
                 table.child(
                     div()

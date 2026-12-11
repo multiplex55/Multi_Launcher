@@ -10,6 +10,15 @@ use std::collections::BTreeSet;
 pub(super) const STEP_EDIT_WIDTH: f32 = 48.;
 pub(super) const STEP_EDIT_GAP: f32 = 8.;
 
+pub(super) fn breakpoint_outline(color: impl Into<gpui::Hsla>) -> Div {
+    let color: gpui::Hsla = color.into();
+    div()
+        .size(px(9.))
+        .flex_shrink_0()
+        .border_1()
+        .border_color(color)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum StepColumn {
     Breakpoint,
@@ -477,6 +486,17 @@ Normal Run and macro hotkeys ignore breakpoints."
         };
         let caption = if set { "Remove Breakpoint" } else { "Set Breakpoint" };
         let color = if set { gpui::rgb(0xef5350) } else { gpui::rgb(0xa0a0a0) };
+        let glyph = if cfg!(windows) && set {
+            breakpoint_outline(color)
+                .id("mkmacro-step-breakpoint-glyph")
+                .into_any_element()
+        } else {
+            Label::new(if set { "●" } else { "○" })
+                .id("mkmacro-step-breakpoint-glyph")
+                .text_size(px(13.))
+                .text_color(color)
+                .into_any_element()
+        };
         StepColumn::Breakpoint
             .size_cell(div().id("mkmacro-breakpoint-cell"))
             .tooltip(move |_, cx| {
@@ -492,10 +512,7 @@ Normal Run and macro hotkeys ignore breakpoints."
                     .accessibility_label(caption)
                     .tab_stop(!locked && !runtime_locked)
                     .disabled(locked || runtime_locked)
-                    .child(Label::new(if set { "●" } else { "○" })
-                        .id("mkmacro-step-breakpoint-glyph")
-                        .text_size(px(13.))
-                        .text_color(color))
+                    .child(glyph)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.toggle_row_breakpoint(&receipt, window, cx);
                     })),
@@ -620,18 +637,24 @@ Normal Run and macro hotkeys ignore breakpoints."
             let Some((epoch, edit, breakpoint, toggle_label, toggle, move_up, move_down)) = admitted else {
                 return menu;
             };
-            for (label, command, enabled) in [
-                ("Edit", RowCommand::Edit, edit),
-                ("Toggle Breakpoint", RowCommand::ToggleBreakpoint, breakpoint),
-                ("Insert Above", RowCommand::InsertAbove, true),
-                ("Insert Below", RowCommand::InsertBelow, true),
-                ("Duplicate", RowCommand::Duplicate, true),
-                (toggle_label, RowCommand::ToggleEnabled, toggle),
-                ("Move Up", RowCommand::MoveUp, move_up),
-                ("Move Down", RowCommand::MoveDown, move_down),
-                ("Delete", RowCommand::Delete, true),
+            for (label, command, enabled, separator_before) in [
+                ("Edit", RowCommand::Edit, edit, false),
+                (
+                    "Toggle Breakpoint",
+                    RowCommand::ToggleBreakpoint,
+                    breakpoint,
+                    true,
+                ),
+                ("Insert Above", RowCommand::InsertAbove, true, false),
+                ("Insert Below", RowCommand::InsertBelow, true, false),
+                ("Duplicate", RowCommand::Duplicate, true, false),
+                (toggle_label, RowCommand::ToggleEnabled, toggle, false),
+                ("Move Up", RowCommand::MoveUp, move_up, false),
+                ("Move Down", RowCommand::MoveDown, move_down, false),
+                ("Delete", RowCommand::Delete, true, false),
+                ("Edit annotations", RowCommand::Edit, edit, true),
             ] {
-                if command == RowCommand::ToggleBreakpoint {
+                if separator_before {
                     menu = menu.separator();
                 }
                 let epoch = epoch.clone();
@@ -746,11 +769,13 @@ Normal Run and macro hotkeys ignore breakpoints."
             commands,
             cx,
         );
-        let selection = appearance::to_hsla(appearance::current(cx).palette.selection_fill);
+        let palette = appearance::current(cx).palette;
+        let ordinal_is_even = index % 2 == 0;
         let mut row = div()
             .id(("mkmacro-step-row", step.id))
+            .when(ordinal_is_even, |row| row.bg(appearance::to_hsla(palette.panel_surface)))
             .when(self.step_selection.ids.contains(&step.id), |row| {
-                row.bg(selection)
+                row.bg(appearance::to_hsla(palette.selection_fill))
             })
             .flex()
             .flex_1()
