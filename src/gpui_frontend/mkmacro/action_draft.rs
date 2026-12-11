@@ -1,6 +1,6 @@
 use super::*;
 use multi_launcher::mkmacro::{
-    MkCoordinateTarget, MkErrorPolicy, MkKey, MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload,
+    MkClickWithinRegionPayload, ScreenRect, MkCoordinateTarget, MkErrorPolicy, MkKey, MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload,
     MkMouseScrollAxis, MkPoint, MkRetry, MkStep, MkStepMetadata, MkTextMode, MkTextPayload,
     MkWindowMatcher,
     keyboard::{display_name, key_inventory, key_validation_error},
@@ -71,10 +71,11 @@ pub(super) enum Kind {
     MouseDrag,
     MouseDown,
     MouseUp,
+    ClickWithinRegion,
 }
 
 impl Kind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -84,6 +85,7 @@ impl Kind {
         Self::MouseMove,
         Self::MouseDrag,
         Self::MouseClick,
+        Self::ClickWithinRegion,
         Self::MouseDown,
         Self::MouseUp,
         Self::MouseScroll,
@@ -102,6 +104,7 @@ impl Kind {
             Self::MouseDrag => 11,
             Self::MouseDown => 9,
             Self::MouseUp => 10,
+            Self::ClickWithinRegion => 12,
         }
     }
     pub fn name(self) -> &'static str {
@@ -118,6 +121,7 @@ impl Kind {
             Self::MouseDrag => "Mouse Drag",
             Self::MouseDown => "Mouse Down",
             Self::MouseUp => "Mouse Up",
+            Self::ClickWithinRegion => "Click Within Region",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -134,6 +138,7 @@ impl Kind {
             MkAction::MouseDrag(_) => Some(Self::MouseDrag),
             MkAction::MouseDown(_) => Some(Self::MouseDown),
             MkAction::MouseUp(_) => Some(Self::MouseUp),
+            MkAction::ClickWithinRegion(_) => Some(Self::ClickWithinRegion),
             _ => None,
         }
     }
@@ -173,12 +178,18 @@ impl Kind {
             }),
             Self::MouseDown => MkAction::MouseDown(MkMouseButton::Left),
             Self::MouseUp => MkAction::MouseUp(MkMouseButton::Left),
+            Self::ClickWithinRegion => MkAction::ClickWithinRegion(MkClickWithinRegionPayload {
+                rect: ScreenRect::new(0, 0, 100, 100),
+                button: MkMouseButton::Left,
+                clicks: 1,
+                edge_padding_px: 0,
+            }),
         }
     }
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay => "Timing",
-            Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp => "Mouse",
+            Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
             Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
         }
     }
@@ -585,6 +596,7 @@ pub(super) enum Payload {
     },
     MouseMove(MouseMoveDraft),
     MouseDrag(MouseDragDraft),
+    ClickWithinRegion(MkClickWithinRegionPayload),
     MouseButton {
         edge: MouseButtonEdge,
         button: MkMouseButton,
@@ -621,6 +633,7 @@ impl Payload {
             },
             MkAction::MouseMove(payload) => Self::MouseMove(MouseMoveDraft::new(&payload)),
             MkAction::MouseDrag(payload) => Self::MouseDrag(MouseDragDraft::new(&payload)),
+            MkAction::ClickWithinRegion(payload) => Self::ClickWithinRegion(payload),
             MkAction::MouseDown(button) => Self::MouseButton { edge: MouseButtonEdge::Down, button },
             MkAction::MouseUp(button) => Self::MouseButton { edge: MouseButtonEdge::Up, button },
             _ => return None,
@@ -650,6 +663,14 @@ impl Payload {
             Self::MouseClick { draft, clicks } => draft.values(*clicks),
             Self::MouseMove(draft) => draft.values(),
             Self::MouseDrag(draft) => draft.values(),
+            Self::ClickWithinRegion(payload) => [
+                payload.rect.x.to_string(),
+                payload.rect.y.to_string(),
+                payload.rect.width.to_string(),
+                payload.rect.height.to_string(),
+                payload.clicks.to_string(),
+                payload.edge_padding_px.to_string(),
+            ].into(),
             Self::MouseButton { .. } => Vec::new(),
         }
     }
@@ -676,6 +697,7 @@ impl Payload {
                     | Kind::MouseClick
                     | Kind::MouseDown
                     | Kind::MouseUp
+                    | Kind::ClickWithinRegion
                     | Kind::MouseMove
                     | Kind::MouseDrag => {
                         return Err("The action type changed.");
@@ -705,6 +727,22 @@ impl Payload {
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
             Self::MouseDrag(draft) => draft.compose(fields),
+            Self::ClickWithinRegion(payload) => {
+                let [x, y, width, height, clicks, padding] = fields else {
+                    return Err("Click Within Region fields changed.");
+                };
+                let rect = compose_region_rect([x, y, width, height])?;
+                let clicks = region_number(clicks, 1..=1_000_000, "Enter a click count from 1 to 1,000,000.")?;
+                let edge_padding_px = region_number(padding, 0..=100_000_000, "Enter a valid edge padding.")?;
+                multi_launcher::mkmacro::executor::usable_region(rect, edge_padding_px)
+                    .map_err(|_| "Edge padding leaves no usable area inside the rectangle.")?;
+                Ok(MkAction::ClickWithinRegion(MkClickWithinRegionPayload {
+                    rect,
+                    button: payload.button.clone(),
+                    clicks,
+                    edge_padding_px,
+                }))
+            }
             Self::MouseButton { edge, button } => {
                 if !fields.is_empty() {
                     return Err("Mouse button fields changed.");
@@ -742,10 +780,43 @@ impl Payload {
         match self {
             Self::MouseClick { draft, .. } => Some(&mut draft.button),
             Self::MouseDrag(draft) => Some(&mut draft.button),
+            Self::ClickWithinRegion(payload) => Some(&mut payload.button),
             Self::MouseButton { button, .. } => Some(button),
             _ => None,
         }
     }
+}
+
+fn region_number<T: std::str::FromStr + PartialOrd>(
+    field: &str,
+    range: std::ops::RangeInclusive<T>,
+    error: &'static str,
+) -> Result<T, &'static str> {
+    field.trim().parse::<T>().ok().filter(|value| range.contains(value)).ok_or(error)
+}
+
+pub(super) fn compose_region_rect([x, y, width, height]: [&str; 4]) -> Result<ScreenRect, &'static str> {
+    let coordinate = |field| region_number(field, -10_000_000..=10_000_000, "Enter a valid screen coordinate.");
+    let dimension = |field| region_number(field, 1..=100_000_000, "Enter a positive rectangle dimension.");
+    let rect = ScreenRect::new(coordinate(x)?, coordinate(y)?, dimension(width)?, dimension(height)?);
+    rect.validate_capture().map_err(|_| "The screen rectangle is invalid.")?;
+    Ok(rect)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn click_within_region_draft_validates_geometry_clicks_and_padding() {
+    let default = Kind::ClickWithinRegion.default_action();
+    let draft = Payload::from_action(default.clone()).unwrap();
+    assert_eq!(draft.compose(["0", "0", "100", "100", "1", "0"]), Ok(default));
+    let selected = draft.compose(["-120", "740", "110", "95", "2", "3"]).unwrap();
+    let MkAction::ClickWithinRegion(selected) = selected else { panic!("expected a region action") };
+    assert_eq!(selected.rect, ScreenRect::new(-120, 740, 110, 95));
+    assert_eq!(selected.clicks, 2);
+    assert_eq!(selected.edge_padding_px, 3);
+    assert!(draft.compose(["0", "0", "100", "100", "0", "0"]).is_err());
+    assert!(draft.compose(["0", "0", "0", "100", "1", "0"]).is_err());
+    assert!(draft.compose(["0", "0", "100", "100", "1", "50"]).is_err());
 }
 
 pub(super) fn toggle_hotkey_key(keys: &mut Vec<MkKey>, key: MkKey) {
@@ -816,7 +887,7 @@ mod tests {
         use super::MkMouseButton::{Left, Middle, Right, X1, X2};
         assert_eq!(
             Kind::ALL.into_iter().filter(|kind| kind.category() == "Mouse").collect::<Vec<_>>(),
-            [Kind::MouseMove, Kind::MouseDrag, Kind::MouseClick, Kind::MouseDown, Kind::MouseUp, Kind::MouseScroll]
+            [Kind::MouseMove, Kind::MouseDrag, Kind::MouseClick, Kind::ClickWithinRegion, Kind::MouseDown, Kind::MouseUp, Kind::MouseScroll]
         );
         for (kind, action) in [
             (Kind::MouseDown, MkAction::MouseDown as fn(super::MkMouseButton) -> MkAction),
@@ -840,7 +911,7 @@ mod tests {
     #[test]
     fn mkmacro_mouse_drag_defaults_and_edits_endpoints_independently() {
         use super::{CLICK_COUNT, CLICK_X, CLICK_Y, DragEndpoint, ClickTarget,
-            MkCoordinateTarget, MkMouseButton, MkMouseDragPayload, MkPoint};
+            MkClickWithinRegionPayload, ScreenRect, MkCoordinateTarget, MkMouseButton, MkMouseDragPayload, MkPoint};
         let point = MkCoordinateTarget::Screen { point: MkPoint::default() };
         let stock = MkAction::MouseDrag(MkMouseDragPayload {
             from: point.clone(), to: point, button: MkMouseButton::Left, duration_ms: 400,
@@ -1274,6 +1345,7 @@ mod tests {
                 | Kind::MouseClick
                 | Kind::MouseDown
                 | Kind::MouseUp
+                    | Kind::ClickWithinRegion
                 | Kind::MouseMove
                     | Kind::MouseDrag => {
                     unreachable!()

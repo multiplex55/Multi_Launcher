@@ -29,6 +29,62 @@ type OverlayServiceFactory =
 /// GUI calls only enqueue work or drain already-produced semantic events.
 #[derive(Clone)]
 pub struct SharedVisualOverlayController(Arc<SharedOverlayClient>);
+
+/// Launcher-owned GPUI access to the production rectangle authoring worker.
+pub struct RegionAuthoringOverlay(SharedVisualOverlayController);
+
+impl Default for RegionAuthoringOverlay {
+    fn default() -> Self {
+        Self(SharedVisualOverlayController::from_factory(Arc::new(NativeVisualOverlayService::start), false))
+    }
+}
+
+impl RegionAuthoringOverlay {
+    pub fn select(&self) -> Result<RegionOverlayOperation, String> {
+        #[cfg(windows)]
+        {
+            use crate::mkmacro::{ScreenCaptureBackend, WindowsScreenCaptureBackend};
+            let desktop = WindowsScreenCaptureBackend::system()
+                .virtual_desktop()
+                .map_err(|error| error.message)?;
+            let id = self.0.begin_rectangle_pick(RectanglePurpose::SearchRegion, desktop);
+            Ok(RegionOverlayOperation { overlay: self.0.clone(), id })
+        }
+        #[cfg(not(windows))]
+        Err("Screen rectangle selection is only supported on Windows.".into())
+    }
+
+    pub fn preview(&self, rect: ScreenRect) -> RegionOverlayOperation {
+        let id = self.0.preview_rectangle(rect);
+        RegionOverlayOperation { overlay: self.0.clone(), id }
+    }
+}
+
+/// A single overlay request, cancelled only if it still owns the worker.
+pub struct RegionOverlayOperation {
+    overlay: SharedVisualOverlayController,
+    id: OperationId,
+}
+
+impl RegionOverlayOperation {
+    pub fn poll_selection(&self) -> Option<Result<Option<ScreenRect>, String>> {
+        // This launcher owner has only one rectangle operation at a time. Drain
+        // terminal events from earlier, retired operations without delivering them.
+        let event = self.overlay.poll().into_iter().find(|event| event_operation_id(event) == self.id)?;
+        match event {
+            VisualOverlayEvent::RectangleConfirmed { purpose: RectanglePurpose::SearchRegion, rect, .. } => Some(Ok(Some(rect))),
+            VisualOverlayEvent::Cancelled { .. } | VisualOverlayEvent::Expired { .. } => Some(Ok(None)),
+            VisualOverlayEvent::Error { error, .. } => Some(Err(error.message)),
+            _ => Some(Err("The rectangle overlay returned an unexpected response.".into())),
+        }
+    }
+}
+
+impl Drop for RegionOverlayOperation {
+    fn drop(&mut self) {
+        self.overlay.cancel_operation(self.id);
+    }
+}
 struct SharedOverlayClient {
     /// This mutex is the serialization boundary for starts, retirement, and
     /// terminal shutdown.  In particular, shutdown cannot race a replacement

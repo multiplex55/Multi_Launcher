@@ -5,6 +5,7 @@ use floating_workspace::{
 
 mod native;
 mod position_picker;
+mod region;
 mod window_picker;
 pub(in crate::gpui_frontend) use native::{ChildHosts, NativeChild};
 
@@ -96,6 +97,8 @@ pub(in crate::gpui_frontend) struct Pane {
     click_matcher_observers: Vec<Subscription>,
     editor: Option<Editor>,
     position_picker: Option<position_picker::PositionPicker>,
+    region_pick: Option<region::RegionPick>,
+    region_capture_error: Option<String>,
     position_capture_error: Option<String>,
     window_picker: Option<Entity<window_picker::Picker>>,
     rehost_button_bounds: Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
@@ -209,6 +212,8 @@ impl Pane {
             click_matcher_observers: Vec::new(),
             editor: None,
             position_picker: None,
+            region_pick: None,
+            region_capture_error: None,
             position_capture_error: None,
             window_picker: None,
             rehost_button_bounds: Rc::default(),
@@ -600,6 +605,8 @@ impl Pane {
 
     pub(in crate::gpui_frontend) fn retire(&mut self, cx: &mut Context<Self>) {
         let popup = self.popout.then_some(self.host);
+        self.region_pick = None;
+        self.region_capture_error = None;
         self.position_picker = None;
         self.position_capture_error = None;
         self.owner.retire();
@@ -667,7 +674,7 @@ impl Pane {
     }
 
     fn interactive(&self, cx: &App) -> bool {
-        self.window_picker.is_none() && self.picker_parent_interactive(cx)
+        self.window_picker.is_none() && !self.selecting_region() && self.picker_parent_interactive(cx)
     }
 
     fn picker_parent_interactive(&self, cx: &App) -> bool {
@@ -683,7 +690,7 @@ impl Pane {
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.position_picker.is_some() { return; }
+        if self.position_picker.is_some() || self.selecting_region() { return; }
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -1599,6 +1606,8 @@ impl Pane {
                     self.mouse_move_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseDrag(_)) {
                     self.mouse_drag_fields(cx)
+                } else if let action_draft::Payload::ClickWithinRegion(payload) = &delay.payload {
+                    self.region_fields(payload, cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseButton { .. }) {
                     self.mouse_button_fields(cx)
                 } else {
@@ -2151,6 +2160,8 @@ impl Render for Pane {
     #[inline(never)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.rehosting {
+            self.region_pick = None;
+            self.region_capture_error = None;
             self.position_picker = None;
             self.position_capture_error = None;
         }
@@ -2203,7 +2214,7 @@ impl Render for Pane {
                 }
             }))
             .capture_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
-                if pane.position_picker_key(event, window, cx) {
+                if pane.region_escape(event, window, cx) || pane.position_picker_key(event, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
                     return;

@@ -2894,6 +2894,7 @@ struct RootWindow {
     mkmacro_popup: Option<utility_mount::UtilityPopup>,
     mkmacro_retiring: Vec<RetiringHashWindow>,
     mkmacro_children: mkmacro::children::ChildHosts,
+    mkmacro_region_overlay: std::cell::OnceCell<multi_launcher::gui::mkmacro_dialog::visual_capture_workflow::RegionAuthoringOverlay>,
     #[cfg(windows)]
     downloads_triage: Option<Entity<downloads_triage::DownloadsTriageView>>,
     app_data_root: multi_launcher::platform::app_data::AppDataRoot,
@@ -16700,6 +16701,11 @@ impl Render for RootWindow {
                 {
                     return;
                 }
+                if root.mkmacro_child(mkmacro::EDITOR_KEY, cx).is_some_and(|pane| {
+                    pane.read(cx).region_owns_escape(window, cx)
+                }) {
+                    return;
+                }
                 if event.is_held && root.pane_escape_latched { window.prevent_default(); cx.stop_propagation(); return; }
                 if root.handle_diff_escape(window, cx, event.is_held) {
                     window.prevent_default();
@@ -20141,6 +20147,7 @@ pub(crate) fn run_foundation_window(
                 mkmacro_popup: None,
                 mkmacro_retiring: Vec::new(),
                 mkmacro_children: Default::default(),
+                mkmacro_region_overlay: Default::default(),
                 #[cfg(windows)]
                 downloads_triage: None,
                 app_data_root: app_data_root.clone(),

@@ -1485,7 +1485,7 @@ impl Manager {
                     "Mouse Click",
                     format!("{:?} × {}", payload.button, payload.clicks),
                 ),
-                action @ (MkAction::MouseMove(_) | MkAction::MouseDrag(_) | MkAction::MouseDown(_) | MkAction::MouseUp(_)) => (
+                action @ (MkAction::MouseMove(_) | MkAction::MouseDrag(_) | MkAction::MouseDown(_) | MkAction::MouseUp(_) | MkAction::ClickWithinRegion(_)) => (
                     multi_launcher::gui::mkmacro_dialog::action_catalog::action_name(action),
                     multi_launcher::gui::mkmacro_dialog::action_catalog::action_details(action),
                 ),
