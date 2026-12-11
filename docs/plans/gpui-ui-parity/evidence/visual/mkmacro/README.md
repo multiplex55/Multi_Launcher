@@ -418,3 +418,13 @@ Stock opens with [compact properties](egui/dec11-mkmacro-egui-playback-compact.j
 | Immediate single-branch Unwrap | [Capture](egui/if-marker-no-else.jpg) | [Capture](gpui/if-marker-no-else.jpg) |
 
 Both confirmations occupy the same centered 340 × 166 area, and the corrected GPUI warning fits on two amber lines. The title strip, footer, remaining context-menu rows, and surrounding manager density still differ. [Test and replay receipt](../../../VALIDATION_LOG.md#mkmacro-if-marker-unwrap)
+
+## Catalog after manager rehost
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Retained Delay before click | [Capture](egui/catalog-rehost-ready.jpg) | [Capture](gpui/catalog-rehost-ready.jpg) |
+| Stale offer refused | [Capture](egui/catalog-rehost-refused.jpg) | [Capture](gpui/catalog-rehost-refused.jpg) |
+| Fresh Delay editor after reopening Catalog | [Capture](egui/catalog-rehost-reopened.jpg) | [Capture](gpui/catalog-rehost-reopened.jpg) |
+
+The 522 × 612 Catalog windows both show the red refusal above Search. GPUI's taller controls and larger gaps extend the error state below stock. The backdrop, Close footer and reopened editor layout remain open. [Test and replay receipt](../../../VALIDATION_LOG.md#mkmacro-retained-catalog-after-manager-rehost)

@@ -151,6 +151,7 @@ pub(in crate::gpui_frontend) struct Pane {
     root: WeakEntity<RootWindow>,
     receipt: Receipt,
     catalog_offer: Option<CatalogOffer>,
+    catalog_error: Option<String>,
     host: AnyWindowHandle,
     field_host: WindowId,
     native_host: Option<NativeWindow>,
@@ -269,6 +270,7 @@ impl Pane {
             root,
             receipt,
             catalog_offer: None,
+            catalog_error: None,
             host: window.window_handle(),
             field_host: window.window_handle().window_id(),
             native_host: checked_native_window(window).ok().flatten(),
@@ -797,32 +799,39 @@ impl Pane {
                             } else {
                                 receipt.admits(manager.selected, manager.child, true, &mount)
                             })
-                            && (receipt.origin != Child::Catalog
-                                || matches!(&action, Action::Close)
-                                || offered.as_ref().is_some_and(|offer| offer.current(manager)))
                     })
                 {
                     return;
                 }
+                if matches!(&action, Action::Open(_, _, _) | Action::InsertElse(_, _, _))
+                    && (!window.is_window_active()
+                        || window.has_active_dialog(cx)
+                        || window.has_active_prompt()
+                        || context_stack_has_primary(&window.context_stack(), "PopupMenu"))
+                {
+                    return;
+                }
+                let catalog_choice = receipt.origin == Child::Catalog
+                    && matches!(&action, Action::Open(_, _, _) | Action::InsertElse(_, _, _));
+                if catalog_choice {
+                    let Some(offer) = offered.as_ref() else { return; };
+                    if !offer.current(manager) {
+                        if let Some(catalog) = manager.catalog.as_ref() {
+                            catalog.update(cx, |pane, cx| {
+                                pane.catalog_error = Some(
+                                    "The macro or draft changed. Reopen Add Action.".into(),
+                                );
+                                cx.notify();
+                            });
+                        }
+                        return;
+                    }
+                }
                 match action {
                     Action::Open(kind, _, _) => {
-                        if !window.is_window_active()
-                            || window.has_active_dialog(cx)
-                            || window.has_active_prompt()
-                            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
-                        {
-                            return;
-                        }
                         manager.begin_action(None, kind, window, cx);
                     }
                     Action::InsertElse(intent, _, _) => {
-                        if !window.is_window_active()
-                            || window.has_active_dialog(cx)
-                            || window.has_active_prompt()
-                            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
-                        {
-                            return;
-                        }
                         let before = manager.draft.revision().clone();
                         let source = CatalogSource { entity, mount: mount.clone() };
                         manager.apply_else(receipt, intent, cx);
@@ -945,13 +954,13 @@ impl Pane {
     #[inline(never)]
     fn catalog_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let disabled = !self.interactive(cx);
-        let offer_current = self.manager.upgrade().is_some_and(|owner| self.catalog_offer_current(owner.read(cx)));
-        let actions_disabled = disabled || !offer_current;
+        let actions_disabled = disabled;
         let Some(filter) = self.filter.as_ref() else {
             return Empty.into_any_element();
         };
         let query = filter.read(cx).value().trim().to_lowercase();
         let close = self.footer(cx);
+        let error_color = appearance::to_hsla(appearance::current(cx).palette.error);
         div()
             .id("mkmacro-catalog-results")
             .flex()
@@ -962,6 +971,14 @@ impl Pane {
             .items_start()
             .gap_2()
             .p_2()
+            .when_some(self.catalog_error.as_ref(), |body, error| {
+                body.child(
+                    Label::new(error.clone())
+                        .id("mkmacro-catalog-stale")
+                        .text_sm()
+                        .text_color(error_color),
+                )
+            })
             .child(
                 div().id("mkmacro-action-query").w(px(280.)).child(
                     Input::new(filter)
@@ -969,8 +986,6 @@ impl Pane {
                         .disabled(disabled),
                 ),
             )
-            .when(!offer_current, |body| body.child(Label::new("The macro or draft changed. Reopen Add Action.")
-                .id("mkmacro-catalog-stale")))
             .children(
                 [(0u64, "Keyboard & Text"), (2, "Mouse"), (1, "Timing"), (3, "Logic")]
                     .into_iter()
@@ -2009,6 +2024,35 @@ mod tests {
         let replacement = owner.attach();
         assert!(!offer.matches(Some(7), &revision, &selection, &replacement));
     }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_catalog_offer_stales_with_parent_mount_while_catalog_mount_stays_live() {
+        use super::{Arc, CatalogOffer, utility_mount::MountOwner};
+
+        let manager_owner = MountOwner::default();
+        let original_manager_mount = manager_owner.attach();
+        let catalog_owner = MountOwner::default();
+        let catalog_mount = catalog_owner.attach();
+        let revision = Arc::new(());
+        let selection = Arc::new(());
+        let offer = CatalogOffer {
+            macro_id: 7,
+            revision: revision.clone(),
+            selection: selection.clone(),
+            manager_mount: original_manager_mount,
+        };
+
+        let manager_mount_after_rehost = manager_owner.attach();
+
+        assert!(catalog_mount.is_current());
+        assert!(!offer.matches(
+            Some(7),
+            &revision,
+            &selection,
+            &manager_mount_after_rehost,
+        ));
+    }
+
     use super::{Child, Receipt, utility_mount::MountOwner};
 
     #[test]

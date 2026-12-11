@@ -568,19 +568,11 @@ impl Manager {
         &mut self,
         host: AnyWindowHandle,
         native: Option<NativeWindow>,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) {
-        // The hosted utility calls this for both the destination and a rollback.
-        // Keep an already stale offer stale, including when the original host returns.
-        let catalog = (self.rehosting && !self.child_blocks_manager(cx))
-            .then(|| self.catalog_source(cx))
-            .flatten();
         self.host = host;
         self.native = native;
         self.mount = self.owner.attach();
-        if let Some(catalog) = catalog {
-            self.rebase_catalog(catalog, cx);
-        }
     }
 
     pub(super) fn retire(&mut self) {
