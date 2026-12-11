@@ -1,5 +1,6 @@
 //! Pure geometry for the Dashboard editor's exact and nearest slot placement.
-use super::config::{GridConfig, SlotConfig};
+use super::config::{DashboardConfig, GridConfig, SlotConfig};
+use super::widgets::WidgetRegistry;
 use std::fmt::{self, Display, Formatter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,24 +71,15 @@ impl Placement {
             .then_some((row, col, end_row, end_col))
     }
 
-    /// Saved untouched slots have a legacy clipped extent during normal
-    /// layout validation. Stock auto-placement deliberately checks raw spans.
-    pub(crate) fn clipped_legacy(self, grid: &GridConfig) -> Self {
-        let max_rows = i32::from(grid.rows)
-            .checked_sub(self.row)
-            .filter(|rows| *rows > 0);
-        let max_cols = i32::from(grid.cols)
-            .checked_sub(self.col)
-            .filter(|cols| *cols > 0);
-        Self {
-            row_span: max_rows.map_or(self.row_span, |size| {
-                self.row_span.max(1).min(size.min(255) as u8)
-            }),
-            col_span: max_cols.map_or(self.col_span, |size| {
-                self.col_span.max(1).min(size.min(255) as u8)
-            }),
-            ..self
+    fn clipped_cells(self, rows: usize, cols: usize) -> Option<(usize, usize, usize, usize)> {
+        let row = usize::try_from(self.row).ok()?;
+        let col = usize::try_from(self.col).ok()?;
+        if row >= rows || col >= cols {
+            return None;
         }
+        let end_row = row + usize::from(self.row_span.max(1)).min(rows - row);
+        let end_col = col + usize::from(self.col_span.max(1)).min(cols - col);
+        Some((row, col, end_row, end_col))
     }
 }
 
@@ -132,12 +124,31 @@ pub(crate) fn check_exact(
     let (row, col, end_row, end_col) = proposed
         .cells(rows, cols)
         .ok_or(PlacementError::OutsideGrid)?;
-    let occupied = occupied(rows, cols, neighbors)?;
-    if free(&occupied, row, col, end_row, end_col) {
-        Ok(())
-    } else {
+    // The stock exact phase only tests the proposed cells against the clipped
+    // union. Unrelated neighbors are adjudicated by registry normalization.
+    let overlaps = neighbors
+        .into_iter()
+        .filter_map(|other| other.clipped_cells(rows, cols))
+        .any(|(other_row, other_col, other_end_row, other_end_col)| {
+            row < other_end_row && other_row < end_row && col < other_end_col && other_col < end_col
+        });
+    if overlaps {
         Err(PlacementError::Overlap)
+    } else {
+        Ok(())
     }
+}
+
+pub(crate) fn normalization_rejection(
+    config: &DashboardConfig,
+    registry: &WidgetRegistry,
+) -> Option<String> {
+    let (_, warnings) = super::layout::normalize_slots(config, registry);
+    warnings.into_iter().find(|warning| {
+        warning.contains("overlaps")
+            || warning.contains("outside")
+            || warning.contains("negative position")
+    })
 }
 
 /// Find the same fit chosen by the stock editor. Only the proposed slot is

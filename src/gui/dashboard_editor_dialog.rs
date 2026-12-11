@@ -2832,11 +2832,8 @@ impl DashboardEditorDialog {
 
         let mut cfg = self.config.clone();
         cfg.slots[idx] = clamped.clone();
-        let (_, warnings) = crate::dashboard::layout::normalize_slots(&cfg, registry);
-        if let Some(conflict) = warnings.iter().find(|w| {
-            w.contains("overlaps") || w.contains("outside") || w.contains("negative position")
-        }) {
-            return Err(conflict.clone());
+        if let Some(conflict) = crate::dashboard::placement::normalization_rejection(&cfg, registry) {
+            return Err(conflict);
         }
 
         Ok(clamped)

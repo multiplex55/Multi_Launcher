@@ -7,6 +7,7 @@
 use crate::dashboard::config::SlotConfig;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
@@ -32,8 +33,22 @@ fn file_lock() -> MutexGuard<'static, ()> {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct DashboardEditorPresentationStore {
+pub struct DashboardEditorPresentationStore {
     path: PathBuf,
+}
+
+/// Opaque receipt for one Dashboard's persisted fold records in this profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DashboardEditorPresentationReceipt {
+    store_path: PathBuf,
+    dashboard: String,
+    records: Option<Vec<StoredSlotPresentation>>,
+}
+
+struct CheckedSave<'a> {
+    expected: &'a DashboardEditorPresentationReceipt,
+    current: &'a dyn Fn() -> bool,
+    claim: &'a dyn Fn() -> bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +118,7 @@ pub(crate) struct DashboardSlotPresentationBase {
 }
 
 impl DashboardEditorPresentationStore {
-    pub(crate) fn for_profile(profile_root: &Path) -> Self {
+    pub fn for_profile(profile_root: &Path) -> Self {
         Self {
             path: profile_root.join("dashboard-editor-presentation.json"),
         }
@@ -114,13 +129,29 @@ impl DashboardEditorPresentationStore {
         dashboard_path: &Path,
         slots: &[SlotConfig],
     ) -> anyhow::Result<Vec<bool>> {
+        self.load_checked(dashboard_path, slots)
+            .map(|(expanded, _)| expanded)
+    }
+
+    /// Resolve saved folds and capture the exact target record, including
+    /// whether its key was absent from the profile's valid envelope.
+    pub fn load_checked(
+        &self,
+        dashboard_path: &Path,
+        slots: &[SlotConfig],
+    ) -> anyhow::Result<(Vec<bool>, DashboardEditorPresentationReceipt)> {
         let path_identity = dashboard_path_identity(dashboard_path)?;
         let _guard = file_lock();
         let file = load_file(&self.path).map_err(anyhow::Error::new)?;
-        let stored = file.dashboards.get(&path_identity);
-        Ok(reconcile_slots(
-            stored.map(Vec::as_slice).unwrap_or_default(),
-            slots,
+        let records = file.dashboards.get(&path_identity).cloned();
+        let expanded = reconcile_slots(records.as_deref().unwrap_or_default(), slots);
+        Ok((
+            expanded,
+            DashboardEditorPresentationReceipt {
+                store_path: self.path.clone(),
+                dashboard: path_identity,
+                records,
+            },
         ))
     }
 
@@ -129,12 +160,55 @@ impl DashboardEditorPresentationStore {
         dashboard_path: &Path,
         slots: &[(SlotConfig, bool)],
     ) -> anyhow::Result<()> {
+        self.save_inner(dashboard_path, slots, None).map(|_| ())
+    }
+
+    /// Merge one still-current Dashboard record into the latest valid profile
+    /// sidecar. An unrelated Dashboard can be saved after the receipt was read.
+    pub fn save_checked(
+        &self,
+        dashboard_path: &Path,
+        expected: &DashboardEditorPresentationReceipt,
+        slots: &[(SlotConfig, bool)],
+        current: impl Fn() -> bool,
+        claim: impl Fn() -> bool,
+    ) -> anyhow::Result<DashboardEditorPresentationReceipt> {
+        self.save_inner(
+            dashboard_path,
+            slots,
+            Some(CheckedSave {
+                expected,
+                current: &current,
+                claim: &claim,
+            }),
+        )
+    }
+
+    fn save_inner(
+        &self,
+        dashboard_path: &Path,
+        slots: &[(SlotConfig, bool)],
+        checked: Option<CheckedSave<'_>>,
+    ) -> anyhow::Result<DashboardEditorPresentationReceipt> {
+        if let Some(checked) = &checked {
+            anyhow::ensure!(
+                (checked.current)(),
+                "Dashboard Editor presentation save was superseded"
+            );
+        }
         anyhow::ensure!(
             slots.len() <= MAX_SLOTS_PER_DASHBOARD,
             "Dashboard Editor presentation has too many slots"
         );
         let path_identity = dashboard_path_identity(dashboard_path)?;
-        let mut stored = slots
+        if let Some(checked) = &checked {
+            anyhow::ensure!(
+                checked.expected.store_path == self.path
+                    && checked.expected.dashboard == path_identity,
+                "Dashboard Editor presentation receipt belongs to a different Dashboard or profile"
+            );
+        }
+        let stored = slots
             .iter()
             .map(|(slot, expanded)| StoredSlotPresentation {
                 slot_id: safe_slot_id(slot.id.as_deref()),
@@ -149,13 +223,39 @@ impl DashboardEditorPresentationStore {
         {
             bail!("Dashboard Editor widget identity exceeds its preference bound");
         }
-        stored.shrink_to_fit();
-
         let _guard = file_lock();
-        let mut file = match load_file(&self.path) {
+        let preimage = match read_file(&self.path) {
+            Ok(bytes) => bytes,
+            // egui has always been able to reset invalid replaceable
+            // preferences. Checked callers cannot write from an invalid base.
+            Err(PresentationFileLoadError::Invalid(_)) if checked.is_none() => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut file = match decode_file(&self.path, preimage.as_deref()) {
             Ok(file) => file,
-            Err(PresentationFileLoadError::Invalid(_)) => PresentationFile::default(),
-            Err(PresentationFileLoadError::Unavailable(error)) => return Err(error),
+            Err(PresentationFileLoadError::Invalid(_)) if checked.is_none() => {
+                PresentationFile::default()
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(checked) = &checked {
+            anyhow::ensure!(
+                (checked.current)(),
+                "Dashboard Editor presentation save was superseded"
+            );
+            let current = file.dashboards.get(&path_identity);
+            anyhow::ensure!(
+                current == checked.expected.records.as_ref(),
+                "Dashboard Editor presentation changed for this Dashboard"
+            );
+            if current == Some(&stored) {
+                return Ok(checked.expected.clone());
+            }
+        }
+        let result = DashboardEditorPresentationReceipt {
+            store_path: self.path.clone(),
+            dashboard: path_identity.clone(),
+            records: Some(stored.clone()),
         };
         file.dashboards.insert(path_identity.clone(), stored);
         if file.dashboards.len() > MAX_DASHBOARDS {
@@ -172,20 +272,46 @@ impl DashboardEditorPresentationStore {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create preference directory {}", parent.display()))?;
         }
-        crate::common::atomic_file::save_atomic_replaceable(&self.path, &bytes).with_context(|| {
+        let claimed = Cell::new(false);
+        let preimage_current = || {
+            dashboard_path_identity(dashboard_path).is_ok_and(|path| path == path_identity)
+                && read_file(&self.path).is_ok_and(|observed| observed == preimage)
+        };
+        crate::common::atomic_file::save_atomic_replaceable_if(&self.path, &bytes, || {
+            let Some(checked) = &checked else {
+                return true;
+            };
+            if !(checked.current)() || !preimage_current() || !(checked.current)() {
+                return false;
+            }
+            if !claimed.get() {
+                if !(checked.claim)() {
+                    return false;
+                }
+                claimed.set(true);
+            }
+            preimage_current() && (checked.current)()
+        })
+        .with_context(|| {
             format!(
                 "save Dashboard Editor preferences to {}",
                 self.path.display()
             )
-        })
+        })?;
+        Ok(result)
     }
 }
 
 fn load_file(path: &Path) -> Result<PresentationFile, PresentationFileLoadError> {
+    let bytes = read_file(path)?;
+    decode_file(path, bytes.as_deref())
+}
+
+fn read_file(path: &Path) -> Result<Option<Vec<u8>>, PresentationFileLoadError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PresentationFile::default());
+            return Ok(None);
         }
         Err(error) => {
             return Err(PresentationFileLoadError::Unavailable(
@@ -222,7 +348,17 @@ fn load_file(path: &Path) -> Result<PresentationFile, PresentationFileLoadError>
             "Dashboard Editor preference file exceeds its size bound".into(),
         ));
     }
-    let file: PresentationFile = serde_json::from_slice(&bytes).map_err(|error| {
+    Ok(Some(bytes))
+}
+
+fn decode_file(
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<PresentationFile, PresentationFileLoadError> {
+    let Some(bytes) = bytes else {
+        return Ok(PresentationFile::default());
+    };
+    let file: PresentationFile = serde_json::from_slice(bytes).map_err(|error| {
         PresentationFileLoadError::Invalid(format!(
             "failed to parse Dashboard Editor preference data from {}: {error}",
             path.display()
@@ -401,6 +537,151 @@ mod tests {
         DEFAULT_EXPANDED, DashboardEditorPresentationStore, PresentationFile,
         StoredSlotPresentation, reconcile_slots, slot_fingerprint,
     };
+
+    #[test]
+    fn dashboard_editor_presentation_checked_save_retains_latest_sibling_and_refuses_stale_target()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DashboardEditorPresentationStore::for_profile(directory.path());
+        let dashboard = directory.path().join("first-dashboard.json");
+        let sibling = directory.path().join("second-dashboard.json");
+        let canonical = br#"{"slots":[{"widget":"timers","row":0,"col":0}]}"#;
+        std::fs::write(&dashboard, canonical).unwrap();
+        let row = slot(Some("one"), "timers", 0);
+        let other = slot(Some("two"), "timers", 1);
+        let (expanded, receipt) = store
+            .load_checked(&dashboard, std::slice::from_ref(&row))
+            .unwrap();
+        assert_eq!(expanded, [true]);
+
+        store.save(&sibling, &[(other.clone(), false)]).unwrap();
+        let published = store
+            .save_checked(
+                &dashboard,
+                &receipt,
+                &[(row.clone(), false)],
+                || true,
+                || true,
+            )
+            .unwrap();
+        assert_eq!(
+            store.load(&sibling, std::slice::from_ref(&other)).unwrap(),
+            [false]
+        );
+        let (folds, current) = store
+            .load_checked(&dashboard, std::slice::from_ref(&row))
+            .unwrap();
+        assert_eq!(folds, [false]);
+        assert_eq!(current, published);
+        let before_failure = std::fs::read(&store.path).unwrap();
+        assert!(
+            store
+                .save_checked(
+                    &dashboard,
+                    &receipt,
+                    &[(row.clone(), true)],
+                    || true,
+                    || { panic!("a stale target must not claim publication") }
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .save_checked(
+                    &sibling,
+                    &published,
+                    &[(other, true)],
+                    || true,
+                    || { panic!("another Dashboard must not claim publication") }
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&store.path).unwrap(), before_failure);
+        assert_eq!(std::fs::read(&dashboard).unwrap(), canonical);
+    }
+
+    #[test]
+    fn dashboard_editor_presentation_checked_save_refuses_malformed_or_revoked_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DashboardEditorPresentationStore::for_profile(directory.path());
+        let dashboard = directory.path().join("dashboard.json");
+        let row = slot(Some("one"), "timers", 0);
+        store.save(&dashboard, &[(row.clone(), true)]).unwrap();
+        let (_, receipt) = store
+            .load_checked(&dashboard, std::slice::from_ref(&row))
+            .unwrap();
+        let original = std::fs::read(&store.path).unwrap();
+        let current = std::cell::Cell::new(true);
+        let claims = std::cell::Cell::new(0);
+        assert!(
+            store
+                .save_checked(
+                    &dashboard,
+                    &receipt,
+                    &[(row.clone(), false)],
+                    || current.get(),
+                    || {
+                        claims.set(claims.get() + 1);
+                        current.set(false);
+                        true
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(claims.get(), 1);
+        assert_eq!(std::fs::read(&store.path).unwrap(), original);
+
+        let malformed = b"{not valid";
+        std::fs::write(&store.path, malformed).unwrap();
+        assert!(
+            store
+                .load_checked(&dashboard, std::slice::from_ref(&row))
+                .is_err()
+        );
+        assert!(
+            store
+                .save_checked(
+                    &dashboard,
+                    &receipt,
+                    &[(row.clone(), false)],
+                    || true,
+                    || { panic!("malformed data must not claim publication") }
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&store.path).unwrap(), malformed);
+        store.save(&dashboard, &[(row.clone(), false)]).unwrap();
+        assert_eq!(store.load(&dashboard, &[row]).unwrap(), [false]);
+    }
+
+    #[test]
+    fn dashboard_editor_presentation_checked_save_rechecks_exact_preimage_after_claim() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DashboardEditorPresentationStore::for_profile(directory.path());
+        let dashboard = directory.path().join("dashboard.json");
+        let row = slot(Some("one"), "timers", 0);
+        store.save(&dashboard, &[(row.clone(), true)]).unwrap();
+        let (_, receipt) = store
+            .load_checked(&dashboard, std::slice::from_ref(&row))
+            .unwrap();
+        let mut replacement = std::fs::read(&store.path).unwrap();
+        replacement.push(b'\n');
+        assert!(
+            store
+                .save_checked(
+                    &dashboard,
+                    &receipt,
+                    &[(row, false)],
+                    || true,
+                    || {
+                        std::fs::write(&store.path, &replacement).unwrap();
+                        true
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&store.path).unwrap(), replacement);
+    }
     use crate::dashboard::config::SlotConfig;
     use std::collections::BTreeMap;
 

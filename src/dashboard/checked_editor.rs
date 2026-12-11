@@ -1,6 +1,6 @@
 //! Checked, unsanitized Dashboard editor transactions.
 use super::config::{DashboardConfig, GridConfig, SlotConfig, dashboard_config_transaction_guard};
-use super::placement::{Placement, PlacementError, PlacementOutcome, check_exact, nearest_fit};
+use super::placement::{Placement, PlacementError, PlacementOutcome, check_exact, nearest_fit, normalization_rejection};
 use super::widgets::{
     NoteOpenMode, PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig,
     TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetRegistry,
@@ -151,6 +151,23 @@ pub struct DraftSlot {
     placement_changed: bool,
 }
 
+/// Immutable receipt for the canonical file underlying a Dashboard draft.
+/// Presentation workers can carry it without retaining the draft mutex.
+#[derive(Clone, Debug)]
+pub struct DashboardBaselineReceipt {
+    path: PathBuf,
+    preimage: Option<Vec<u8>>,
+}
+
+impl DashboardBaselineReceipt {
+    /// The caller must not already hold the canonical Dashboard write lock.
+    pub fn is_current(&self) -> anyhow::Result<bool> {
+        let _permit = crate::common::repair_watch::require_path_read(&self.path)?;
+        let _guard = dashboard_config_transaction_guard();
+        Ok(read(&self.path)? == self.preimage)
+    }
+}
+
 #[derive(Debug)]
 pub struct DashboardDraft {
     path: PathBuf,
@@ -278,6 +295,10 @@ impl DashboardDraft {
     }
     pub fn slots(&self) -> &[DraftSlot] {
         &self.slots
+    }
+
+    pub fn durable_baseline(&self) -> DashboardBaselineReceipt {
+        DashboardBaselineReceipt { path: self.path.clone(), preimage: self.preimage.clone() }
     }
     pub fn set_grid(&mut self, grid: GridConfig) {
         self.grid_changed |= self.grid != grid;
@@ -569,13 +590,10 @@ impl DashboardDraft {
         expected: Placement,
         proposed: Placement,
         snap_on_rejection: bool,
+        registry: &WidgetRegistry,
     ) -> anyhow::Result<PlacementOutcome> {
         self.check_placement_target(token, expected)?;
-        let neighbors = self.slots.iter().filter(|item| item.token != token).map(|item| {
-            let placement = Placement::from(&item.slot);
-            if item.placement_changed { placement } else { placement.clipped_legacy(&self.grid) }
-        });
-        match check_exact(&self.grid, proposed, neighbors) {
+        match self.check_exact_placement(token, proposed, registry) {
             Ok(()) => {
                 let changed = self.apply_placement(token, expected, proposed)?;
                 Ok(PlacementOutcome::Placed { changed })
@@ -585,8 +603,30 @@ impl DashboardDraft {
                 let changed = self.apply_placement(token, expected, placement)?;
                 Ok(PlacementOutcome::Snapped { changed })
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         }
+    }
+
+    fn check_exact_placement(
+        &self, token: SlotToken, proposed: Placement, registry: &WidgetRegistry,
+    ) -> anyhow::Result<()> {
+        let neighbors = self.slots.iter().filter(|item| item.token != token).map(|item| Placement::from(&item.slot));
+        check_exact(&self.grid, proposed, neighbors)?;
+        let slots = self.slots.iter().map(|item| {
+            let mut slot = item.slot.clone();
+            if item.token == token {
+                slot.row = proposed.row;
+                slot.col = proposed.col;
+                slot.row_span = proposed.row_span;
+                slot.col_span = proposed.col_span;
+            }
+            slot
+        }).collect();
+        let config = DashboardConfig { version: 1, grid: self.grid.clone(), slots };
+        if let Some(warning) = normalization_rejection(&config, registry) {
+            anyhow::bail!(warning);
+        }
+        Ok(())
     }
 
     fn check_placement_target(&self, token: SlotToken, expected: Placement) -> Result<(), PlacementError> {
@@ -902,6 +942,25 @@ mod tests {
     use crate::dashboard::placement::{Placement, PlacementError, PlacementOutcome};
 
     #[test]
+    fn dashboard_durable_baseline_receipt_ignores_unsaved_draft_but_refuses_old_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let initial = br#"{"slots":[{"widget":"timers","row":0,"col":0}]}"#;
+        std::fs::write(&path, initial).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let baseline = draft.durable_baseline();
+        assert!(baseline.is_current().unwrap());
+        let token = draft.slots()[0].token;
+        draft.set_placement(token, 1, 0, 1, 1).unwrap();
+        assert!(baseline.is_current().unwrap());
+        draft.save(|| true).unwrap();
+        assert!(!baseline.is_current().unwrap());
+        assert!(draft.durable_baseline().is_current().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!draft.durable_baseline().is_current().unwrap());
+    }
+
+    #[test]
     fn dashboard_checked_placement_keeps_identity_spans_and_raw_siblings() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("dashboard.json");
@@ -912,15 +971,16 @@ mod tests {
         let token = draft.slots()[0].token;
         let sibling_token = draft.slots()[1].token;
         let original = Placement::from(&draft.slots()[0].slot);
+        let registry = WidgetRegistry::with_defaults();
         assert_eq!(draft.place_nearest(token, original).unwrap(), PlacementOutcome::Placed { changed: true });
         let nearest = Placement { row: 0, ..original };
         assert_eq!(Placement::from(&draft.slots()[0].slot), nearest);
         assert_eq!(
-            draft.place_checked(token, nearest, original, true).unwrap(),
+            draft.place_checked(token, nearest, original, true, &registry).unwrap(),
             PlacementOutcome::Snapped { changed: false },
         );
         assert_eq!(
-            draft.place_checked(token, original, nearest, true).unwrap_err().downcast_ref::<PlacementError>(),
+            draft.place_checked(token, original, nearest, true, &registry).unwrap_err().downcast_ref::<PlacementError>(),
             Some(&PlacementError::SlotChanged),
         );
         assert_eq!(draft.slots()[0].token, token);
@@ -943,7 +1003,8 @@ mod tests {
         let neighbor = draft.slots()[1].token;
         let original = Placement::from(&draft.slots()[0].slot);
         let raw_before = draft.slots()[0].raw.raw().unwrap().get().to_owned();
-        for attempt in [draft.place_nearest(selected, original), draft.place_checked(selected, original, original, true)] {
+        let registry = WidgetRegistry::with_defaults();
+        for attempt in [draft.place_nearest(selected, original), draft.place_checked(selected, original, original, true, &registry)] {
             assert_eq!(attempt.unwrap_err().downcast_ref::<PlacementError>(), Some(&PlacementError::NoSpace));
         }
         assert!(!draft.slots_changed);
@@ -958,6 +1019,47 @@ mod tests {
         assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), raw_neighbor);
         assert!(!draft.slots()[0].placement_changed);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+    }
+
+    #[test]
+    fn dashboard_checked_placement_exact_checks_unknown_cells_but_normalizes_known_neighbors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let initial = r#"{"slots":[{"widget":"timers","row":0,"col":0},{"widget":"retired_widget","row":1,"col":1,"row_span":4,"col_span":4},{"widget":"retired_widget","row":1,"col":1},{"widget":"retired_widget","row":9,"col":0}]}"#;
+        let registry = WidgetRegistry::with_defaults();
+        std::fs::write(&path, initial).unwrap();
+        let mut unknown = DashboardDraft::load(&path).unwrap();
+        let token = unknown.slots()[0].token;
+        let original = Placement::from(&unknown.slots()[0].slot);
+        let open_cell = Placement { col: 1, ..original };
+        assert_eq!(
+            unknown.place_checked(token, original, open_cell, false, &registry).unwrap(),
+            PlacementOutcome::Placed { changed: true },
+        );
+        assert_eq!(
+            unknown.place_checked(token, open_cell, Placement { row: 2, col: 2, ..open_cell }, false, &registry)
+                .unwrap_err().downcast_ref::<PlacementError>(),
+            Some(&PlacementError::Overlap),
+        );
+        assert_eq!(
+            unknown.place_nearest(token, open_cell).unwrap_err().downcast_ref::<PlacementError>(),
+            Some(&PlacementError::InvalidNeighbors),
+        );
+        assert_eq!(Placement::from(&unknown.slots()[0].slot), open_cell);
+
+        let known = initial.replace("retired_widget", "recent_commands");
+        std::fs::write(&path, &known).unwrap();
+        let mut known_draft = DashboardDraft::load(&path).unwrap();
+        let token = known_draft.slots()[0].token;
+        let error = known_draft.place_checked(token, original, open_cell, false, &registry).unwrap_err();
+        assert!(error.to_string().contains("overlaps"));
+        assert_eq!(
+            known_draft.place_checked(token, original, open_cell, true, &registry).unwrap_err().downcast_ref::<PlacementError>(),
+            Some(&PlacementError::InvalidNeighbors),
+        );
+        assert!(!known_draft.slots_changed);
+        assert_eq!(Placement::from(&known_draft.slots()[0].slot), original);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), known);
     }
 
     #[test]

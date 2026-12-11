@@ -8,11 +8,15 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### Dashboard Editor reopen, disclosure and Snap
+
+The locked Windows artifact `FCBF083E6382A9210B31D2892F83AF2F631719C8D7B12DB6DC0C0DBFDEA61FB3` passed native pointer reopen after title Close and collapsed Escape. Both frontends read disclosure from the same profile, including after GPUI Discard, immediate native Quit, and canonical Save. Snap matched the stock collision/tie outcome. Native GPUI preview click and drag, discarded layout bytes, and the saved exact placement with its opaque setting were checked. Focused Nextest `d8e1e514-b96c-4381-89bb-b47e5a5ad6ef` passed 14 of 14 with exit 0. [Matched screenshots and saved readback](evidence/visual/dashboard/README.md#paired-reopen-disclosure-and-snap)
+
 ### Dashboard Editor attached shell and slot Swap
 
 Focused Nextest run `ca00cf96-76a8-45ac-b842-c0f7b087ae55` passed 22 of 22 with exit 0. It covered attached geometry, preview and stale selection, exact Swap and opaque data, nearest placement and Pinned Properties. Three checked presentation-store cases from the developing follow-up also entered the test build. The linked native artifact preceded those follow-up edits.
 
-The locked Windows launcher SHA-256 `D3A7B216837B5EF13A0CD7947D6A704E449816C095AF685E32BFDF0C854CF7BA` passed paired Computer Use replay for sibling Settings, title collapse and Escape, slot disclosure, visibility controls, and direct Swap after editing a Todo Query. GPUI separately replayed retained compact resize, Pop Out and Dock, and dirty title Close with Cancel and byte-identical Discard. Repeated pointer reopening while Settings stays mounted requires a follow-up. [Paired captures](evidence/visual/dashboard/README.md#paired-attached-shell-and-swap)
+The locked Windows launcher SHA-256 `D3A7B216837B5EF13A0CD7947D6A704E449816C095AF685E32BFDF0C854CF7BA` passed paired Computer Use replay for sibling Settings, title collapse and Escape, slot disclosure, visibility controls, and direct Swap after editing a Todo Query. Computer Use identified the application as `process:G:\Repos\rust\Multi_Launcher\target\fast-dev\multi_launcher.exe`. GPUI separately replayed retained compact resize, Pop Out and Dock, and dirty title Close with Cancel and byte-identical Discard. Repeated pointer reopening while Settings stays mounted requires a follow-up. [Paired captures](evidence/visual/dashboard/README.md#paired-attached-shell-and-swap)
 
 ### Dashboard Frequent Commands and Pinned Reset
 

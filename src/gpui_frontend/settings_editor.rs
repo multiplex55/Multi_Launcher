@@ -816,6 +816,7 @@ impl RenderOnce for SettingsEditorPanel {
         let reload_root = self.root.clone();
         let dashboard_root = self.root.clone();
         let settings_focus = self.settings_owner_focus_handle.clone();
+        let dashboard_focus = self.dashboard_focus.clone();
         let navigation_id = self.navigation.as_ref().map(|view| view.entity_id());
         let mount = self.mount;
         let visibility_revision = self.visibility_revision;
@@ -978,7 +979,7 @@ impl RenderOnce for SettingsEditorPanel {
                     .label("Customize Dashboard")
                     .track_focus(&self.dashboard_focus)
                     .disabled(self.busy)
-                    .on_click(move |_, window, app| {
+                    .on_click(move |event, window, app| {
                         let _ = dashboard_root.update(app, |root, cx| {
                             if root.settings_editor.shell_receipt().is_some_and(|shell| {
                                 shell.presentation == SettingsPresentation::Popout
@@ -1004,7 +1005,6 @@ impl RenderOnce for SettingsEditorPanel {
                                     .as_ref()
                                     .map(|view| view.entity_id())
                                     != navigation_id
-                                || !settings_focus.contains_focused(window, cx)
                                 || !window.is_window_active()
                                 || window.has_active_dialog(cx)
                                 || root.restart_admission.is_fenced()
@@ -1052,6 +1052,20 @@ impl RenderOnce for SettingsEditorPanel {
                             let Some(_permit) = root.restart_admission.admit() else {
                                 return;
                             };
+                            if matches!(event, ClickEvent::Mouse(click) if click.up.button == MouseButton::Left) {
+                                if !settings_focus.contains(&dashboard_focus, window) {
+                                    return;
+                                }
+                                dashboard_focus.focus(window, cx);
+                                if !dashboard_focus.is_focused(window)
+                                    || !root.external_owner_is_current(Some(&dashboard_focus), window, cx)
+                                {
+                                    return;
+                                }
+                            }
+                            if !settings_focus.contains_focused(window, cx) {
+                                return;
+                            }
                             root.open_dashboard_editor_from_attached_settings(mount, window, cx);
                             let dashboard = root.dashboard_editor.as_ref().and_then(|view| {
                                 let editor = view.read(cx);

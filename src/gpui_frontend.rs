@@ -15270,7 +15270,8 @@ impl RootWindow {
         if self.start_multi_manager_exit_binding_save(cx) {
             return true;
         }
-        if self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).recovery_needs_exit_route())
+        if self.dashboard_disclosure_exit_needed(cx)
+            || self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).recovery_needs_exit_route())
             || self.gesture_owner.is_some()
             || self.timer_session.is_some()
             || self.timer_popup.is_some()
@@ -15321,7 +15322,12 @@ impl RootWindow {
     }
 
     fn quit_after_xml_drain(&mut self, cx: &mut Context<Self>) {
-        if self.xml_terminal_quit || self.begin_pad_recovery_exit_flush(cx) { return; }
+        if self.xml_terminal_quit
+            || self.begin_pad_recovery_exit_flush(cx)
+            || self.begin_dashboard_disclosure_exit(cx)
+        {
+            return;
+        }
         self.xml_terminal_quit = true;
         self.snippets_search.wake.close();
         self.gesture_wake.close();

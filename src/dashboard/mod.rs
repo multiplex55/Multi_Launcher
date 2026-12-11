@@ -17,6 +17,7 @@ pub use data_cache::{
     DashboardDataCache, DashboardDataSnapshot, DashboardRefreshRequest, DashboardRuntime,
 };
 pub use diagnostics::{DIAGNOSTICS_REFRESH_INTERVAL, DashboardDiagnosticsSnapshot};
+pub use editor_presentation::{DashboardEditorPresentationReceipt, DashboardEditorPresentationStore};
 pub use layout_snapshot::DashboardLayout;
 pub use repaint::{
     RepaintDemand, RepaintPolicyInput, aggregate_demands, dashboard_should_render, repaint_interval,

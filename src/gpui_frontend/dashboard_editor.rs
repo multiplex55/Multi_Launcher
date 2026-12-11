@@ -3,11 +3,13 @@ use super::*;
 use gpui_kit::base::Selectable;
 use multi_launcher::dashboard::checked_editor::{DashboardDraft, SaveError, SlotToken};
 use multi_launcher::dashboard::config::GridConfig;
+use multi_launcher::dashboard::placement::{Placement, PlacementOutcome};
 use multi_launcher::dashboard::widgets::WidgetRegistry;
 use multi_launcher::plugin::Plugin;
 mod recent_notes_properties;
 mod recent_commands_properties;
 mod pinned_commands_properties;
+mod presentation;
 mod todo_properties;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
@@ -44,6 +46,17 @@ struct PaintedSlot {
     col: i32,
     row_span: u8,
     col_span: u8,
+}
+
+impl PaintedSlot {
+    fn placement(&self) -> Placement {
+        Placement {
+            row: self.row,
+            col: self.col,
+            row_span: self.row_span,
+            col_span: self.col_span,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -132,6 +145,8 @@ struct PreviewPointer {
     authority: HostAuthority,
     revision: u64,
     selected: Option<SlotToken>,
+    expected: Option<Placement>,
+    snap_on_edit: bool,
     pressed_slot: Option<SlotToken>,
     bounds: Bounds<Pixels>,
     pressed: Point<Pixels>,
@@ -252,11 +267,15 @@ pub(super) struct Editor {
     todo_pointer_focus: Option<Option<usize>>,
     add_expanded: bool,
     show_preview: bool,
+    snap_on_edit: bool,
     show_swap: bool,
     show_remove: bool,
     collapsed_slots: HashSet<SlotToken>,
+    presentation: Arc<presentation::Lane>,
+    presentation_base: Option<presentation::Snapshot>,
+    presentation_revision: Option<u64>,
+    presentation_warning: Option<String>,
     preview_pointer: Option<PreviewPointer>,
-    preview_error: Option<&'static str>,
     swap: Option<SlotToken>,
     dirty: bool,
     pub(super) busy: bool,
@@ -275,6 +294,7 @@ impl Editor {
         root: WeakEntity<RootWindow>,
         host: AnyWindowHandle,
         host_native: Option<NativeWindow>,
+        presentation: Arc<presentation::Lane>,
         cx: &mut Context<Self>,
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
@@ -315,11 +335,15 @@ impl Editor {
             todo_pointer_focus: None,
             add_expanded: false,
             show_preview: false,
+            snap_on_edit: false,
             show_swap: true,
             show_remove: true,
             collapsed_slots: HashSet::new(),
+            presentation,
+            presentation_base: None,
+            presentation_revision: None,
+            presentation_warning: None,
             preview_pointer: None,
-            preview_error: None,
             swap: None,
             dirty: false,
             busy: false,
@@ -574,7 +598,6 @@ impl Editor {
             return;
         }
         self.preview_pointer = None;
-        self.preview_error = None;
         let Some(root) = self.root.upgrade() else {
             return;
         };
@@ -595,11 +618,15 @@ impl Editor {
         };
         self.busy = true;
         let receipt = self.mount.clone();
+        let presentation = self.presentation.clone();
         let task = cx.background_executor().spawn(async move {
-            receiver
+            let draft = receiver
                 .recv()
                 .map_err(|error| error.to_string())
-                .and_then(|result| result.map_err(|error| error.to_string()))
+                .and_then(|result| result.map_err(|error| error.to_string()))?;
+            let base = presentation::Snapshot::new(&draft);
+            let disclosure = presentation.load(&base);
+            Ok::<_, String>((draft, base, disclosure))
         });
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
@@ -610,12 +637,30 @@ impl Editor {
                 }
                 view.busy = false;
                 match result {
-                    Ok(draft) => {
+                    Ok((draft, base, (disclosure, pending_failure))) => {
                         view.revision = view.revision.wrapping_add(1);
                         view.painted = None;
                         view.draft = Some(Arc::new(Mutex::new(draft)));
                         view.selected = None;
                         view.collapsed_slots.clear();
+                        view.presentation_revision = None;
+                        view.presentation_base = None;
+                        view.presentation_warning = pending_failure.map(|error| format!("Could not save previous slot disclosure: {error:#}"));
+                        match disclosure {
+                            Ok(collapsed) => {
+                                view.collapsed_slots = collapsed;
+                                view.presentation_base = Some(base);
+                            }
+                            Err(error) => {
+                                let failure = format!("Could not load slot disclosure: {error:#}");
+                                if let Some(previous) = &mut view.presentation_warning {
+                                    previous.push_str("\n");
+                                    previous.push_str(&failure);
+                                } else {
+                                    view.presentation_warning = Some(failure);
+                                }
+                            }
+                        }
                         view.recent_notes_fields = None;
                         view.todo_fields = None;
                         view.recent_commands_fields = None;
@@ -692,8 +737,52 @@ impl Editor {
                 })
         });
     }
+
+    fn persist_presentation(&mut self, cx: &mut Context<Self>) {
+        let (Some(base), Some(root)) = (&self.presentation_base, self.root.upgrade()) else {
+            return;
+        };
+        let admission = root.read(cx).restart_admission.clone();
+        let Some(permit) = admission.admit() else {
+            return;
+        };
+        let Some(revision) = self.presentation.offer(base, &self.collapsed_slots, admission, permit) else {
+            return;
+        };
+        self.presentation_revision = Some(revision);
+        let presentation = self.presentation.clone();
+        let task = cx.background_executor().spawn(async move { presentation.flush(revision) });
+        cx.spawn(async move |weak, cx| {
+            let Some(result) = task.await else { return; };
+            let _ = weak.update(cx, |view, cx| {
+                if view.open && view.presentation_revision == Some(revision) {
+                    view.presentation_warning = result.err().map(|error| {
+                        format!("Could not save slot disclosure: {error:#}")
+                    });
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    fn rebase_presentation(&mut self, cx: &mut Context<Self>) {
+        if self.presentation_base.is_none() {
+            return;
+        }
+        let Some(base) = self.draft.as_ref().and_then(|draft| {
+            draft.lock().ok().map(|draft| presentation::Snapshot::new(&draft))
+        }) else {
+            self.presentation_base = None;
+            return;
+        };
+        self.collapsed_slots.retain(|token| base.slots.iter().any(|(live, _)| token == live));
+        self.presentation_base = Some(base);
+        self.persist_presentation(cx);
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy
+            || self.presentation.exit_draining()
             || self.unverified
             || !self.current(window, cx)
             || window.has_active_dialog(cx)
@@ -800,6 +889,7 @@ impl Editor {
                             Ok(Ok(())) => {
                                 view.dirty = false;
                                 view.status = Some("Dashboard saved.".into());
+                                view.rebase_presentation(cx);
                                 let _ = view.root.update(cx, |root, _| {
                                     root.dashboard_source.request_reload();
                                     if root.restart_status.as_deref() == Some(WAIT) {
@@ -885,7 +975,6 @@ impl Editor {
         self.last_close_owned_focus = focused;
         self.open = false;
         self.preview_pointer = None;
-        self.preview_error = None;
         self.owner.retire();
         self.draft = None;
         self.dirty = false;
@@ -912,12 +1001,20 @@ impl Editor {
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut DashboardDraft) -> anyhow::Result<()>,
     ) {
+        self.edit_checked(window, cx, |draft| update(draft).map(|()| true));
+    }
+
+    fn edit_checked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut DashboardDraft) -> anyhow::Result<bool>,
+    ) {
         if self.busy || self.unverified || !self.current(window, cx) || window.has_active_dialog(cx)
         {
             return;
         }
         self.preview_pointer = None;
-        self.preview_error = None;
         let Some(draft) = self.draft.clone() else {
             return;
         };
@@ -926,14 +1023,39 @@ impl Editor {
             .map_err(|_| "Dashboard draft unavailable".to_owned())
             .and_then(|mut draft| update(&mut draft).map_err(|error| error.to_string()));
         match result {
-            Ok(()) => {
-                self.dirty = true;
-                self.revision = self.revision.wrapping_add(1);
+            Ok(changed) => {
+                if changed {
+                    self.dirty = true;
+                    self.revision = self.revision.wrapping_add(1);
+                }
                 self.status = None;
             }
             Err(error) => self.status = Some(error),
         }
         cx.notify();
+    }
+
+    fn commit_placement(
+        &mut self,
+        token: SlotToken,
+        expected: Placement,
+        proposed: Placement,
+        snap: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut snapped = false;
+        self.edit_checked(window, cx, |draft| {
+            let outcome = draft.place_checked(
+                token, expected, proposed, snap, &WidgetRegistry::with_defaults(),
+            )?;
+            snapped = matches!(outcome, PlacementOutcome::Snapped { .. });
+            Ok(outcome.changed())
+        });
+        if snapped {
+            self.status = Some("Slot snapped to the nearest free space after a conflict.".into());
+            cx.notify();
+        }
     }
 
     fn remove_review(&mut self, token: SlotToken, window: &mut Window, cx: &mut Context<Self>) {
@@ -986,7 +1108,6 @@ impl Editor {
                             });
                         match outcome {
                             Ok(()) => {
-                                view.collapsed_slots.remove(&token);
                                 if view.selected == Some(token) {
                                     view.selected = None;
                                     view.recent_notes_fields = None;
@@ -1107,11 +1228,13 @@ impl Editor {
                 view.cancel_preview_pointer(cx);
             }
         });
-        self.preview_error = None;
         self.preview_pointer = Some(PreviewPointer {
             authority,
             revision,
             selected: self.selected,
+            expected: draft.slots.iter().find(|slot| Some(slot.token) == self.selected)
+                .map(PaintedSlot::placement),
+            snap_on_edit: self.snap_on_edit,
             pressed_slot,
             bounds,
             pressed: position,
@@ -1143,6 +1266,7 @@ impl Editor {
         let valid = self.show_preview
             && !self.busy
             && !self.unverified
+            && pointer.snap_on_edit == self.snap_on_edit
             && preview_selection_is_current(
                 pointer.revision,
                 self.revision,
@@ -1169,9 +1293,10 @@ impl Editor {
             selected.map(|_| PreviewPlacement::between(start, cell))
         } else if release && bounds.contains(&position) {
             let released_slot = draft.slot_at(cell);
-            if let Some(token) = pointer
-                .pressed_slot
-                .filter(|_| pointer.pressed_slot == released_slot)
+            if selected.is_none()
+                && let Some(token) = pointer
+                    .pressed_slot
+                    .filter(|_| pointer.pressed_slot == released_slot)
             {
                 self.select_slot(
                     token,
@@ -1182,15 +1307,11 @@ impl Editor {
                 );
                 return;
             }
-            if pointer.pressed_slot.is_none() && released_slot.is_none() {
-                selected.map(|slot| PreviewPlacement {
-                    row: i32::from(cell.0),
-                    col: i32::from(cell.1),
-                    ..PreviewPlacement::from_slot(slot)
-                })
-            } else {
-                None
-            }
+            selected.map(|slot| PreviewPlacement {
+                row: i32::from(cell.0),
+                col: i32::from(cell.1),
+                ..PreviewPlacement::from_slot(slot)
+            })
         } else {
             None
         };
@@ -1211,25 +1332,18 @@ impl Editor {
             cx.notify();
             return;
         };
-        if let Some(error) = rejection {
-            self.preview_error = Some(error);
+        let Some(expected) = pointer.expected.filter(|expected| *expected == slot.placement()) else {
             cx.notify();
             return;
-        }
-        if placement == PreviewPlacement::from_slot(slot) {
-            cx.notify();
-            return;
-        }
-        let token = slot.token;
-        self.edit(window, cx, |draft| {
-            draft.set_placement(
-                token,
-                placement.row,
-                placement.col,
-                placement.row_span,
-                placement.col_span,
-            )
-        });
+        };
+        self.commit_placement(
+            slot.token,
+            expected,
+            Placement { row: placement.row, col: placement.col, row_span: placement.row_span, col_span: placement.col_span },
+            pointer.snap_on_edit,
+            window,
+            cx,
+        );
     }
 
     fn select_slot(
@@ -1257,7 +1371,6 @@ impl Editor {
                 return;
             }
             self.preview_pointer = None;
-            self.preview_error = None;
             if self.selected != Some(token) {
                 self.pinned_commands.selection_changed();
             }
@@ -1294,7 +1407,9 @@ impl Editor {
                     .accessibility_label(format!("{} slot {} {label}", if expanded { "Collapse" } else { "Expand" }, index + 1))
                     .small().ghost().w(px(20.0)).px_0().disabled(disabled)
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if !view.slot_control_current(token, &disclosure, epoch, window, cx) {
+                        if view.presentation.exit_draining()
+                            || !view.slot_control_current(token, &disclosure, epoch, window, cx)
+                        {
                             return;
                         }
                         if view.collapsed_slots.contains(&token) {
@@ -1302,6 +1417,7 @@ impl Editor {
                         } else {
                             view.collapsed_slots.insert(token);
                         }
+                        view.persist_presentation(cx);
                         cx.notify();
                     })))
                 .child(Label::new(format!("S{}", index + 1)).id("dashboard-slot-marker").text_sm())
@@ -1474,6 +1590,8 @@ impl Editor {
     fn slot_controls(&self, item: &PaintedSlot, disabled: bool, cx: &mut Context<Self>) -> Div {
         let panel = div().flex().flex_col().gap_1();
         let token = item.token;
+        let expected = item.placement();
+        let snap = self.snap_on_edit;
         let mut placement = div().flex().flex_wrap().gap_2();
         for (id, label, field, delta) in [
             ("up", "Up", 0, -1i32),
@@ -1493,40 +1611,28 @@ impl Editor {
                     .small()
                     .disabled(disabled)
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if !receipt.is_current()
-                            || !receipt.matches(&view.mount)
-                            || view.revision != epoch
+                        if !view.slot_control_current(token, &receipt, epoch, window, cx)
+                            || view.snap_on_edit != snap
                             || view.collapsed_slots.contains(&token)
                         {
                             return;
                         }
-                        view.edit(window, cx, |draft| {
-                            let slot = draft
-                                .slots()
-                                .iter()
-                                .find(|row| row.token == token)
-                                .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?
-                                .slot
-                                .clone();
-                            let mut values = [
-                                slot.row,
-                                slot.col,
-                                i32::from(slot.row_span.max(1)),
-                                i32::from(slot.col_span.max(1)),
-                            ];
-                            values[field] = adjusted_coordinate(
-                                values[field],
-                                delta,
-                                if field < 2 { 0 } else { 1 },
-                            );
-                            draft.set_placement(
-                                token,
-                                values[0],
-                                values[1],
-                                values[2].min(255) as u8,
-                                values[3].min(255) as u8,
-                            )
-                        });
+                        let mut values = [
+                            expected.row,
+                            expected.col,
+                            i32::from(expected.row_span.max(1)),
+                            i32::from(expected.col_span.max(1)),
+                        ];
+                        values[field] = adjusted_coordinate(
+                            values[field], delta, if field < 2 { 0 } else { 1 },
+                        );
+                        let proposed = Placement {
+                            row: values[0],
+                            col: values[1],
+                            row_span: values[2].min(255) as u8,
+                            col_span: values[3].min(255) as u8,
+                        };
+                        view.commit_placement(token, expected, proposed, snap, window, cx);
                     })),
             );
         }
@@ -1541,6 +1647,7 @@ impl Editor {
         let mut toggles = div().flex().items_center().flex_wrap().gap(px(6.0));
         for (index, (id, label, checked)) in [
             ("dashboard-editor-preview-toggle", "Show preview", self.show_preview),
+            ("dashboard-editor-snap-toggle", "Snap to free space on edit", self.snap_on_edit),
             ("dashboard-editor-swap-toggle", "Show swap", self.show_swap),
             ("dashboard-editor-remove-toggle", "Show remove", self.show_remove),
         ].into_iter().enumerate() {
@@ -1566,15 +1673,35 @@ impl Editor {
                             0 => {
                                 view.show_preview = checked;
                                 view.preview_pointer = None;
-                                view.preview_error = None;
                             }
-                            1 => view.show_swap = checked,
+                            1 => view.snap_on_edit = checked,
+                            2 => view.show_swap = checked,
                             _ => view.show_remove = checked,
                         }
                         cx.notify();
                     });
                 }));
         }
+        let selected = draft.slots.iter().find(|slot| self.selected == Some(slot.token))
+            .map(|slot| (slot.token, slot.placement()));
+        let receipt = self.mount.clone();
+        let revision = self.revision;
+        toggles = toggles.child(Button::new("dashboard-editor-auto-place-nearest")
+            .label("Auto-place nearest")
+            .small()
+            .h(px(28.0))
+            .disabled(self.busy || self.rehosting || self.unverified)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                let Some((token, expected)) = selected else { return; };
+                if view.selected != Some(token)
+                    || !view.slot_control_current(token, &receipt, revision, window, cx)
+                {
+                    return;
+                }
+                view.edit_checked(window, cx, |draft| {
+                    draft.place_nearest(token, expected).map(|outcome| outcome.changed())
+                });
+            })));
         let mut preview = div()
             .id("dashboard-editor-preview")
             .role(Role::Group)
@@ -1609,16 +1736,6 @@ impl Editor {
                     .as_ref()
                     .and_then(|pointer| pointer.preview),
             });
-            if let Some(error) = self.preview_error {
-                let color = appearance::to_hsla(appearance::current(cx).palette.error);
-                preview = preview.child(
-                    div()
-                        .id("dashboard-editor-preview-placement-error")
-                        .role(Role::Status)
-                        .text_color(color)
-                        .child(error),
-                );
-            }
         }
         preview
     }
@@ -1664,18 +1781,22 @@ impl Editor {
             let revision = self.revision;
             toolbar = toolbar.child(Button::new(id).small().h(px(28.0)).label(label)
                 .disabled(disabled).on_click(cx.listener(move |view, _, window, cx| {
-                    if !view.mount_is_current(&receipt) || view.revision != revision
+                    if view.presentation.exit_draining()
+                        || !view.mount_is_current(&receipt) || view.revision != revision
                         || view.busy || view.unverified || !view.current(window, cx)
                         || window.has_active_dialog(cx)
                     {
                         return;
                     }
-                    if expand {
-                        view.collapsed_slots.clear();
-                    } else {
-                        let Some(slots) = view.painted.as_ref().map(|draft| &draft.slots) else { return; };
-                        view.collapsed_slots = slots.iter().map(|slot| slot.token).collect();
+                    let Some(slots) = view.painted.as_ref().map(|draft| &draft.slots) else { return; };
+                    for slot in slots {
+                        if expand {
+                            view.collapsed_slots.remove(&slot.token);
+                        } else {
+                            view.collapsed_slots.insert(slot.token);
+                        }
                     }
+                    view.persist_presentation(cx);
                     cx.notify();
                 })));
         }
@@ -2018,6 +2139,9 @@ impl Render for Editor {
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()).id("dashboard-editor-status"));
         }
+        if let Some(warning) = &self.presentation_warning {
+            panel = panel.child(Label::new(warning.clone()).id("dashboard-editor-disclosure-warning"));
+        }
         div()
             .id("dashboard-editor")
             .role(Role::Group)
@@ -2300,6 +2424,48 @@ impl FloatingEditor {
 }
 
 impl RootWindow {
+    pub(super) fn dashboard_disclosure_exit_needed(&self, cx: &App) -> bool {
+        self.dashboard_editor.as_ref().is_some_and(|view| {
+            let lane = &view.read(cx).presentation;
+            lane.exit_draining() || lane.has_work()
+        })
+    }
+
+    pub(super) fn begin_dashboard_disclosure_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(lane) = self.dashboard_editor.as_ref().map(|view| view.read(cx).presentation.clone()) else {
+            return false;
+        };
+        if lane.exit_draining() {
+            return true;
+        }
+        if !lane.has_work() {
+            return false;
+        }
+        lane.set_exit_draining(true);
+        let worker_lane = lane.clone();
+        let task = cx.background_executor().spawn(async move { worker_lane.drain() });
+        cx.spawn(async move |root, cx| {
+            let result = task.await;
+            let _ = root.update(cx, |root, cx| {
+                lane.set_exit_draining(false);
+                if let Err(error) = result {
+                    tracing::warn!(%error, "Could not save Dashboard slot disclosure before Quit");
+                }
+                root.request_quit(cx);
+            });
+        }).detach();
+        true
+    }
+
+    fn dashboard_editor_presentation(&self, cx: &App) -> Arc<presentation::Lane> {
+        self.dashboard_editor.as_ref().map(|view| view.read(cx).presentation.clone()).unwrap_or_else(|| {
+            Arc::new(presentation::Lane::new(
+                self.dashboard_source.path().to_owned(),
+                multi_launcher::dashboard::DashboardEditorPresentationStore::for_profile(self.app_data_root.path()),
+            ))
+        })
+    }
+
     pub(super) fn recover_dashboard_editor(&mut self, cx: &mut Context<Self>) {
         if self.dashboard_editor_popup.is_some()
             || !self.dashboard_editor_retiring.is_empty()
@@ -2359,7 +2525,13 @@ impl RootWindow {
             view
         } else {
             let root = cx.weak_entity();
-            let view = cx.new(|cx| Editor::new(root, host, Some(native), cx));
+            let collapsed = self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).collapsed);
+            let presentation = self.dashboard_editor_presentation(cx);
+            let view = cx.new(|cx| {
+                let mut editor = Editor::new(root, host, Some(native), presentation, cx);
+                editor.collapsed = collapsed;
+                editor
+            });
             self.floating_workspace
                 .mount(FLOATING_KEY, view.read(cx).floating_mount_identity());
             self.dashboard_editor = Some(view.clone());
@@ -2436,7 +2608,13 @@ impl RootWindow {
             return;
         }
         let root = cx.entity().downgrade();
-        let view = cx.new(|cx| Editor::new(root, window.window_handle(), self.native_window, cx));
+        let collapsed = self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).collapsed);
+        let presentation = self.dashboard_editor_presentation(cx);
+        let view = cx.new(|cx| {
+            let mut editor = Editor::new(root, window.window_handle(), self.native_window, presentation, cx);
+            editor.collapsed = collapsed;
+            editor
+        });
         self.dashboard_editor = Some(view.clone());
         let mount = view.read(cx).floating_mount_identity();
         let key = UtilityToolKey::parse(HOST_KEY).ok();
