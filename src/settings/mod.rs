@@ -1,6 +1,7 @@
 pub mod defaults;
 pub mod io;
 pub mod model;
+pub mod mkmacro_properties;
 pub mod store;
 pub mod utility_dialog_sizes;
 pub mod utility_presentations;

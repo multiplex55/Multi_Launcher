@@ -4,6 +4,7 @@ use multi_launcher::mkmacro::editor_mutation::{
     MutationError, delete_selection, duplicate_selection, move_selection,
 };
 use std::collections::BTreeSet;
+pub(super) use multi_launcher::gui::mkmacro_dialog::Selection;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Common {
@@ -106,6 +107,25 @@ impl RowReceipt {
     }
 }
 
+pub(super) struct RowReveal {
+    row: RowReceipt,
+    selection_epoch: Arc<()>,
+}
+
+fn reveal_vertical(
+    row: gpui::Bounds<Pixels>,
+    viewport: gpui::Bounds<Pixels>,
+    offset: Pixels,
+    max_offset: Pixels,
+) -> Pixels {
+    if viewport.size.height <= px(0.) {
+        return offset;
+    }
+    let center_delta = (viewport.origin.y - row.origin.y)
+        + (viewport.size.height - row.size.height) / 2.;
+    (offset + center_delta).clamp(-max_offset, px(0.))
+}
+
 pub(super) fn flat_step_rows(steps: &[MkStep]) -> bool {
     let mut ids = BTreeSet::new();
     steps
@@ -113,33 +133,72 @@ pub(super) fn flat_step_rows(steps: &[MkStep]) -> bool {
         .all(|step| step.id != 0 && ids.insert(step.id) && step.action.block_marker().is_none())
 }
 
-fn command_availability(command: RowCommand, steps: &[MkStep], index: usize) -> bool {
+fn command_availability(
+    command: RowCommand,
+    steps: &[MkStep],
+    index: usize,
+    selected: &BTreeSet<u64>,
+) -> bool {
     match command {
-        RowCommand::MoveUp => index != 0,
-        RowCommand::MoveDown => index + 1 < steps.len(),
+        RowCommand::MoveUp => steps
+            .windows(2)
+            .any(|pair| !selected.contains(&pair[0].id) && selected.contains(&pair[1].id)),
+        RowCommand::MoveDown => steps
+            .windows(2)
+            .any(|pair| selected.contains(&pair[0].id) && !selected.contains(&pair[1].id)),
         RowCommand::Edit => action_draft::Kind::of(&steps[index].action).is_some(),
-        RowCommand::Duplicate | RowCommand::Delete => true,
+        RowCommand::Duplicate | RowCommand::Delete => !selected.is_empty(),
     }
 }
 
-fn mutate_row(
+fn mutate_rows(
     steps: &mut Vec<MkStep>,
-    index: usize,
+    selection: &mut Selection,
     command: RowCommand,
-) -> Result<Option<u64>, MutationError> {
-    let step = steps[index].id;
-    if !command_availability(command, steps, index) {
-        return Ok(Some(step));
+) -> Result<(), MutationError> {
+    match command {
+        RowCommand::Duplicate => {
+            let copies = duplicate_selection(steps, &selection.ids)?;
+            selection.replace(
+                steps
+                    .iter()
+                    .filter_map(|step| copies.contains(&step.id).then_some(step.id)),
+            );
+        }
+        RowCommand::MoveUp | RowCommand::MoveDown => {
+            move_selection(steps, &selection.ids, command == RowCommand::MoveDown)?;
+        }
+        RowCommand::Delete => selection.replace(delete_selection(steps, &selection.ids)?),
+        RowCommand::Edit => {}
     }
-    let selected = BTreeSet::from([step]);
-    let target = match command {
-        RowCommand::Duplicate => duplicate_selection(steps, &selected)?,
-        RowCommand::MoveUp => move_selection(steps, &selected, false)?,
-        RowCommand::MoveDown => move_selection(steps, &selected, true)?,
-        RowCommand::Delete => delete_selection(steps, &selected)?,
-        RowCommand::Edit => return Ok(Some(step)),
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum RowSelectionInput {
+    Click(Modifiers),
+    Context,
+}
+
+fn select_row(
+    selection: &mut Selection,
+    rows: &[u64],
+    index: usize,
+    input: RowSelectionInput,
+) -> bool {
+    let Some(clicked) = rows.get(index) else {
+        return false;
     };
-    Ok(target.into_iter().next())
+    match input {
+        RowSelectionInput::Click(modifiers) => {
+            selection.click(rows, index, modifiers.control, modifiers.shift);
+        }
+        RowSelectionInput::Context if !selection.ids.contains(clicked) => {
+            selection.click(rows, index, false, false);
+        }
+        RowSelectionInput::Context => return false,
+    }
+    true
 }
 
 fn invalid_edit(index: usize, text: &str, canonical: Common) -> bool {
@@ -194,14 +253,23 @@ impl Manager {
     fn select_step_row(
         &mut self,
         receipt: &RowReceipt,
+        input: RowSelectionInput,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if self.admitted_row(receipt, window, cx).is_some() {
-            self.step_selection = Some(receipt.key);
-            self.step_table_focus.focus(window, cx);
+    ) -> bool {
+        let Some(index) = self.admitted_row(receipt, window, cx) else {
+            return false;
+        };
+        let Some(item) = self.selected() else {
+            return false;
+        };
+        let rows: Vec<_> = item.steps.iter().map(|step| step.id).collect();
+        if select_row(&mut self.step_selection, &rows, index, input) {
+            self.step_selection_epoch = Arc::new(());
             cx.notify();
         }
+        self.step_table_focus.focus(window, cx);
+        true
     }
 
     fn run_row_command(
@@ -211,7 +279,7 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.step_selection != Some(receipt.key) || self.preserves_numeric_text(cx) {
+        if !self.step_selection.ids.contains(&receipt.key.1) || self.preserves_numeric_text(cx) {
             return false;
         }
         let Some(index) = self.admitted_row(receipt, window, cx) else {
@@ -220,26 +288,35 @@ impl Manager {
         let Some(item) = self.selected() else {
             return false;
         };
-        if !command_availability(command, &item.steps, index) {
+        if !command_availability(command, &item.steps, index, &self.step_selection.ids) {
             return matches!(command, RowCommand::MoveUp | RowCommand::MoveDown);
         }
         if command == RowCommand::Edit {
             let Some(kind) = action_draft::Kind::of(&item.steps[index].action) else {
                 return false;
             };
-            self.step_selection = Some(receipt.key);
             self.prior_focus = Some(ManagerFocus::StepTable);
             self.begin_action(Some(receipt.key.1), kind, window, cx);
             return true;
         }
 
+        let mut selection = self.step_selection.clone();
         let Some(item) = self.selected_mut() else {
             return false;
         };
-        match mutate_row(&mut item.steps, index, command) {
-            Ok(step) => {
-                self.step_selection = step.map(|step| (receipt.key.0, step));
+        match mutate_rows(&mut item.steps, &mut selection, command) {
+            Ok(()) => {
+                self.step_selection = selection;
+                self.step_selection_epoch = Arc::new(());
                 self.step_table_epoch = Arc::new(());
+                self.step_reveal = if command == RowCommand::Duplicate {
+                    self.step_selection.primary.map(|step| RowReveal {
+                        row: self.step_row_receipt((receipt.key.0, step)),
+                        selection_epoch: self.step_selection_epoch.clone(),
+                    })
+                } else {
+                    None
+                };
                 self.status = None;
                 self.step_table_focus.focus(window, cx);
                 self.sync_step_rows(window, cx);
@@ -267,10 +344,10 @@ impl Manager {
         let Some(command) = row_key(&event.keystroke.key, event.keystroke.modifiers) else {
             return false;
         };
-        let Some(key) = self.step_selection else {
+        let (Some(macro_id), Some(step_id)) = (self.selected, self.step_selection.primary) else {
             return false;
         };
-        let receipt = self.step_row_receipt(key);
+        let receipt = self.step_row_receipt((macro_id, step_id));
         self.run_row_command(&receipt, command, window, cx)
     }
 
@@ -278,39 +355,47 @@ impl Manager {
     fn step_row_context_menu(
         row: Stateful<Div>,
         receipt: RowReceipt,
-        index: usize,
-        count: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let owner = cx.weak_entity();
         row.context_menu(move |mut menu, window, app| {
-            let opened = owner
+            let admitted = owner
                 .update(app, |view, cx| {
-                    if view.admitted_row(&receipt, window, cx).is_none()
-                        || view.preserves_numeric_text(cx)
+                    if view.preserves_numeric_text(cx)
+                        || !view.select_step_row(&receipt, RowSelectionInput::Context, window, cx)
                     {
-                        return false;
+                        return None;
                     }
-                    view.step_selection = Some(receipt.key);
-                    cx.notify();
-                    true
+                    let index = view.admitted_row(&receipt, window, cx)?;
+                    view.step_selection_epoch = Arc::new(());
+                    let steps = &view.selected()?.steps;
+                    let selected = &view.step_selection.ids;
+                    Some((
+                        view.step_selection_epoch.clone(),
+                        command_availability(RowCommand::MoveUp, steps, index, selected),
+                        command_availability(RowCommand::MoveDown, steps, index, selected),
+                    ))
                 })
-                .unwrap_or(false);
-            if !opened {
+                .ok()
+                .flatten();
+            let Some((epoch, move_up, move_down)) = admitted else {
                 return menu;
-            }
+            };
             for (label, command, enabled) in [
                 ("Duplicate", RowCommand::Duplicate, true),
-                ("Move Up", RowCommand::MoveUp, index != 0),
-                ("Move Down", RowCommand::MoveDown, index + 1 < count),
+                ("Move Up", RowCommand::MoveUp, move_up),
+                ("Move Down", RowCommand::MoveDown, move_down),
                 ("Delete", RowCommand::Delete, true),
             ] {
+                let epoch = epoch.clone();
                 let owner = owner.clone();
                 let receipt = receipt.clone();
                 menu = menu.item(PopupMenuItem::new(label).disabled(!enabled).on_click(
                     move |_, window, app| {
                         let _ = owner.update(app, |view, cx| {
-                            view.run_row_command(&receipt, command, window, cx)
+                            window.is_window_active()
+                                && Arc::ptr_eq(&epoch, &view.step_selection_epoch)
+                                && view.run_row_command(&receipt, command, window, cx)
                         });
                     },
                 ));
@@ -353,14 +438,14 @@ impl Manager {
         let right = receipt.clone();
         cell.on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |view, _, window, cx| {
-                view.select_step_row(&left, window, cx);
+            cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                view.select_step_row(&left, RowSelectionInput::Click(event.modifiers), window, cx);
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |view, _, window, cx| {
-                view.select_step_row(&right, window, cx);
+                view.select_step_row(&right, RowSelectionInput::Context, window, cx);
             }),
         )
         .into_any_element()
@@ -393,11 +478,11 @@ impl Manager {
         let action = Self::step_cell("step-action", 94., action.into(), &receipt, commands, cx);
         let detail = Self::step_cell("step-detail", 157., detail, &receipt, commands, cx);
         let status = Self::step_cell("step-status", 74., status.into(), &receipt, commands, cx);
-        let theme = cx.theme();
+        let selection = appearance::to_hsla(appearance::current(cx).palette.selection_fill);
         let mut row = div()
             .id(("mkmacro-step-row", step.id))
-            .when(self.step_selection == Some(key), |row| {
-                row.bg(theme.table_active)
+            .when(self.step_selection.ids.contains(&step.id), |row| {
+                row.bg(selection)
             })
             .flex()
             .items_center()
@@ -442,10 +527,68 @@ impl Manager {
                 );
             }
         }
-        let row = row.child(status);
+        let mut row = row.child(status);
+        if let Some(reveal) = &self.step_reveal
+            && reveal.row.key == key
+            && reveal
+                .row
+                .matches(self.selected, &self.step_table_epoch, &self.mount)
+            && Arc::ptr_eq(&reveal.selection_epoch, &self.step_selection_epoch)
+        {
+            let view = cx.weak_entity();
+            let scroll = self.property_scroll.clone();
+            let epoch = reveal.selection_epoch.clone();
+            row = row.relative().child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, app| {
+                        let viewport = scroll.bounds();
+                        let offset = scroll.offset();
+                        window.defer(app, move |window, app| {
+                            let _ = view.update(app, |view, cx| {
+                                let Some(reveal) = &view.step_reveal else {
+                                    return;
+                                };
+                                if !Arc::ptr_eq(&epoch, &reveal.selection_epoch) {
+                                    return;
+                                }
+                                let current = Arc::ptr_eq(&epoch, &view.step_selection_epoch)
+                                    && view.step_selection.primary == Some(key.1)
+                                    && reveal.row.matches(
+                                        view.selected,
+                                        &view.step_table_epoch,
+                                        &view.mount,
+                                    )
+                                    && view.live(&reveal.row.mount, window)
+                                    && view.authoring_unblocked()
+                                    && view.step_table_focus.is_focused(window);
+                                view.step_reveal = None;
+                                if !current
+                                    || scroll.offset() != offset
+                                    || scroll.bounds() != viewport
+                                {
+                                    return;
+                                }
+                                let y = reveal_vertical(
+                                    bounds,
+                                    viewport,
+                                    offset.y,
+                                    scroll.max_offset().y,
+                                );
+                                if y != offset.y {
+                                    scroll.set_offset(point(offset.x, y));
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
         if commands {
-            let count = self.selected().map_or(0, |item| item.steps.len());
-            Self::step_row_context_menu(row, receipt, index, count, cx)
+            Self::step_row_context_menu(row, receipt, cx)
         } else {
             row.into_any_element()
         }
@@ -455,20 +598,33 @@ impl Manager {
         let selected = self.selected().map(|item| {
             (
                 item.id,
+                item.steps.iter().map(|step| step.id).collect::<Vec<_>>(),
                 item.steps
                     .iter()
                     .map(|step| (step.id, Common::read(step)))
                     .collect::<std::collections::BTreeMap<_, _>>(),
             )
         });
-        let Some((macro_id, steps)) = selected else {
-            self.step_selection = None;
+        let Some((macro_id, order, steps)) = selected else {
+            if !self.step_selection.ids.is_empty() {
+                self.step_selection.clear();
+                self.step_selection_epoch = Arc::new(());
+            }
             self.step_rows.clear();
             return;
         };
-        self.step_selection = self
+        if self
             .step_selection
-            .filter(|&(owner, step)| owner == macro_id && steps.contains_key(&step));
+            .ids
+            .iter()
+            .copied()
+            .chain(self.step_selection.anchor)
+            .chain(self.step_selection.primary)
+            .any(|id| !steps.contains_key(&id))
+        {
+            self.step_selection.reconcile(&order);
+            self.step_selection_epoch = Arc::new(());
+        }
         self.step_rows
             .retain(|&(owner, step), _| owner == macro_id && steps.contains_key(&step));
         for (step_id, common) in steps {
@@ -685,7 +841,17 @@ mod tests {
 
     #[test]
     fn mkmacro_single_step_commands_duplicate_move_delete_and_preserve_edge() {
-        use super::{RowCommand as Command, mutate_row};
+        use super::{RowCommand as Command, Selection, mutate_rows};
+        fn mutate_row(
+            steps: &mut Vec<MkStep>,
+            index: usize,
+            command: Command,
+        ) -> Result<Option<u64>, super::MutationError> {
+            let mut selection = Selection::default();
+            selection.replace([steps[index].id]);
+            mutate_rows(steps, &mut selection, command)?;
+            Ok(selection.primary)
+        }
         let middle = row(53);
         let mut steps = vec![row(51), middle.clone(), row(54)];
         assert_eq!(
@@ -712,6 +878,106 @@ mod tests {
         assert_eq!(
             mutate_row(&mut steps, 2, Command::Delete).unwrap(),
             Some(53)
+        );
+    }
+
+    #[test]
+    fn mkmacro_step_selection_matches_stock_modifiers_anchor_and_context() {
+        use super::{
+            Modifiers,
+            RowSelectionInput::{Click, Context},
+            Selection, select_row,
+        };
+        let rows = [50, 30, 91, 20, 12, 7];
+        let mut selection = Selection::default();
+        let plain = Modifiers::default();
+        let control = Modifiers {
+            control: true,
+            ..plain
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..plain
+        };
+        let both = Modifiers {
+            control: true,
+            shift: true,
+            ..plain
+        };
+        assert!(select_row(&mut selection, &rows, 0, Click(plain)));
+        assert!(select_row(&mut selection, &rows, 4, Click(shift)));
+        assert_eq!(selection.ids, [50, 30, 91, 20, 12].into());
+        assert_eq!((selection.anchor, selection.primary), (Some(50), Some(12)));
+        assert!(select_row(&mut selection, &rows, 2, Click(control)));
+        assert_eq!(selection.ids, [50, 30, 20, 12].into());
+        assert_eq!((selection.anchor, selection.primary), (Some(91), Some(50)));
+        assert!(select_row(&mut selection, &rows, 5, Click(both)));
+        assert_eq!(selection.ids, rows.into());
+        assert_eq!((selection.anchor, selection.primary), (Some(91), Some(7)));
+        assert!(!select_row(&mut selection, &rows, 0, Context));
+        assert_eq!(selection.ids, rows.into());
+        assert!(select_row(&mut selection, &rows, 0, Click(plain)));
+        assert!(select_row(&mut selection, &rows, 4, Context));
+        assert_eq!(selection.ids, [12].into());
+        assert_eq!((selection.anchor, selection.primary), (Some(12), Some(12)));
+    }
+
+    #[test]
+    fn mkmacro_group_duplicate_delete_follow_source_order_and_reject_stale_ids() {
+        use super::{RowCommand as Command, Selection, mutate_rows};
+        let mut steps = vec![row(35), row(10), row(20), row(5)];
+        let mut selection = Selection::default();
+        selection.replace([20, 35]);
+        mutate_rows(&mut steps, &mut selection, Command::Duplicate).unwrap();
+        assert_eq!(steps.len(), 6);
+        let first_copy = steps[3].id;
+        let second_copy = steps[4].id;
+        assert_eq!(
+            steps,
+            [
+                row(35),
+                row(10),
+                row(20),
+                row(first_copy),
+                row(second_copy),
+                row(5)
+            ]
+        );
+        assert_eq!(selection.ids, [first_copy, second_copy].into());
+        assert_eq!(
+            (selection.anchor, selection.primary),
+            (Some(first_copy), Some(first_copy))
+        );
+
+        selection.ids.insert(u64::MAX);
+        let before = steps.clone();
+        let selected_before = selection.ids.clone();
+        assert!(mutate_rows(&mut steps, &mut selection, Command::Delete).is_err());
+        assert_eq!(steps, before);
+        assert_eq!(selection.ids, selected_before);
+        selection.ids.remove(&u64::MAX);
+        mutate_rows(&mut steps, &mut selection, Command::Delete).unwrap();
+        assert_eq!(steps, [row(35), row(10), row(20), row(5)]);
+        assert_eq!(selection.ids, [5].into());
+        assert_eq!((selection.anchor, selection.primary), (Some(5), Some(5)));
+    }
+
+    #[test]
+    fn mkmacro_duplicate_reveal_centers_primary_and_clamps_to_viewport() {
+        use super::{gpui::Bounds, point, px, reveal_vertical, size};
+        let bounds = |y, height| Bounds::new(point(px(0.), px(y)), size(px(100.), px(height)));
+        let viewport = bounds(30., 100.);
+        assert_eq!(
+            reveal_vertical(bounds(50., 20.), viewport, px(-20.), px(200.)),
+            px(0.)
+        );
+        assert_eq!(
+            reveal_vertical(bounds(122., 20.), viewport, px(-20.), px(200.)),
+            px(-72.)
+        );
+        assert_eq!(
+            reveal_vertical(bounds(260., 20.), viewport, px(-20.), px(200.)),
+            px(-200.)
         );
     }
 

@@ -89,7 +89,6 @@ impl Field {
 
 #[derive(Default)]
 pub(super) struct Properties {
-    expanded: bool,
     epoch: Arc<()>,
     slider: Option<Entity<SliderState>>,
     subscriptions: Vec<Subscription>,
@@ -114,7 +113,7 @@ impl Receipt {
         self.matches(view.selected, &view.playback_properties.epoch)
             && view.live(&self.mount, window)
             && view.field_host == window.window_handle().window_id()
-            && view.show_sections
+            && view.property_presentation.show_sections()
             && view.authoring_unblocked()
             && !window.has_active_dialog(cx)
             && !window.has_active_prompt()
@@ -169,7 +168,7 @@ impl Manager {
                     return;
                 };
                 if !issued.current(view, window, cx)
-                    || !view.playback_properties.expanded
+                    || !view.property_presentation.playback_open()
                     || view.playback_properties.slider.as_ref() != Some(&state)
                     || view.fields[Field::Speed.index()]
                         .read(cx)
@@ -343,7 +342,7 @@ impl Manager {
             epoch: self.playback_properties.epoch.clone(),
             mount: self.mount.clone(),
         };
-        let expanded = self.playback_properties.expanded;
+        let expanded = self.property_presentation.playback_open();
         let press = receipt.clone();
         let mut section = div()
             .id("mkmacro-playback-properties")
@@ -367,8 +366,14 @@ impl Manager {
                     .disabled(locked)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if press.current(view, window, cx) {
-                            view.playback_properties.expanded = !view.playback_properties.expanded;
-                            cx.notify();
+                            view.change_property_disclosure(
+                                properties_presentation::Disclosure::Playback,
+                                expanded,
+                                !expanded,
+                                &press.mount,
+                                window,
+                                cx,
+                            );
                         }
                     })),
             );
@@ -462,7 +467,7 @@ impl Manager {
             move |event, window, app| {
                 let _ = owner.update(app, |view, cx| {
                     if !pressed_receipt.current(view, window, cx)
-                        || !view.playback_properties.expanded
+                        || !view.property_presentation.playback_open()
                         || view.fields[field.index()] != pressed_input
                         || pressed_input.focus_handle(cx).is_focused(window)
                     {
@@ -495,7 +500,7 @@ impl Manager {
                 let current = motion_owner
                     .update(app, |view, cx| {
                         if !motion_receipt.current(view, window, cx)
-                            || !view.playback_properties.expanded
+                            || !view.property_presentation.playback_open()
                             || view.fields[field.index()] != motion_input
                             || view
                                 .selected()
@@ -528,7 +533,7 @@ impl Manager {
                 }
                 let _ = release_owner.update(app, |view, cx| {
                     if release_receipt.current(view, window, cx)
-                        && view.playback_properties.expanded
+                        && view.property_presentation.playback_open()
                         && view.fields[field.index()] == release_input
                         && view
                             .selected()

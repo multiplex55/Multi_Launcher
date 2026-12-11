@@ -14,6 +14,7 @@ mod floating;
 mod folders;
 pub(super) mod playback;
 mod playback_properties;
+mod properties_presentation;
 mod step_fields;
 pub(super) use children::{CATALOG_KEY, EDITOR_KEY};
 pub(super) use floating::{DEFAULT_SIZE, FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
@@ -237,7 +238,7 @@ pub(super) struct Manager {
     selected: Option<u64>,
     description: Entity<TextareaState>,
     description_subscription: Option<Subscription>,
-    show_sections: bool,
+    property_presentation: properties_presentation::Presentation,
     playback_properties: playback_properties::Properties,
     child: Child,
     close_prompt: bool,
@@ -259,7 +260,9 @@ pub(super) struct Manager {
     folder_confirm_focus: FocusHandle,
     folder_cancel_focus: FocusHandle,
     step_rows: std::collections::BTreeMap<(u64, u64), step_fields::Row>,
-    step_selection: Option<step_fields::RowId>,
+    step_selection: step_fields::Selection,
+    step_selection_epoch: Arc<()>,
+    step_reveal: Option<step_fields::RowReveal>,
     step_table_epoch: Arc<()>,
     step_table_focus: FocusHandle,
     subscriptions: Vec<Subscription>,
@@ -276,6 +279,7 @@ impl Manager {
         root: WeakEntity<RootWindow>,
         admission: Arc<RestartAdmission>,
         native: Option<NativeWindow>,
+        property_presentation: properties_presentation::Presentation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -303,7 +307,7 @@ impl Manager {
             selected: None,
             description,
             description_subscription: None,
-            show_sections: false,
+            property_presentation,
             playback_properties: Default::default(),
             child: Child::None,
             close_prompt: false,
@@ -325,7 +329,9 @@ impl Manager {
             folder_confirm_focus: cx.focus_handle(),
             folder_cancel_focus: cx.focus_handle(),
             step_rows: Default::default(),
-            step_selection: None,
+            step_selection: Default::default(),
+            step_selection_epoch: Arc::new(()),
+            step_reveal: None,
             step_table_epoch: Arc::new(()),
             step_table_focus: cx.focus_handle(),
             subscriptions: Vec::new(),
@@ -454,7 +460,8 @@ impl Manager {
         let selected = id.filter(|id| self.draft.macros.iter().any(|item| item.id == *id));
         if self.selected != selected {
             self.prior_focus = None;
-            self.step_selection = None;
+            self.step_selection.clear();
+            self.step_selection_epoch = Arc::new(());
             self.step_table_epoch = Arc::new(());
         }
         self.selected = selected;
@@ -495,7 +502,7 @@ impl Manager {
                         focus.focus(window, cx);
                     }
                 }
-                ManagerFocus::StepTable if self.step_selection.is_some() => {
+                ManagerFocus::StepTable if !self.step_selection.ids.is_empty() => {
                     self.step_table_focus.focus(window, cx);
                 }
                 ManagerFocus::StepTable => self.focus.focus(window, cx),
@@ -970,7 +977,8 @@ impl Manager {
             if let Some(added) = self.selected().and_then(|item| item.steps.get(added_index))
                 && added.id != 0
             {
-                self.step_selection = Some((preview.macro_id, added.id));
+                self.step_selection.replace([added.id]);
+                self.step_selection_epoch = Arc::new(());
             }
         }
         self.step_table_epoch = Arc::new(());
@@ -1455,7 +1463,7 @@ impl Manager {
             .filter(|snapshot| snapshot.macro_id == Some(item.id));
         area = area
             .child(self.identity_properties(item, locked, cx))
-            .when(self.show_sections, |area| {
+            .when(self.property_presentation.show_sections(), |area| {
                 area.child(self.playback_properties_view(item, locked, cx))
             });
         let flat = step_fields::flat_step_rows(&item.steps);
@@ -1466,7 +1474,7 @@ impl Manager {
             .track_focus(&self.step_table_focus)
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(1.))
             .child(cells(
                 "mkmacro-step-columns".into(),
                 [
@@ -1592,77 +1600,20 @@ impl Manager {
     }
 
     #[inline(never)]
-    fn properties_heading(&self, cx: &mut Context<Self>) -> AnyElement {
-        let owner = cx.weak_entity();
-        let mount = self.mount.clone();
-        let checked = self.show_sections;
-        let theme = cx.theme();
-        let indicator = CheckboxIndicator::new()
-            .checked(checked)
-            .size(px(16.))
-            .rounded(px(3.))
-            .border_1()
-            .border_color(theme.border)
-            .when(checked, |indicator| {
-                indicator
-                    .bg(theme.accent)
-                    .text_color(theme.accent_foreground)
-            })
-            .items_center()
-            .justify_center()
-            .child(if checked { "✓" } else { "" });
-        div()
-            .id("mkmacro-properties-heading")
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(Label::new("Macro Properties").id("mkmacro-properties-title"))
-            .child(
-                Checkbox::new("mkmacro-show-sections")
-                    .checked(checked)
-                    .disabled(!self.authoring_unblocked())
-                    .accessibility_label("Show sections")
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .focus_visible({
-                        let ring = theme.ring;
-                        move |style| style.border_color(ring)
-                    })
-                    .on_change(move |state, _, window, app| {
-                        let _ = owner.update(app, |view, cx| {
-                            if view.live(&mount, window) && view.authoring_unblocked() {
-                                view.show_sections = state == CheckboxState::Checked;
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(indicator)
-                            .child(Label::new("Show sections").id("mkmacro-show-sections-label")),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    #[inline(never)]
     fn identity_properties(
         &self,
         item: &MkMacro,
         locked: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.show_sections {
+        if self.property_presentation.show_sections() {
             div()
                 .id("mkmacro-identity")
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(Label::new("Identity").id("mkmacro-identity-label"))
+                .child(self.identity_disclosure(cx))
+                .when(self.property_presentation.identity_open(), |identity| identity
                 .child(
                     div()
                         .flex()
@@ -1690,7 +1641,7 @@ impl Manager {
                         ),
                 )
                 .child(self.enabled_control(item.id, item.enabled, locked, cx))
-                .child(self.folder_assignment(item.id, item.folder_id, locked, cx))
+                .child(self.folder_assignment(item.id, item.folder_id, locked, cx)))
                 .into_any_element()
         } else {
             div()
@@ -1709,6 +1660,11 @@ impl Manager {
                         displayed_folder_name(&self.draft, item)
                     ))
                     .id("mkmacro-summary-folder")
+                }))
+                .children(item.hotkey.as_ref().map(|hotkey| {
+                    let chord = hotkey.modifiers.iter().chain(std::iter::once(&hotkey.key))
+                        .map(multi_launcher::mkmacro::display_name).collect::<Vec<_>>().join(" + ");
+                    Label::new(format!("Hotkey: {chord}")).id("mkmacro-summary-hotkey")
                 }))
                 .into_any_element()
         }
@@ -2151,7 +2107,8 @@ impl RootWindow {
             .as_ref()
             .and_then(|view| view.read(cx).selected);
         let native = self.native_window;
-        let view = cx.new(|cx| Manager::new(root, admission, native, window, cx));
+        let property_presentation = properties_presentation::Presentation::load(self.settings_path.clone());
+        let view = cx.new(|cx| Manager::new(root, admission, native, property_presentation, window, cx));
         self.mkmacro = Some(view.clone());
         view.update(cx, |view, cx| {
             view.selected = prior_selection;

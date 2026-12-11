@@ -88,8 +88,6 @@ impl Manager {
             }
             self.status = None;
             self.select(Some(macro_id), window, cx);
-            self.show_sections = true;
-            self.fields[NAME].focus_handle(cx).focus(window, cx);
         }
     }
 
