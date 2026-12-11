@@ -1,6 +1,6 @@
 //! Profile-scoped, read-only Dashboard source. Rendering is owned separately.
 use super::*;
-use multi_launcher::dashboard::config::DashboardConfig;
+use multi_launcher::dashboard::config::{DashboardConfig, OverflowMode};
 use multi_launcher::dashboard::widgets::{
     NoteOpenMode, PinnedCommandsConfig, QuickToolsWidget, RecentCommandsConfig, RecentNoteRow, RecentNotesConfig,
     TempfilesConfig, project_recent_notes,
@@ -17,6 +17,7 @@ mod tempfiles;
 mod recent_commands;
 mod pinned_commands;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
+pub(super) use pinned_commands::DocumentOrigin as PinnedDocumentOrigin;
 pub(super) use tempfiles::Origin as TempfilesOrigin;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -59,6 +60,7 @@ pub(super) struct QuickTool {
 pub(super) struct Slot {
     pub identity: SlotIdentity,
     pub widget: Widget,
+    pub overflow: OverflowMode,
     pub row: usize,
     pub col: usize,
     pub col_span: usize,
@@ -182,6 +184,27 @@ fn format_remaining(duration: Duration) -> String {
     }
 }
 
+fn command_viewport(
+    overflow: OverflowMode,
+    scroll: &ScrollHandle,
+    slot_index: usize,
+) -> Stateful<Div> {
+    let viewport = div()
+        .id(SharedString::from(format!("dashboard-command-viewport-{slot_index}")))
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0));
+    match overflow {
+        OverflowMode::Clip => viewport.overflow_hidden(),
+        OverflowMode::Scroll | OverflowMode::Auto => viewport
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .vertical_scrollbar(scroll),
+    }
+}
+
 fn project(layout: &DashboardLayout) -> Vec<Slot> {
     let mut occurrences = HashMap::new();
     layout
@@ -258,6 +281,7 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
             Some(Slot {
                 identity,
                 widget,
+                overflow: slot.overflow,
                 row: slot.row,
                 col: slot.col,
                 col_span: slot.col_span,
@@ -814,6 +838,7 @@ impl RootWindow {
         {
             self.dashboard_tick(cx);
         }
+        let metrics = appearance::current(cx).metrics;
         let border = appearance::to_hsla(appearance::current(cx).palette.control_border);
         let columns = f32::from(snapshot.layout.config.grid.cols.max(1));
         let rows = f32::from(snapshot.layout.config.grid.rows.max(1));
@@ -844,6 +869,7 @@ impl RootWindow {
         let mut grid = div()
             .id("dashboard-grid")
             .relative()
+            .mt(px(3.0))
             .flex_1()
             .min_h(px(0.0))
             .w_full()
@@ -852,6 +878,16 @@ impl RootWindow {
         entries.sort_by_key(|(_, slot)| (slot.row, slot.col));
         for (slot_index, slot) in entries {
             let card_width = width * slot.col_span as f32 / columns;
+            let command_card = matches!(
+                &slot.widget,
+                Widget::RecentCommands(_) | Widget::PinnedCommands(_)
+            );
+            let command_heading = command_card.then(|| match &slot.identity {
+                SlotIdentity::Id { id, .. } => id.clone(),
+                SlotIdentity::Position { widget, row, col, .. } => {
+                    format!("{widget} ({row}, {col})")
+                }
+            });
             let mut card = div()
                 .id(SharedString::from(format!(
                     "dashboard-slot-{}-{slot_index}",
@@ -866,12 +902,23 @@ impl RootWindow {
                 .border_color(border)
                 .rounded_sm()
                 .p_1()
+                .when(command_card, |card| card.px(px(6.0)).pt(px(10.0)))
                 .flex()
                 .flex_col()
                 .gap_1()
                 .min_h(px(0.0))
                 .min_w(px(0.0))
-                .overflow_y_scroll();
+                .when(command_card, |card| card.overflow_hidden())
+                .when(!command_card, |card| card.overflow_y_scroll());
+            card = card.when_some(command_heading, |card, heading| {
+                card.child(
+                    div()
+                        .flex_shrink_0()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .child(Label::new(heading).text_size(px(metrics.heading_text_size))),
+                )
+            });
             match &slot.widget {
                 Widget::Todo(_) => {
                     live_slots.insert(slot.identity.clone());
@@ -888,14 +935,20 @@ impl RootWindow {
                 Widget::RecentCommands(config) => {
                     live_slots.insert(slot.identity.clone());
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
-                    card = card.track_scroll(&scroll).child(self.dashboard_recent_commands_tile(
-                        slot, config, generation, epoch, revision, history.as_ref(), cx,
-                    ));
+                    let viewport = command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_recent_commands_tile(
+                            slot, config, generation, epoch, revision, history.as_ref(), cx,
+                        ));
+                    card = card.child(viewport);
                 }
                 Widget::PinnedCommands(config) => {
-                    card = card.child(self.dashboard_pinned_commands_tile(
-                        slot, config, generation, epoch, revision, snapshot.pinned_favorites.as_ref(), cx,
-                    ));
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    let viewport = command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_pinned_commands_tile(
+                            slot, config, generation, epoch, revision, snapshot.pinned_favorites.as_ref(), cx,
+                        ));
+                    card = card.child(viewport);
                 }
                 Widget::Timers(config) => {
                     let identity = slot.identity.clone();

@@ -63,10 +63,6 @@ impl RootWindow {
     ) -> AnyElement {
         let theme = appearance::current(cx);
         let metrics = theme.metrics;
-        let title = match &slot.identity {
-            SlotIdentity::Id { id, .. } => id.clone(),
-            _ => format!("recent_commands ({}, {})", slot.row, slot.col),
-        };
         let mut card = div()
             .id("dashboard-recent-commands")
             .flex()
@@ -74,7 +70,6 @@ impl RootWindow {
             .items_start()
             .gap(px(metrics.item_spacing_y))
             .min_w_0()
-            .child(Label::new(title).text_size(px(metrics.heading_text_size)))
             .child(Label::new("Recent commands").text_size(px(metrics.body_text_size)));
         let Some(history) = history else {
             return card.into_any_element();

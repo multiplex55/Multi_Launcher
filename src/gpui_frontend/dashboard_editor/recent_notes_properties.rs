@@ -44,13 +44,20 @@ pub(super) struct Transfer {
     token: SlotToken,
     inputs: Vec<Entity<InputState>>,
     focused: Option<usize>,
-    todo: bool,
+    kind: PropertyKind,
     source_scroll: ScrollHandle,
     source_offset: Point<Pixels>,
     prepared: Option<(
         utility_mount::MountReceipt,
         Vec<(Entity<InputState>, InputTransferReceipt)>,
     )>,
+}
+
+#[derive(Clone, Copy)]
+enum PropertyKind {
+    RecentNotes,
+    Todo,
+    RecentCommands,
 }
 
 fn new_tag(value: String, window: &mut Window, cx: &mut App) -> Entity<InputState> {
@@ -86,6 +93,7 @@ impl Editor {
         let Some(token) = self.selected else {
             self.recent_notes_fields = None;
             self.todo_fields = None;
+            self.recent_commands_fields = None;
             return;
         };
         if self
@@ -93,6 +101,8 @@ impl Editor {
             .as_ref()
             .is_some_and(|fields| fields.token == token && self.mount_is_current(&fields.mount))
             || self.todo_fields.as_ref()
+                .is_some_and(|fields| fields.token == token && self.mount_is_current(&fields.mount))
+            || self.recent_commands_fields.as_ref()
                 .is_some_and(|fields| fields.token == token && self.mount_is_current(&fields.mount))
         {
             return;
@@ -125,6 +135,7 @@ impl Editor {
         }
         self.recent_notes_fields = None;
         self.sync_todo_fields(window, cx);
+        self.sync_recent_commands_fields(window, cx);
         if let Some(token) = self.selected
             && let Some(config) = self.recent_notes_config(token)
         {
@@ -514,6 +525,13 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.schedule_recent_notes_fields(window, cx);
+        if std::mem::take(&mut self.recent_commands_count_focused)
+            && let Some(fields) = self.recent_commands_fields.as_ref()
+            && self.mount_is_current(&fields.mount)
+        {
+            fields.input.focus_handle(cx).focus(window, cx);
+            return;
+        }
         if let Some(index) = self.todo_focused_field.take()
             && let Some(fields) = self.todo_fields.as_ref()
             && self.mount_is_current(&fields.mount)
@@ -539,13 +557,16 @@ impl Editor {
     ) -> Result<Option<u64>, String> {
         let todo = self.todo_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
         let notes = self.recent_notes_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
-        let (token, mount, inputs, focused, todo) = if let Some(fields) = todo {
-            (fields.token, &fields.mount, fields.inputs.clone(), self.todo_focused_field, true)
+        let recent_commands = self.recent_commands_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
+        let (token, mount, inputs, focused, kind) = if let Some(fields) = todo {
+            (fields.token, &fields.mount, fields.inputs.clone(), self.todo_focused_field, PropertyKind::Todo)
         } else if let Some(fields) = notes {
             if !self.recent_notes_config(fields.token).is_some_and(|config| config.is_ok()) {
                 return Ok(None);
             }
-            (fields.token, &fields.mount, vec![fields.tag.clone()], self.recent_notes_tag_focused.then_some(0), false)
+            (fields.token, &fields.mount, vec![fields.tag.clone()], self.recent_notes_tag_focused.then_some(0), PropertyKind::RecentNotes)
+        } else if let Some(fields) = recent_commands {
+            (fields.token, &fields.mount, vec![fields.input.clone()], self.recent_commands_count_focused.then_some(0), PropertyKind::RecentCommands)
         } else {
             return Ok(None);
         };
@@ -563,7 +584,7 @@ impl Editor {
             token,
             inputs,
             focused,
-            todo,
+            kind,
             source_scroll: self.body_scroll.clone(),
             source_offset: self.body_scroll.offset(),
             prepared: None,
@@ -627,7 +648,7 @@ impl Editor {
         let token = transfer.token;
         let source_inputs = transfer.inputs.clone();
         let focused = transfer.focused;
-        let todo = transfer.todo;
+        let kind = transfer.kind;
         let offset = transfer.source_offset;
         let (_, prepared) = self
             .recent_notes_transfer
@@ -636,7 +657,7 @@ impl Editor {
             .filter(|(mount, _)| mount.matches(destination) && self.mount_is_current(mount))
             .ok_or_else(|| "The prepared Dashboard properties window changed.".to_owned())?;
         let destination_inputs = transfer_fields(&source_inputs, prepared, cx)?;
-        self.install_property_transfer(token, todo, destination_inputs, focused, window, cx)?;
+        self.install_property_transfer(token, kind, destination_inputs, focused, window, cx)?;
         // The interim destination can prepaint before the inputs have been mounted and
         // clamp the source handle against its shorter body. Install a fresh handle
         // only with the settled fields, so prepaint clamps against the full body.
@@ -667,15 +688,16 @@ impl Editor {
         let token = transfer.token;
         let inputs = transfer.inputs.clone();
         let focused = transfer.focused;
-        let todo = transfer.todo;
+        let kind = transfer.kind;
         let source_scroll = transfer.source_scroll.clone();
         let source_offset = transfer.source_offset;
-        let current = if todo {
-            self.todo_fields.as_ref().filter(|fields| fields.token == token)
-                .map(|fields| fields.inputs.clone())
-        } else {
-            self.recent_notes_fields.as_ref().filter(|fields| fields.token == token)
-                .map(|fields| vec![fields.tag.clone()])
+        let current = match kind {
+            PropertyKind::Todo => self.todo_fields.as_ref().filter(|fields| fields.token == token)
+                .map(|fields| fields.inputs.clone()),
+            PropertyKind::RecentNotes => self.recent_notes_fields.as_ref().filter(|fields| fields.token == token)
+                .map(|fields| vec![fields.tag.clone()]),
+            PropertyKind::RecentCommands => self.recent_commands_fields.as_ref().filter(|fields| fields.token == token)
+                .map(|fields| vec![fields.input.clone()]),
         };
         if let Some(current) = current.filter(|current| *current != inputs) {
             let prepared = current.iter().zip(&inputs).map(|(source, target)| {
@@ -684,7 +706,7 @@ impl Editor {
             }).collect::<Result<_, _>>()?;
             transfer_fields(&current, prepared, cx)?;
         }
-        self.install_property_transfer(token, todo, inputs, focused, window, cx)?;
+        self.install_property_transfer(token, kind, inputs, focused, window, cx)?;
         self.body_scroll = source_scroll;
         self.body_scroll.set_offset(source_offset);
         Ok(())
@@ -693,23 +715,33 @@ impl Editor {
     fn install_property_transfer(
         &mut self,
         token: SlotToken,
-        todo: bool,
+        kind: PropertyKind,
         fields: Vec<Entity<InputState>>,
         focused: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let focus = focused.and_then(|index| fields.get(index)).map(|input| input.focus_handle(cx));
-        if todo {
-            self.todo_config(token).and_then(Result::ok)
-                .ok_or_else(|| "The selected Todo slot changed.".to_owned())?;
-            self.install_todo_fields(token, fields, window, cx);
-        } else {
-            let config = self.recent_notes_config(token).and_then(Result::ok)
-                .ok_or_else(|| "The selected Recent Notes slot changed.".to_owned())?;
-            let tag = fields.into_iter().next()
-                .ok_or_else(|| "The prepared Recent Notes tag changed.".to_owned())?;
-            self.install_recent_notes_fields(token, config.open_mode, tag, window, cx);
+        match kind {
+            PropertyKind::Todo => {
+                self.todo_config(token).and_then(Result::ok)
+                    .ok_or_else(|| "The selected Todo slot changed.".to_owned())?;
+                self.install_todo_fields(token, fields, window, cx);
+            }
+            PropertyKind::RecentNotes => {
+                let config = self.recent_notes_config(token).and_then(Result::ok)
+                    .ok_or_else(|| "The selected Recent Notes slot changed.".to_owned())?;
+                let tag = fields.into_iter().next()
+                    .ok_or_else(|| "The prepared Recent Notes tag changed.".to_owned())?;
+                self.install_recent_notes_fields(token, config.open_mode, tag, window, cx);
+            }
+            PropertyKind::RecentCommands => {
+                self.recent_commands_config(token).and_then(Result::ok)
+                    .ok_or_else(|| "The selected Recent Commands slot changed.".to_owned())?;
+                let input = fields.into_iter().next()
+                    .ok_or_else(|| "The prepared Recent Commands count changed.".to_owned())?;
+                self.install_recent_commands_fields(token, input, window, cx);
+            }
         }
         if let Some(focus) = focus {
             focus.focus(window, cx);
@@ -733,6 +765,7 @@ impl Editor {
             .as_ref()
             .is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.todo_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
+            || self.recent_commands_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
         {
             return Ok(true);
         }

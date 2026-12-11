@@ -5,6 +5,7 @@ use multi_launcher::dashboard::checked_editor::{DashboardDraft, SaveError, SlotT
 use multi_launcher::dashboard::widgets::WidgetRegistry;
 use multi_launcher::plugin::Plugin;
 mod recent_notes_properties;
+mod recent_commands_properties;
 mod todo_properties;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
@@ -227,6 +228,9 @@ pub(super) struct Editor {
     painted: Option<PaintedDraft>,
     selected: Option<SlotToken>,
     recent_notes_fields: Option<recent_notes_properties::Fields>,
+    recent_commands_fields: Option<recent_commands_properties::Fields>,
+    recent_commands_count_focused: bool,
+    recent_commands_pointer_focus: Option<bool>,
     recent_notes_transfer: Option<recent_notes_properties::Transfer>,
     recent_notes_transfer_id: u64,
     recent_notes_tag_focused: bool,
@@ -281,6 +285,9 @@ impl Editor {
             painted: None,
             selected: None,
             recent_notes_fields: None,
+            recent_commands_fields: None,
+            recent_commands_count_focused: false,
+            recent_commands_pointer_focus: None,
             recent_notes_transfer: None,
             recent_notes_transfer_id: 0,
             recent_notes_tag_focused: false,
@@ -343,12 +350,13 @@ impl Editor {
         }
     }
     fn effective_dirty(&self, cx: &App) -> bool {
-        self.dirty || self.todo_query_pending(cx)
+        self.dirty || self.todo_query_pending(cx) || self.recent_commands_count_pending(cx)
     }
 
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
         self.rehosting || self.busy
-            || (self.open && (self.effective_dirty(cx) || self.unverified || self.todo_query_is_composing(cx)))
+            || (self.open && (self.effective_dirty(cx) || self.unverified
+                || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx)))
     }
     pub(super) fn revoke(&mut self) {
         self.preview_pointer = None;
@@ -442,7 +450,7 @@ impl Editor {
         let Some(authority) = self.host_authority(cx) else {
             return false;
         };
-        if !self.settle_todo_query(window, cx) {
+        if !self.settle_todo_query(window, cx) || !self.settle_recent_commands_count(window, cx) {
             return false;
         }
         let gesture = hash_dock::Gesture {
@@ -456,6 +464,8 @@ impl Editor {
             previous_tag_focus.unwrap_or_else(|| self.recent_notes_tag_has_focus(window, cx));
         self.todo_focused_field = self.todo_pointer_focus.take()
             .unwrap_or_else(|| self.todo_focused_field(window, cx));
+        self.recent_commands_count_focused = self.recent_commands_pointer_focus.take()
+            .unwrap_or_else(|| self.recent_commands_count_focus(window, cx));
         self.transfer_source = Some(authority);
         self.preview_pointer = None;
         self.rehosting = true;
@@ -579,6 +589,7 @@ impl Editor {
                         view.selected = None;
                         view.recent_notes_fields = None;
                         view.todo_fields = None;
+                        view.recent_commands_fields = None;
                         view.swap = None;
                         view.dirty = false;
                         view.unverified = false;
@@ -604,18 +615,20 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.todo_query_is_composing(cx) {
-            self.status = Some("Finish composing the Todo query before reloading.".into());
+        if self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) {
+            self.status = Some("Finish composing the Dashboard property before reloading.".into());
             cx.notify();
             return;
         }
-        if !self.effective_dirty(cx) || (self.unverified && !self.todo_query_pending(cx)) {
+        if !self.effective_dirty(cx) || (self.unverified && !self.todo_query_pending(cx)
+            && !self.recent_commands_count_pending(cx)) {
             self.load(window, cx);
             return;
         }
         let weak = cx.entity().downgrade();
         let revision = self.revision;
         let query = self.todo_query_discard_receipt(cx);
+        let count = self.recent_commands_count_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
             return;
         };
@@ -623,6 +636,7 @@ impl Editor {
             let weak = weak.clone();
             let authority = authority.clone();
             let query = query.clone();
+            let count = count.clone();
             alert
                 .title(Label::new("Discard Dashboard draft and reload?"))
                 .description(Label::new(
@@ -636,6 +650,8 @@ impl Editor {
                         if !view.review_is_current(&authority, revision, window, cx)
                             || view.todo_query_is_composing(cx)
                             || view.todo_query_discard_receipt(cx) != query
+                            || view.recent_commands_count_composing(cx)
+                            || view.recent_commands_count_receipt(cx) != count
                         {
                             return false;
                         }
@@ -654,7 +670,7 @@ impl Editor {
         {
             return;
         }
-        if !self.settle_todo_query(window, cx) || !self.dirty {
+        if !self.settle_todo_query(window, cx) || !self.settle_recent_commands_count(window, cx) || !self.dirty {
             return;
         }
         let Some(draft) = self.draft.clone() else {
@@ -788,8 +804,8 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.todo_query_is_composing(cx) {
-            self.status = Some("Finish composing the Todo query before closing.".into());
+        if self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) {
+            self.status = Some("Finish composing the Dashboard property before closing.".into());
             cx.notify();
             return;
         }
@@ -800,6 +816,7 @@ impl Editor {
         let weak = cx.entity().downgrade();
         let revision = self.revision;
         let query = self.todo_query_discard_receipt(cx);
+        let count = self.recent_commands_count_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
             return;
         };
@@ -807,6 +824,7 @@ impl Editor {
             let weak = weak.clone();
             let authority = authority.clone();
             let query = query.clone();
+            let count = count.clone();
             alert
                 .title(Label::new("Discard Dashboard draft?"))
                 .description(Label::new("Unsaved Dashboard changes will be discarded."))
@@ -818,6 +836,8 @@ impl Editor {
                         if !view.review_is_current(&authority, revision, window, cx)
                             || view.todo_query_is_composing(cx)
                             || view.todo_query_discard_receipt(cx) != query
+                            || view.recent_commands_count_composing(cx)
+                            || view.recent_commands_count_receipt(cx) != count
                         {
                             return false;
                         }
@@ -939,6 +959,7 @@ impl Editor {
                                 view.selected = None;
                                 view.recent_notes_fields = None;
                                 view.todo_fields = None;
+                                view.recent_commands_fields = None;
                                 view.swap = None;
                                 view.dirty = true;
                                 view.revision = view.revision.wrapping_add(1);
@@ -1189,7 +1210,8 @@ impl Editor {
             }) {
                 return;
             }
-            if self.selected != Some(token) && !self.settle_todo_query(window, cx) {
+            if self.selected != Some(token)
+                && (!self.settle_todo_query(window, cx) || !self.settle_recent_commands_count(window, cx)) {
                 return;
             }
             self.preview_pointer = None;
@@ -1757,6 +1779,10 @@ impl Render for Editor {
                         editor: cx.weak_entity(),
                         disabled,
                     });
+                } else if item.widget == "recent_commands" {
+                    panel = panel.child(recent_commands_properties::Properties {
+                        editor: cx.weak_entity(), disabled,
+                    });
                 }
             }
         }
@@ -1806,6 +1832,8 @@ impl Render for Editor {
                                             Some(view.recent_notes_tag_has_focus(window, cx));
                                         view.todo_pointer_focus =
                                             Some(view.todo_focused_field(window, cx));
+                                        view.recent_commands_pointer_focus =
+                                            Some(view.recent_commands_count_focus(window, cx));
                                     }
                                 },
                             ))
@@ -1821,6 +1849,7 @@ impl Render for Editor {
                                             .filter(|_| matches!(event, ClickEvent::Mouse(_)));
                                         if !matches!(event, ClickEvent::Mouse(_)) {
                                             view.todo_pointer_focus = None;
+                                            view.recent_commands_pointer_focus = None;
                                         }
                                         view.request_rehost(previous_focus, window, cx);
                                     })),

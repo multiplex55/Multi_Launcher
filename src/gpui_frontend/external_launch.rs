@@ -641,6 +641,11 @@ pub(super) enum RunCommand {
         guard: OmniGuard,
         dashboard: Option<super::dashboard::RecentCommandOrigin>,
     },
+    DashboardPinnedDocument {
+        command: ExternalCommand,
+        origin: super::dashboard::PinnedDocumentOrigin,
+        guard: OmniGuard,
+    },
     External { command: ExternalCommand, association: Option<AssociationKind> },
     Omni { command: ExternalCommand, target: OmniTarget, guard: OmniGuard },
     Indexed { command: ExternalCommand, authority: super::indexed_applications::LaunchAuthority },
@@ -833,6 +838,7 @@ impl Request {
     fn dashboard_query_override(&self) -> Option<&str> {
         let from_dashboard_card = match &self.command {
             RunCommand::HistoryReplay { receipt, dashboard: Some(_), .. } => return Some(&receipt.entry.query),
+            RunCommand::DashboardPinnedDocument { .. } => true,
             RunCommand::TempfileOpen { dashboard, .. } => dashboard.is_some(),
             RunCommand::TempfileClear { origin, .. } => matches!(origin, super::tempfile_clear::Origin::Dashboard { .. }),
             RunCommand::TempfileMutation { dashboard, .. } => dashboard.is_some(),
@@ -1049,11 +1055,11 @@ impl ExternalLaunch {
             focus_guard: None,
             query_guard: None,
             snippet_effect: matches!(&request.command, RunCommand::SnippetRun { .. }),
-            omni_lease: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
+            omni_lease: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::DashboardPinnedDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
             omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
-            omni_gate: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
-            query_retire_lease: matches!(&request.command, RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
-            shell_handoff: matches!(&request.command, RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
+            omni_gate: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::DashboardPinnedDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
+            query_retire_lease: matches!(&request.command, RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
+            shell_handoff: matches!(&request.command, RunCommand::DashboardPinnedDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                 || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable),
             history_effect: matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. }),
         });
@@ -1187,6 +1193,29 @@ struct SavedGestureHost<'a> {
     host: &'a Host,
     guard: &'a OmniGuard,
     receipt: &'a GestureSavedReceipt,
+}
+
+struct PinnedDocumentHost<'a> {
+    host: &'a Host,
+    guard: &'a OmniGuard,
+    origin: &'a super::dashboard::PinnedDocumentOrigin,
+}
+
+impl ExternalCommandHost for PinnedDocumentHost<'_> {
+    fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
+        let current = || self.guard.current() && self.origin.layout_current();
+        anyhow::ensure!(current(), "Pinned document is no longer current.");
+        self.origin.durable_document(action, command)?;
+        checked_document_association_with(action, command, |target| {
+            multi_launcher::actions::exec::launch_association_if_current(target, || {
+                self.guard.effect_gate.claim(current) && current()
+            })
+        })
+    }
+
+    fn external_clear_query_after_run(&self) -> bool { self.host.external_clear_query_after_run() }
+    fn external_hide_after_run(&self) -> bool { self.host.external_hide_after_run() }
+    fn external_launcher_should_refocus(&self) -> bool { self.host.external_launcher_should_refocus() }
 }
 
 impl ExternalCommandHost for SavedGestureHost<'_> {
@@ -1404,6 +1433,10 @@ fn execute_request(
         }
         RunCommand::External { command, .. } => CommandBus.dispatch_external(
             command, &request.action, request.source, None, host,
+        ),
+        RunCommand::DashboardPinnedDocument { command, origin, guard } => CommandBus.dispatch_external(
+            command, &request.action, request.source, Some(&request.action.label),
+            &mut PinnedDocumentHost { host, guard, origin },
         ),
         RunCommand::Omni { command, target, guard } => CommandBus.dispatch_external(
             command, &request.action, request.source, None, &mut OmniHost { host, target, guard },
@@ -1667,7 +1700,7 @@ pub(super) fn run(request: &Request) -> WorkerResult {
         settings: request.settings.clone(),
         association: match &request.command {
             RunCommand::External { association, .. } => *association,
-        RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::SnippetUpsert { .. } => None,
+        RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryReplay { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::SnippetUpsert { .. } => None,
         },
         query: request.query.clone(),
     };
@@ -2158,6 +2191,21 @@ impl RootWindow {
         );
     }
 
+    pub(super) fn start_dashboard_pinned_document(
+        &mut self,
+        command: ExternalCommand,
+        origin: super::dashboard::PinnedDocumentOrigin,
+        guard: OmniGuard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.query.read(cx).value().to_string();
+        self.start_run(
+            origin.action().clone(), RunCommand::DashboardPinnedDocument { command, origin, guard },
+            query, ActivationSource::Dashboard, None, window, cx,
+        );
+    }
+
     pub(super) fn start_window_switch(
         &mut self, action: Action, checked: multi_launcher::window_activation::CheckedWindowSwitch,
         query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
@@ -2430,12 +2478,12 @@ impl RootWindow {
                 pending.query_guard = Some(guard);
             }
         }
-        if let RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } = &request.command {
+        if let RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::DashboardPinnedDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } = &request.command {
             if let Some(focus) = window.focused(cx) {
                 let lease = guard.lease.clone();
                 let effect_gate = guard.effect_gate.clone();
                 let strict_focus = matches!(&request.command, RunCommand::CalendarJump { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileClear { .. });
-                let shell_focus = matches!(&request.command, RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
+                let shell_focus = matches!(&request.command, RunCommand::DashboardPinnedDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                     || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable);
                 let native = guard.native;
                 let subscription = cx.on_blur(&focus, window, move |_, _, _| {
@@ -2454,7 +2502,7 @@ impl RootWindow {
         } else {
             self.query_history.reset();
         }
-        if matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. } | RunCommand::SnippetUpsert { .. }) {
+        if matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. } | RunCommand::SnippetUpsert { .. }) {
             let root = cx.entity().downgrade();
             window.defer(cx, move |window, app| {
                 let _ = root.update(app, |root, cx| {
@@ -2468,6 +2516,8 @@ impl RootWindow {
                                 RunCommand::HistoryReplay { receipt, epoch, guard, dashboard } => guard.current()
                                     && epoch.load(Ordering::Acquire) == receipt.canonical_revision
                                     && dashboard.as_ref().is_none_or(|origin| root.dashboard_recent_command_origin_current(origin, window, cx)),
+                                RunCommand::DashboardPinnedDocument { guard, origin, .. } => guard.current()
+                                    && origin.current(root, window, cx),
                                 RunCommand::TempfileOpen { guard, dashboard } => guard.current()
                                     && if let Some((_, origin)) = dashboard {
                                         root.dashboard_tempfile_origin_current(origin, window, cx)
@@ -2548,7 +2598,7 @@ impl RootWindow {
         window_handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::GestureExternal { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
+        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::GestureExternal { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
         let tempfile_clear_owner = match &request.command {
             RunCommand::TempfileClear { serial, guard, .. } => Some((*serial, guard.lease.clone())),
             _ => None,
@@ -2654,6 +2704,12 @@ impl RootWindow {
             }),
             _ => None,
         };
+        let pinned_shell_handoff = matches!(&receipt.request.command,
+            RunCommand::DashboardPinnedDocument { guard, origin, .. }
+                if receipt.result.outcome.is_ok()
+                    && guard.effect_gate.is_entered()
+                    && guard.visible_lease_current()
+                    && origin.layout_current());
         let switch_current = match &receipt.request.command {
             RunCommand::GestureSaved { guard, receipt, .. } => receipt.current(guard)
                 && window.is_window_active(),
@@ -2718,6 +2774,8 @@ impl RootWindow {
             RunCommand::HistoryReplay { receipt, epoch, guard, dashboard } => guard.receipt_current()
                 && epoch.load(Ordering::Acquire) == receipt.canonical_revision
                 && dashboard.as_ref().is_none_or(|origin| origin.layout_current()),
+            RunCommand::DashboardPinnedDocument { origin, guard, .. } => pinned_shell_handoff
+                || (guard.current() && origin.current(self, window, cx)),
             RunCommand::TempfileMutation { guard, dashboard: Some(origin), .. } => {
                 guard.receipt_current() && origin.current()
                     && self.dashboard_tempfile_origin_current(&origin.card, window, cx)
@@ -2740,7 +2798,8 @@ impl RootWindow {
             )
         };
         let current = presentation_current && window.window_handle().window_id() == root.window_id()
-            && local_focus_owned && switch_current;
+            && !matches!(&receipt.request.command, RunCommand::DashboardPinnedDocument { .. } if window.has_active_dialog(cx))
+            && (local_focus_owned || (pinned_shell_handoff && !window.is_window_active())) && switch_current;
         if let RunCommand::TempfileClear { serial, guard, .. } = &receipt.request.command {
             self.tempfile_clear.cancel(*serial, &guard.lease);
         }
@@ -2783,13 +2842,15 @@ impl RootWindow {
         };
         let focus_owned = may_refocus
             && local_focus_owned
-            && (!matches!(&receipt.request.command, RunCommand::HistoryReplay { .. } | RunCommand::TempfileOpen { .. })
+            && (!matches!(&receipt.request.command, RunCommand::HistoryReplay { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::TempfileOpen { .. })
                 || self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)));
         let settings = &receipt.request.settings;
         let mut changed_query = None;
         let mut deferred_inline = None;
         let query_to_apply = match receipt.result.outcome.as_ref().ok().map(|outcome| &outcome.query) {
             Some(multi_launcher::commands::QueryPolicy::Set(query)) => Some(query.as_str()),
+            _ if receipt.result.outcome.is_err()
+                && matches!(&receipt.request.command, RunCommand::DashboardPinnedDocument { .. }) => None,
             _ => receipt.request.dashboard_query_override(),
         };
         if let Some(query) = query_to_apply {

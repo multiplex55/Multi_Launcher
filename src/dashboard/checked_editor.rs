@@ -1,7 +1,7 @@
 //! Checked, unsanitized Dashboard editor transactions.
 use super::config::{DashboardConfig, GridConfig, SlotConfig, dashboard_config_transaction_guard};
 use super::widgets::{
-    NoteOpenMode, RecentNotesConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetRegistry,
+    NoteOpenMode, RecentCommandsConfig, RecentNotesConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetRegistry,
 };
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
 use serde_json::value::{RawValue, to_raw_value};
@@ -172,6 +172,11 @@ pub enum RecentNotesProperty {
     Reset,
 }
 
+pub enum RecentCommandsProperty {
+    Count(usize),
+    Reset,
+}
+
 #[derive(Clone)]
 pub enum TodoProperty {
     Count(usize),
@@ -332,6 +337,42 @@ impl DashboardDraft {
             self.slots_changed = true;
         }
         Ok(changed)
+    }
+
+    pub fn set_recent_commands_property(
+        &mut self, token: SlotToken, property: RecentCommandsProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "recent_commands", "Recent Commands slot changed");
+        let updated = match property {
+            RecentCommandsProperty::Reset => to_raw_value(&RecentCommandsConfig::default())?,
+            RecentCommandsProperty::Count(count) => {
+                anyhow::ensure!((1..=50).contains(&count), "Show between 1 and 50 recent commands.");
+                if !slot.slot.settings.is_null() {
+                    serde_json::from_value::<RecentCommandsConfig>(slot.slot.settings.clone())?;
+                }
+                let mut settings = match slot.raw.get("settings", 6) {
+                    None => RawObject::new(),
+                    Some(value) if value.get().trim() == "null" => RawObject::new(),
+                    Some(value) => unique_object(value.get().as_bytes())?,
+                };
+                let count = to_raw_value(&count)?;
+                if settings.get("count").is_some_and(|current| current.get() == count.get()) {
+                    return Ok(false);
+                }
+                settings.insert("count".into(), count);
+                to_raw_value(&settings)?
+            }
+        };
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings {
+            return Ok(false);
+        }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
     }
 
     pub fn set_todo_property(&mut self, token: SlotToken, property: TodoProperty) -> anyhow::Result<bool> {
@@ -717,8 +758,46 @@ impl DashboardDraft {
 
 #[cfg(test)]
 mod tests {
-    use super::{DashboardDraft, RecentNotesProperty, SaveError, TodoProperty};
+    use super::{DashboardDraft, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
     use crate::dashboard::widgets::{NoteOpenMode, TodoSort, TodoStatusFilter, WidgetRegistry};
+
+    #[test]
+    fn recent_commands_properties_preserve_raw_counts_opaque_fields_and_exact_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let initial = r#"{"slots":[["commands","recent_commands",0,0,1,1,{"count":0,"fixture_opaque":{"keep": [1, 2]}}],{"widget":"recent_commands","row":1,"col":0,"settings":{"count":51}},{"widget":"timers","row":2,"col":0}]}"#;
+        std::fs::write(&path, initial).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let selected = draft.slots()[0].token;
+        let same_widget = draft.slots()[1].token;
+        let wrong = draft.slots()[2].token;
+        let mut grid = draft.grid().clone();
+        grid.rows += 1;
+        draft.set_grid(grid);
+        draft.save(|| true).unwrap();
+        let after_unrelated_save = std::fs::read_to_string(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&after_unrelated_save).unwrap();
+        assert_eq!(saved["slots"][0][6]["count"], 0);
+        assert_eq!(saved["slots"][1]["settings"]["count"], 51);
+
+        for invalid in [0, 51] {
+            assert!(draft.set_recent_commands_property(selected, RecentCommandsProperty::Count(invalid)).is_err());
+        }
+        assert!(draft.set_recent_commands_property(wrong, RecentCommandsProperty::Count(2)).is_err());
+        assert!(draft.set_recent_commands_property(selected, RecentCommandsProperty::Count(2)).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after_unrelated_save);
+        draft.save(|| true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(text.contains(r#"{"keep": [1, 2]}"#));
+        assert_eq!(saved["slots"][0][6]["count"], 2);
+        assert_eq!(saved["slots"][1]["settings"]["count"], 51);
+        assert!(draft.set_recent_commands_property(same_widget, RecentCommandsProperty::Reset).unwrap());
+        draft.save(|| true).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["slots"][0][6]["count"], 2);
+        assert_eq!(saved["slots"][1]["settings"]["count"], 5);
+    }
 
     #[test]
     fn todo_properties_scope_edits_and_reset_to_the_exact_slot() {

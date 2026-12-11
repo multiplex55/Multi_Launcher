@@ -551,3 +551,7 @@ The repaired Quick Notes receipt fixture and current Todo and Temporary Files ch
 ### Recent Commands and query-only Pinned Commands
 
 Verified exact saved document replay, original query and Dashboard History from Recent Commands. Pinned Commands preserves order, duplicates and checked query-only activation in List and Grid. The toolbar removal aligns the Dashboard horizontally and the existing Settings route opens its editor. Continue with the measured command-card geometry, checked saved Pinned documents and Recent Commands Count properties. Stock's cold Favorite omission recovered on a live Favorite update. [Paired Windows evidence](evidence/visual/dashboard/README.md#recent-commands-and-query-only-pinned-commands)
+
+### Command card alignment, Pinned documents and Count
+
+Paired Windows verification covered exact second saved document, row 40 in a fixed-heading viewport, Clip, and checked Count Save, discard, Reset, Pop Out and Dock. Continue with Pinned Commands Properties using the stock Action rows, Favorite and saved Action choices, and List/Grid configuration. Other command families, horizontal scrollbars and shared Dashboard Editor layout remain open. [Paired Windows evidence](evidence/visual/dashboard/README.md#command-card-alignment-saved-pins-and-count)
