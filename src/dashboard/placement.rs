@@ -3,6 +3,8 @@ use super::config::{DashboardConfig, GridConfig, SlotConfig};
 use super::widgets::WidgetRegistry;
 use std::fmt::{self, Display, Formatter};
 
+pub const GRID_DIMENSION_MAX: u8 = 12;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placement {
     pub row: i32,
@@ -20,6 +22,64 @@ impl From<&SlotConfig> for Placement {
             col_span: slot.col_span,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementField {
+    Row,
+    Col,
+    RowSpan,
+    ColSpan,
+}
+
+impl PlacementField {
+    pub fn bounds(self, grid: &GridConfig, placement: Placement) -> (i64, i64) {
+        match self {
+            Self::Row => (0, i64::from(grid.rows.max(1) - 1)),
+            Self::Col => (0, i64::from(grid.cols.max(1) - 1)),
+            Self::RowSpan => (1, i64::from(remaining(grid.rows, placement.row))),
+            Self::ColSpan => (1, i64::from(remaining(grid.cols, placement.col))),
+        }
+    }
+}
+
+/// Commit the stock editor's proposal for a single numeric field.
+pub fn propose_numeric_placement(
+    grid: &GridConfig,
+    mut placement: Placement,
+    field: PlacementField,
+    value: i64,
+) -> Placement {
+    let (min, max) = field.bounds(grid, placement);
+    let value = value.clamp(min, max);
+    match field {
+        PlacementField::Row => placement.row = value as i32,
+        PlacementField::Col => placement.col = value as i32,
+        PlacementField::RowSpan => placement.row_span = value as u8,
+        PlacementField::ColSpan => placement.col_span = value as u8,
+    }
+    match field {
+        PlacementField::Row | PlacementField::Col => cap_placement(grid, placement),
+        PlacementField::RowSpan | PlacementField::ColSpan => placement,
+    }
+}
+
+fn remaining(dimension: u8, coordinate: i32) -> u8 {
+    (i32::from(dimension.max(1)) - coordinate.max(0)).max(1) as u8
+}
+
+fn cap_placement(grid: &GridConfig, mut placement: Placement) -> Placement {
+    placement.row = placement.row.clamp(0, i32::from(grid.rows.max(1) - 1));
+    placement.col = placement.col.clamp(0, i32::from(grid.cols.max(1) - 1));
+    placement.row_span = placement.row_span.min(remaining(grid.rows, placement.row));
+    placement.col_span = placement.col_span.min(remaining(grid.cols, placement.col));
+    placement
+}
+
+pub(crate) fn clamp_placement(grid: &GridConfig, mut placement: Placement) -> Placement {
+    placement.row_span = placement.row_span.max(1);
+    placement.col_span = placement.col_span.max(1);
+    cap_placement(grid, placement)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,10 +133,9 @@ pub(crate) fn compact_plan(
     };
     for slot in &config.slots {
         let mut candidate = slot.clone();
-        let row = candidate.row.clamp(0, i32::from(rows) - 1) as u8;
-        let col = candidate.col.clamp(0, i32::from(cols) - 1) as u8;
-        candidate.row_span = candidate.row_span.max(1).min(rows - row);
-        candidate.col_span = candidate.col_span.max(1).min(cols - col);
+        let clamped = clamp_placement(&config.grid, Placement::from(slot));
+        candidate.row_span = clamped.row_span;
+        candidate.col_span = clamped.col_span;
         let mut found = false;
         'cells: for row in 0..rows {
             for col in 0..cols {
@@ -141,6 +200,13 @@ impl PlacementOutcome {
 }
 
 impl Placement {
+    pub(crate) fn write_to(self, slot: &mut SlotConfig) {
+        slot.row = self.row;
+        slot.col = self.col;
+        slot.row_span = self.row_span;
+        slot.col_span = self.col_span;
+    }
+
     fn cells(self, rows: usize, cols: usize) -> Option<(usize, usize, usize, usize)> {
         let row = usize::try_from(self.row).ok()?;
         let col = usize::try_from(self.col).ok()?;
@@ -271,7 +337,7 @@ pub fn nearest_fit(
 
 #[cfg(test)]
 mod tests {
-    use super::{GridConfig, Placement, PlacementError, nearest_fit};
+    use super::{GridConfig, Placement, PlacementError, PlacementField, nearest_fit, propose_numeric_placement};
 
     fn cell(row: i32, col: i32) -> Placement {
         Placement {
@@ -280,6 +346,29 @@ mod tests {
             row_span: 1,
             col_span: 1,
         }
+    }
+
+    #[test]
+    fn dashboard_numeric_placement_matches_stock_axis_and_span_constraints() {
+        let grid = GridConfig { rows: 4, cols: 5 };
+        let legacy = Placement { row: 1, col: 20, row_span: 3, col_span: 0 };
+        assert_eq!(
+            propose_numeric_placement(&grid, legacy, PlacementField::Row, i64::MAX),
+            Placement { row: 3, col: 4, row_span: 1, col_span: 0 },
+        );
+        assert_eq!(
+            propose_numeric_placement(&grid, legacy, PlacementField::Col, i64::MIN),
+            Placement { col: 0, ..legacy },
+        );
+        assert_eq!(PlacementField::RowSpan.bounds(&grid, legacy), (1, 3));
+        assert_eq!(
+            propose_numeric_placement(&grid, legacy, PlacementField::RowSpan, 0),
+            Placement { row_span: 1, ..legacy },
+        );
+        assert_eq!(
+            propose_numeric_placement(&grid, legacy, PlacementField::ColSpan, 8),
+            Placement { col_span: 1, ..legacy },
+        );
     }
 
     #[test]

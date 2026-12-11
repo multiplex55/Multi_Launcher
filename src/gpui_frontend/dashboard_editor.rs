@@ -9,6 +9,7 @@ use multi_launcher::plugin::Plugin;
 mod recent_notes_properties;
 mod recent_commands_properties;
 mod pinned_commands_properties;
+mod placement_fields;
 mod presentation;
 mod slot_fields;
 mod todo_properties;
@@ -175,10 +176,6 @@ fn preview_selection_is_current(
     revision == current_revision && selected == current_selection
 }
 
-fn adjusted_coordinate(value: i32, delta: i32, minimum: i32) -> i32 {
-    value.saturating_add(delta).max(minimum)
-}
-
 pub(super) fn current_provider(
     query: &str,
     action: &Action,
@@ -278,6 +275,12 @@ pub(super) struct Editor {
     slot_labels: HashMap<SlotToken, slot_fields::LabelField>,
     slot_label_focused: Option<SlotToken>,
     slot_label_pointer_focus: Option<Option<SlotToken>>,
+    placement_fields: HashMap<SlotToken, placement_fields::Fields>,
+    grid_fields: Option<placement_fields::GridFields>,
+    grid_field_focused: Option<usize>,
+    grid_field_pointer_focus: Option<Option<usize>>,
+    placement_field_focused: Option<(SlotToken, usize)>,
+    placement_field_pointer_focus: Option<Option<(SlotToken, usize)>>,
     add_expanded: bool,
     show_preview: bool,
     snap_on_edit: bool,
@@ -351,6 +354,12 @@ impl Editor {
             slot_labels: HashMap::new(),
             slot_label_focused: None,
             slot_label_pointer_focus: None,
+            placement_fields: HashMap::new(),
+            grid_fields: None,
+            grid_field_focused: None,
+            grid_field_pointer_focus: None,
+            placement_field_focused: None,
+            placement_field_pointer_focus: None,
             add_expanded: false,
             show_preview: false,
             snap_on_edit: false,
@@ -421,14 +430,14 @@ impl Editor {
         }
     }
     fn effective_dirty(&self, cx: &App) -> bool {
-        self.dirty || self.slot_label_pending(cx) || self.todo_query_pending(cx)
+        self.dirty || self.slot_label_pending(cx) || self.placement_fields_pending(cx) || self.todo_query_pending(cx)
             || self.recent_commands_count_pending(cx)
     }
 
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
         self.rehosting || self.busy
             || (self.open && (self.effective_dirty(cx) || self.unverified
-                || self.slot_label_composing(cx) || self.todo_query_is_composing(cx)
+                || self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx)
                 || self.recent_commands_count_composing(cx)))
     }
     pub(super) fn revoke(&mut self) {
@@ -524,6 +533,7 @@ impl Editor {
             return false;
         };
         if !self.settle_slot_labels(window, cx)
+            || !self.settle_placement_fields(window, cx)
             || !self.settle_todo_query(window, cx) || !self.settle_recent_commands_count(window, cx)
         {
             return false;
@@ -541,6 +551,10 @@ impl Editor {
             .unwrap_or_else(|| self.todo_focused_field(window, cx));
         self.slot_label_focused = self.slot_label_pointer_focus.take()
             .unwrap_or_else(|| self.focused_slot_label(window, cx));
+        self.placement_field_focused = self.placement_field_pointer_focus.take()
+            .unwrap_or_else(|| self.focused_placement_field(window, cx));
+        self.grid_field_focused = self.grid_field_pointer_focus.take()
+            .unwrap_or_else(|| self.focused_grid_field(window, cx));
         self.recent_commands_count_focused = self.recent_commands_pointer_focus.take()
             .unwrap_or_else(|| self.recent_commands_count_focus(window, cx));
         self.transfer_source = Some(authority);
@@ -692,6 +706,8 @@ impl Editor {
                         view.recent_notes_fields = None;
                         view.todo_fields = None;
                         view.slot_labels.clear();
+                        view.placement_fields.clear();
+                        view.grid_fields = None;
                         view.recent_commands_fields = None;
                         view.pinned_commands.reset_rows();
                         view.swap = None;
@@ -719,13 +735,14 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) {
+        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before reloading.".into());
             cx.notify();
             return;
         }
         if !self.effective_dirty(cx) || (self.unverified && !self.todo_query_pending(cx)
-            && !self.recent_commands_count_pending(cx) && !self.slot_label_pending(cx)) {
+            && !self.recent_commands_count_pending(cx) && !self.slot_label_pending(cx)
+            && !self.placement_fields_pending(cx)) {
             self.load(window, cx);
             return;
         }
@@ -734,6 +751,7 @@ impl Editor {
         let query = self.todo_query_discard_receipt(cx);
         let count = self.recent_commands_count_receipt(cx);
         let labels = self.slot_label_receipt(cx);
+        let placement = self.placement_fields_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
             return;
         };
@@ -743,6 +761,7 @@ impl Editor {
             let query = query.clone();
             let count = count.clone();
             let labels = labels.clone();
+            let placement = placement.clone();
             alert
                 .title(Label::new("Discard Dashboard draft and reload?"))
                 .description(Label::new(
@@ -760,6 +779,8 @@ impl Editor {
                             || view.recent_commands_count_receipt(cx) != count
                             || view.slot_label_composing(cx)
                             || view.slot_label_receipt(cx) != labels
+                            || view.placement_fields_composing(cx)
+                            || view.placement_fields_receipt(cx) != placement
                         {
                             return false;
                         }
@@ -822,7 +843,7 @@ impl Editor {
         {
             return;
         }
-        if !self.settle_slot_labels(window, cx) || !self.settle_todo_query(window, cx)
+        if !self.settle_slot_labels(window, cx) || !self.settle_placement_fields(window, cx) || !self.settle_todo_query(window, cx)
             || !self.settle_recent_commands_count(window, cx) || !self.dirty {
             return;
         }
@@ -958,7 +979,7 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) {
+        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before closing.".into());
             cx.notify();
             return;
@@ -972,6 +993,7 @@ impl Editor {
         let query = self.todo_query_discard_receipt(cx);
         let count = self.recent_commands_count_receipt(cx);
         let labels = self.slot_label_receipt(cx);
+        let placement = self.placement_fields_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
             return;
         };
@@ -981,6 +1003,7 @@ impl Editor {
             let query = query.clone();
             let count = count.clone();
             let labels = labels.clone();
+            let placement = placement.clone();
             alert
                 .title(Label::new("Discard Dashboard draft?"))
                 .description(Label::new("Unsaved Dashboard changes will be discarded."))
@@ -996,6 +1019,8 @@ impl Editor {
                             || view.recent_commands_count_receipt(cx) != count
                             || view.slot_label_composing(cx)
                             || view.slot_label_receipt(cx) != labels
+                            || view.placement_fields_composing(cx)
+                            || view.placement_fields_receipt(cx) != placement
                         {
                             return false;
                         }
@@ -1080,6 +1105,7 @@ impl Editor {
             return false;
         }
         self.settle_slot_labels(window, cx)
+            && self.settle_placement_fields(window, cx)
             && self.settle_todo_query(window, cx)
             && self.settle_recent_commands_count(window, cx)
     }
@@ -1112,7 +1138,7 @@ impl Editor {
         {
             return;
         }
-        if !self.settle_slot_labels(window, cx) {
+        if !self.settle_slot_labels(window, cx) || !self.settle_placement_fields(window, cx) {
             return;
         }
         let weak = cx.entity().downgrade();
@@ -1188,55 +1214,6 @@ impl Editor {
 }
 
 impl Editor {
-    #[inline(never)]
-    fn grid_controls(&self, grid: &GridConfig, disabled: bool, cx: &mut Context<Self>) -> Div {
-        let mut controls = div().flex().items_center().flex_wrap().gap(px(6.0));
-        for (id, label, rows, delta) in [
-            ("rows-less", "Rows −", true, -1i16),
-            ("rows-more", "Rows +", true, 1),
-            ("cols-less", "Columns −", false, -1),
-            ("cols-more", "Columns +", false, 1),
-        ] {
-            if delta < 0 {
-                let (caption, value, axis) = if rows { ("Rows", grid.rows, "rows") }
-                    else { ("Cols", grid.cols, "columns") };
-                controls = controls
-                    .child(Label::new(caption).id(format!("dashboard-grid-{axis}-label")).text_sm())
-                    .child(Label::new(value.to_string()).id(format!("dashboard-grid-{axis}-value")).text_sm());
-            }
-            let receipt = self.mount.clone();
-            let epoch = self.revision;
-            controls = controls.child(
-                Button::new(id)
-                    .label(if delta < 0 { "−" } else { "+" })
-                    .accessibility_label(label)
-                    .small().h(px(28.0)).w(px(25.0)).px_0()
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if !receipt.is_current()
-                            || !receipt.matches(&view.mount)
-                            || view.revision != epoch
-                        {
-                            return;
-                        }
-                        view.edit(window, cx, |draft| {
-                            let mut grid = draft.grid().clone();
-                            let old = if rows { grid.rows } else { grid.cols };
-                            let value = (i16::from(old) + delta).clamp(1, 255) as u8;
-                            if rows {
-                                grid.rows = value;
-                            } else {
-                                grid.cols = value;
-                            }
-                            draft.set_grid(grid);
-                            Ok(())
-                        });
-                    })),
-            );
-        }
-        controls
-    }
-
     fn begin_preview_pointer(
         &mut self,
         receipt: &utility_mount::MountReceipt,
@@ -1463,11 +1440,11 @@ impl Editor {
             let expanded = !self.collapsed_slots.contains(&token);
             let disclosure = receipt.clone();
             let label = slot.label.as_deref().filter(|label| !label.is_empty()).unwrap_or(&slot.widget);
-            let mut header = div().flex().items_center().flex_wrap().gap(px(6.0))
+            let identity = div().flex().items_center().flex_1().min_w(px(142.0)).gap(px(4.0))
                 .child(Button::new(SharedString::from(format!("dashboard-editor-disclosure-{token:?}")))
                     .label(if expanded { "▼" } else { "▶" })
                     .accessibility_label(format!("{} slot {} {label}", if expanded { "Collapse" } else { "Expand" }, index + 1))
-                    .small().ghost().w(px(20.0)).px_0().disabled(disabled)
+                    .small().ghost().w(px(20.0)).flex_shrink_0().px_0().disabled(disabled)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.presentation.exit_draining()
                             || !view.slot_control_current(token, &disclosure, epoch, window, cx)
@@ -1482,33 +1459,36 @@ impl Editor {
                         view.persist_presentation(cx);
                         cx.notify();
                     })))
-                .child(Label::new(format!("S{}", index + 1)).id("dashboard-slot-marker").text_sm())
+                .child(Label::new(format!("S{}", index + 1)).id("dashboard-slot-marker").text_sm().flex_shrink_0())
                 .child(Label::new(label.to_owned()).id("dashboard-slot-title").text_sm()
-                    .w(px(120.0)).max_w_full().truncate())
+                    .flex_1().min_w_0().max_w(px(120.0)).truncate())
                 .children(self.slot_label_control(token, disabled));
+            let mut actions = div().flex().items_center().flex_wrap().flex_shrink_0().max_w_full().gap(px(4.0));
             if self.show_swap {
-                header = header
+                actions = actions
                     .child(self.swap_control(token, disabled, cx))
                     .children(self.swap_with_selected_control(token, disabled, cx));
             }
-            header = header.child(Button::new(SharedString::from(format!(
+            actions = actions.child(Button::new(SharedString::from(format!(
                     "dashboard-editor-slot-{token:?}"
                 )))
                 .label("Select").accessibility_label(format!("Select slot {} {label}", index + 1))
-                .small().h(px(28.0)).disabled(disabled).selected(selected)
+                .small().h(px(28.0)).px(px(5.0)).disabled(disabled).selected(selected)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.select_slot(token, &receipt, epoch, window, cx);
                 })));
             if self.show_remove {
                 let receipt = self.mount.clone();
-                header = header.child(Button::new("dashboard-editor-remove")
-                    .label("Remove").small().h(px(28.0)).disabled(disabled)
+                actions = actions.child(Button::new("dashboard-editor-remove")
+                    .label("Remove").small().h(px(28.0)).px(px(5.0)).disabled(disabled)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.slot_control_current(token, &receipt, epoch, window, cx) {
                             view.remove_review(token, window, cx);
                         }
                     })));
             }
+            let header = div().flex().items_center().flex_wrap().gap(px(4.0))
+                .child(identity).child(actions);
             let section = div().id(SharedString::from(format!("dashboard-slot-section-{token:?}")))
                 .flex().flex_col().gap_1().child(header)
                 .when(expanded, |section| {
@@ -1540,7 +1520,7 @@ impl Editor {
         let source = self.swap;
         Button::new("dashboard-editor-swap")
             .label(if source == Some(token) { "Swap source" } else if source.is_some() { "Swap with source" } else { "Swap" })
-            .small().h(px(28.0)).selected(source == Some(token)).disabled(disabled)
+            .small().h(px(28.0)).px(px(5.0)).selected(source == Some(token)).disabled(disabled)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if !view.show_swap || view.swap != source
                     || !view.slot_control_current(token, &receipt, epoch, window, cx)
@@ -1579,6 +1559,7 @@ impl Editor {
                 .label("Swap with selected")
                 .small()
                 .h(px(28.0))
+                .px(px(5.0))
                 .disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.show_swap
@@ -1605,7 +1586,7 @@ impl Editor {
             Some(selected) if selected == second => Some(first),
             _ => None,
         };
-        if !self.settle_slot_labels(window, cx) {
+        if !self.settle_slot_labels(window, cx) || !self.settle_placement_fields(window, cx) {
             return;
         }
         if selection_after_swap.is_some() {
@@ -1654,62 +1635,15 @@ impl Editor {
 
     #[inline(never)]
     fn slot_controls(&self, item: &PaintedSlot, disabled: bool, cx: &mut Context<Self>) -> Div {
-        let panel = div().flex().flex_col().gap_1();
-        let token = item.token;
-        let expected = item.placement();
-        let snap = self.snap_on_edit;
-        let mut placement = div().flex().flex_wrap().gap_2();
-        for (id, label, field, delta) in [
-            ("up", "Up", 0, -1i32),
-            ("down", "Down", 0, 1),
-            ("left", "Left", 1, -1),
-            ("right", "Right", 1, 1),
-            ("shorter", "Height −", 2, -1),
-            ("taller", "Height +", 2, 1),
-            ("narrower", "Width −", 3, -1),
-            ("wider", "Width +", 3, 1),
-        ] {
-            let receipt = self.mount.clone();
-            let epoch = self.revision;
-            placement = placement.child(
-                Button::new(id)
-                    .label(label)
-                    .small()
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if !view.slot_control_current(token, &receipt, epoch, window, cx)
-                            || view.snap_on_edit != snap
-                            || view.collapsed_slots.contains(&token)
-                        {
-                            return;
-                        }
-                        let mut values = [
-                            expected.row,
-                            expected.col,
-                            i32::from(expected.row_span.max(1)),
-                            i32::from(expected.col_span.max(1)),
-                        ];
-                        values[field] = adjusted_coordinate(
-                            values[field], delta, if field < 2 { 0 } else { 1 },
-                        );
-                        let proposed = Placement {
-                            row: values[0],
-                            col: values[1],
-                            row_span: values[2].min(255) as u8,
-                            col_span: values[3].min(255) as u8,
-                        };
-                        view.commit_placement(token, expected, proposed, snap, window, cx);
-                    })),
-            );
-        }
-        panel.children(self.slot_widget_control(token, disabled, cx)).child(Label::new(format!(
-            "Row {}  Col {}  Row span {}  Col span {}", item.row, item.col, item.row_span, item.col_span
-        )).id("dashboard-slot-placement").text_sm()).child(placement)
+        div().flex().flex_col().gap_1()
+            .children(self.slot_widget_control(item.token, disabled, cx))
+            .children(self.slot_placement_controls(item, disabled, cx))
     }
-
     #[inline(never)]
     fn preview(&self, draft: &PaintedDraft, cx: &mut Context<Self>) -> Stateful<Div> {
         let palette = appearance::current(cx).palette;
+        let first = draft.slots.first().map(|slot| slot.token);
+        let revision = self.revision;
         let mut toggles = div().flex().items_center().flex_wrap().gap(px(6.0));
         for (index, (id, label, checked)) in [
             ("dashboard-editor-preview-toggle", "Show preview", self.show_preview),
@@ -1739,6 +1673,11 @@ impl Editor {
                             0 => {
                                 view.show_preview = checked;
                                 view.preview_pointer = None;
+                                if checked && view.selected.is_none()
+                                    && let Some(token) = first
+                                {
+                                    view.select_slot(token, &receipt, revision, window, cx);
+                                }
                             }
                             1 => view.snap_on_edit = checked,
                             2 => view.show_swap = checked,
@@ -1778,17 +1717,17 @@ impl Editor {
             .gap_1()
             .child(Label::new("Preview").id("dashboard-editor-preview-heading"))
             .child(toggles);
+        if let Some(issue) = &draft.preview_issue {
+            let color = appearance::to_hsla(palette.error);
+            preview = preview.child(
+                div()
+                    .id("dashboard-editor-preview-issue")
+                    .role(Role::Status)
+                    .text_color(color)
+                    .child(issue.clone()),
+            );
+        }
         if self.show_preview {
-            if let Some(issue) = &draft.preview_issue {
-                let color = appearance::to_hsla(appearance::current(cx).palette.error);
-                preview = preview.child(
-                    div()
-                        .id("dashboard-editor-preview-issue")
-                        .role(Role::Status)
-                        .text_color(color)
-                        .child(issue.clone()),
-                );
-            }
             preview = preview.child(div().id("dashboard-preview-viewport")
                 .min_w_0().max_w_full().overflow_x_scroll().child(PreviewGrid {
                 rows: draft.grid.rows,
@@ -1833,14 +1772,16 @@ impl Editor {
             }))
     }
 
-    fn draft_toolbar(&self, disabled: bool, cx: &mut Context<Self>) -> Div {
+    fn draft_toolbar(&self, disabled: bool, placement_conflict: bool, cx: &mut Context<Self>) -> Div {
+        let save_disabled = disabled || !self.effective_dirty(cx)
+            || (placement_conflict && !self.placement_fields_pending(cx));
         let mut toolbar = div().flex().flex_wrap().items_center().gap(px(6.0))
             .child(self.add_toggle(disabled, cx))
             .child(Button::new("dashboard-editor-reload").small().h(px(28.0))
                 .label("Reload from disk").disabled(self.busy)
                 .on_click(cx.listener(|view, _, window, cx| view.request_reload(window, cx))))
             .child(Button::new("dashboard-editor-save").small().h(px(28.0))
-                .label("Save").disabled(disabled || !self.effective_dirty(cx))
+                .label("Save").disabled(save_disabled)
                 .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))));
         for (id, label, expand) in [
             ("dashboard-editor-expand-all", "Expand all", true),
@@ -1934,6 +1875,8 @@ impl Editor {
                     view.recent_notes_pointer_focus = Some(view.recent_notes_tag_has_focus(window, cx));
                     view.todo_pointer_focus = Some(view.todo_focused_field(window, cx));
                     view.slot_label_pointer_focus = Some(view.focused_slot_label(window, cx));
+                    view.placement_field_pointer_focus = Some(view.focused_placement_field(window, cx));
+                    view.grid_field_pointer_focus = Some(view.focused_grid_field(window, cx));
                     view.recent_commands_pointer_focus = Some(view.recent_commands_count_focus(window, cx));
                 }
             }))
@@ -1946,6 +1889,8 @@ impl Editor {
                     if !matches!(event, ClickEvent::Mouse(_)) {
                         view.todo_pointer_focus = None;
                         view.slot_label_pointer_focus = None;
+                        view.placement_field_pointer_focus = None;
+                        view.grid_field_pointer_focus = None;
                         view.recent_commands_pointer_focus = None;
                     }
                     view.request_rehost(previous_focus, window, cx);
@@ -2252,11 +2197,7 @@ impl Render for Editor {
                         col_span: item.slot.col_span,
                     })
                     .collect(),
-                preview_issue: self
-                    .show_preview
-                    .then(|| draft.validate().err())
-                    .flatten()
-                    .map(|error| error.to_string()),
+                preview_issue: draft.validate().err().map(|error| error.to_string()),
             })
         }) {
             self.preview_ordinals.retain(|token, _| snapshot.slots.iter().any(|slot| slot.token == *token));
@@ -2274,12 +2215,14 @@ impl Render for Editor {
         if let Some(draft) = snapshot {
             let grid = &draft.grid;
             let slots = &draft.slots;
+            self.sync_grid_fields(grid, window, cx);
+            self.sync_placement_fields(slots, window, cx);
             let rule = appearance::to_hsla(appearance::current(cx).palette.control_border);
             panel = panel.child(self.grid_controls(grid, disabled, cx))
                 .child(div().w_full().h(px(1.0)).bg(rule))
                 .child(self.preview(&draft, cx))
                 .child(div().w_full().h(px(1.0)).bg(rule))
-                .child(self.draft_toolbar(disabled, cx));
+                .child(self.draft_toolbar(disabled, draft.preview_issue.is_some(), cx));
             if self.add_expanded {
                 panel = panel.child(self.add_list(disabled, cx));
             }
@@ -2816,18 +2759,22 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        Bounds, DashboardDraft, PaintedDraft, PaintedSlot, PreviewPlacement, adjusted_coordinate,
+        Bounds, DashboardDraft, GridConfig, PaintedDraft, PaintedSlot, Placement, PreviewPlacement,
         current_provider, point, preview_cell, preview_selection_is_current, px, size,
     };
     use multi_launcher::plugin::Plugin;
+    use multi_launcher::dashboard::placement::{PlacementField, propose_numeric_placement};
     use multi_launcher::plugins::settings::SettingsPlugin;
     use std::collections::{HashMap, HashSet};
 
     #[test]
-    fn placement_adjustment_saturates_at_extreme_values() {
-        assert_eq!(adjusted_coordinate(i32::MAX, 1, 0), i32::MAX);
-        assert_eq!(adjusted_coordinate(i32::MIN, -1, 0), 0);
-        assert_eq!(adjusted_coordinate(1, -1, 1), 1);
+    fn dashboard_numeric_placement_clamps_extreme_values_to_the_grid() {
+        let grid = GridConfig { rows: 3, cols: 4 };
+        let slot = Placement { row: 0, col: 0, row_span: 2, col_span: 3 };
+        assert_eq!(propose_numeric_placement(&grid, slot, PlacementField::Row, i64::MAX),
+            Placement { row: 2, row_span: 1, ..slot });
+        assert_eq!(propose_numeric_placement(&grid, slot, PlacementField::ColSpan, i64::MIN),
+            Placement { col_span: 1, ..slot });
     }
 
     #[test]

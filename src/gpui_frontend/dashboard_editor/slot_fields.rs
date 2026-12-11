@@ -210,7 +210,9 @@ impl Editor {
                 if changed {
                     self.preview_pointer = None;
                     self.dirty = true;
+                    let previous_revision = self.revision;
                     self.revision = self.revision.wrapping_add(1);
+                    self.rebase_unchanged_numeric_edits(previous_revision);
                     self.status = None;
                     for (token, _, text) in pending {
                         if let Some(field) = self.slot_labels.get_mut(&token) {
@@ -242,14 +244,18 @@ impl Editor {
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .min_w(px(78.))
+                .max_w(px(172.))
+                .flex_1()
+                .gap(px(4.))
                 .child(
                     Label::new("Label")
                         .id("dashboard-slot-label-caption")
-                        .text_sm(),
+                            .text_sm()
+                            .flex_shrink_0(),
                 )
                 .child(
-                    div().w(px(140.)).min_w_0().child(
+                    div().flex_1().min_w(px(48.)).child(
                         Input::new(&field.input)
                             .small()
                             .h(px(24.))
@@ -327,6 +333,7 @@ impl Editor {
                                 .child(Icon::new(IconName::ChevronDown).size_3()),
                         )
                         .dropdown_menu(move |mut menu, _, _| {
+                    menu = menu.min_w(px(164.)).max_w(px(164.)).max_h(px(214.)).scrollable(true);
                             let Some(opening) = menu_state.borrow().clone() else {
                                 return menu;
                             };

@@ -41,7 +41,7 @@ pub(super) struct Transfer {
     ticket: u64,
     source: utility_mount::MountReceipt,
     revision: u64,
-    token: SlotToken,
+    token: Option<SlotToken>,
     inputs: Vec<Entity<InputState>>,
     focused: Option<usize>,
     kind: PropertyKind,
@@ -55,7 +55,9 @@ pub(super) struct Transfer {
 
 #[derive(Clone, Copy)]
 enum PropertyKind {
+    Grid,
     SlotLabel,
+    SlotPlacement,
     RecentNotes,
     Todo,
     RecentCommands,
@@ -527,6 +529,20 @@ impl Editor {
     ) {
         self.schedule_recent_notes_fields(window, cx);
         self.schedule_pinned_commands_activation(window, cx);
+        if let Some(axis) = self.grid_field_focused.take()
+            && let Some(fields) = self.grid_fields.as_ref()
+            && self.mount_is_current(&fields.mount)
+        {
+            fields.inputs[axis].focus_handle(cx).focus(window, cx);
+            return;
+        }
+        if let Some((token, index)) = self.placement_field_focused.take()
+            && let Some(fields) = self.placement_fields.get(&token)
+            && self.mount_is_current(&fields.mount)
+        {
+            fields.inputs[index].focus_handle(cx).focus(window, cx);
+            return;
+        }
         if let Some(token) = self.slot_label_focused.take()
             && let Some(field) = self.slot_labels.get(&token)
             && self.mount_is_current(&field.mount)
@@ -570,17 +586,26 @@ impl Editor {
         let active_label = self.slot_label_focused.and_then(|token| {
             self.slot_labels.get(&token).map(|field| (token, field))
         });
-        let (token, mount, inputs, focused, kind) = if let Some((token, field)) = active_label {
-            (token, &field.mount, vec![field.input.clone()], Some(0), PropertyKind::SlotLabel)
+        let active_placement = self.placement_field_focused.and_then(|(token, index)| {
+            self.placement_fields.get(&token).map(|fields| (token, index, fields))
+        });
+        let (token, mount, inputs, focused, kind) = if let Some(axis) = self.grid_field_focused
+            && let Some(fields) = &self.grid_fields
+        {
+            (None, &fields.mount, fields.inputs.to_vec(), Some(axis), PropertyKind::Grid)
+        } else if let Some((token, index, fields)) = active_placement {
+            (Some(token), &fields.mount, fields.inputs.to_vec(), Some(index), PropertyKind::SlotPlacement)
+        } else if let Some((token, field)) = active_label {
+            (Some(token), &field.mount, vec![field.input.clone()], Some(0), PropertyKind::SlotLabel)
         } else if let Some(fields) = todo {
-            (fields.token, &fields.mount, fields.inputs.clone(), self.todo_focused_field, PropertyKind::Todo)
+            (Some(fields.token), &fields.mount, fields.inputs.clone(), self.todo_focused_field, PropertyKind::Todo)
         } else if let Some(fields) = notes {
             if !self.recent_notes_config(fields.token).is_some_and(|config| config.is_ok()) {
                 return Ok(None);
             }
-            (fields.token, &fields.mount, vec![fields.tag.clone()], self.recent_notes_tag_focused.then_some(0), PropertyKind::RecentNotes)
+            (Some(fields.token), &fields.mount, vec![fields.tag.clone()], self.recent_notes_tag_focused.then_some(0), PropertyKind::RecentNotes)
         } else if let Some(fields) = recent_commands {
-            (fields.token, &fields.mount, vec![fields.input.clone()], self.recent_commands_count_focused.then_some(0), PropertyKind::RecentCommands)
+            (Some(fields.token), &fields.mount, vec![fields.input.clone()], self.recent_commands_count_focused.then_some(0), PropertyKind::RecentCommands)
         } else {
             return Ok(None);
         };
@@ -657,9 +682,13 @@ impl Editor {
                     && transfer.source.matches(source)
                     && transfer.revision == self.revision
                     && match transfer.kind {
-                        PropertyKind::SlotLabel => self.slot_labels.get(&transfer.token)
+                        PropertyKind::Grid => self.grid_fields.as_ref()
+                            .is_some_and(|fields| fields.mount.matches(source) && fields.inputs.as_slice() == transfer.inputs.as_slice()),
+                        PropertyKind::SlotLabel => transfer.token.and_then(|token| self.slot_labels.get(&token))
                             .is_some_and(|field| field.mount.matches(source) && transfer.inputs.first() == Some(&field.input)),
-                        _ => self.selected == Some(transfer.token),
+                        PropertyKind::SlotPlacement => transfer.token.and_then(|token| self.placement_fields.get(&token))
+                            .is_some_and(|fields| fields.mount.matches(source) && fields.inputs.as_slice() == transfer.inputs.as_slice()),
+                        _ => self.selected == transfer.token,
                     }
             })
             .ok_or_else(|| "The selected Recent Notes slot changed.".to_owned())?;
@@ -710,12 +739,14 @@ impl Editor {
         let source_scroll = transfer.source_scroll.clone();
         let source_offset = transfer.source_offset;
         let current = match kind {
-            PropertyKind::SlotLabel => self.slot_labels.get(&token).map(|field| vec![field.input.clone()]),
-            PropertyKind::Todo => self.todo_fields.as_ref().filter(|fields| fields.token == token)
+            PropertyKind::Grid => self.grid_fields.as_ref().map(|fields| fields.inputs.to_vec()),
+            PropertyKind::SlotLabel => token.and_then(|token| self.slot_labels.get(&token)).map(|field| vec![field.input.clone()]),
+            PropertyKind::SlotPlacement => token.and_then(|token| self.placement_fields.get(&token)).map(|fields| fields.inputs.to_vec()),
+            PropertyKind::Todo => self.todo_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| fields.inputs.clone()),
-            PropertyKind::RecentNotes => self.recent_notes_fields.as_ref().filter(|fields| fields.token == token)
+            PropertyKind::RecentNotes => self.recent_notes_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| vec![fields.tag.clone()]),
-            PropertyKind::RecentCommands => self.recent_commands_fields.as_ref().filter(|fields| fields.token == token)
+            PropertyKind::RecentCommands => self.recent_commands_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| vec![fields.input.clone()]),
         };
         if let Some(current) = current.filter(|current| *current != inputs) {
@@ -733,7 +764,7 @@ impl Editor {
 
     fn install_property_transfer(
         &mut self,
-        token: SlotToken,
+        token: Option<SlotToken>,
         kind: PropertyKind,
         fields: Vec<Entity<InputState>>,
         focused: Option<usize>,
@@ -741,8 +772,23 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let focus = focused.and_then(|index| fields.get(index)).map(|input| input.focus_handle(cx));
+        let slot = || token.ok_or_else(|| "The prepared Dashboard slot changed.".to_owned());
         match kind {
+            PropertyKind::Grid => {
+                let grid = self.live_grid().ok_or_else(|| "The Dashboard grid changed.".to_owned())?;
+                let inputs = fields.try_into().map_err(|_| "The prepared Dashboard grid fields changed.".to_owned())?;
+                self.install_grid_fields(grid, inputs, window, cx);
+            }
+            PropertyKind::SlotPlacement => {
+                let token = slot()?;
+                let (_, placement) = self.geometry(token)
+                    .ok_or_else(|| "The Dashboard slot for placement changed.".to_owned())?;
+                let inputs = fields.try_into()
+                    .map_err(|_| "The prepared Dashboard placement fields changed.".to_owned())?;
+                self.install_placement_fields(token, placement, inputs, window, cx);
+            }
             PropertyKind::SlotLabel => {
+                let token = slot()?;
                 let (_, label) = self.slot_metadata(token)
                     .ok_or_else(|| "The Dashboard slot for the label changed.".to_owned())?;
                 let input = fields.into_iter().next()
@@ -750,11 +796,13 @@ impl Editor {
                 self.install_slot_label(token, label, input, window, cx);
             }
             PropertyKind::Todo => {
+                let token = slot()?;
                 self.todo_config(token).and_then(Result::ok)
                     .ok_or_else(|| "The selected Todo slot changed.".to_owned())?;
                 self.install_todo_fields(token, fields, window, cx);
             }
             PropertyKind::RecentNotes => {
+                let token = slot()?;
                 let config = self.recent_notes_config(token).and_then(Result::ok)
                     .ok_or_else(|| "The selected Recent Notes slot changed.".to_owned())?;
                 let tag = fields.into_iter().next()
@@ -762,6 +810,7 @@ impl Editor {
                 self.install_recent_notes_fields(token, config.open_mode, tag, window, cx);
             }
             PropertyKind::RecentCommands => {
+                let token = slot()?;
                 self.recent_commands_config(token).and_then(Result::ok)
                     .ok_or_else(|| "The selected Recent Commands slot changed.".to_owned())?;
                 let input = fields.into_iter().next()
@@ -787,9 +836,14 @@ impl Editor {
             return Ok(false);
         }
         if let Some(transfer) = self.recent_notes_transfer.as_ref()
-            && matches!(transfer.kind, PropertyKind::SlotLabel)
+            && matches!(transfer.kind, PropertyKind::Grid | PropertyKind::SlotLabel | PropertyKind::SlotPlacement)
         {
-            if self.slot_labels.get(&transfer.token).is_some_and(|field| self.mount_is_current(&field.mount)) {
+            let mounted = match transfer.kind {
+                PropertyKind::Grid => self.grid_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount)),
+                PropertyKind::SlotLabel => transfer.token.and_then(|token| self.slot_labels.get(&token)).is_some_and(|field| self.mount_is_current(&field.mount)),
+                _ => transfer.token.and_then(|token| self.placement_fields.get(&token)).is_some_and(|fields| self.mount_is_current(&fields.mount)),
+            };
+            if mounted {
                 return Ok(true);
             }
             self.recent_notes_prepare_transfer(ticket, source, destination, window, cx)?;

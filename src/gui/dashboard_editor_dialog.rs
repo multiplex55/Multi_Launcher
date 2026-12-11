@@ -1,5 +1,8 @@
-use crate::dashboard::config::{DashboardConfig, OverflowMode, SlotConfig};
-use crate::dashboard::placement::{SplitDirection, compact_plan, split_plan};
+use crate::dashboard::config::{DashboardConfig, GridConfig, OverflowMode, SlotConfig};
+use crate::dashboard::placement::{
+    GRID_DIMENSION_MAX, Placement, PlacementField, SplitDirection, clamp_placement, compact_plan,
+    propose_numeric_placement, split_plan,
+};
 use crate::dashboard::widgets::{
     WidgetPropertyIdentityStore, WidgetRegistry, WidgetSettingsContext,
 };
@@ -1091,7 +1094,7 @@ impl DashboardEditorDialog {
                     ui.horizontal(|ui| {
                         ui.label("Rows");
                         let response = ui.add(
-                            egui::DragValue::new(&mut self.config.grid.rows).range(1..=12),
+                            egui::DragValue::new(&mut self.config.grid.rows).range(1..=GRID_DIMENSION_MAX),
                         );
                         #[cfg(test)]
                         {
@@ -1103,7 +1106,7 @@ impl DashboardEditorDialog {
                         }
                         ui.label("Cols");
                         let response = ui.add(
-                            egui::DragValue::new(&mut self.config.grid.cols).range(1..=12),
+                            egui::DragValue::new(&mut self.config.grid.cols).range(1..=GRID_DIMENSION_MAX),
                         );
                         register_editor_target(jump_scope, ui, &response, "grid/columns", "Grid columns", crate::gui::jump_mode::TargetKind::Slider, &mut visual_order);
                         if response.changed() {
@@ -1470,22 +1473,14 @@ impl DashboardEditorDialog {
                                     let response = ui.add(egui::DragValue::new(&mut slot.row).range(0..=rows.saturating_sub(1)));
                                     register_editor_target(jump_scope, ui, &response, format!("slot/{slot_token}/row"), "Slot row", crate::gui::jump_mode::TargetKind::Slider, &mut visual_order);
                                     if response.changed() {
-                                        Self::clamp_position_only(&mut slot, rows, cols);
-                                        slot.row_span =
-                                            slot.row_span.min(self.max_row_span_for(&slot));
-                                        slot.col_span =
-                                            slot.col_span.min(self.max_col_span_for(&slot));
+                                        propose_numeric_placement(&self.config.grid, Placement::from(&slot), PlacementField::Row, i64::from(slot.row)).write_to(&mut slot);
                                         edited = true;
                                     }
                                     ui.label("Col");
                                     let response = ui.add(egui::DragValue::new(&mut slot.col).range(0..=cols.saturating_sub(1)));
                                     register_editor_target(jump_scope, ui, &response, format!("slot/{slot_token}/column"), "Slot column", crate::gui::jump_mode::TargetKind::Slider, &mut visual_order);
                                     if response.changed() {
-                                        Self::clamp_position_only(&mut slot, rows, cols);
-                                        slot.row_span =
-                                            slot.row_span.min(self.max_row_span_for(&slot));
-                                        slot.col_span =
-                                            slot.col_span.min(self.max_col_span_for(&slot));
+                                        propose_numeric_placement(&self.config.grid, Placement::from(&slot), PlacementField::Col, i64::from(slot.col)).write_to(&mut slot);
                                         edited = true;
                                     }
                                 });
@@ -1495,7 +1490,7 @@ impl DashboardEditorDialog {
                                     let response = ui.add(egui::DragValue::new(&mut slot.row_span).range(1..=max_row_span));
                                     register_editor_target(jump_scope, ui, &response, format!("slot/{slot_token}/row-span"), "Slot row span", crate::gui::jump_mode::TargetKind::Slider, &mut visual_order);
                                     if response.changed() {
-                                        slot.row_span = slot.row_span.min(max_row_span);
+                                        propose_numeric_placement(&self.config.grid, Placement::from(&slot), PlacementField::RowSpan, i64::from(slot.row_span)).write_to(&mut slot);
                                         edited = true;
                                     }
                                     ui.label("Col span");
@@ -1503,7 +1498,7 @@ impl DashboardEditorDialog {
                                     let response = ui.add(egui::DragValue::new(&mut slot.col_span).range(1..=max_col_span));
                                     register_editor_target(jump_scope, ui, &response, format!("slot/{slot_token}/column-span"), "Slot column span", crate::gui::jump_mode::TargetKind::Slider, &mut visual_order);
                                     if response.changed() {
-                                        slot.col_span = slot.col_span.min(max_col_span);
+                                        propose_numeric_placement(&self.config.grid, Placement::from(&slot), PlacementField::ColSpan, i64::from(slot.col_span)).write_to(&mut slot);
                                         edited = true;
                                     }
                                 });
@@ -2407,32 +2402,17 @@ impl DashboardEditorDialog {
     }
 
     fn clamp_all_slots(&mut self) {
-        let rows = self.config.grid.rows.max(1) as usize;
-        let cols = self.config.grid.cols.max(1) as usize;
         for slot in &mut self.config.slots {
-            Self::clamp_slot(slot, rows, cols);
+            Self::clamp_slot(slot, &self.config.grid);
         }
         self.ensure_selected_slot();
     }
 
-    fn clamp_slot(slot: &mut SlotConfig, rows: usize, cols: usize) -> bool {
-        let original = slot.clone();
-        let last_row = rows.saturating_sub(1) as i32;
-        let last_col = cols.saturating_sub(1) as i32;
-        slot.row = slot.row.clamp(0, last_row);
-        slot.col = slot.col.clamp(0, last_col);
-        let remaining_rows = rows.saturating_sub(slot.row as usize);
-        let remaining_cols = cols.saturating_sub(slot.col as usize);
-        slot.row_span = slot.row_span.max(1).min(remaining_rows.max(1) as u8);
-        slot.col_span = slot.col_span.max(1).min(remaining_cols.max(1) as u8);
-        *slot != original
-    }
-
-    fn clamp_position_only(slot: &mut SlotConfig, rows: i32, cols: i32) {
-        let last_row = rows.saturating_sub(1);
-        let last_col = cols.saturating_sub(1);
-        slot.row = slot.row.clamp(0, last_row);
-        slot.col = slot.col.clamp(0, last_col);
+    fn clamp_slot(slot: &mut SlotConfig, grid: &GridConfig) -> bool {
+        let current = Placement::from(&*slot);
+        let clamped = clamp_placement(grid, current);
+        clamped.write_to(slot);
+        clamped != current
     }
 
     fn ensure_selected_slot(&mut self) {
@@ -2792,7 +2772,7 @@ impl DashboardEditorDialog {
     ) -> Result<SlotConfig, String> {
         let target_label = Self::slot_label(&slot);
         let mut clamped = slot.clone();
-        let changed = Self::clamp_slot(&mut clamped, rows, cols);
+        let changed = Self::clamp_slot(&mut clamped, &self.config.grid);
         if changed
             && (clamped.row != slot.row
                 || clamped.col != slot.col
@@ -2899,7 +2879,7 @@ impl DashboardEditorDialog {
 
         for (idx, slot) in self.config.slots.iter().enumerate() {
             let mut display_slot = slot.clone();
-            Self::clamp_slot(&mut display_slot, rows, cols);
+            Self::clamp_slot(&mut display_slot, &self.config.grid);
             let coverage = Self::coverage_for_slot(&display_slot, rows, cols);
             if coverage.cells.is_empty() {
                 continue;
@@ -3316,7 +3296,7 @@ impl DashboardEditorDialog {
         if idx >= self.config.slots.len() {
             return Err("Select a slot to auto-place".into());
         }
-        use crate::dashboard::placement::{Placement, nearest_fit};
+        use crate::dashboard::placement::nearest_fit;
         let neighbors = self.config.slots.iter().enumerate()
             .filter_map(|(index, other)| (index != idx).then(|| Placement::from(other)));
         let placed = nearest_fit(&self.config.grid, Placement::from(&slot), neighbors)

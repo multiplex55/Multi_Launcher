@@ -1,8 +1,8 @@
 //! Checked, unsanitized Dashboard editor transactions.
 use super::config::{DashboardConfig, GridConfig, SlotConfig, dashboard_config_transaction_guard};
 use super::placement::{
-    Placement, PlacementError, PlacementOutcome, SplitDirection, check_exact, compact_plan,
-    nearest_fit, normalization_rejection, split_plan,
+    GRID_DIMENSION_MAX, Placement, PlacementError, PlacementOutcome, SplitDirection, check_exact,
+    clamp_placement, compact_plan, nearest_fit, normalization_rejection, split_plan,
 };
 use super::widgets::{
     NoteOpenMode, PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig,
@@ -349,6 +349,26 @@ impl DashboardDraft {
         self.grid = grid;
     }
 
+    /// Clamp every slot for the accepted grid edit before publishing any part
+    /// of it. Overlaps remain editable and are checked by Save.
+    pub fn resize_grid(&mut self, expected: &GridConfig, proposed: GridConfig) -> anyhow::Result<bool> {
+        anyhow::ensure!(&self.grid == expected, "Dashboard grid changed");
+        if proposed == *expected {
+            return Ok(false);
+        }
+        let in_range = |dimension| (1..=GRID_DIMENSION_MAX).contains(&dimension);
+        anyhow::ensure!(
+            (proposed.rows == expected.rows || in_range(proposed.rows))
+                && (proposed.cols == expected.cols || in_range(proposed.cols)),
+            "Dashboard grid dimensions must be between 1 and {GRID_DIMENSION_MAX}"
+        );
+        let placements = self.slots.iter().map(|item| clamp_placement(&proposed, Placement::from(&item.slot)));
+        let updates = self.stage_placements(placements)?;
+        self.set_grid(proposed);
+        self.publish_placements(updates);
+        Ok(true)
+    }
+
     pub fn set_recent_notes_property(
         &mut self,
         token: SlotToken,
@@ -671,28 +691,42 @@ impl DashboardDraft {
     pub fn compact_layout(&mut self, registry: &WidgetRegistry) -> anyhow::Result<bool> {
         anyhow::ensure!(self.grid.rows > 0 && self.grid.cols > 0, PlacementError::EmptyGrid);
         let planned = compact_plan(&self.placement_config(), registry).map_err(anyhow::Error::msg)?;
+        let mut updated = self.stage_placements(planned.iter().map(Placement::from))?;
+        for (_, item) in &mut updated {
+            let placement = Placement::from(&item.slot);
+            // Stock Compact accepts terminal-cell clipping from normalization
+            // and persists the original planned span.
+            if placement.row + i32::from(placement.row_span) > i32::from(self.grid.rows)
+                || placement.col + i32::from(placement.col_span) > i32::from(self.grid.cols)
+            {
+                item.compact_clip_grid = Some((self.grid.rows, self.grid.cols));
+            }
+        }
+        Ok(self.publish_placements(updated))
+    }
+
+    fn stage_placements(
+        &self,
+        placements: impl IntoIterator<Item = Placement>,
+    ) -> anyhow::Result<Vec<(usize, DraftSlot)>> {
         let mut updated = Vec::new();
-        for (index, (item, slot)) in self.slots.iter().zip(&planned).enumerate() {
-            let placement = Placement::from(slot);
+        for (index, (item, placement)) in self.slots.iter().zip(placements).enumerate() {
             if Placement::from(&item.slot) != placement {
                 let mut item = item.clone();
                 item.set_placement(placement)?;
-                // Stock Compact accepts terminal-cell clipping from normalization
-                // and persists the original planned span.
-                if placement.row + i32::from(placement.row_span) > i32::from(self.grid.rows)
-                    || placement.col + i32::from(placement.col_span) > i32::from(self.grid.cols)
-                {
-                    item.compact_clip_grid = Some((self.grid.rows, self.grid.cols));
-                }
                 updated.push((index, item));
             }
         }
+        Ok(updated)
+    }
+
+    fn publish_placements(&mut self, updated: Vec<(usize, DraftSlot)>) -> bool {
         let changed = !updated.is_empty();
         for (index, item) in updated {
             self.slots[index] = item;
         }
         self.slots_changed |= changed;
-        Ok(changed)
+        changed
     }
 
     pub fn split_slot(
@@ -1432,6 +1466,47 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(draft.slots()[0].slot.settings["open_mode"], "panel");
+    }
+
+    #[test]
+    fn dashboard_checked_grid_resize_keeps_conflicts_in_draft_and_preserves_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let slots = r#"[{"widget":"timers","row":1,"col":1,"extra":true},["moved","quick_tools",2,2,1,1,{"opaque": [1, 2]}]]"#;
+        for original in [
+            format!(r#"{{"grid":{{"rows":3,"cols":3,"unknown":[9]}},"slots":{slots}}}"#),
+            format!(r#"[1,[3,3],{slots}]"#),
+        ] {
+            std::fs::write(&path, &original).unwrap();
+            let mut draft = DashboardDraft::load(&path).unwrap();
+            let expected = draft.grid().clone();
+            let first = draft.slots()[0].token;
+            let second = draft.slots()[1].token;
+            assert!(!draft.resize_grid(&expected, expected.clone()).unwrap());
+            assert!(!draft.grid_changed && !draft.slots_changed);
+            assert!(draft.resize_grid(&expected, GridConfig { rows: 13, cols: 2 }).is_err());
+            assert!(!draft.grid_changed && !draft.slots_changed);
+            let shrunk = GridConfig { rows: 2, cols: 2 };
+            assert!(draft.resize_grid(&expected, shrunk.clone()).unwrap());
+            assert_eq!(draft.grid(), &shrunk);
+            assert!(draft.resize_grid(&expected, shrunk).is_err());
+            assert_eq!(draft.slots()[0].token, first);
+            assert_eq!(draft.slots()[1].token, second);
+            assert_eq!(draft.slots()[1].slot.row, 1);
+            assert_eq!(draft.slots()[1].slot.col, 1);
+            assert!(matches!(draft.save(|| true), Err(SaveError::Invalid(_))));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            draft.set_placement(second, 0, 0, 1, 1).unwrap();
+            draft.save(|| true).unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains(r#"{"widget":"timers","row":1,"col":1,"extra":true}"#));
+            assert!(saved.contains(r#"["moved","quick_tools",0,0,1,1,{"opaque": [1, 2]}]"#));
+            if original.starts_with('[') {
+                assert!(saved.starts_with("[1,[2,2],"));
+            } else {
+                assert!(saved.contains(r#""unknown":[9]"#));
+            }
+        }
     }
 
     #[test]

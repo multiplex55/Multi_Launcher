@@ -8,6 +8,10 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### Dashboard Editor numeric placement and Widget menu
+
+The locked Windows launcher `3A5A04822AB50537726B9294A1ADBBF22621B42C434A6938E06CE13D1FE79CCC` built in 10m 56s. Corrected Windows Nextest `1d953fdd-dd75-4559-acad-3e2052592edb` passed 14 of 14 with exit 0 after the grouped 25m 50s test build. It included checked grid repair, numeric syntax and bounds, disclosure, metadata, Compact, Split and Preview regressions. Paired Windows replay verified edge clamping, blocked Save after shrink, direct GPUI Save of a pending repair, matched canonical layout and opaque readback, focused numeric rehosting and the bounded Widget menu. Stock pointer scrubbing and exact conflict presentation remain open. [Paired captures](evidence/visual/dashboard/README.md#paired-numeric-placement-and-bounded-widget-menu)
+
 ### Dashboard Editor Label, Widget type, Compact and Split
 
 The locked Windows launcher `8682BC48711207CE3DB431DFE876213A980F25FBE6E824282ADAFEC8B517E57C` had paired native coverage for exact Unicode Label and Widget type saves, opaque settings preservation, Compact and horizontal and vertical Split. GPUI retained the Label caret through Pop Out and Dock. Both Preview bounds measured 180 × 180. The first grouped test build exited 101 on two missing shared test imports. After correcting the imports, focused Nextest `857ee9ec-4c5f-43f0-be3f-55d8944acd43` passed all six selected tests with exit 0. [Paired captures](evidence/visual/dashboard/README.md#paired-label-widget-type-compact-and-split)
