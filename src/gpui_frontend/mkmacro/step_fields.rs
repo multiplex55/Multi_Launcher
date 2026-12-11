@@ -166,6 +166,7 @@ impl RowReceipt {
 pub(super) struct RowReveal {
     row: RowReceipt,
     selection_epoch: Arc<()>,
+    search: Option<Arc<()>>,
 }
 
 fn reveal_vertical(
@@ -389,9 +390,20 @@ impl Manager {
         self.step_reveal = Some(RowReveal {
             row: self.step_row_receipt(key),
             selection_epoch: self.step_selection_epoch.clone(),
+            search: None,
         });
         self.prior_focus = Some(ManagerFocus::StepTable);
         self.step_table_focus.focus(window, cx);
+    }
+
+    pub(super) fn reveal_find_row(&mut self, key: RowId, search: Arc<()>) {
+        self.step_selection.replace([key.1]);
+        self.step_selection_epoch = Arc::new(());
+        self.step_reveal = Some(RowReveal {
+            row: self.step_row_receipt(key),
+            selection_epoch: self.step_selection_epoch.clone(),
+            search: Some(search),
+        });
     }
 
     fn step_row_receipt(&self, key: RowId) -> RowReceipt {
@@ -572,6 +584,7 @@ Normal Run and macro hotkeys ignore breakpoints."
                     self.step_selection.primary.map(|step| RowReveal {
                         row: self.step_row_receipt((receipt.key.0, step)),
                         selection_epoch: self.step_selection_epoch.clone(),
+                        search: None,
                     })
                 } else {
                     None
@@ -972,7 +985,11 @@ Normal Run and macro hotkeys ignore breakpoints."
                                     )
                                     && view.live(&reveal.row.mount, window)
                                     && view.authoring_unblocked()
-                                    && view.step_table_focus.is_focused(window);
+                                    && match reveal.search.as_ref() {
+                                        Some(issued) => view.find.reveal.as_ref()
+                                            .is_some_and(|current| Arc::ptr_eq(current, issued)),
+                                        None => view.step_table_focus.is_focused(window),
+                                    };
                                 view.step_reveal = None;
                                 if !current
                                     || scroll.offset() != offset

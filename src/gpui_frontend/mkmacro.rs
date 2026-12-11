@@ -20,6 +20,7 @@ mod properties_presentation;
 mod runtime_inspector;
 mod step_fields;
 mod step_folding;
+mod step_search;
 pub(super) use children::{CATALOG_KEY, EDITOR_KEY};
 pub(super) use floating::{DEFAULT_SIZE, FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
 
@@ -282,6 +283,7 @@ pub(super) struct Manager {
     property_scroll: ScrollHandle,
     step_body_scroll: ScrollHandle,
     step_folds: step_folding::Folds,
+    find: step_search::Find,
 }
 
 impl Manager {
@@ -359,6 +361,7 @@ impl Manager {
             property_scroll: ScrollHandle::new(),
             step_body_scroll: ScrollHandle::new(),
             step_folds: Default::default(),
+            find: Default::default(),
         };
         view.watch(cx);
         view
@@ -584,6 +587,7 @@ impl Manager {
             cx.notify();
             return false;
         }
+        self.retire_find(cx);
         true
     }
 
@@ -1129,6 +1133,7 @@ impl Manager {
     }
 
     pub(super) fn close_children(&mut self, cx: &mut Context<Self>) {
+        self.retire_find(cx);
         for pane in [self.catalog.take(), self.action_editor.take()]
             .into_iter()
             .flatten()
@@ -2082,6 +2087,7 @@ impl Manager {
                 cx,
                 |view, window, cx| view.save(false, window, cx),
             ))
+            .child(self.step_search_menu(cx))
             .child(self.button(
                 "mkmacro-add-action",
                 "+ Action",
@@ -2161,8 +2167,8 @@ impl Render for Manager {
         self.collapsed_folders
             .retain(|id| self.draft.folders.iter().any(|folder| folder.id == *id));
         let notice = self
-            .status
-            .as_deref()
+            .find_host_error()
+            .or(self.status.as_deref())
             .or(self.presentation_error.as_deref())
             .or(self.geometry_error.as_deref())
             .or(self.dirty(cx).then_some("Unsaved changes"))
@@ -2187,6 +2193,19 @@ impl Render for Manager {
             .p_2()
             .gap_2()
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if view.find_contains_focus(window, cx)
+                    && view.child == Child::None
+                    && !view.close_prompt
+                    && view.delete_confirmation.is_none()
+                    && view.folder_operation.is_none()
+                {
+                    return;
+                }
+                if view.handle_find_key(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if view.delete_confirmation.is_some()
                     && event.keystroke.key == "tab"
                     && view.live(&mount, window)

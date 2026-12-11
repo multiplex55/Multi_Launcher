@@ -1732,7 +1732,8 @@ fn floating_owner_has_focus(
         }
         floating_workspace::FloatingWindowKey::Favorites => root.result_favorites.owns_focus(window, cx),
         floating_workspace::FloatingWindowKey::HashGenerator
-        | floating_workspace::FloatingWindowKey::MkMacroWindowPicker => false,
+        | floating_workspace::FloatingWindowKey::MkMacroWindowPicker
+        | floating_workspace::FloatingWindowKey::MkMacroStepSearch => false,
     }
 }
 

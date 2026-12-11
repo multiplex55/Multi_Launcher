@@ -13,25 +13,25 @@ pub(super) struct Outline {
     scroll: gpui_kit::UniformListScrollHandle,
 }
 
-struct Row {
-    step_id: u64,
-    physical_index: usize,
+pub(super) struct Row {
+    pub(super) step_id: u64,
+    pub(super) physical_index: usize,
     depth: usize,
-    caption: String,
-    tooltip: String,
-    searchable: String,
+    pub(super) caption: String,
+    pub(super) tooltip: String,
+    pub(super) searchable: String,
     outline_node: bool,
 }
 
 #[derive(Clone)]
-struct Rows {
-    macro_id: Option<u64>,
+pub(super) struct Rows {
+    pub(super) macro_id: Option<u64>,
     revision: Arc<()>,
-    rows: Arc<[Row]>,
+    pub(super) rows: Arc<[Row]>,
 }
 
 impl Rows {
-    fn build(document: &MkMacroDocument, macro_id: Option<u64>, revision: Arc<()>) -> Self {
+    pub(super) fn build(document: &MkMacroDocument, macro_id: Option<u64>, revision: Arc<()>) -> Self {
         let owner = document
             .macros
             .iter()
@@ -121,7 +121,7 @@ impl Rows {
         }
     }
 
-    fn current(&self, macro_id: Option<u64>, revision: &Arc<()>) -> bool {
+    pub(super) fn current(&self, macro_id: Option<u64>, revision: &Arc<()>) -> bool {
         self.macro_id == macro_id && Arc::ptr_eq(&self.revision, revision)
     }
 }
