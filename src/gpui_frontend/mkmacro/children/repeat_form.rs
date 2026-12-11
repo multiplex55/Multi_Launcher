@@ -14,6 +14,15 @@ pub(super) fn repeat_catalog_matches(query: &str, ending: bool) -> bool {
         .any(|text| text.contains(query))
 }
 
+pub(super) fn while_catalog_matches(query: &str, ending: bool) -> bool {
+    let terms = if ending {
+        ["end while", "end while loop", "logic", "loop"]
+    } else {
+        ["while", "conditional loop", "logic", "condition"]
+    };
+    terms.iter().any(|text| text.contains(query))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Accent(MkStepAccent),
@@ -192,4 +201,18 @@ fn mkmacro_catalog_repeat_end_matches_stock_search_without_an_authoring_kind() {
     assert!(repeat_catalog_matches("loop", true));
     assert!(!repeat_catalog_matches("delay", true));
     assert!(action_draft::Kind::of(&MkAction::RepeatEnd).is_none());
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_while_catalog_uses_empty_all_and_does_not_author_end_while() {
+    assert!(while_catalog_matches("while", false));
+    assert!(while_catalog_matches("loop", false));
+    assert!(while_catalog_matches("end while", true));
+    assert!(!while_catalog_matches("end while", false));
+    let default = action_draft::Kind::While.default_action();
+    assert!(matches!(default, MkAction::WhileStart {
+        condition: multi_launcher::mkmacro::MkCondition::All { conditions },
+    } if conditions.is_empty()));
+    assert!(action_draft::Kind::of(&MkAction::WhileEnd).is_none());
 }

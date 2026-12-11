@@ -39,7 +39,7 @@ impl Manager {
         cx: &mut Context<Self>,
     ) {
         if !self.live(mount, window)
-            || !self.authoring_unblocked()
+            || !self.authoring_unblocked(cx)
             || self.field_host != window.window_handle().window_id()
             || window.has_active_dialog(cx)
             || window.has_active_prompt()
@@ -105,7 +105,7 @@ impl Manager {
         let owner = cx.weak_entity();
         Checkbox::new(id)
             .checked(checked)
-            .disabled(!self.authoring_unblocked())
+            .disabled(!self.authoring_unblocked(cx))
             .accessibility_label(label)
             .rounded(px(3.))
             .border_1()
@@ -150,7 +150,7 @@ impl Manager {
             .when(expanded, |button| button.primary())
             .when(!expanded, |button| button.ghost())
             .accessibility_label("Identity")
-            .disabled(!self.authoring_unblocked())
+            .disabled(!self.authoring_unblocked(cx))
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.property_presentation.show_sections() {
                     view.change_property_disclosure(

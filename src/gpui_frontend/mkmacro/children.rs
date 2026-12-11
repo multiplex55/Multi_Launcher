@@ -63,7 +63,78 @@ impl Receipt {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct CatalogOffer {
+    macro_id: u64,
+    revision: Arc<()>,
+    selection: Arc<()>,
+    manager_mount: utility_mount::MountReceipt,
+}
+
+impl CatalogOffer {
+    pub(super) fn capture(manager: &Manager, macro_id: u64) -> Self {
+        Self {
+            macro_id,
+            revision: manager.draft.revision().clone(),
+            selection: manager.step_selection_epoch.clone(),
+            manager_mount: manager.mount.clone(),
+        }
+    }
+
+    fn current(&self, manager: &Manager) -> bool {
+        self.matches(manager.selected, manager.draft.revision(), &manager.step_selection_epoch, &manager.mount)
+    }
+
+    fn matches(&self, selected: Option<u64>, revision: &Arc<()>, selection: &Arc<()>, mount: &utility_mount::MountReceipt) -> bool {
+        self.manager_mount.is_current()
+            && self.manager_mount.matches(mount)
+            && selected == Some(self.macro_id)
+            && Arc::ptr_eq(&self.revision, revision)
+            && Arc::ptr_eq(&self.selection, selection)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct CatalogSource {
+    entity: EntityId,
+    mount: utility_mount::MountReceipt,
+}
+
+impl Manager {
+    pub(super) fn catalog_source(&self, cx: &App) -> Option<CatalogSource> {
+        let pane = self.catalog.as_ref()?;
+        let view = pane.read(cx);
+        (self.child == Child::Catalog && view.catalog_offer_current(self) && !view.rehosting)
+            .then(|| CatalogSource { entity: pane.entity_id(), mount: view.mount.clone() })
+    }
+
+    fn catalog_source_current(&self, source: &CatalogSource, cx: &App) -> bool {
+        self.catalog.as_ref().is_some_and(|pane| {
+            let view = pane.read(cx);
+            source.entity == pane.entity_id() && source.mount.is_current()
+                && source.mount.matches(&view.mount) && !view.rehosting
+                && view.catalog_offer_current(self)
+        })
+    }
+
+    pub(super) fn rebase_catalog(&self, source: CatalogSource, cx: &mut Context<Self>) {
+        let Some(pane) = self.catalog.as_ref() else { return; };
+        if source.entity != pane.entity_id() || !source.mount.is_current()
+            || !source.mount.matches(&pane.read(cx).mount)
+        {
+            return;
+        }
+        let Some(id) = self.selected else { return; };
+        let offer = CatalogOffer::capture(self, id);
+        pane.update(cx, |pane, cx| {
+            pane.catalog_offer = Some(offer);
+            cx.notify();
+        });
+    }
+}
+
 struct Editor {
+    catalog_source: Option<CatalogSource>,
     payload: action_draft::Payload,
     payload_field_count: usize,
     block_intent: Option<repeat_authoring::Intent>,
@@ -79,6 +150,7 @@ pub(in crate::gpui_frontend) struct Pane {
     manager: WeakEntity<Manager>,
     root: WeakEntity<RootWindow>,
     receipt: Receipt,
+    catalog_offer: Option<CatalogOffer>,
     host: AnyWindowHandle,
     field_host: WindowId,
     native_host: Option<NativeWindow>,
@@ -125,7 +197,8 @@ enum CoordinateSelector {
 }
 
 enum Action {
-    Open(action_draft::Kind),
+    Open(action_draft::Kind, CatalogOffer, utility_mount::MountReceipt),
+    InsertElse(else_authoring::Intent, CatalogOffer, utility_mount::MountReceipt),
     Close,
     Apply(MkAction, step_fields::Common, action_draft::StepSettings, Option<repeat_authoring::Intent>),
 }
@@ -195,6 +268,7 @@ impl Pane {
             manager,
             root,
             receipt,
+            catalog_offer: None,
             host: window.window_handle(),
             field_host: window.window_handle().window_id(),
             native_host: checked_native_window(window).ok().flatten(),
@@ -231,6 +305,7 @@ impl Pane {
         manager: WeakEntity<Manager>,
         root: WeakEntity<RootWindow>,
         receipt: Receipt,
+        offer: CatalogOffer,
         query: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -243,6 +318,7 @@ impl Pane {
         });
         pane._filter_observer = Some(cx.observe(&filter, |_, _, cx| cx.notify()));
         pane.filter = Some(filter);
+        pane.catalog_offer = Some(offer);
         pane
     }
 
@@ -261,6 +337,7 @@ impl Pane {
         common: step_fields::Common,
         settings: action_draft::StepSettings,
         block_intent: Option<repeat_authoring::Intent>,
+        catalog_source: Option<CatalogSource>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -277,7 +354,9 @@ impl Pane {
             None
         };
         let condition = match &payload {
-            action_draft::Payload::If(condition) => Some(condition::Tree::new(condition.clone(), window, cx)),
+            action_draft::Payload::If(condition) | action_draft::Payload::While(condition) => {
+                Some(condition::Tree::new(condition.clone(), window, cx))
+            }
             _ => None,
         };
         let comment = cx.new(|cx| {
@@ -301,6 +380,7 @@ impl Pane {
             pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
         }
         pane.editor = Some(Editor {
+            catalog_source,
             payload,
             payload_field_count,
             block_intent,
@@ -657,14 +737,42 @@ impl Pane {
         cx.notify();
     }
 
+    pub(super) fn independent_catalog(&self, manager: WindowId) -> bool {
+        self.receipt.origin == Child::Catalog && self.mount.is_current()
+            && self.popout && !self.rehosting
+            && self.native_host.is_some_and(native_window_is_valid)
+            && self.host.window_id() != manager
+    }
+
+    fn catalog_offer_current(&self, manager: &Manager) -> bool {
+        self.catalog_offer.as_ref().is_some_and(|offer| offer.current(manager))
+    }
+
+    fn action_scope(&self, manager: &Manager) -> bool {
+        if self.receipt.origin == Child::Catalog {
+            manager.child == Child::Catalog
+        } else {
+            self.receipt.matches(manager.selected, manager.child)
+        }
+    }
+
     fn deliver(&self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if !self.in_host(window) || !self.interactive(cx) {
             return;
         }
+        let Some(manager) = self.manager.upgrade() else { return; };
+        let dispatch_epoch = manager.read(cx).child_dispatch_epoch.clone();
         let owner = self.manager.clone();
         let receipt = self.receipt;
         let mount = self.mount.clone();
         let entity = cx.entity_id();
+        let offered = match &action {
+            Action::Open(_, offer, shown) | Action::InsertElse(_, offer, shown) => {
+                if !shown.is_current() || !shown.matches(&mount) { return; }
+                Some(offer.clone())
+            }
+            _ => None,
+        };
         window.defer(cx, move |window, app| {
             let _ = owner.update(app, |manager, cx| {
                 let pane = if matches!(receipt.origin, Child::Catalog) {
@@ -673,23 +781,62 @@ impl Pane {
                     manager.action_editor.as_ref()
                 };
                 if !manager.open
+                    || !Arc::ptr_eq(&dispatch_epoch, &manager.child_dispatch_epoch)
+                    || manager.delete_confirmation.is_some()
+                    || manager.folder_operation.is_some()
                     || manager.busy()
                     || manager.fenced()
                     || manager.close_prompt
-                    || !receipt.admits(
-                        manager.selected,
-                        manager.child,
-                        pane.is_some_and(|pane| {
-                            pane.entity_id() == entity && pane.read(cx).in_host(window)
-                        }),
-                        &mount,
-                    )
+                    || !mount.is_current()
+                    || !pane.is_some_and(|pane| {
+                        let shown = pane.read(cx);
+                        pane.entity_id() == entity && shown.mount.matches(&mount)
+                            && shown.in_host(window) && !shown.rehosting
+                            && (if receipt.origin == Child::Catalog {
+                                manager.child == Child::Catalog
+                            } else {
+                                receipt.admits(manager.selected, manager.child, true, &mount)
+                            })
+                            && (receipt.origin != Child::Catalog
+                                || matches!(&action, Action::Close)
+                                || offered.as_ref().is_some_and(|offer| offer.current(manager)))
+                    })
                 {
                     return;
                 }
                 match action {
-                    Action::Open(kind) => manager.begin_action(None, kind, window, cx),
+                    Action::Open(kind, _, _) => {
+                        if !window.is_window_active()
+                            || window.has_active_dialog(cx)
+                            || window.has_active_prompt()
+                            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                        {
+                            return;
+                        }
+                        manager.begin_action(None, kind, window, cx);
+                    }
+                    Action::InsertElse(intent, _, _) => {
+                        if !window.is_window_active()
+                            || window.has_active_dialog(cx)
+                            || window.has_active_prompt()
+                            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                        {
+                            return;
+                        }
+                        let before = manager.draft.revision().clone();
+                        let source = CatalogSource { entity, mount: mount.clone() };
+                        manager.apply_else(receipt, intent, cx);
+                        if !Arc::ptr_eq(&before, manager.draft.revision()) {
+                            manager.rebase_catalog(source, cx);
+                        }
+                    }
                     Action::Apply(payload, common, settings, block_intent) => {
+                        let source = pane.and_then(|pane| pane.read(cx).editor.as_ref())
+                            .and_then(|editor| editor.catalog_source.clone());
+                        if source.as_ref().is_some_and(|source| !manager.catalog_source_current(source, cx)) {
+                            return;
+                        }
+                        let before = manager.draft.revision().clone();
                         if let Err(error) = manager.apply_action(receipt, payload, common, settings, block_intent, cx) {
                             if let Some(pane) = manager.action_editor.as_ref() {
                                 pane.update(cx, |pane, cx| {
@@ -700,6 +847,9 @@ impl Pane {
                                 });
                             }
                             return;
+                        }
+                        if let Some(source) = source.filter(|_| !Arc::ptr_eq(&before, manager.draft.revision())) {
+                            manager.rebase_catalog(source, cx);
                         }
                     }
                     Action::Close => manager.dismiss_child(cx),
@@ -734,7 +884,10 @@ impl Pane {
                     && !owner.busy()
                     && !owner.fenced()
                     && !owner.close_prompt
-                    && self.receipt.matches(owner.selected, owner.child)
+                    && !owner.rehosting
+                    && owner.delete_confirmation.is_none()
+                    && owner.folder_operation.is_none()
+                    && self.action_scope(owner)
             })
     }
 
@@ -751,7 +904,10 @@ impl Pane {
         let label_index = editor.payload_field_count;
         let repeat_index = label_index + 1;
         let action = if let Some(condition) = &editor.condition {
-            condition.compose(cx).map(MkAction::If)
+            condition.compose(cx).map(|condition| match &editor.payload {
+                action_draft::Payload::While(_) => MkAction::WhileStart { condition },
+                _ => MkAction::If(condition),
+            })
         } else if let Some(text) = &editor.text {
             editor.payload.compose_text(text.read(cx).value().as_str()).map_err(str::to_owned)
         } else {
@@ -789,6 +945,8 @@ impl Pane {
     #[inline(never)]
     fn catalog_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let disabled = !self.interactive(cx);
+        let offer_current = self.manager.upgrade().is_some_and(|owner| self.catalog_offer_current(owner.read(cx)));
+        let actions_disabled = disabled || !offer_current;
         let Some(filter) = self.filter.as_ref() else {
             return Empty.into_any_element();
         };
@@ -811,23 +969,85 @@ impl Pane {
                         .disabled(disabled),
                 ),
             )
+            .when(!offer_current, |body| body.child(Label::new("The macro or draft changed. Reopen Add Action.")
+                .id("mkmacro-catalog-stale")))
             .children(
                 [(0u64, "Keyboard & Text"), (2, "Mouse"), (1, "Timing"), (3, "Logic")]
                     .into_iter()
                     .filter_map(|(index, heading)| {
                         let logic = heading == "Logic";
+                        let end_if = logic && ["end if", "end condition block", "condition", "logic"]
+                            .iter().any(|text| text.contains(query.as_str()));
                         let end_repeat = logic && repeat_form::repeat_catalog_matches(&query, true);
+                        let end_while = logic && repeat_form::while_catalog_matches(&query, true);
+                        let show_else = logic && else_authoring::catalog_matches(&query);
+                        let else_intent = if show_else && !actions_disabled {
+                            self.manager.upgrade().and_then(|owner| owner.read(cx).else_intent())
+                        } else {
+                            None
+                        };
                         let actions = action_draft::Kind::ALL
                             .into_iter()
                             .filter(|kind| kind.category() == heading
-                                && if *kind == action_draft::Kind::Repeat {
-                                    repeat_form::repeat_catalog_matches(&query, false)
-                                } else {
-                                    kind.matches_query(&query)
+                                && match kind {
+                                    action_draft::Kind::Repeat => repeat_form::repeat_catalog_matches(&query, false),
+                                    action_draft::Kind::While => repeat_form::while_catalog_matches(&query, false),
+                                    _ => kind.matches_query(&query),
                                 })
                             .collect::<Vec<_>>();
-                        if actions.is_empty() && !end_repeat {
+                        if actions.is_empty() && !end_if && !end_repeat && !end_while && !show_else {
                             return None;
+                        }
+                        let else_position = actions.iter().position(|kind| {
+                            matches!(kind, action_draft::Kind::Repeat | action_draft::Kind::While)
+                        }).unwrap_or(actions.len());
+                        let end_repeat_position = actions.iter().position(|kind| *kind == action_draft::Kind::While)
+                            .unwrap_or(actions.len());
+                        let mut entries: Vec<_> = actions.into_iter().map(|kind| {
+                            let offer = self.catalog_offer.clone();
+                            let mount = self.mount.clone();
+                            Button::new(("mkmacro-catalog-action", kind.index() as u64))
+                                .label(kind.name())
+                                .when(logic, |button| button.small().h(px(28.)))
+                                .track_focus(&self.triggers[kind.index()])
+                                .disabled(actions_disabled)
+                                .tab_stop(!actions_disabled)
+                                .on_click(cx.listener(move |pane, _, window, cx| {
+                                    pane.catalog_trigger = kind;
+                                    if let Some(offer) = offer.clone() {
+                                        pane.deliver(Action::Open(kind, offer, mount.clone()), window, cx);
+                                    }
+                                }))
+                        }).collect();
+                        if end_while {
+                            entries.push(Button::new("mkmacro-catalog-end-while")
+                                .label("End While").small().h(px(28.)).disabled(true).tab_stop(false));
+                        }
+                        if end_repeat {
+                            entries.insert(end_repeat_position, Button::new("mkmacro-catalog-end-repeat")
+                                .label("End Repeat").small().h(px(28.)).disabled(true).tab_stop(false));
+                        }
+                        if show_else {
+                            let offer = self.catalog_offer.clone();
+                            let mount = self.mount.clone();
+                            entries.insert(else_position,
+                                Button::new("mkmacro-catalog-else").label("Else").small().h(px(28.))
+                                    .tooltip(if else_intent.is_some() {
+                                        "Alternate condition branch"
+                                    } else {
+                                        "Else is not valid at the current insertion position"
+                                    })
+                                    .disabled(else_intent.is_none()).tab_stop(else_intent.is_some())
+                                    .on_click(cx.listener(move |pane, _, window, cx| {
+                                        if let (Some(intent), Some(offer)) = (else_intent.clone(), offer.clone()) {
+                                            pane.deliver(Action::InsertElse(intent, offer, mount.clone()), window, cx);
+                                        }
+                                    })),
+                            );
+                        }
+                        if end_if {
+                            entries.insert(else_position + usize::from(show_else), Button::new("mkmacro-catalog-end-if")
+                                .label("End If").small().h(px(28.)).disabled(true).tab_stop(false));
                         }
                         Some(
                             div()
@@ -837,23 +1057,7 @@ impl Pane {
                                 .items_start()
                                 .gap_1()
                                 .child(Label::new(heading).id("mkmacro-action-group-title"))
-                                .children(actions.into_iter().map(|kind| {
-                                    Button::new(("mkmacro-catalog-action", kind.index() as u64))
-                                        .label(kind.name())
-                                        .when(logic, |button| button.small().h(px(28.)))
-                                        .track_focus(&self.triggers[kind.index()])
-                                        .disabled(disabled)
-                                        .tab_stop(!disabled)
-                                        .on_click(cx.listener(move |pane, _, window, cx| {
-                                            pane.catalog_trigger = kind;
-                                            pane.deliver(Action::Open(kind), window, cx);
-                                        }))
-                                }))
-                                .when(end_repeat, |group| group.child(
-                                    Button::new("mkmacro-catalog-end-repeat")
-                                        .label("End Repeat").small().h(px(28.))
-                                        .disabled(true).tab_stop(false),
-                                )),
+                                .children(entries),
                         )
                     }),
             )
@@ -1784,6 +1988,27 @@ impl Pane {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn mkmacro_catalog_offer_rejects_other_macro_revision_selection_or_manager_mount() {
+        use super::{Arc, CatalogOffer, utility_mount::MountOwner};
+
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let revision = Arc::new(());
+        let selection = Arc::new(());
+        let offer = CatalogOffer {
+            macro_id: 7,
+            revision: revision.clone(),
+            selection: selection.clone(),
+            manager_mount: mount.clone(),
+        };
+        assert!(offer.matches(Some(7), &revision, &selection, &mount));
+        assert!(!offer.matches(Some(8), &revision, &selection, &mount));
+        assert!(!offer.matches(Some(7), &Arc::new(()), &selection, &mount));
+        assert!(!offer.matches(Some(7), &revision, &Arc::new(()), &mount));
+        let replacement = owner.attach();
+        assert!(!offer.matches(Some(7), &revision, &selection, &replacement));
+    }
     use super::{Child, Receipt, utility_mount::MountOwner};
 
     #[test]

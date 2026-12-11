@@ -3788,3 +3788,7 @@ The retained manager uses canonical flat step fragments for Copy, Cut and Paste.
 ## G19 typed If and structural form reconciliation
 
 The retained Action Editor authors typed variable and logical If conditions and applies through the shared paired-block checks. Paired Windows replay verified the nested values and byte-identical Save. Show Outline reflects the retained rail and leaves the marker selection intact. The corrected Repeat form dividers align within one pixel and both annotation fields match the stock surface color. Native Catalog blocking after Apply remains open for the next grouped checkpoint. [Grouped Windows verification](VALIDATION_LOG.md#mkmacro-typed-if-outline-menu-and-structural-form-density)
+
+## G19 Else, While and native Catalog pause checkpoint
+
+The grouped checkpoint verifies direct Else placement and checked While authoring, byte-identical paired Save, retained editor hosting, and manager work while the same native Add Action window remains open. The final correction removes false catalog staleness after own Save and unchanged numeric notifications. Stock still refuses a retained offer after manager rehost when clicked, while GPUI accepts the current offer. The goal pauses here on user request. If marker confirmation, that catalog parity difference and remaining G19 criteria stay open. [Grouped Windows verification](VALIDATION_LOG.md#mkmacro-else-while-and-native-add-action-independence)

@@ -457,7 +457,7 @@ impl Pane {
             manager.open
                 && !manager.close_prompt
                 && !manager.fenced()
-                && self.receipt.matches(manager.selected, manager.child)
+                && self.action_scope(manager)
         })
     }
 
@@ -503,13 +503,19 @@ impl Pane {
         if !self.mounted(id, true) || !self.interactive(cx) {
             return;
         }
+        let Some(manager) = self.manager.upgrade() else { return; };
+        let dispatch_epoch = manager.read(cx).child_dispatch_epoch.clone();
         let handle = self.host;
         let weak = cx.weak_entity();
         let receipt = self.mount.clone();
         cx.defer(move |app| {
             let _ = handle.update(app, |_, window, app| {
                 let _ = weak.update(app, |pane, cx| {
-                    if pane.mount.matches(&receipt) {
+                    if pane.mount.matches(&receipt)
+                        && pane.manager.upgrade().is_some_and(|manager| {
+                            Arc::ptr_eq(&dispatch_epoch, &manager.read(cx).child_dispatch_epoch)
+                        })
+                    {
                         pane.deliver(Action::Close, window, cx);
                     }
                 });

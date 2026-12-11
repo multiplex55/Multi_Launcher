@@ -35,7 +35,7 @@ impl Manager {
                     .px(px(4.))
                     .accessibility_label(TITLE)
                     .tab_stop(true)
-                    .disabled(!self.authoring_unblocked())
+                    .disabled(!self.authoring_unblocked(cx))
                     .child(
                         div()
                             .flex()
@@ -54,7 +54,7 @@ impl Manager {
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.live(&mount, window)
-                            && view.authoring_unblocked()
+                            && view.authoring_unblocked(cx)
                             && view.field_host == window.window_handle().window_id()
                             && !window.has_active_dialog(cx)
                             && !window.has_active_prompt()

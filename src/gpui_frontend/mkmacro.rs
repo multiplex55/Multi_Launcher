@@ -9,6 +9,7 @@ use multi_launcher::mkmacro::{
 
 mod action_draft;
 mod diagnostics;
+mod else_authoring;
 mod outline;
 mod authoring;
 pub(super) mod children;
@@ -208,7 +209,7 @@ struct Transfer {
     )>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Child {
     None,
     Catalog,
@@ -216,9 +217,9 @@ enum Child {
 }
 
 impl Child {
-    fn after_dismissal(self) -> Self {
+    fn after_dismissal(self, catalog_retained: bool) -> Self {
         match self {
-            Self::Editor { step: None, .. } => Self::Catalog,
+            Self::Editor { .. } if catalog_retained => Self::Catalog,
             _ => Self::None,
         }
     }
@@ -261,6 +262,7 @@ pub(super) struct Manager {
     next_editor: u64,
     catalog: Option<Entity<children::Pane>>,
     catalog_query: String,
+    child_dispatch_epoch: Arc<()>,
     action_editor: Option<Entity<children::Pane>>,
     status: Option<String>,
     pending: Option<Arc<()>>,
@@ -337,6 +339,7 @@ impl Manager {
             next_editor: 0,
             catalog: None,
             catalog_query: String::new(),
+            child_dispatch_epoch: Arc::new(()),
             action_editor: None,
             status: None,
             pending: None,
@@ -378,7 +381,7 @@ impl Manager {
             .enumerate()
             .map(|(index, field)| {
                 cx.observe(field, move |view, field, cx| {
-                    if index == NAME && view.authoring_unblocked() {
+                    if index == NAME && view.authoring_unblocked(cx) {
                         let value = field.read(cx).value().to_string();
                         if view.selected().is_some_and(|item| item.name != value)
                             && let Some(item) = view.selected_mut()
@@ -406,7 +409,7 @@ impl Manager {
             Some(cx.observe(&self.description, move |view, field, cx| {
                 if view.description.entity_id() != field.entity_id()
                     || !receipt.is_current(view.selected, &view.description_epoch)
-                    || !view.authoring_unblocked()
+                    || !view.authoring_unblocked(cx)
                 {
                     return;
                 }
@@ -420,7 +423,7 @@ impl Manager {
     }
 
     fn sync_description_draft(&mut self, cx: &App) {
-        if !self.authoring_unblocked() {
+        if !self.authoring_unblocked(cx) {
             return;
         }
         let Some(macro_id) = self.selected else {
@@ -561,10 +564,23 @@ impl Manager {
             && (self.focus_is_exact(window, cx) || self.resize.is_focused(window))
     }
 
-    pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>) {
+    pub(super) fn replace_mount(
+        &mut self,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        cx: &mut Context<Self>,
+    ) {
+        // The hosted utility calls this for both the destination and a rollback.
+        // Keep an already stale offer stale, including when the original host returns.
+        let catalog = (self.rehosting && !self.child_blocks_manager(cx))
+            .then(|| self.catalog_source(cx))
+            .flatten();
         self.host = host;
         self.native = native;
         self.mount = self.owner.attach();
+        if let Some(catalog) = catalog {
+            self.rebase_catalog(catalog, cx);
+        }
     }
 
     pub(super) fn retire(&mut self) {
@@ -756,6 +772,9 @@ impl Manager {
                     }
                     view.observed = Some(receipt.publication);
                     match fresh {
+                        Ok(fresh) if view.baseline.as_ref().is_some_and(|baseline| {
+                            baseline.same_persisted_version(&fresh)
+                        }) => {}
                         Ok(fresh)
                             if !view.dirty(cx)
                                 && !view.preserves_numeric_text(cx)
@@ -795,7 +814,7 @@ impl Manager {
     }
 
     fn save(&mut self, closing: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || self.fenced() {
+        if self.busy() || self.fenced() || (!closing && self.child_blocks_manager(cx)) {
             return;
         }
         self.sync_description_draft(cx);
@@ -845,7 +864,9 @@ impl Manager {
                 let committed = result.is_ok();
                 match result {
                     Ok(saved) => {
-                        view.draft.replace(saved.document().as_ref().clone());
+                        if saved.document().as_ref() != &*view.draft {
+                            view.draft.replace(saved.document().as_ref().clone());
+                        }
                         view.step_table_epoch = Arc::new(());
                         view.observed = Some(saved.document().clone());
                         view.baseline = Some(saved);
@@ -874,8 +895,18 @@ impl Manager {
         cx.notify();
     }
 
+    fn child_blocks_manager(&self, cx: &App) -> bool {
+        match self.child {
+            Child::None => false,
+            Child::Catalog => !self.catalog.as_ref().is_some_and(|pane| {
+                pane.read(cx).independent_catalog(self.host.window_id())
+            }),
+            Child::Editor { .. } => true,
+        }
+    }
+
     fn open_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.preserves_numeric_text(cx) {
+        if self.child != Child::None || self.preserves_numeric_text(cx) {
             return;
         }
         let Some(macro_id) = self.selected else {
@@ -888,8 +919,10 @@ impl Manager {
             origin: Child::Catalog,
         };
         let query = self.catalog_query.clone();
-        self.catalog =
-            Some(cx.new(|cx| children::Pane::catalog(owner, root, receipt, query, window, cx)));
+        let offer = children::CatalogOffer::capture(self, macro_id);
+        let pane = cx.new(|cx| children::Pane::catalog(owner, root, receipt, offer, query, window, cx));
+        cx.observe(&pane, |_, _, cx| cx.notify()).detach();
+        self.catalog = Some(pane);
         self.child = Child::Catalog;
         if let Some(pane) = self.catalog.as_ref().map(Entity::downgrade) {
             window.defer(cx, move |window, app| {
@@ -916,7 +949,7 @@ impl Manager {
             return;
         };
         let macro_id = item.id;
-        let block_intent = if matches!(action, action_draft::Kind::Repeat | action_draft::Kind::If) {
+        let block_intent = if matches!(action, action_draft::Kind::Repeat | action_draft::Kind::If | action_draft::Kind::While) {
             match self.begin_block_intent(item, step, action) {
                 Ok(intent) => Some(intent),
                 Err(error) => {
@@ -959,10 +992,16 @@ impl Manager {
             macro_id,
             origin: phase,
         };
+        let catalog_source = if step.is_none() {
+            let Some(source) = self.catalog_source(cx) else { return; };
+            Some(source)
+        } else {
+            None
+        };
         let owner = cx.weak_entity();
         let root = self.root.clone();
         self.action_editor = Some(cx.new(|cx| {
-            children::Pane::editor(owner, root, receipt, payload, common, settings, block_intent, window, cx)
+            children::Pane::editor(owner, root, receipt, payload, common, settings, block_intent, catalog_source, window, cx)
         }));
         self.child = phase;
         if let Some(pane) = self.action_editor.as_ref().map(Entity::downgrade) {
@@ -991,7 +1030,7 @@ impl Manager {
         if !preview.matches(self.selected, self.child) {
             return Ok(());
         }
-        if matches!(&payload, MkAction::RepeatStart { .. } | MkAction::If(_)) || block_intent.is_some() {
+        if matches!(&payload, MkAction::RepeatStart { .. } | MkAction::If(_) | MkAction::WhileStart { .. }) || block_intent.is_some() {
             self.apply_block_intent(
                 step, block_intent, repeat_authoring::authored_step(payload, common, settings),
             )?;
@@ -1039,7 +1078,7 @@ impl Manager {
             || self.delete_confirmation.is_some()
             || self.folder_delete_pending()
             || self.close_prompt
-            || self.child != Child::None
+            || self.child_blocks_manager(cx)
             || !self.live(&self.mount, window)
         {
             return;
@@ -1082,6 +1121,7 @@ impl Manager {
         let target = !self.popout;
         let source = self.mount.clone();
         self.rehosting = true;
+        self.child_dispatch_epoch = Arc::new(());
         self.presentation_error = None;
         let root = root.downgrade();
         window.defer(cx, move |_, app| {
@@ -1105,7 +1145,7 @@ impl Manager {
             self.cancel_delete(window, cx);
         } else if self.close_prompt {
             self.close_prompt = false;
-        } else if self.child != Child::None {
+        } else if self.child_blocks_manager(cx) {
             return false;
         } else {
             self.close(window, cx);
@@ -1135,10 +1175,7 @@ impl Manager {
         if let Some(pane) = pane {
             pane.update(cx, |pane, cx| pane.retire(cx));
         }
-        self.child = self.child.after_dismissal();
-        if self.child == Child::Catalog && self.catalog.is_none() {
-            self.child = Child::None;
-        }
+        self.child = self.child.after_dismissal(self.catalog.is_some());
         self.status = None;
         self.notify_child_mount(cx);
     }
@@ -1165,8 +1202,9 @@ impl Manager {
     pub(super) fn begin_transfer(
         &mut self,
         source: &utility_mount::MountReceipt,
+        cx: &App,
     ) -> Result<Option<u64>, String> {
-        if !source.matches(&self.mount)
+        if self.child_blocks_manager(cx) || !source.matches(&self.mount)
             || !source.is_current()
             || self.pending.is_some()
             || self.transfer.is_some()
@@ -1329,6 +1367,7 @@ impl Manager {
         let mount = self.mount.clone();
         let selected = self.selected;
         let child = self.child;
+        let child_blocked = self.child_blocks_manager(cx);
         let prompt = self.close_prompt;
         Button::new(id)
             .label(label)
@@ -1345,6 +1384,7 @@ impl Manager {
                     && !view.busy()
                     && view.selected == selected
                     && view.child == child
+                    && view.child_blocks_manager(cx) == child_blocked
                     && view.close_prompt == prompt
                     && view.delete_confirmation.is_none()
                     && view.folder_operation.is_none()
@@ -1360,7 +1400,7 @@ impl Manager {
 
     #[inline(never)]
     fn macro_list_actions(&self, cx: &mut Context<Self>) -> AnyElement {
-        let blocked = !self.authoring_unblocked()
+        let blocked = !self.authoring_unblocked(cx)
             || self.selected.is_none()
             || self.preserves_numeric_text(cx);
         div()
@@ -1442,7 +1482,7 @@ impl Manager {
                     self.button(
                         ("mkmacro-row", id),
                         item.name.clone(),
-                        self.child != Child::None || self.close_prompt || pending_number,
+                        self.child_blocks_manager(cx) || self.close_prompt || pending_number,
                         cx,
                         move |view, window, cx| {
                             if !view.preserves_numeric_text(cx)
@@ -1473,7 +1513,7 @@ impl Manager {
             .child(
                 div()
                     .id("mkmacro-filter-field")
-                    .child(self.filter_field().disabled(!self.authoring_unblocked())),
+                    .child(self.filter_field().disabled(!self.authoring_unblocked(cx))),
             )
             .child(list)
             .into_any_element()
@@ -1547,7 +1587,7 @@ impl Manager {
             }
             row.w_full().pr(px(step_fields::STEP_EDIT_WIDTH + step_fields::STEP_EDIT_GAP))
         };
-        let locked = !self.authoring_unblocked();
+        let locked = !self.authoring_unblocked(cx);
         let snapshot = self
             .root
             .upgrade()
@@ -1574,7 +1614,7 @@ impl Manager {
                     MouseButton::Left,
                     cx.listener(move |view, _, window, cx| {
                         if view.live(&empty_mount, window)
-                            && view.authoring_unblocked()
+                            && view.authoring_unblocked(cx)
                             && view.selected().is_some_and(|item| item.id == empty_macro && item.steps.is_empty())
                             && !window.has_active_dialog(cx)
                             && !window.has_active_prompt()
@@ -1901,7 +1941,7 @@ impl Manager {
                                     .on_click(move |_, window, app| {
                                         let _ = owner.update(app, |view, cx| {
                                             if view.live(&mount, window)
-                                                && view.authoring_unblocked()
+                                                && view.authoring_unblocked(cx)
                                                 && view.selected == Some(macro_id)
                                                 && assign_macro_folder(
                                                     &mut view.draft,
@@ -1961,7 +2001,7 @@ impl Manager {
             .on_change(move |state, _, window, app| {
                 let _ = owner.update(app, |view, cx| {
                     if view.live(&mount, window)
-                        && view.authoring_unblocked()
+                        && view.authoring_unblocked(cx)
                         && view.selected == Some(macro_id)
                         && let Some(item) = view.selected_mut()
                     {
@@ -2084,7 +2124,7 @@ impl Manager {
             .label(if self.popout { "Dock" } else { "Pop Out" })
             .tab_stop(true)
             .disabled(
-                self.child != Child::None
+                self.child_blocks_manager(cx)
                     || self.close_prompt
                     || self.busy()
                     || self.fenced()
@@ -2101,7 +2141,7 @@ impl Manager {
 
     #[inline(never)]
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let scoped = self.child != Child::None || self.close_prompt;
+        let scoped = self.child_blocks_manager(cx) || self.close_prompt;
         let active = self.active_run(cx);
         div()
             .flex()
@@ -2112,7 +2152,7 @@ impl Manager {
             .child(self.button(
                 "mkmacro-refresh-checks",
                 "Refresh checks",
-                !self.can_refresh_environment(),
+                !self.can_refresh_environment(cx),
                 cx,
                 |view, window, cx| view.request_environment_refresh(window, cx),
             ).tooltip("Check external image files and connected monitors"))
@@ -2127,7 +2167,7 @@ impl Manager {
             .child(self.button(
                 "mkmacro-add-action",
                 "+ Action",
-                scoped || self.selected.is_none() || self.preserves_numeric_text(cx),
+                self.child != Child::None || self.close_prompt || self.selected.is_none() || self.preserves_numeric_text(cx),
                 cx,
                 |view, window, cx| view.open_catalog(window, cx),
             ))
@@ -2234,7 +2274,7 @@ impl Render for Manager {
             .gap_2()
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 if view.find_contains_focus(window, cx)
-                    && view.child == Child::None
+                    && !view.child_blocks_manager(cx)
                     && !view.close_prompt
                     && view.delete_confirmation.is_none()
                     && view.folder_operation.is_none()
@@ -2450,19 +2490,15 @@ mod tests {
     use multi_launcher::mkmacro::MkMacroFolder;
     use std::sync::Arc;
 
+
     #[test]
-    fn mkmacro_delay_dismissal_returns_to_its_exact_origin() {
-        let added = Child::Editor {
-            editor: 1,
-            step: None,
-        };
-        let direct = Child::Editor {
-            editor: 2,
-            step: Some(3),
-        };
-        assert!(matches!(added.after_dismissal(), Child::Catalog));
-        assert!(matches!(direct.after_dismissal(), Child::None));
-        assert!(matches!(Child::Catalog.after_dismissal(), Child::None));
+    fn mkmacro_close_editor_restores_only_a_retained_catalog() {
+        let add = Child::Editor { editor: 1, step: None };
+        let direct = Child::Editor { editor: 2, step: Some(5) };
+        assert_eq!(add.after_dismissal(true), Child::Catalog);
+        assert_eq!(direct.after_dismissal(true), Child::Catalog);
+        assert_eq!(direct.after_dismissal(false), Child::None);
+        assert_eq!(Child::Catalog.after_dismissal(false), Child::None);
     }
 
     #[test]

@@ -47,7 +47,7 @@ fn has_unique_ids(steps: &[MkStep]) -> bool {
 fn foldable(analysis: &StructureAnalysis, opener: u64) -> Option<&StructuralBlock> {
     analysis.block_for_marker(opener).filter(|block| {
         block.opener_id == opener
-            && matches!(block.kind, MkBlockKind::If | MkBlockKind::Repeat)
+            && matches!(block.kind, MkBlockKind::If | MkBlockKind::Repeat | MkBlockKind::While)
             && !analysis
                 .diagnostics
                 .iter()

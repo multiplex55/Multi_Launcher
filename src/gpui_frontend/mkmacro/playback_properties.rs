@@ -114,7 +114,7 @@ impl Receipt {
             && view.live(&self.mount, window)
             && view.field_host == window.window_handle().window_id()
             && view.property_presentation.show_sections()
-            && view.authoring_unblocked()
+            && view.authoring_unblocked(cx)
             && !window.has_active_dialog(cx)
             && !window.has_active_prompt()
     }
@@ -306,11 +306,11 @@ impl Manager {
         cx: &mut Context<Self>,
         normalize: bool,
     ) {
-        let Some(item) = self.selected_mut() else {
+        let Some(item) = self.selected() else {
             return;
         };
         let changed = field.value(&item.playback) != u64::from(value);
-        if changed {
+        if changed && let Some(item) = self.selected_mut() {
             field.set(&mut item.playback, value);
         }
         if normalize {

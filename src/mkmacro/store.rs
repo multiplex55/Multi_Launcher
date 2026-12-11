@@ -95,6 +95,10 @@ impl MkMacroAuthoringBaseline {
     pub fn document(&self) -> &Arc<MkMacroDocument> {
         &self.document
     }
+
+    pub fn same_persisted_version(&self, other: &Self) -> bool {
+        self.owner.ptr_eq(&other.owner) && self.bytes.as_deref() == other.bytes.as_deref()
+    }
 }
 
 #[derive(Debug)]
@@ -1819,6 +1823,24 @@ mod tests {
     use super::*;
     use crate::mkmacro::{AlphaPolicy, MkPoint, MkValue, ReturnPoint, ScreenRect, SearchRegion};
     use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn mkmacro_authoring_self_publication_preserves_exact_bytes_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = MkMacroStore::empty_for_test(directory.path());
+        let before = store.authoring_baseline().unwrap();
+        let saved = store.save_authoring(&before, MkMacroDocument::default()).unwrap();
+        let reloaded = store.authoring_baseline().unwrap();
+        assert!(saved.same_persisted_version(&reloaded));
+
+        // The draft can decode to the same document while an external writer changed the bytes.
+        let mut external_bytes = store.package_document_bytes().unwrap().unwrap();
+        external_bytes.push(b' ');
+        std::fs::write(&store.inner.path, external_bytes).unwrap();
+        let external = store.authoring_baseline().unwrap();
+        assert_eq!(external.document(), saved.document());
+        assert!(!saved.same_persisted_version(&external));
+    }
 
     #[test]
     fn checked_mkmacro_authoring_rejects_change_after_initial_admission() {

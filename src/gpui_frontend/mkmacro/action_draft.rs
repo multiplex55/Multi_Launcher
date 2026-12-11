@@ -74,10 +74,11 @@ pub(super) enum Kind {
     ClickWithinRegion,
     Repeat,
     If,
+    While,
 }
 
 impl Kind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -93,6 +94,7 @@ impl Kind {
         Self::MouseScroll,
         Self::If,
         Self::Repeat,
+        Self::While,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -111,6 +113,7 @@ impl Kind {
             Self::ClickWithinRegion => 12,
             Self::Repeat => 13,
             Self::If => 14,
+            Self::While => 15,
         }
     }
     pub fn name(self) -> &'static str {
@@ -130,6 +133,7 @@ impl Kind {
             Self::ClickWithinRegion => "Click Within Region",
             Self::Repeat => "Repeat",
             Self::If => "If",
+            Self::While => "While",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -149,6 +153,7 @@ impl Kind {
             MkAction::ClickWithinRegion(_) => Some(Self::ClickWithinRegion),
             MkAction::RepeatStart { .. } => Some(Self::Repeat),
             MkAction::If(_) => Some(Self::If),
+            MkAction::WhileStart { .. } => Some(Self::While),
             _ => None,
         }
     }
@@ -190,6 +195,9 @@ impl Kind {
             Self::MouseUp => MkAction::MouseUp(MkMouseButton::Left),
             Self::Repeat => MkAction::RepeatStart { count: 5 },
             Self::If => MkAction::If(multi_launcher::mkmacro::MkCondition::All { conditions: vec![] }),
+            Self::While => MkAction::WhileStart {
+                condition: multi_launcher::mkmacro::MkCondition::All { conditions: vec![] },
+            },
             Self::ClickWithinRegion => MkAction::ClickWithinRegion(MkClickWithinRegionPayload {
                 rect: ScreenRect::new(0, 0, 100, 100),
                 button: MkMouseButton::Left,
@@ -201,7 +209,7 @@ impl Kind {
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay => "Timing",
-            Self::Repeat | Self::If => "Logic",
+            Self::Repeat | Self::If | Self::While => "Logic",
             Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
             Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
         }
@@ -209,6 +217,7 @@ impl Kind {
     pub fn matches_query(self, query: &str) -> bool {
         self.name().to_ascii_lowercase().contains(query)
             || self.category().to_ascii_lowercase().contains(query)
+            || (self == Self::MouseDrag && "drag while holding a mouse button".contains(query))
     }
 }
 
@@ -612,6 +621,7 @@ pub(super) enum Payload {
     ClickWithinRegion(MkClickWithinRegionPayload),
     Repeat(u32),
     If(multi_launcher::mkmacro::MkCondition),
+    While(multi_launcher::mkmacro::MkCondition),
     MouseButton {
         edge: MouseButtonEdge,
         button: MkMouseButton,
@@ -651,6 +661,7 @@ impl Payload {
             MkAction::ClickWithinRegion(payload) => Self::ClickWithinRegion(payload),
             MkAction::RepeatStart { count } => Self::Repeat(count),
             MkAction::If(condition) => Self::If(condition),
+            MkAction::WhileStart { condition } => Self::While(condition),
             MkAction::MouseDown(button) => Self::MouseButton { edge: MouseButtonEdge::Down, button },
             MkAction::MouseUp(button) => Self::MouseButton { edge: MouseButtonEdge::Up, button },
             _ => return None,
@@ -681,7 +692,7 @@ impl Payload {
             Self::MouseMove(draft) => draft.values(),
             Self::MouseDrag(draft) => draft.values(),
             Self::Repeat(count) => vec![count.to_string()],
-            Self::If(_) => Vec::new(),
+            Self::If(_) | Self::While(_) => Vec::new(),
             Self::ClickWithinRegion(payload) => [
                 payload.rect.x.to_string(),
                 payload.rect.y.to_string(),
@@ -719,6 +730,7 @@ impl Payload {
                     | Kind::ClickWithinRegion
                     | Kind::Repeat
                     | Kind::If
+                    | Kind::While
                     | Kind::MouseMove
                     | Kind::MouseDrag => {
                         return Err("The action type changed.");
@@ -748,7 +760,7 @@ impl Payload {
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
             Self::MouseDrag(draft) => draft.compose(fields),
-            Self::If(_) => Err("The If condition editor is unavailable."),
+            Self::If(_) | Self::While(_) => Err("The condition editor is unavailable."),
             Self::Repeat(_) => {
                 let [count] = fields else {
                     return Err("Repeat count field changed.");
@@ -1398,6 +1410,7 @@ mod tests {
                     | Kind::ClickWithinRegion
                     | Kind::Repeat
                     | Kind::If
+                    | Kind::While
                 | Kind::MouseMove
                     | Kind::MouseDrag => {
                     unreachable!()

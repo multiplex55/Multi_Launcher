@@ -192,6 +192,10 @@ pub enum PairedBlockError {
     InvalidMacro(u64),
     InvalidOpener,
     InvalidIfOpener,
+    InvalidWhileOpener,
+    InvalidElseTarget,
+    StaleElseTarget,
+    ElseIdExhausted,
     InvalidCount,
     InvalidSelection,
     InvalidStructure,
@@ -205,6 +209,10 @@ impl std::fmt::Display for PairedBlockError {
             Self::InvalidMacro(id) => write!(f, "Macro {id} is missing or ambiguous"),
             Self::InvalidOpener => f.write_str("The authored action is not a Repeat opener"),
             Self::InvalidIfOpener => f.write_str("The authored action is not an If opener"),
+            Self::InvalidWhileOpener => f.write_str("The authored action is not a While opener"),
+            Self::InvalidElseTarget => f.write_str("Else is not valid at the current insertion position"),
+            Self::StaleElseTarget => f.write_str("The If branch or selected insertion position changed"),
+            Self::ElseIdExhausted => f.write_str("A fresh Else step ID is unavailable"),
             Self::InvalidCount => write!(f, "Repeat count must be from 1 to {MAX_REPEAT_BLOCK_COUNT}"),
             Self::InvalidSelection => f.write_str("Block wrapping requires one contiguous selection in physical order"),
             Self::InvalidStructure => f.write_str("The selection cuts through an existing block boundary or the macro has malformed structure"),
@@ -249,6 +257,160 @@ pub fn insert_if_block(
     insert_paired_block(document, macro_id, selected_step_ids, opener, MkAction::EndIf)
 }
 
+/// Append or wrap an authored While with its canonical End While boundary.
+pub fn insert_while_block(
+    document: &mut MkMacroDocument,
+    macro_id: u64,
+    selected_step_ids: &[u64],
+    opener: MkStep,
+) -> Result<PairedBlockReceipt, PairedBlockError> {
+    if !matches!(&opener.action, MkAction::WhileStart { .. }) {
+        return Err(PairedBlockError::InvalidWhileOpener);
+    }
+    insert_paired_block(document, macro_id, selected_step_ids, opener, MkAction::WhileEnd)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElseInsertionTarget {
+    after_step_id: u64,
+    if_opener_id: u64,
+}
+
+fn exact_macro_index(document: &MkMacroDocument, macro_id: u64) -> Result<usize, PairedBlockError> {
+    let mut targets = document.macros.iter().enumerate()
+        .filter(|(_, item)| macro_id != 0 && item.id == macro_id);
+    let (index, _) = targets.next().ok_or(PairedBlockError::InvalidMacro(macro_id))?;
+    if targets.next().is_some() {
+        return Err(PairedBlockError::InvalidMacro(macro_id));
+    }
+    Ok(index)
+}
+
+fn checked_structure(steps: &[MkStep]) -> Result<StructureAnalysis, PairedBlockError> {
+    unique_ids(steps).map_err(|_| PairedBlockError::InvalidStructure)?;
+    if steps.iter().any(|step| step.id == 0) {
+        return Err(PairedBlockError::InvalidStructure);
+    }
+    let analysis = analyze_structure(steps);
+    if !analysis.diagnostics.is_empty() {
+        return Err(PairedBlockError::InvalidStructure);
+    }
+    Ok(analysis)
+}
+
+/// Resolve the branch still open immediately after the last selected physical
+/// row. A nested block's closer is outside that block at the insertion point.
+pub fn else_insertion_target(
+    steps: &[MkStep],
+    selected_step_ids: &[u64],
+) -> Result<ElseInsertionTarget, PairedBlockError> {
+    let after_step_id = *selected_step_ids.last().ok_or(PairedBlockError::InvalidElseTarget)?;
+    let mut position = 0;
+    for id in selected_step_ids {
+        let offset = steps[position..].iter().position(|step| step.id == *id)
+            .ok_or(PairedBlockError::InvalidElseTarget)?;
+        position += offset + 1;
+    }
+    unique_ids(steps).map_err(|_| PairedBlockError::InvalidStructure)?;
+    if steps.iter().any(|step| step.id == 0) {
+        return Err(PairedBlockError::InvalidStructure);
+    }
+    let structure = analyze_structure(steps);
+    let innermost = structure.blocks.iter()
+        .filter(|block| block.opener_index < position && position <= block.closer_index)
+        .max_by_key(|block| block.opener_index)
+        .filter(|block| {
+            block.kind == super::MkBlockKind::If && block.else_marker.is_none()
+                && !structure.diagnostics.iter().any(|issue| block.range.contains(&issue.index))
+        })
+        .ok_or(PairedBlockError::InvalidElseTarget)?;
+    Ok(ElseInsertionTarget { after_step_id, if_opener_id: innermost.opener_id })
+}
+
+/// Insert a single Else into the exact issued branch, with no persisted write.
+pub fn insert_else(
+    document: &mut MkMacroDocument,
+    macro_id: u64,
+    selected_step_ids: &[u64],
+    issued: ElseInsertionTarget,
+) -> Result<u64, PairedBlockError> {
+    let index = exact_macro_index(document, macro_id)?;
+    let steps = &document.macros[index].steps;
+    if else_insertion_target(steps, selected_step_ids)? != issued {
+        return Err(PairedBlockError::StaleElseTarget);
+    }
+    let position = insertion_index(steps, InsertionAnchor::After(issued.after_step_id))
+        .map_err(|_| PairedBlockError::StaleElseTarget)?;
+    let first_fresh = document.macros.iter()
+        .flat_map(|item| std::iter::once(item.id).chain(item.steps.iter().map(|step| step.id)))
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or(PairedBlockError::ElseIdExhausted)?;
+
+    // Stock direct insertion publishes an ID from document-wide repair.
+    // Keep only that ID and never publish repairs to existing rows or macros.
+    let mut allocation = document.clone();
+    allocation.macros[index].steps.insert(position, boundary_step(0, MkAction::Else));
+    super::repair_ids(&mut allocation);
+    let marker = allocation.macros[index].steps.remove(position);
+    if marker.id < first_fresh {
+        return Err(PairedBlockError::ElseIdExhausted);
+    }
+    let id = marker.id;
+    let mut candidate = steps.clone();
+    candidate.insert(position, marker);
+    let before = analyze_structure(steps);
+    let mut after = analyze_structure(&candidate);
+    let Some(branch) = after.blocks.iter_mut().find(|block| {
+        block.opener_id == issued.if_opener_id && block.else_marker == Some((id, position))
+    }) else {
+        return Err(PairedBlockError::InvalidStructure);
+    };
+    // The new Else is the only allowed structural change. A pre-existing,
+    // unrelated diagnostic may survive but must not be repaired or retargeted.
+    branch.else_marker = None;
+    if !same_structure(&before, &after) {
+        return Err(PairedBlockError::InvalidStructure);
+    }
+    document.macros[index].steps = candidate;
+    Ok(id)
+}
+
+fn last_step_id(document: &MkMacroDocument) -> u64 {
+    document.macros.iter().flat_map(|item| &item.steps).map(|step| step.id).max().unwrap_or(0)
+}
+
+fn boundary_step(id: u64, action: MkAction) -> MkStep {
+    MkStep {
+        id,
+        enabled: true,
+        breakpoint: false,
+        repeat: 1,
+        delay_after_ms: 0,
+        on_error: Default::default(),
+        metadata: Default::default(),
+        action,
+    }
+}
+
+fn commit_structural_candidate(
+    document: &mut MkMacroDocument,
+    mut candidate: MkMacroDocument,
+    macro_index: usize,
+) -> Result<(), PairedBlockError> {
+    // Evaluate the authored macro with real document references. Singleton
+    // compile would incorrectly report valid calls to sibling macros missing.
+    let macro_id = candidate.macros[macro_index].id;
+    if let Some(error) = super::validate_document(&candidate, None).into_iter().find(|diagnostic| {
+        diagnostic.macro_id == macro_id && diagnostic.severity == super::DiagnosticSeverity::Fatal
+    }) {
+        return Err(PairedBlockError::InvalidCandidate(error.message));
+    }
+    document.macros[macro_index].steps = std::mem::take(&mut candidate.macros[macro_index].steps);
+    Ok(())
+}
+
 fn insert_paired_block(
     document: &mut MkMacroDocument,
     macro_id: u64,
@@ -256,20 +418,9 @@ fn insert_paired_block(
     mut opener: MkStep,
     terminator: MkAction,
 ) -> Result<PairedBlockReceipt, PairedBlockError> {
-    let mut targets = document.macros.iter().enumerate()
-        .filter(|(_, item)| macro_id != 0 && item.id == macro_id);
-    let (macro_index, original) = targets.next().ok_or(PairedBlockError::InvalidMacro(macro_id))?;
-    if targets.next().is_some() {
-        return Err(PairedBlockError::InvalidMacro(macro_id));
-    }
-
-    let steps = &original.steps;
-    let structure = analyze_structure(steps);
-    if unique_ids(steps).is_err() || steps.iter().any(|step| step.id == 0)
-        || !structure.diagnostics.is_empty()
-    {
-        return Err(PairedBlockError::InvalidStructure);
-    }
+    let macro_index = exact_macro_index(document, macro_id)?;
+    let steps = &document.macros[macro_index].steps;
+    let structure = checked_structure(steps)?;
     let first = if let Some(first_id) = selected_step_ids.first() {
         steps.iter().position(|step| step.id == *first_id).ok_or(PairedBlockError::InvalidSelection)?
     } else {
@@ -292,33 +443,14 @@ fn insert_paired_block(
         return Err(PairedBlockError::InvalidStructure);
     }
 
-    let last_used = document.macros.iter().flat_map(|item| &item.steps)
-        .map(|step| step.id).max().unwrap_or(0);
-    let closer = last_used.checked_add(2).ok_or(PairedBlockError::IdExhausted)?;
+    let closer = last_step_id(document).checked_add(2).ok_or(PairedBlockError::IdExhausted)?;
     opener.id = closer - 1;
     let boundary_ids = [opener.id, closer];
-    let ending = MkStep {
-        id: closer,
-        enabled: true,
-        breakpoint: false,
-        repeat: 1,
-        delay_after_ms: 0,
-        on_error: Default::default(),
-        metadata: Default::default(),
-        action: terminator,
-    };
     let mut candidate = document.clone();
     let candidate_steps = &mut candidate.macros[macro_index].steps;
-    candidate_steps.insert(last, ending);
+    candidate_steps.insert(last, boundary_step(closer, terminator));
     candidate_steps.insert(first, opener);
-    // Evaluate the authored macro with real document references. Singleton
-    // compile would incorrectly report valid calls to sibling macros missing.
-    if let Some(error) = super::validate_document(&candidate, None).into_iter().find(|diagnostic| {
-        diagnostic.macro_id == macro_id && diagnostic.severity == super::DiagnosticSeverity::Fatal
-    }) {
-        return Err(PairedBlockError::InvalidCandidate(error.message));
-    }
-    document.macros[macro_index].steps = std::mem::take(&mut candidate.macros[macro_index].steps);
+    commit_structural_candidate(document, candidate, macro_index)?;
     Ok(PairedBlockReceipt { boundary_ids })
 }
 
@@ -1050,6 +1182,115 @@ mod tests {
 
     fn repeat_opener(count: u32) -> MkStep {
         step(987, MkAction::RepeatStart { count })
+    }
+
+    fn else_test_rows() -> Vec<MkStep> {
+        vec![
+            delay(80),
+            step(10, MkAction::If(MkCondition::All { conditions: vec![] })),
+            delay(70),
+            step(20, MkAction::RepeatStart { count: 2 }),
+            delay(30),
+            step(40, MkAction::RepeatEnd),
+            step(50, MkAction::WhileStart { condition: MkCondition::Any { conditions: vec![] } }),
+            delay(60),
+            step(61, MkAction::WhileEnd),
+            delay(62),
+            step(11, MkAction::EndIf),
+        ]
+    }
+
+    #[test]
+    fn else_inserts_after_the_last_physical_selection_and_preserves_existing_rows() {
+        let (mut document, macro_id) = repeat_document(else_test_rows());
+        let before = document.clone();
+        let selected = [80, 70, 40];
+        let target = else_insertion_target(&document.macros[0].steps, &selected).unwrap();
+        let id = insert_else(&mut document, macro_id, &selected, target).unwrap();
+        assert_eq!(id, 300_001);
+        assert_eq!(document.macros[0].steps[6], boundary_step(id, MkAction::Else));
+        let mut published = document.macros[0].steps.clone();
+        published.remove(6);
+        assert_eq!(published, before.macros[0].steps);
+        assert_eq!(document.macros[1], before.macros[1]);
+        assert_eq!(else_insertion_target(&document.macros[0].steps, &[id]), Err(PairedBlockError::InvalidElseTarget));
+    }
+
+    #[test]
+    fn else_uses_stock_macro_id_scope_without_repairing_or_validating_unrelated_rows() {
+        let (mut document, macro_id) = repeat_document(else_test_rows());
+        document.macros[1].id = 900_000;
+        document.macros[1].steps[0].id = 0;
+        document.macros[0].steps[0].action = MkAction::Break;
+        document.macros[0].steps.push(step(77, MkAction::WhileEnd));
+        let before = document.clone();
+        let target = else_insertion_target(&document.macros[0].steps, &[70]).unwrap();
+        let id = insert_else(&mut document, macro_id, &[70], target).unwrap();
+        assert_eq!(id, 900_001);
+        assert_eq!(document.macros[0].steps.remove(3), boundary_step(id, MkAction::Else));
+        assert_eq!(document, before);
+    }
+
+    #[test]
+    fn else_refuses_wrapped_allocation_after_an_earlier_repair_consumes_the_last_id() {
+        let (mut document, macro_id) = repeat_document(else_test_rows());
+        document.macros.swap(0, 1);
+        document.macros[0].id = u64::MAX - 1;
+        document.macros[0].steps[0].id = 0;
+        let before = document.clone();
+        let target = else_insertion_target(&document.macros[1].steps, &[70]).unwrap();
+        assert_eq!(insert_else(&mut document, macro_id, &[70], target), Err(PairedBlockError::ElseIdExhausted));
+        assert_eq!(document, before);
+    }
+
+    #[test]
+    fn else_rejects_open_inner_loops_stale_boundaries_and_overflow_atomically() {
+        let (mut document, macro_id) = repeat_document(else_test_rows());
+        let before = document.clone();
+        for invalid in [&[][..], &[80][..], &[30][..], &[60][..], &[11][..], &[70, 70][..], &[70, 80][..]] {
+            assert_eq!(else_insertion_target(&document.macros[0].steps, invalid), Err(PairedBlockError::InvalidElseTarget));
+        }
+        let issued = else_insertion_target(&document.macros[0].steps, &[70]).unwrap();
+        assert_eq!(insert_else(&mut document, macro_id, &[62], issued), Err(PairedBlockError::StaleElseTarget));
+        assert_eq!(document, before);
+        document.macros[1].steps[0].id = u64::MAX;
+        let before = document.clone();
+        assert_eq!(insert_else(&mut document, macro_id, &[70], issued), Err(PairedBlockError::ElseIdExhausted));
+        assert_eq!(document, before);
+    }
+
+    #[test]
+    fn while_block_appends_wraps_and_preserves_the_authored_condition() {
+        use crate::mkmacro::{MkCompareOp, MkValue};
+        let condition = MkCondition::Variable {
+            name: "score".into(),
+            op: MkCompareOp::Less,
+            value: MkValue::Number(3.0),
+        };
+        let mut opener = step(88, MkAction::WhileStart { condition });
+        opener.metadata.label = "Witness".into();
+        let (mut document, macro_id) = repeat_document(vec![delay(61)]);
+        let original_row = document.macros[0].steps[0].clone();
+        let append = insert_while_block(&mut document, macro_id, &[], opener.clone()).unwrap();
+        assert_eq!(append.boundary_ids, [300_001, 300_002]);
+        let wrap = insert_while_block(&mut document, macro_id, &[61], opener.clone()).unwrap();
+        assert_eq!(wrap.boundary_ids, [300_003, 300_004]);
+        let rows = &document.macros[0].steps;
+        opener.id = wrap.boundary_ids[0];
+        assert_eq!(rows[0], opener);
+        assert_eq!(rows[1], original_row);
+        assert_eq!(rows[2].action, MkAction::WhileEnd);
+        assert_eq!(rows[4].action, MkAction::WhileEnd);
+        let before = document.clone();
+        assert_eq!(
+            insert_while_block(&mut document, macro_id, &[append.boundary_ids[0]], opener),
+            Err(PairedBlockError::InvalidStructure),
+        );
+        assert_eq!(
+            insert_while_block(&mut document, macro_id, &[], repeat_opener(3)),
+            Err(PairedBlockError::InvalidWhileOpener),
+        );
+        assert_eq!(document, before);
     }
 
     #[test]

@@ -957,7 +957,7 @@ impl HostedUtility for super::mkmacro::Manager {
     fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
     fn open(&self) -> bool { self.open }
     fn rehosting(&self) -> bool { self.rehosting }
-    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> { self.begin_transfer(source) }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, cx: &mut Context<Self>) -> Result<Option<u64>, String> { self.begin_transfer(source, cx) }
     fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> { self.prepare_transfer(ticket, source, destination, window, cx) }
     fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> { self.commit_transfer(ticket, source, destination, window, cx) }
     fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: &mut Window, _: &mut Context<Self>) -> Result<(), String> { self.cancel_transfer(ticket, source); Ok(()) }
@@ -979,7 +979,7 @@ impl HostedUtility for super::mkmacro::Manager {
     fn fenced(&self) -> bool { super::mkmacro::Manager::fenced(self) }
     fn receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
     fn mounted(&self, id: WindowId, popout: bool) -> bool { super::mkmacro::Manager::mounted(self, id, popout) }
-    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, _: &mut Context<Self>) { self.replace_mount(host, native); }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, cx); }
     fn set_popout(&mut self, value: bool) { self.popout = value; }
     fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) { self.rehosting = value; cx.notify(); }
     fn set_error(&mut self, value: Option<String>) { self.presentation_error = value; }

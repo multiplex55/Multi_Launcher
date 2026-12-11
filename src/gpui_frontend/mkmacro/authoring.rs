@@ -42,10 +42,10 @@ impl Manager {
         choices[next].focus(window, cx);
     }
 
-    pub(super) fn authoring_unblocked(&self) -> bool {
+    pub(super) fn authoring_unblocked(&self, cx: &App) -> bool {
         !self.busy()
             && !self.fenced()
-            && self.child == Child::None
+            && !self.child_blocks_manager(cx)
             && !self.close_prompt
             && self.delete_confirmation.is_none()
             && self.folder_operation.is_none()
@@ -55,7 +55,7 @@ impl Manager {
         if self.preserves_numeric_text(cx) {
             return;
         }
-        let Some(id) = self.selected.filter(|_| self.authoring_unblocked()) else {
+        let Some(id) = self.selected.filter(|_| self.authoring_unblocked(cx)) else {
             return;
         };
         if !self.settle_playback_values(window, cx) {
@@ -79,7 +79,7 @@ impl Manager {
         if self.preserves_numeric_text(cx) {
             return;
         }
-        let Some(id) = self.selected.filter(|_| self.authoring_unblocked()) else {
+        let Some(id) = self.selected.filter(|_| self.authoring_unblocked(cx)) else {
             return;
         };
         let require_confirmation = self
@@ -100,7 +100,7 @@ impl Manager {
 
     fn delete_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected != Some(id)
-            || !self.authoring_unblocked()
+            || !self.authoring_unblocked(cx)
             || self.preserves_numeric_text(cx)
         {
             return;

@@ -259,7 +259,7 @@ impl<'a> InlineDiagnostics<'a> {
             table_epoch: view.step_table_epoch.clone(),
             result: self.result?.clone(),
         };
-        let disabled = !view.authoring_unblocked()
+        let disabled = !view.authoring_unblocked(cx)
             || view.preserves_numeric_text(cx)
             || view.pending_playback_value(cx);
         Some(div()
@@ -374,7 +374,7 @@ impl Manager {
             || !Arc::ptr_eq(&receipt.table_epoch, &self.step_table_epoch)
             || !self.live(&receipt.mount, window)
             || self.field_host != window.window_handle().window_id()
-            || !self.authoring_unblocked()
+            || !self.authoring_unblocked(cx)
             || window.has_active_dialog(cx)
             || window.has_active_prompt()
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
@@ -433,8 +433,8 @@ fn resolve_source(
 }
 
 impl Manager {
-    pub(super) fn can_refresh_environment(&self) -> bool {
-        self.authoring_unblocked()
+    pub(super) fn can_refresh_environment(&self, cx: &App) -> bool {
+        self.authoring_unblocked(cx)
             && self.store.is_some()
             && self.diagnostics.refresh.is_none()
             && !self.diagnostics.refreshing
@@ -455,7 +455,7 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_refresh_environment()
+        if !self.can_refresh_environment(cx)
             || !self.live(&self.mount, window)
             || self.field_host != window.window_handle().window_id()
             || !window.is_window_active()
@@ -585,7 +585,7 @@ impl Manager {
             || !Arc::ptr_eq(opening, &self.diagnostics.opening)
             || !self.live(mount, window)
             || self.field_host != window.window_handle().window_id()
-            || !self.authoring_unblocked()
+            || !self.authoring_unblocked(cx)
             || window.has_active_dialog(cx)
             || window.has_active_prompt()
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
@@ -648,7 +648,7 @@ impl Manager {
         let title = format!("Diagnostics ({})", result.rows.len());
         let mount = self.mount.clone();
         let header_mount = mount.clone();
-        let enabled = self.authoring_unblocked() && result.current(&self.draft);
+        let enabled = self.authoring_unblocked(cx) && result.current(&self.draft);
         let palette = appearance::current(cx).palette;
         let error = appearance::to_hsla(palette.error);
         let warning = appearance::to_hsla(palette.warning);
@@ -668,10 +668,10 @@ impl Manager {
                     .label(format!("{} {title}", if expanded { "▼" } else { "▶" }))
                     .accessibility_label(title)
                     .tab_stop(true)
-                    .disabled(!self.authoring_unblocked())
+                    .disabled(!self.authoring_unblocked(cx))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.live(&header_mount, window)
-                            && view.authoring_unblocked()
+                            && view.authoring_unblocked(cx)
                             && !window.has_active_dialog(cx)
                             && !window.has_active_prompt()
                             && view.diagnostics.expanded == expanded

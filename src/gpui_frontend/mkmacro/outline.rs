@@ -225,7 +225,7 @@ impl Manager {
     ) -> bool {
         self.live(mount, window)
             && self.field_host == window.window_handle().window_id()
-            && self.authoring_unblocked()
+            && self.authoring_unblocked(cx)
             && !window.has_active_dialog(cx)
             && !window.has_active_prompt()
             && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
@@ -333,7 +333,7 @@ impl Manager {
                 .child(toggle)
                 .into_any_element();
         }
-        let enabled = self.authoring_unblocked();
+        let enabled = self.authoring_unblocked(cx);
         let checked = self.outline.show_all;
         let mount = self.mount.clone();
         let checkbox_opening = self.outline.opening.clone();

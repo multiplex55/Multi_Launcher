@@ -560,7 +560,9 @@ impl Pane {
             receipt: self.receipt,
             draft,
         };
-        let border = appearance::to_hsla(appearance::current(cx).palette.control_border);
+        let palette = appearance::current(cx).palette;
+        let border = appearance::to_hsla(palette.control_border);
+        let text_fill = appearance::to_hsla(palette.window_surface);
         let mut panel = div()
             .id(("mkmacro-if-condition", node.id))
             .flex()
@@ -587,7 +589,9 @@ impl Pane {
                 value,
             } => {
                 panel = panel
-                    .p_1()
+                    .py(px(6.))
+                    .pl_1()
+                    .pr(px(7.))
                     .border_1()
                     .rounded(px(4.))
                     .border_color(border)
@@ -605,11 +609,12 @@ impl Pane {
                         cx,
                     ))
                     .child(
-                        Label::new("Variable name")
-                            .id("mkmacro-if-variable-label")
-                            .text_size(px(13.)),
+                        div().flex().flex_col()
+                            .child(Label::new("Variable name")
+                                .id("mkmacro-if-variable-label")
+                                .text_size(px(13.)))
+                            .child(condition_input(name, "Variable name", enabled).bg(text_fill)),
                     )
-                    .child(condition_input(name, "Variable name", enabled))
                     .child(condition_menu(
                         "mkmacro-if-comparison",
                         "Comparison",
@@ -637,13 +642,14 @@ impl Pane {
                         cx,
                     ))
                     .children(match value {
-                        Value::String(field) => Some(condition_value_input(field, 280., enabled)),
+                        Value::String(field) => Some(condition_value_input(
+                            condition_input(field, "Value", enabled).bg(text_fill), 280.,
+                        )),
                         Value::Number(field) => {
                             let digits = field.read(cx).value().as_str().chars().take(15).count();
                             Some(condition_value_input(
-                                field,
+                                Styled::h(condition_input(field, "Value", enabled), px(28.)),
                                 40. + 7. * digits.saturating_sub(3) as f32,
-                                enabled,
                             ))
                         }
                         Value::Point([x, y]) => Some(
@@ -710,7 +716,7 @@ impl Pane {
                 panel = panel.child(
                     div()
                         .ml(px(8.))
-                        .pl(px(8.))
+                        .pl(px(9.))
                         .min_w(px(0.))
                         .border_l_1()
                         .border_color(border)
@@ -722,8 +728,8 @@ impl Pane {
                     panel = panel.child(
                         div()
                             .id("mkmacro-if-children")
-                            .ml(px(8.))
-                            .pl(px(8.))
+                            .ml(px(if root { 10. } else { 8. }))
+                            .pl(px(if root { 10. } else { 9. }))
                             .min_w(px(0.))
                             .border_l_1()
                             .border_color(border)
@@ -782,12 +788,12 @@ impl Pane {
     }
 }
 
-fn condition_value_input(field: &Entity<InputState>, width: f32, enabled: bool) -> AnyElement {
+fn condition_value_input(input: Input, width: f32) -> AnyElement {
     div()
         .id("mkmacro-if-value")
         .flex()
         .items_center()
-        .gap_1()
+        .gap_2()
         .child(
             Label::new("Value")
                 .id("mkmacro-if-value-label")
@@ -797,7 +803,7 @@ fn condition_value_input(field: &Entity<InputState>, width: f32, enabled: bool) 
             div()
                 .w(px(width))
                 .min_w(px(0.))
-                .child(condition_input(field, "Value", enabled)),
+                .child(input),
         )
         .into_any_element()
 }

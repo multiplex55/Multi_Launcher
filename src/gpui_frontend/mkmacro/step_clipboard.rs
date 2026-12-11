@@ -97,7 +97,7 @@ impl Manager {
         if self.selected != Some(macro_id)
             || !self.live(&self.mount, window)
             || !window.is_window_active()
-            || !self.authoring_unblocked()
+            || !self.authoring_unblocked(cx)
             || self.preserves_numeric_text(cx)
             || self.pending_playback_value(cx)
             || window.has_active_dialog(cx)

@@ -1120,7 +1120,7 @@ impl Manager {
         self.open
             && self.mount.is_current()
             && self.selected().is_some()
-            && self.authoring_unblocked()
+            && self.authoring_unblocked(cx)
             && !self.preserves_numeric_text(cx)
             && !self.pending_playback_value(cx)
     }

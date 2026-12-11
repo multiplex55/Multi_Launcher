@@ -74,7 +74,7 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.authoring_unblocked() || self.baseline.is_none() || self.preserves_numeric_text(cx)
+        if !self.authoring_unblocked(cx) || self.baseline.is_none() || self.preserves_numeric_text(cx)
         {
             return;
         }
@@ -97,7 +97,7 @@ impl Manager {
         pending_number: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let blocked = self.baseline.is_none() || !self.authoring_unblocked() || pending_number;
+        let blocked = self.baseline.is_none() || !self.authoring_unblocked(cx) || pending_number;
         div()
             .flex()
             .flex_wrap()
@@ -121,7 +121,7 @@ impl Manager {
                     blocked,
                     cx,
                     |view, _, cx| {
-                        if !view.authoring_unblocked()
+                        if !view.authoring_unblocked(cx)
                             || view.baseline.is_none()
                             || view.preserves_numeric_text(cx)
                         {
@@ -146,7 +146,7 @@ impl Manager {
         cx: &mut Context<Self>,
     ) {
         if !self.live(mount, window)
-            || !self.authoring_unblocked()
+            || !self.authoring_unblocked(cx)
             || self.baseline.is_none()
             || self.preserves_numeric_text(cx)
             || window.has_active_dialog(cx)
@@ -184,7 +184,7 @@ impl Manager {
         self.live(mount, window)
             && !self.busy()
             && !self.close_prompt
-            && self.child == Child::None
+            && !self.child_blocks_manager(cx)
             && self.delete_confirmation.is_none()
             && !window.has_active_dialog(cx)
             && self
@@ -308,7 +308,7 @@ impl Manager {
             self.button(
                 ("mkmacro-folder-collapse", id),
                 format!("{} {title}", if collapsed { "▸" } else { "▾" }),
-                filtering || !self.authoring_unblocked(),
+                filtering || !self.authoring_unblocked(cx),
                 cx,
                 move |view, _, cx| {
                     if view.draft.folders.iter().any(|folder| folder.id == id)
@@ -322,7 +322,7 @@ impl Manager {
             .small()
             .accessibility_label(title.to_owned()),
         );
-        if !self.authoring_unblocked() || self.baseline.is_none() || self.preserves_numeric_text(cx)
+        if !self.authoring_unblocked(cx) || self.baseline.is_none() || self.preserves_numeric_text(cx)
         {
             return header.into_any_element();
         }

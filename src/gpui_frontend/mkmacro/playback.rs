@@ -171,7 +171,7 @@ impl Manager {
     }
 
     pub(super) fn start_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.authoring_unblocked()
+        if !self.authoring_unblocked(cx)
             || !self.rows_valid(cx)
             || self.selected().is_none_or(|item| !item.enabled)
         {
@@ -272,7 +272,7 @@ impl Manager {
                 }
                 view.baseline = Some(baseline);
                 let current = view.open && view.mount.matches(&mount) && mount.is_current()
-                    && view.authoring_unblocked() && view.selected == Some(id)
+                    && view.authoring_unblocked(cx) && view.selected == Some(id)
                     && view.selected().is_some_and(|item| item.enabled);
                 let result = match prepared {
                     Ok(prepared) if current => Some(prepared),

@@ -1,7 +1,7 @@
 use super::*;
 use multi_launcher::mkmacro::{
     analyze_structure,
-    editor_mutation::{MAX_REPEAT_BLOCK_COUNT, insert_if_block, insert_repeat_block},
+    editor_mutation::{MAX_REPEAT_BLOCK_COUNT, insert_if_block, insert_repeat_block, insert_while_block},
 };
 use std::collections::BTreeSet;
 
@@ -40,7 +40,7 @@ pub(super) fn authored_step(
     step
 }
 
-fn physical_selection(steps: &[MkStep], selected: &BTreeSet<u64>) -> Option<Vec<u64>> {
+pub(super) fn physical_selection(steps: &[MkStep], selected: &BTreeSet<u64>) -> Option<Vec<u64>> {
     let ids: Vec<_> = steps
         .iter()
         .filter(|step| selected.contains(&step.id))
@@ -153,6 +153,7 @@ impl Manager {
                 let insert = match intent.kind {
                     action_draft::Kind::Repeat => insert_repeat_block,
                     action_draft::Kind::If => insert_if_block,
+                    action_draft::Kind::While => insert_while_block,
                     _ => return Err("This action has no paired-block editor.".into()),
                 };
                 let receipt = insert(&mut candidate, owner, &physical_ids, opener)
