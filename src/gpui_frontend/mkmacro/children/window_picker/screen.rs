@@ -247,14 +247,18 @@ impl Picker {
 }
 
 #[cfg(windows)]
-fn pointed_identity(root: usize) -> Option<ForegroundIdentity> {
+pub(in crate::gpui_frontend::mkmacro::children) fn pointed_identity(
+    root: usize,
+) -> Option<ForegroundIdentity> {
     native_identity(windows::Win32::Foundation::HWND(
         root as *mut std::ffi::c_void,
     ))
 }
 
 #[cfg(not(windows))]
-fn pointed_identity(_: usize) -> Option<ForegroundIdentity> {
+pub(in crate::gpui_frontend::mkmacro::children) fn pointed_identity(
+    _: usize,
+) -> Option<ForegroundIdentity> {
     None
 }
 
@@ -262,7 +266,9 @@ fn pointed_window_disappeared() -> String {
     "The pointed window disappeared; move the pointer and retry".into()
 }
 
-fn selected_candidate(identity: ForegroundIdentity) -> Result<WindowCandidate, String> {
+pub(in crate::gpui_frontend::mkmacro::children) fn selected_candidate(
+    identity: ForegroundIdentity,
+) -> Result<WindowCandidate, String> {
     use multi_launcher::multi_manager::win::{
         window_class_name, window_executable, window_process_path, window_title,
     };

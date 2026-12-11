@@ -1,6 +1,13 @@
 use super::*;
-use action_draft::{CLICK_X, CLICK_Y, ClickTarget, DragEndpoint};
-use multi_launcher::mkmacro::MkPoint;
+use action_draft::{
+    CLICK_CLASS, CLICK_PROCESS, CLICK_REGEX, CLICK_TITLE, CLICK_X, CLICK_Y, ClickTarget,
+    DragEndpoint,
+};
+use multi_launcher::mkmacro::{
+    MkPoint, MkWindowMatcher,
+    windows::{WindowCandidate, candidate_matches},
+};
+use window_picker::{pointed_identity, selected_candidate};
 
 #[derive(Clone, Copy, Default)]
 struct Keys {
@@ -30,12 +37,18 @@ impl Keys {
         *self = current;
         action
     }
+
+    fn observe_for_picker(&mut self, current: Self, pending_match: bool) -> Option<PositionAction> {
+        self.observe(current)
+            .filter(|action| !pending_match || *action == PositionAction::Cancel)
+    }
 }
 
 #[derive(Clone, Copy)]
 enum CoordinateSpace {
     Screen,
     ActiveWindow(NativeWindow),
+    MatchedWindow,
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +86,20 @@ impl PositionSlot {
     }
 }
 
+struct MatcherReceipt {
+    fields: [Entity<InputState>; 4],
+    authored: [String; 4],
+    matcher: MkWindowMatcher,
+}
+
+const MATCHER_FIELDS: [usize; 4] = [CLICK_PROCESS, CLICK_TITLE, CLICK_REGEX, CLICK_CLASS];
+
+enum Capture {
+    WaitForMatch,
+    Ready(Result<MkPoint, String>),
+    Match { screen: MkPoint, owner: usize },
+}
+
 pub(super) struct PositionPicker {
     token: Arc<()>,
     mount: utility_mount::MountReceipt,
@@ -84,6 +111,8 @@ pub(super) struct PositionPicker {
     space: CoordinateSpace,
     x_y: [Entity<InputState>; 2],
     authored: [String; 2],
+    matcher: Option<MatcherReceipt>,
+    pending_match: bool,
     keys: Keys,
 }
 
@@ -106,6 +135,17 @@ impl PositionPicker {
                         && issued.read(cx).value().as_str() == expected.as_str()
                         && !issued.read(cx).has_active_composition()
                 })
+            && self.matcher.as_ref().is_none_or(|receipt| {
+                MATCHER_FIELDS
+                    .into_iter()
+                    .zip(&receipt.fields)
+                    .zip(&receipt.authored)
+                    .all(|((index, issued), expected)| {
+                        fields.get(offset + index) == Some(issued)
+                            && issued.read(cx).value().as_str() == expected.as_str()
+                            && !issued.read(cx).has_active_composition()
+                    })
+            })
     }
 
     fn current(&self, pane: &Pane, window: &mut Window, cx: &mut Context<Pane>) -> bool {
@@ -118,6 +158,7 @@ impl PositionPicker {
             && pane.native_host == Some(self.native)
             && native_window_is_valid(self.native)
             && pane.interactive(cx)
+            && pane.window_picker.is_none()
             && !window.has_active_dialog(cx)
             && !window.has_active_prompt()
             && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
@@ -157,6 +198,7 @@ impl Pane {
         let space = match target {
             ClickTarget::Screen => CoordinateSpace::Screen,
             ClickTarget::ActiveWindow => CoordinateSpace::ActiveWindow(native),
+            ClickTarget::MatchedWindow => CoordinateSpace::MatchedWindow,
             _ => return,
         };
         let Some(Editor {
@@ -176,6 +218,27 @@ impl Pane {
         let authored = x_y
             .each_ref()
             .map(|field| field.read(cx).value().to_string());
+        let matcher = if matches!(space, CoordinateSpace::MatchedWindow) {
+            let fields = MATCHER_FIELDS.map(|index| fields[start + index].clone());
+            let authored = fields
+                .each_ref()
+                .map(|field| field.read(cx).value().to_string());
+            let [process, title, title_regex, class] = authored
+                .each_ref()
+                .map(|text| (!text.is_empty()).then(|| text.clone()));
+            Some(MatcherReceipt {
+                fields,
+                authored,
+                matcher: MkWindowMatcher {
+                    process,
+                    title,
+                    title_regex,
+                    class,
+                },
+            })
+        } else {
+            None
+        };
         let token = Arc::new(());
         let picker = PositionPicker {
             token: token.clone(),
@@ -188,15 +251,15 @@ impl Pane {
             space,
             x_y,
             authored,
+            matcher,
+            pending_match: false,
             keys: key_state(),
         };
         if !picker.current(self, window, cx) {
             return;
         }
         self.position_picker = Some(picker);
-        if let Some(editor) = self.editor.as_mut() {
-            editor.error = None;
-        }
+        self.position_capture_error = None;
         self.focus.focus(window, cx);
         cx.notify();
 
@@ -255,8 +318,11 @@ impl Pane {
         let Some(picker) = self.position_picker.as_mut() else {
             return false;
         };
-        match picker.keys.observe(key_state()) {
-            None => true,
+        match picker
+            .keys
+            .observe_for_picker(key_state(), picker.pending_match)
+        {
+            None => return true,
             Some(PositionAction::ConfirmClick) => {
                 let sample = pointer_sample();
                 if sample
@@ -266,30 +332,32 @@ impl Pane {
                     // The host's GPUI mouse event owns every local click, including its chrome.
                     return true;
                 }
-                self.finish_position_picker(window, cx, |picker| {
-                    sample.and_then(|(screen, _)| match picker.space {
-                        CoordinateSpace::Screen => Ok(screen),
-                        CoordinateSpace::ActiveWindow(_) => {
-                            Err("The active window changed during position capture.".into())
-                        }
-                    })
+                self.finish_position_picker(window, cx, |picker| match sample {
+                    Ok((screen, owner)) => match picker.space {
+                        CoordinateSpace::ActiveWindow(_) => Capture::Ready(Err(
+                            "The active window changed during position capture.".into(),
+                        )),
+                        _ => capture_at(screen, owner, picker.space),
+                    },
+                    Err(error) => Capture::Ready(Err(error)),
                 });
-                false
             }
             Some(action) => {
                 self.finish_position_picker(window, cx, |picker| {
                     keyboard_position(action, picker.space)
                 });
-                false
             }
         }
+        self.position_picker
+            .as_ref()
+            .is_some_and(|picker| picker.pending_match && Arc::ptr_eq(&picker.token, token))
     }
 
     fn finish_position_picker(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        capture: impl FnOnce(&PositionPicker) -> Result<MkPoint, String>,
+        capture: impl FnOnce(&PositionPicker) -> Capture,
     ) -> bool {
         let Some(picker) = self.position_picker.take() else {
             return false;
@@ -298,22 +366,99 @@ impl Pane {
             cx.notify();
             return false;
         }
-        let result = capture(&picker);
-        if let Some(editor) = self.editor.as_mut() {
-            match result {
-                Ok(point) => {
-                    for (field, coordinate) in picker.x_y.iter().zip([point.x, point.y]) {
-                        field.update(cx, |input, cx| {
-                            input.set_value(coordinate.to_string(), window, cx)
-                        });
-                    }
-                    editor.error = None;
-                }
-                Err(error) => editor.error = Some(error),
+        match capture(&picker) {
+            Capture::WaitForMatch => self.position_picker = Some(picker),
+            Capture::Ready(result) => self.apply_position_result(picker, result, window, cx),
+            Capture::Match { screen, owner } => {
+                self.start_matched_position(picker, screen, owner, window, cx);
             }
         }
-        cx.notify();
         true
+    }
+
+    fn start_matched_position(
+        &mut self,
+        mut picker: PositionPicker,
+        screen: MkPoint,
+        owner: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(identity) = pointed_identity(owner) else {
+            self.apply_position_result(
+                picker,
+                Err("No pointed window is available".into()),
+                window,
+                cx,
+            );
+            return;
+        };
+        let Some(matcher) = picker
+            .matcher
+            .as_ref()
+            .map(|receipt| receipt.matcher.clone())
+        else {
+            return;
+        };
+        picker.pending_match = true;
+        let token = picker.token.clone();
+        let host = picker.host;
+        self.position_picker = Some(picker);
+        cx.spawn(async move |pane, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let candidate = selected_candidate(identity)?;
+                    let origin = client_origin(NativeWindow { identity })
+                        .ok_or("Could not determine the pointed window's client origin")?;
+                    matched_position(&matcher, &candidate, screen, origin)
+                })
+                .await;
+            let Some(pane) = pane.upgrade() else {
+                return;
+            };
+            if update_kit_window_content(host, &pane, cx, |pane, window, cx| {
+                if !pane.position_picker.as_ref().is_some_and(|picker| {
+                    picker.pending_match && Arc::ptr_eq(&picker.token, &token)
+                }) {
+                    return;
+                }
+                let result = result.and_then(|point| {
+                    (pointed_identity(identity.hwnd) == Some(identity))
+                        .then_some(point)
+                        .ok_or_else(|| {
+                            "The pointed window disappeared; move the pointer and retry".into()
+                        })
+                });
+                pane.finish_position_picker(window, cx, |_| Capture::Ready(result));
+            })
+            .is_err()
+            {
+                let _ = pane.update(cx, |pane, cx| pane.clear_position_picker(&token, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn apply_position_result(
+        &mut self,
+        picker: PositionPicker,
+        result: Result<MkPoint, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.position_capture_error = match result {
+            Ok(point) => {
+                for (field, coordinate) in picker.x_y.iter().zip([point.x, point.y]) {
+                    field.update(cx, |input, cx| {
+                        input.set_value(coordinate.to_string(), window, cx)
+                    });
+                }
+                None
+            }
+            Err(error) => Some(error),
+        };
+        cx.notify();
     }
 
     pub(super) fn position_picker_key(
@@ -336,7 +481,11 @@ impl Pane {
         };
         if !event.is_held {
             return self.finish_position_picker(window, cx, |picker| {
-                keyboard_position(action, picker.space)
+                if picker.pending_match && action != PositionAction::Cancel {
+                    Capture::WaitForMatch
+                } else {
+                    keyboard_position(action, picker.space)
+                }
             });
         }
         let current = self
@@ -369,19 +518,24 @@ impl Pane {
         }
         let scale = window.scale_factor();
         self.finish_position_picker(window, cx, |picker| {
+            if picker.pending_match {
+                return Capture::WaitForMatch;
+            }
             let client = MkPoint {
                 x: (f32::from(event.position.x) * scale).round() as i32,
                 y: (f32::from(event.position.y) * scale).round() as i32,
             };
-            let screen = client_origin(picker.native)
-                .and_then(|origin| {
-                    Some(MkPoint {
-                        x: origin.x.checked_add(client.x)?,
-                        y: origin.y.checked_add(client.y)?,
-                    })
+            let Some(screen) = client_origin(picker.native).and_then(|origin| {
+                Some(MkPoint {
+                    x: origin.x.checked_add(client.x)?,
+                    y: origin.y.checked_add(client.y)?,
                 })
-                .ok_or_else(|| "Could not determine the pointer's screen position.".to_owned())?;
-            resolve_position(screen, picker.space)
+            }) else {
+                return Capture::Ready(Err(
+                    "Could not determine the pointer's screen position.".into()
+                ));
+            };
+            capture_at(screen, picker.native.identity.hwnd, picker.space)
         })
     }
 
@@ -444,12 +598,34 @@ pub(super) fn pointer_and_escape_buttons() -> (bool, bool) {
     (keys.left, keys.escape)
 }
 
-fn keyboard_position(action: PositionAction, space: CoordinateSpace) -> Result<MkPoint, String> {
+fn keyboard_position(action: PositionAction, space: CoordinateSpace) -> Capture {
     if action == PositionAction::Cancel {
-        return Err("Position capture cancelled.".into());
+        return Capture::Ready(Err("Position capture cancelled.".into()));
     }
-    let (screen, _) = pointer_sample()?;
-    resolve_position(screen, space)
+    match pointer_sample() {
+        Ok((screen, owner)) => capture_at(screen, owner, space),
+        Err(error) => Capture::Ready(Err(error)),
+    }
+}
+
+fn capture_at(screen: MkPoint, owner: usize, space: CoordinateSpace) -> Capture {
+    match space {
+        CoordinateSpace::MatchedWindow => Capture::Match { screen, owner },
+        _ => Capture::Ready(resolve_position(screen, space)),
+    }
+}
+
+fn matched_position(
+    matcher: &MkWindowMatcher,
+    candidate: &WindowCandidate,
+    screen: MkPoint,
+    origin: MkPoint,
+) -> Result<MkPoint, String> {
+    if !candidate_matches(matcher, candidate).map_err(|error| error.to_string())? {
+        return Err("The pointed window does not match this target. Use Choose Window… to deliberately replace the matcher, then pick the position again".into());
+    }
+    checked_offset(screen, origin)
+        .ok_or_else(|| "The pointer is outside the supported coordinate range.".into())
 }
 
 #[cfg(windows)]
@@ -519,7 +695,39 @@ fn resolve_position(screen: MkPoint, space: CoordinateSpace) -> Result<MkPoint, 
 
 #[cfg(test)]
 mod tests {
-    use super::{Keys, MkPoint, PositionAction, checked_offset};
+    use super::{
+        Keys, MkPoint, MkWindowMatcher, PositionAction, WindowCandidate, checked_offset,
+        matched_position,
+    };
+
+    #[test]
+    fn matched_position_refuses_other_title_before_returning_coordinates() {
+        let matcher = MkWindowMatcher {
+            title: Some("fixture B".into()),
+            process: Some("fixture.exe".into()),
+            class: Some("FixtureWindow".into()),
+            ..MkWindowMatcher::default()
+        };
+        let mut candidate = WindowCandidate {
+            handle: 123,
+            title: "fixture A".into(),
+            executable: "fixture.exe".into(),
+            class_name: "FixtureWindow".into(),
+            process_path: String::new(),
+        };
+        let screen = MkPoint { x: 134, y: 118 };
+        let origin = MkPoint { x: 1, y: 31 };
+        let mut point = MkPoint { x: 31, y: -12 };
+        if let Ok(value) = matched_position(&matcher, &candidate, screen, origin) {
+            point = value;
+        }
+        assert_eq!(point, MkPoint { x: 31, y: -12 });
+        candidate.title = "fixture B".into();
+        assert_eq!(
+            matched_position(&matcher, &candidate, screen, origin),
+            Ok(MkPoint { x: 133, y: 87 })
+        );
+    }
 
     #[test]
     fn position_slots_reject_same_offset_from_a_different_action() {
@@ -574,6 +782,26 @@ mod tests {
             }),
             Some(PositionAction::ConfirmClick)
         );
+    }
+
+    #[test]
+    fn pending_match_ignores_confirmation_but_admits_global_escape() {
+        let mut keys = Keys::default();
+        let confirming = Keys {
+            left: true,
+            enter: true,
+            escape: false,
+        };
+        assert_eq!(keys.observe_for_picker(confirming, true), None);
+        let cancelling = Keys {
+            escape: true,
+            ..confirming
+        };
+        assert_eq!(
+            keys.observe_for_picker(cancelling, true),
+            Some(PositionAction::Cancel)
+        );
+        assert_eq!(keys.observe_for_picker(cancelling, true), None);
     }
 
     #[test]

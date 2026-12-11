@@ -4,6 +4,7 @@ use multi_launcher::mkmacro::{
 };
 
 mod screen;
+pub(super) use screen::{pointed_identity, selected_candidate};
 
 const WIDTH: f32 = 720.;
 const HEIGHT: f32 = 600.;

@@ -96,6 +96,7 @@ pub(in crate::gpui_frontend) struct Pane {
     click_matcher_observers: Vec<Subscription>,
     editor: Option<Editor>,
     position_picker: Option<position_picker::PositionPicker>,
+    position_capture_error: Option<String>,
     window_picker: Option<Entity<window_picker::Picker>>,
     rehost_button_bounds: Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     attached_frame_bounds: Rc<std::cell::Cell<Option<(MountIdentity, gpui::Bounds<gpui::Pixels>)>>>,
@@ -208,6 +209,7 @@ impl Pane {
             click_matcher_observers: Vec::new(),
             editor: None,
             position_picker: None,
+            position_capture_error: None,
             window_picker: None,
             rehost_button_bounds: Rc::default(),
             attached_frame_bounds: Rc::default(),
@@ -599,6 +601,7 @@ impl Pane {
     pub(in crate::gpui_frontend) fn retire(&mut self, cx: &mut Context<Self>) {
         let popup = self.popout.then_some(self.host);
         self.position_picker = None;
+        self.position_capture_error = None;
         self.owner.retire();
         if let Some(popup) = popup {
             cx.defer(move |app| {
@@ -1147,7 +1150,7 @@ impl Pane {
             .child(selector)
             .children(matcher)
             .children(point)
-            .when(matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow), |row| {
+            .when(matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow), |row| {
                 row.child(self.render_position_picker_button(position_picker::PositionSlot::Click, target, enabled, cx))
             })
             .child(Label::new("Button").id("mkmacro-click-button-label"))
@@ -1266,7 +1269,7 @@ impl Pane {
             .child(selector)
             .children(matcher)
             .children(point)
-            .when(matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow), |row| {
+            .when(matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow), |row| {
                 row.child(self.render_position_picker_button(position_picker::PositionSlot::Move, target, enabled, cx))
             })
             .child(Label::new("Movement").id("mkmacro-move-mode-label"))
@@ -1319,7 +1322,7 @@ impl Pane {
             if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow) {
                 row = row.child(Self::click_point_fields(values, enabled));
             }
-            if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow) {
+            if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow) {
                 row = row.child(self.render_position_picker_button(position_picker::PositionSlot::Drag(endpoint), target, enabled, cx));
             }
             panel = panel.child(row);
@@ -1385,6 +1388,7 @@ impl Pane {
                             }
                             _ => return,
                         }
+                        pane.position_capture_error = None;
                         editor.error = None;
                         cx.notify();
                     }
@@ -1607,12 +1611,23 @@ impl Pane {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .when(self.position_picker.is_some(), |panel| {
-                let warning = appearance::to_hsla(appearance::current(cx).palette.warning);
-                panel.child(div().flex().items_center().gap(px(5.0))
-                    .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(warning))
-                    .child(Label::new("Position capture: Move the mouse to the desired location. Left-click or press Enter to capture. Escape cancels.")
-                        .id("mkmacro-position-picker-help").text_sm().text_color(warning).flex_1().min_w(px(0.0)).whitespace_normal()))
+            .children({
+                let palette = appearance::current(cx).palette;
+                let status = if self.position_picker.is_some() {
+                    Some(("mkmacro-position-picker-help", palette.warning,
+                        "Position capture: Move the mouse to the desired location. Left-click or press Enter to capture. Escape cancels.".to_owned()))
+                } else {
+                    self.position_capture_error.as_ref().map(|error| {
+                        ("mkmacro-position-picker-error", palette.error, format!("Capture error: {error}"))
+                    })
+                };
+                status.map(|(id, color, text)| {
+                    let color = appearance::to_hsla(color);
+                    div().flex().items_center().gap(px(5.0))
+                        .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(color))
+                        .child(Label::new(text).id(id).text_sm().text_color(color)
+                            .flex_1().min_w(px(0.0)).whitespace_normal())
+                })
             })
             .child(self.annotations_fields(cx))
             .child(Label::new("Step settings").id("mkmacro-step-settings-label"))
@@ -2137,6 +2152,7 @@ impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.rehosting {
             self.position_picker = None;
+            self.position_capture_error = None;
         }
         if !self.in_host(window) {
             return Empty.into_any_element();
