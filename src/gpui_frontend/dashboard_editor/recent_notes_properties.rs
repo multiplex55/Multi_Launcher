@@ -370,6 +370,7 @@ impl Editor {
                     .items_center()
                     .gap_2()
                     .child(Label::new("Widget: recent_notes"))
+                    .child(settings_available(cx))
                     .child(reset),
             );
         let config = match result {

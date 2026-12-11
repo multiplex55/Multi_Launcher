@@ -174,6 +174,15 @@ pub(super) trait HostedUtility: Render + Sized + 'static {
     fn allow_native_close(&mut self, _: WindowId, cx: &mut Context<Self>) -> bool {
         !self.close_blocked(cx)
     }
+    fn allow_native_close_in_window(
+        &mut self,
+        id: WindowId,
+        _: Option<NativeWindow>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.allow_native_close(id, cx)
+    }
     fn activation_lost(&mut self, _: &mut Context<Self>) {}
     fn activated(&mut self, _: &mut Window, _: &mut Context<Self>) {}
     fn outer_scroll(&self) -> Option<ScrollHandle> { None }
@@ -2091,13 +2100,15 @@ impl HostedUtility for dashboard_editor::Editor {
         if !lost { return Ok(false); }
         self.recent_notes_recover_transfer(ticket, source, destination, window, cx)
     }
-    fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool {
-        if self.mounted(id, true) && self.blocks_close(cx) {
-            self.status = Some(dashboard_editor::WAIT.into());
-            cx.notify();
-            return false;
-        }
-        true
+    fn allow_native_close_in_window(
+        &mut self,
+        id: WindowId,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.defer_native_close(id, native, window, cx);
+        false
     }
     fn close_blocked(&self, cx: &App) -> bool { self.blocks_close(cx) }
     fn activation_lost(&mut self, _: &mut Context<Self>) { self.revoke(); }
@@ -3834,7 +3845,9 @@ impl RootWindow {
                                 {
                                     return false;
                                 }
-                                if view.rehosting() || !view.allow_native_close(local_id, cx) {
+                                if view.rehosting()
+                                    || !view.allow_native_close_in_window(local_id, actual_checked_host, window, cx)
+                                {
                                     return false;
                                 }
                                 let _ = view.root().update(cx, |root, cx| T::drain(root, cx, true));

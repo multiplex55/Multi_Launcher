@@ -223,15 +223,26 @@ impl SnippetFill {
         Some(session)
     }
 
-    pub(super) fn restore(&mut self, session: PromptSession, error: PromptError, cx: &mut Context<Self>) {
-        self.session = Some(session);
-        self.pending = false;
+    pub(super) fn refuse_stale_source(&mut self, mount: &utility_mount::MountReceipt, cx: &mut Context<Self>) {
+        if issued_mount_is_current(mount, &self.mount, true, self.open, self.pending) && self.session.is_some() {
+            self.set_copy_feedback(PromptError::StaleSnippet);
+            cx.notify();
+        }
+    }
+
+    fn set_copy_feedback(&mut self, error: PromptError) {
         self.feedback = Some(match error {
             PromptError::RequiredValueEmpty | PromptError::MissingValue => "Complete the required fields.",
             PromptError::StaleSnippet => "The saved snippet changed. Close and reopen it.",
             PromptError::Superseded => "The copy request was superseded. Try again.",
             _ => "Could not copy the snippet. Try again.",
         }.into());
+    }
+
+    pub(super) fn restore(&mut self, session: PromptSession, error: PromptError, cx: &mut Context<Self>) {
+        self.session = Some(session);
+        self.pending = false;
+        self.set_copy_feedback(error);
         for field in &self.fields {
             match &field.input {
                 FieldInput::Single(input) => input.update(cx, |input, cx| input.set_readonly(false, cx)),

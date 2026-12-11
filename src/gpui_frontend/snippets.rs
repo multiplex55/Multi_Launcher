@@ -2245,6 +2245,8 @@ impl RootWindow {
                     if effective.split_whitespace().next().is_some_and(|head| head.eq_ignore_ascii_case("cs")) {
                         root.refresh_launcher_results_with_viewport(query, false, cx);
                         cx.notify();
+                    } else if root.dashboard_needs_clipboard_snippets(cx) {
+                        cx.notify();
                     }
                 }).is_err() { break; }
             }

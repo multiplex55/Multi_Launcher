@@ -532,6 +532,7 @@ impl Editor {
                     .items_center()
                     .gap_2()
                     .child(Label::new("Widget: pinned_commands"))
+                    .child(settings_available(cx))
                     .child(
                         Button::new("dashboard-pinned-commands-reset")
                             .small()

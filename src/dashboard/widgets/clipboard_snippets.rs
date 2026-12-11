@@ -20,12 +20,12 @@ fn shorten_snippet_preview(preview: &str, max_chars: usize) -> String {
     }
 }
 
-fn snippet_button_label(snippet: &SnippetEntry) -> String {
+pub fn snippet_button_label(snippet: &SnippetEntry) -> String {
     let preview = shorten_snippet_preview(&snippet_preview_text(snippet), 40);
     format!("{}: {preview}", snippet.alias)
 }
 
-fn snippet_button_tooltip(snippet: &SnippetEntry) -> &str {
+pub fn snippet_button_tooltip(snippet: &SnippetEntry) -> &str {
     if snippet.hide_contents {
         HIDDEN_SNIPPET_TOOLTIP
     } else {
@@ -33,7 +33,7 @@ fn snippet_button_tooltip(snippet: &SnippetEntry) -> &str {
     }
 }
 
-fn snippet_widget_action(snippet: &SnippetEntry) -> WidgetAction {
+pub fn snippet_widget_action(snippet: &SnippetEntry) -> WidgetAction {
     WidgetAction {
         action: Action {
             label: snippet.alias.clone(),

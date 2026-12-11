@@ -257,6 +257,7 @@ impl Editor {
         &self,
         token: SlotToken,
         disabled: bool,
+        native_fill: Option<gpui::Hsla>,
     ) -> Option<impl IntoElement + use<>> {
         let field = self
             .slot_labels
@@ -267,7 +268,7 @@ impl Editor {
                 .flex()
                 .items_center()
                 .min_w(px(78.))
-                .max_w(px(172.))
+                .max_w(px(320.))
                 .flex_1()
                 .gap(px(4.))
                 .child(
@@ -277,13 +278,17 @@ impl Editor {
                             .flex_shrink_0(),
                 )
                 .child(
-                    div().flex_1().min_w(px(48.)).child(
-                        Input::new(&field.input)
+                    div().flex_1().min_w(px(48.)).max_w(px(280.)).child({
+                        let input = Input::new(&field.input)
                             .small()
                             .h(px(24.))
                             .aria_label("Slot identifier")
-                            .readonly(disabled),
-                    ),
+                            .readonly(disabled);
+                        match native_fill {
+                            Some(fill) => input.bg(fill),
+                            None => input,
+                        }
+                    }),
                 ),
         )
     }

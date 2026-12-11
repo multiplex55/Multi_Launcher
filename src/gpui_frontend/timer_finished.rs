@@ -1,15 +1,17 @@
 //! Passive, attached presentation for the latest completed Timer/Alarm.
 use super::*;
+use multi_launcher::plugins::timer_session::{CompletionRead, TimerSession};
 
 pub(super) const KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::TimerFinished;
 
 const SESSION_EPOCH: u64 = 1;
 const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 420.0,
-    height: 156.0,
+    width: 340.0,
+    height: 108.0,
 };
-const TITLE_HEIGHT: f32 = 34.0;
+const TITLE_HEIGHT: f32 = 43.0;
+const BODY_INSET: f32 = 8.0;
 
 struct Alert {
     revision: u64,
@@ -29,10 +31,17 @@ struct FocusOrigin {
     visibility_revision: u64,
 }
 
+struct RecentProjection {
+    session: std::sync::Weak<TimerSession>,
+    messages: Arc<[String]>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     current: Option<Alert>,
     capability_enabled: bool,
+    recent_limit: Option<usize>,
+    recent: Option<RecentProjection>,
     revision: u64,
     focus: Option<FocusHandle>,
     focus_origin: Option<FocusOrigin>,
@@ -46,9 +55,58 @@ impl State {
         }
     }
 
-    pub(super) fn capability_reenabled(&mut self, enabled: bool) -> bool {
-        let previous = std::mem::replace(&mut self.capability_enabled, enabled);
-        enabled && !previous
+    pub(super) fn capability_changed(&mut self, enabled: bool) -> bool {
+        std::mem::replace(&mut self.capability_enabled, enabled) != enabled
+    }
+
+    pub(super) fn set_recent_limit(&mut self, limit: Option<usize>) -> bool {
+        if self.recent_limit == limit {
+            return false;
+        }
+        self.recent_limit = limit;
+        if limit.is_none() {
+            self.recent = None;
+        }
+        true
+    }
+
+    pub(super) fn completion_read(&self) -> Option<CompletionRead> {
+        if self.capability_enabled {
+            Some(CompletionRead::Drain)
+        } else {
+            self.recent_limit.map(CompletionRead::Recent)
+        }
+    }
+
+    /// Return whether the existing wake loop must retry a contended read.
+    pub(super) fn settle_completion(
+        &mut self,
+        session: &Arc<TimerSession>,
+        read: CompletionRead,
+        messages: Option<Vec<String>>,
+    ) -> bool {
+        let Some(messages) = messages else {
+            return true;
+        };
+        match read {
+            CompletionRead::Drain => {
+                self.recent = None;
+                self.receive_batch(messages);
+            }
+            CompletionRead::Recent(_) => {
+                self.recent = Some(RecentProjection {
+                    session: Arc::downgrade(session),
+                    messages: Arc::from(messages),
+                });
+            }
+        }
+        false
+    }
+
+    pub(super) fn recent_messages(&self, session: &Arc<TimerSession>) -> Option<Arc<[String]>> {
+        self.recent.as_ref()
+            .filter(|recent| recent.session.as_ptr() == Arc::as_ptr(session))
+            .map(|recent| recent.messages.clone())
     }
 
     fn present(&mut self, message: String) {
@@ -210,7 +268,7 @@ pub(super) fn sync_floating_mount(
     cx: &mut Context<RootWindow>,
 ) {
     let enabled = root.timer_completion_dialog_enabled();
-    if root.timer_finished.capability_reenabled(enabled) {
+    if root.timer_finished.capability_changed(enabled) {
         root.timer_wake.notify();
     }
     if !root.timer_finished.owns_focus(window, cx) {
@@ -241,12 +299,8 @@ pub(super) fn render_current_frame(
         return None;
     }
 
-    let available = root
-        .root_body_viewport
-        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
-    let fitted = root
-        .floating_workspace
-        .fitted_rect(KEY, DEFAULT_SIZE, available)?;
+    let fitted = root.floating_workspace.fit_client_window(KEY, DEFAULT_SIZE, None)?;
+    let workspace_origin = root.root_scroll.bounds().origin;
     let title_capture = root.floating_workspace.reserve_capture(
         KEY,
         mount,
@@ -258,6 +312,7 @@ pub(super) fn render_current_frame(
         revision,
         mount,
         fitted,
+        workspace_origin,
         title_capture,
         message,
         scroll,
@@ -273,6 +328,7 @@ fn render_frame(
     revision: u64,
     mount: floating_workspace::MountIdentity,
     fitted: floating_workspace::FittedFloatingRect,
+    workspace_origin: Point<Pixels>,
     capture: floating_workspace::PointerCapturePayload,
     message: String,
     message_scroll: ScrollHandle,
@@ -299,9 +355,8 @@ fn render_frame(
         .items_center()
         .w_full()
         .h(px(TITLE_HEIGHT))
-        .px(px(metrics.panel_padding))
-        .gap_2()
-        .bg(appearance::to_hsla(palette.panel_surface))
+        .px(px(4.0))
+        .bg(appearance::to_hsla(palette.control_active_fill))
         .text_color(appearance::to_hsla(palette.primary_text))
         .child(
             div()
@@ -312,6 +367,8 @@ fn render_frame(
                 .flex_1()
                 .h_full()
                 .items_center()
+                .justify_center()
+                .pl(px(28.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |root, event: &MouseDownEvent, window, cx| {
@@ -329,7 +386,9 @@ fn render_frame(
         )
         .child(
             Button::new("timer-finished-close")
-                .label("Close")
+                .child(Label::new("×").id("timer-finished-close-glyph").text_size(px(20.0)))
+                .accessibility_label("Close Timer Finished")
+                .small().ghost().w(px(28.0)).h(px(28.0)).px_0()
                 .on_click(cx.listener(move |root, _, window, cx| {
                     dismiss(root, revision, mount, window, cx);
                 })),
@@ -342,9 +401,9 @@ fn render_frame(
         .min_h(px(0.0))
         .min_w(px(0.0))
         .justify_between()
-        .gap_2()
-        .px(px(metrics.panel_padding))
-        .py(px(metrics.panel_padding))
+        .gap(px(2.0))
+        .px(px(BODY_INSET))
+        .py(px(BODY_INSET))
         .child(
             div()
                 .id(("timer-finished-message", mount.generation))
@@ -355,12 +414,12 @@ fn render_frame(
                 .overflow_y_scroll()
                 .track_scroll(&message_scroll)
                 .on_scroll(|_, _, cx| cx.stop_propagation())
-                .child(Label::new(message).w_full()),
+                .child(Label::new(message).text_sm().w_full()),
         )
         .child(
-            div().flex_shrink_0().w_full().flex().justify_end().child(
+            div().flex_shrink_0().w_full().flex().child(
                 Button::new("timer-finished-ok")
-                    .label("OK")
+                    .label("OK").small().h(px(28.0))
                     .on_click(cx.listener(move |root, _, window, cx| {
                         dismiss(root, revision, mount, window, cx);
                     })),
@@ -369,8 +428,8 @@ fn render_frame(
     floating_workspace::floating_frame(
         SharedString::from("timer-finished-frame"),
         SharedString::from("Timer Finished"),
-        fitted,
-        appearance::to_hsla(palette.panel_surface),
+        fitted.relative_to(workspace_origin),
+        appearance::to_hsla(palette.window_surface),
         appearance::to_hsla(if focused {
             palette.focus
         } else {
@@ -493,7 +552,9 @@ fn dismiss(
 
 #[cfg(test)]
 mod tests {
-    use super::State;
+    use super::{CompletionRead, State, TimerSession};
+    use multi_launcher::platform::app_data::AppDataRoot;
+    use std::sync::Arc;
 
     #[test]
     fn timer_finished_coalesces_batch_and_rejects_stale_dismiss() {
@@ -513,24 +574,65 @@ mod tests {
     }
 
     #[test]
+    fn timer_recent_projection_retries_without_losing_rows_and_clears_on_drain() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let session = Arc::new(TimerSession::start(root.clone(), Arc::new(|| {})).unwrap());
+        let mut state = State::default();
+        assert_eq!(state.completion_read(), None);
+        assert!(state.set_recent_limit(Some(2)));
+        assert!(!state.set_recent_limit(Some(2)));
+        let recent = CompletionRead::Recent(2);
+        assert_eq!(state.completion_read(), Some(recent));
+        assert!(!state.settle_completion(&session, recent, Some(vec!["recent".into()])));
+        assert!(state.settle_completion(&session, recent, None));
+        assert_eq!(state.recent_messages(&session).unwrap()[0], "recent");
+        assert!(!state.settle_completion(&session, recent, Some(Vec::new())));
+        assert!(state.recent_messages(&session).unwrap().is_empty());
+
+        assert!(!state.settle_completion(&session, recent, Some(vec!["pending".into()])));
+        assert!(state.capability_changed(true));
+        assert_eq!(state.completion_read(), Some(CompletionRead::Drain));
+        assert!(state.settle_completion(&session, CompletionRead::Drain, None));
+        assert!(state.current().is_none());
+        assert!(!state.settle_completion(&session, CompletionRead::Drain, Some(vec!["older".into(), "pending".into()])));
+        assert!(state.recent_messages(&session).is_none());
+        let (revision, message, _) = state.current().unwrap();
+        assert_eq!(message, "pending");
+        assert!(state.dismiss(revision));
+        assert!(!state.settle_completion(&session, CompletionRead::Drain, Some(Vec::new())));
+        assert!(state.current().is_none());
+
+        assert!(state.capability_changed(false));
+        assert!(!state.settle_completion(&session, recent, Some(vec!["old session".into()])));
+        session.shutdown().unwrap();
+        let next = Arc::new(TimerSession::start(root, Arc::new(|| {})).unwrap());
+        assert!(state.recent_messages(&next).is_none());
+        assert!(state.set_recent_limit(None));
+        assert!(state.recent.is_none());
+        assert_eq!(state.completion_read(), None);
+        next.shutdown().unwrap();
+    }
+
+    #[test]
     fn timer_finished_capability_reenable_requests_a_drain_without_replacing_current_alert() {
         let mut state = State::default();
-        assert!(state.capability_reenabled(true));
-        assert!(!state.capability_reenabled(true));
+        assert!(state.capability_changed(true));
+        assert!(!state.capability_changed(true));
         state.receive_batch(vec!["currently displayed".into()]);
         let (displayed_revision, _, _) = state.current().unwrap();
 
-        assert!(!state.capability_reenabled(false));
+        assert!(state.capability_changed(false));
         let (current_revision, current_message, _) = state.current().unwrap();
         assert_eq!(current_revision, displayed_revision);
         assert_eq!(current_message, "currently displayed");
         assert!(state.dismiss(displayed_revision));
         assert!(state.current().is_none());
 
-        assert!(!state.capability_reenabled(false));
+        assert!(!state.capability_changed(false));
         assert!(state.current().is_none());
-        assert!(state.capability_reenabled(true));
-        assert!(!state.capability_reenabled(true));
+        assert!(state.capability_changed(true));
+        assert!(!state.capability_changed(true));
         assert!(state.current().is_none());
         state.receive_batch(vec!["pending old".into(), "pending latest".into()]);
         let (reenabled_revision, message, _) = state.current().unwrap();

@@ -311,6 +311,7 @@ impl Editor {
             .child(Label::new("Settings").id("todo-settings-heading"))
             .child(div().flex().items_center().gap_2()
                 .child(Label::new("Widget: todo").id("todo-widget-label"))
+                    .child(settings_available(cx))
                 .child(Button::new("dashboard-todo-properties-reset").small().label("Reset to defaults")
                     .disabled(disabled).on_click(cx.listener(move |view, _, window, cx| {
                         if view.mount_is_current(&mount) && view.revision == revision {

@@ -55,7 +55,10 @@ pub use active_timers::{ActiveTimersConfig, ActiveTimersWidget};
 pub use browser_tabs::BrowserTabsWidget;
 pub use calendar::CalendarWidget;
 pub use clipboard_recent::ClipboardRecentWidget;
-pub use clipboard_snippets::ClipboardSnippetsWidget;
+pub use clipboard_snippets::{
+    ClipboardSnippetsConfig, ClipboardSnippetsWidget, snippet_button_label, snippet_button_tooltip,
+    snippet_widget_action,
+};
 pub use command_history::CommandHistoryWidget;
 pub use context_links::ContextLinksWidget;
 pub use diagnostics::DiagnosticsWidget;

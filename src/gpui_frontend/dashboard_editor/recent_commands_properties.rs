@@ -315,6 +315,7 @@ impl Editor {
                     .items_center()
                     .gap_2()
                     .child(Label::new("Widget: recent_commands"))
+                    .child(settings_available(cx))
                     .child(
                         Button::new("dashboard-recent-commands-reset")
                             .small()

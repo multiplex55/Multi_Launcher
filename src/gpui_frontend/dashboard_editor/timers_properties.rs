@@ -363,6 +363,7 @@ impl Editor {
                     .items_center()
                     .gap_2()
                     .child(Label::new("Widget: timers"))
+                    .child(settings_available(cx))
                     .child(
                         Button::new("dashboard-timers-reset")
                             .small()

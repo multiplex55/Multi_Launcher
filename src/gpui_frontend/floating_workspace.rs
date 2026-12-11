@@ -216,6 +216,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::TodoQuickAdd
                 | FloatingWindowKey::TempfileCreate
                 | FloatingWindowKey::DashboardEditor
+                | FloatingWindowKey::TimerFinished
         )
     }
 
@@ -259,6 +260,25 @@ impl FloatingWorkspace {
             let (x, y) = match key {
                 FloatingWindowKey::PluginEditor => (0.0, 16.0),
                 FloatingWindowKey::MouseGestureSettings => (16.0, 16.0),
+                FloatingWindowKey::TimerFinished => {
+                    let initial = (16.0, 16.0);
+                    let plugin = self.windows.iter().find(|window| {
+                        window.key == FloatingWindowKey::PluginEditor && window.mount.is_some()
+                    }).and_then(|window| window.client_rect);
+                    if let Some(plugin) = plugin.filter(|plugin| {
+                        plugin.x < initial.0 + preferred.width && plugin.x + plugin.width > initial.0
+                            && plugin.y < initial.1 + preferred.height && plugin.y + plugin.height > initial.1
+                    }) {
+                        let below = plugin.y + plugin.height + 16.0;
+                        if below + preferred.height <= available.height {
+                            (initial.0, below)
+                        } else {
+                            automatic_client_position(available, visible)
+                        }
+                    } else {
+                        initial
+                    }
+                }
                 _ => automatic_client_position(available, visible),
             };
             self.windows[index].x = x;
@@ -979,6 +999,31 @@ mod tests {
             generation,
             session_epoch: 12,
         }
+    }
+
+    #[test]
+    fn timer_finished_client_placement_is_compact_and_avoids_plugin_settings() {
+        let viewport = AppliedWindowSize { width: 1516.0, height: 906.0 };
+        let alert = FloatingWindowKey::TimerFinished;
+        let plugin = FloatingWindowKey::PluginEditor;
+        let alert_size = PreferredWindowSize { width: 340.0, height: 108.0 };
+        let plugin_size = PreferredWindowSize { width: 1516.0, height: 440.0 };
+        let mut workspace = FloatingWorkspace::default();
+        workspace.set_client_viewport(viewport);
+        workspace.mount_preserving_focus(alert, mount(1));
+        let ordinary = workspace.fit_client_window(alert, alert_size, None).unwrap().fitted;
+        assert_eq!((ordinary.x, ordinary.y, ordinary.width, ordinary.height), (16.0, 16.0, 340.0, 108.0));
+        workspace.retire(alert);
+
+        workspace.mount(plugin, mount(2));
+        workspace.fit_client_window(plugin, plugin_size, None).unwrap();
+        workspace.mount_preserving_focus(alert, mount(3));
+        let below = workspace.fit_client_window(alert, alert_size, None).unwrap().fitted;
+        assert_eq!((below.x, below.y), (16.0, 472.0));
+        assert_eq!(workspace.focused_window(), Some(plugin));
+        workspace.retire(plugin);
+        workspace.mount_preserving_focus(alert, mount(4));
+        assert_eq!(workspace.fit_client_window(alert, alert_size, None).unwrap().fitted, below);
     }
 
     #[test]

@@ -1418,12 +1418,20 @@ pub(crate) fn start_session_timer_if(
     )
 }
 
-pub(crate) fn cancel_session_entry(path: &str, id: u64, generation: u64) -> anyhow::Result<bool> {
+pub(crate) fn cancel_session_entry_if(
+    path: &str,
+    id: u64,
+    generation: u64,
+    current: impl Fn() -> bool,
+    claim: impl Fn() -> bool,
+) -> anyhow::Result<bool> {
     let _completion = TIMER_COMPLETION_LOCK.lock().map_err(|_| anyhow::anyhow!("timer completion unavailable"))?;
     let mut timers = ACTIVE_TIMERS.lock().map_err(|_| anyhow::anyhow!("timer state unavailable"))?;
     let Some(entry) = timers.get(&id).filter(|entry| entry.generation == generation) else { return Ok(false); };
     if entry.persist {
-        save_session_alarms(path, &timers, None, Some(id))?;
+        save_session_alarms_if(path, &timers, None, Some(id), current, claim)?;
+    } else {
+        anyhow::ensure!(current() && claim() && current(), "Timer request was superseded");
     }
     timers.remove(&id);
     TIMER_MANAGER.remove(id);

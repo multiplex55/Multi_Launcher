@@ -55,6 +55,33 @@ impl CommandBus {
         };
         super::handlers::checked_timer_start_outcome(&invocation, raw_query, preserve_command, preferences, result)
     }
+    /// Account for an exact Timer card action after the session mutation settles.
+    pub fn complete_checked_dashboard_timer_action(
+        &self,
+        operation: crate::plugins::timer_session::DashboardTimerAction,
+        action: &Action,
+        preferences: LauncherRunPreferences,
+        result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        let command = Command::Timer(operation.command());
+        if action != &operation.action() || super::parse_action(action).ok() != Some(command.clone()) {
+            return Err(CommandError::new("launcher", "Invalid checked Dashboard Timer action"));
+        }
+        let invocation = CommandInvocation {
+            command,
+            original_action: action.clone(),
+            query_override: Some(operation.query().into()),
+            source: ActivationSource::Dashboard,
+        };
+        let mut outcome = handle_checked_headless_effect(preferences, &invocation, result)?;
+        if !preferences.clear_query_after_run {
+            outcome.query = super::QueryPolicy::Set(operation.query().into());
+        }
+        outcome.search = true;
+        outcome.invalidate_results = true;
+        Ok(outcome)
+    }
+
     /// Complete an atomically committed checked History clear without repeating its effect.
     pub fn complete_checked_history_clear(&self, action: &Action, source: ActivationSource,
         preferences: LauncherRunPreferences, result: anyhow::Result<()>) -> Result<CommandOutcome, CommandError> {
@@ -568,6 +595,24 @@ mod tests {
             &forged, ActivationSource::Enter, preferences,
             Ok(CheckedTempClearOutcome::Cleared { removed: 3 }),
         ).is_err());
+    }
+
+    #[test]
+    fn checked_dashboard_timer_action_uses_stock_accounting_and_query() {
+        use crate::plugins::timer_session::DashboardTimerAction;
+        let preferences = LauncherRunPreferences { clear_query_after_run: false, hide_after_run: false, refocus: true };
+        for operation in [DashboardTimerAction::Pause(2), DashboardTimerAction::Cancel(1)] {
+            let action = operation.action();
+            let outcome = CommandBus.complete_checked_dashboard_timer_action(operation, &action, preferences, Ok(())).unwrap();
+            assert_eq!(outcome.query, crate::commands::QueryPolicy::Set(operation.query().into()));
+            assert_eq!(outcome.history, crate::commands::HistoryPolicy::Record);
+            assert_eq!(outcome.toasts, [crate::commands::ToastPolicy::Launched(action.label.clone())]);
+            assert!(outcome.search && outcome.invalidate_results);
+            assert!(CommandBus.complete_checked_dashboard_timer_action(operation, &action, preferences, Err(anyhow::anyhow!("stale"))).is_err());
+            let mut forged = action;
+            forged.label = "Other timer".into();
+            assert!(CommandBus.complete_checked_dashboard_timer_action(operation, &forged, preferences, Ok(())).is_err());
+        }
     }
 
     #[test]

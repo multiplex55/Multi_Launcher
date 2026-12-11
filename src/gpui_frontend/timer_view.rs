@@ -1,7 +1,7 @@
 //! Retained timer form and exact session completion presentation.
 use super::*;
 use multi_launcher::plugin::Plugin;
-use multi_launcher::plugins::timer_session::{CompletionRead, TimerKind, TimerRow, TimerSession};
+use multi_launcher::plugins::timer_session::{TimerKind, TimerRow, TimerSession};
 mod picker;
 mod floating;
 pub(super) const WAIT: &str = "Wait for the Timer or Alarm operation to finish.";
@@ -1793,6 +1793,9 @@ impl RootWindow {
                 };
                 let result = restore.lock().ok().and_then(|mut value| value.take());
                 let retry = root.update(cx, |root, cx| {
+                    if !root.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, &session)) {
+                        return None;
+                    }
                     if let Some(Err(error)) = result {
                         root.restart_status = Some(format!("Could not restore alarms: {error}"));
                     }
@@ -1806,28 +1809,22 @@ impl RootWindow {
                     // Check and consume in the same UI turn so a Settings
                     // capability change cannot invalidate a worker's decision.
                     let enabled = root.timer_completion_dialog_enabled();
-                    root.timer_finished.capability_reenabled(enabled);
-                    let retry = if enabled && !busy.load(Ordering::Acquire) {
-                        match session.try_completion_messages(CompletionRead::Drain) {
-                            Some(messages) => {
-                                root.timer_finished.receive_batch(messages);
-                                false
-                            }
-                            None => true,
-                        }
-                    } else {
-                        false
-                    };
+                    root.timer_finished.capability_changed(enabled);
+                    let retry = !busy.load(Ordering::Acquire)
+                        && root.timer_finished.completion_read().is_some_and(|read| {
+                            let messages = session.try_completion_messages(read);
+                            root.timer_finished.settle_completion(&session, read, messages)
+                        });
                     if let Some(view) = &root.timer_view {
                         view.update(cx, |_, cx| cx.notify());
                     }
                     cx.notify();
-                    retry
+                    Some(retry)
                 });
                 match retry {
-                    Err(_) => break,
-                    Ok(false) => {}
-                    Ok(true) => {
+                    Err(_) | Ok(None) => break,
+                    Ok(Some(false)) => {}
+                    Ok(Some(true)) => {
                         cx.background_executor().timer(Duration::from_millis(16)).await;
                         wake.notify();
                     }
@@ -2051,7 +2048,7 @@ mod tests {
     #[test]
     fn pending_pause_retains_exact_painted_row_and_button_identity() {
         let row = TimerRow { id: 42, generation: 7, label: "Timer".into(),
-            remaining: Duration::from_secs(60), kind: TimerKind::Countdown, paused: false };
+            remaining: Duration::from_secs(60), start_ts: 1_900_000_000, kind: TimerKind::Countdown, paused: false };
         let mut painted = vec![row.clone()];
         let pending = displayed_rows(true, true, &mut painted, || panic!("busy must not sample the session"));
         assert_eq!(pending, vec![row.clone()]);

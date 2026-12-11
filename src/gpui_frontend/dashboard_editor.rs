@@ -1,6 +1,6 @@
 //! Attached editor for the canonical checked Dashboard draft.
 use super::*;
-use gpui_kit::base::Selectable;
+use gpui_kit::base::{Selectable, StyledExt};
 use multi_launcher::dashboard::checked_editor::{DashboardDraft, DashboardPlacementProblem, SaveError, SlotToken};
 use multi_launcher::dashboard::config::GridConfig;
 use multi_launcher::dashboard::placement::{Placement, PlacementOutcome, SplitDirection};
@@ -22,6 +22,8 @@ pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 420.0,
 };
 const ATTACHED_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize { width: 448.0, height: 420.0 };
+const EDITOR_CONTENT_MAX_WIDTH: f32 = 900.0;
+const EDITOR_BODY_PADDING: f32 = 8.0;
 const ATTACHED_TITLE_HEIGHT: f32 = 43.0;
 const ATTACHED_COMPACT_TITLE: PreferredWindowSize = PreferredWindowSize {
     width: 223.0,
@@ -1027,6 +1029,61 @@ impl Editor {
         });
         cx.notify();
     }
+    pub(super) fn defer_native_close(
+        &self,
+        id: WindowId,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(authority) = self.host_authority(cx).filter(|authority| {
+            authority.popout && authority.window == id && Some(authority.native) == native
+                && self.mounted(id, true) && window.window_handle().window_id() == id
+        }) else {
+            return;
+        };
+        let editor = cx.weak_entity();
+        window.defer(cx, move |window, app| {
+            if window.has_active_dialog(app)
+                || checked_native_window(window).ok().flatten() != Some(authority.native)
+            {
+                return;
+            }
+            let _ = editor.update(app, |view, cx| {
+                if view.rehosting || !view.mounted(id, true) || !view.mount_is_current(&authority.mount)
+                    || view.host_native != Some(authority.native)
+                {
+                    return;
+                }
+                let editor_id = cx.entity().entity_id();
+                if !view.root.upgrade().is_some_and(|root| {
+                    let root = root.read(cx);
+                    !root.restart_admission.is_fenced()
+                        && root.dashboard_editor.as_ref().is_some_and(|current| current.entity_id() == editor_id)
+                        && root.dashboard_editor_popup.as_ref().is_some_and(|popup| {
+                            popup.window.window_id() == id && popup.native == Some(authority.native)
+                        })
+                }) {
+                    return;
+                }
+                if view.recent_notes_tag_is_composing(window, cx) {
+                    view.status = Some("Finish composing the Dashboard property before closing.".into());
+                    cx.notify();
+                } else if window.is_window_active() && authority.owns(view, window) {
+                    view.close(window, cx);
+                } else if !view.blocks_close(cx) {
+                    // The native request can outlive activation. An exact
+                    // clean window can close without taking foreground.
+                    view.finish_close(window, cx);
+                } else if !view.busy {
+                    // A dirty inactive window cannot affirm a discard.
+                    view.status = Some(WAIT.into());
+                    cx.notify();
+                }
+            });
+        });
+    }
+
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
@@ -1092,18 +1149,31 @@ impl Editor {
         let focused = self.owns_focus(window, cx);
         self.last_closed_mount = Some(self.mount.clone());
         self.last_close_owned_focus = focused;
+        let native_host = self.popout.then_some((self.host.window_id(), self.host_native));
+        let closing_mount = self.mount.clone();
+        let _ = self.root.update(cx, |root, cx| {
+            if let Some((id, Some(native))) = native_host
+                && root.dashboard_editor_popup.as_ref().is_some_and(|popup| {
+                    popup.window.window_id() == id && popup.native == Some(native)
+                        && popup.geometry.as_ref().is_some_and(|geometry| {
+                            geometry.receipt.is_current() && geometry.receipt.matches(&closing_mount)
+                        })
+                })
+            {
+                // The geometry observer can only deliver while its mount is current.
+                root.drain_dashboard_editor_geometry(cx, true);
+            }
+            root.floating_workspace.unmount(FLOATING_KEY);
+            if root.restart_status.as_deref() == Some(WAIT) {
+                root.restart_status = None;
+            }
+        });
         self.open = false;
         self.preview_pointer = None;
         self.owner.retire();
         self.draft = None;
         self.dirty = false;
         self.unverified = false;
-        let _ = self.root.update(cx, |root, _| {
-            root.floating_workspace.unmount(FLOATING_KEY);
-            if root.restart_status.as_deref() == Some(WAIT) {
-                root.restart_status = None;
-            }
-        });
         if self.popout {
             window.defer(cx, |window, _| window.remove_window());
         } else if focused {
@@ -1493,7 +1563,10 @@ impl Editor {
             .id("dashboard-editor-slots")
             .flex()
             .flex_col()
-            .gap_2();
+            .gap(px(4.0));
+        let palette = appearance::current(cx).palette;
+        let outline = appearance::to_hsla(palette.selection_border);
+        let divider = appearance::to_hsla(palette.control_border);
         for (index, slot) in slots.iter().enumerate() {
             let token = slot.token;
             let receipt = self.mount.clone();
@@ -1503,6 +1576,8 @@ impl Editor {
             let conflict = conflicting.contains(&token);
             let disclosure = receipt.clone();
             let label = slot.label.as_deref().filter(|label| !label.is_empty()).unwrap_or(&slot.widget);
+            let ordinal = self.preview_ordinals.get(&token).copied().unwrap_or(index + 1);
+            let marker = format!("{}S{ordinal}{}", if selected { "* " } else { "" }, if conflict { " !" } else { "" });
             let identity = div().flex().items_center().flex_1().min_w(px(142.0)).gap(px(4.0))
                 .child(Button::new(SharedString::from(format!("dashboard-editor-disclosure-{token:?}")))
                     .label(if expanded { "▼" } else { "▶" })
@@ -1522,12 +1597,14 @@ impl Editor {
                         view.persist_presentation(cx);
                         cx.notify();
                     })))
-                .child(Label::new(format!("S{}{}", index + 1, if conflict { " !" } else { "" }))
-                    .id("dashboard-slot-marker").text_sm().flex_shrink_0()
-                    .when(conflict, |label| label.text_color(appearance::to_hsla(appearance::current(cx).palette.error))))
-                .child(Label::new(label.to_owned()).id("dashboard-slot-title").text_sm()
-                    .flex_1().min_w_0().max_w(px(120.0)).truncate())
-                .children(self.slot_label_control(token, disabled));
+                .child(Label::new(marker).id("dashboard-slot-marker").text_sm().font_semibold().flex_shrink_0()
+                    .when(conflict, |label| label.text_color(appearance::to_hsla(palette.error))))
+                .child(Label::new(slot.preview_label()).id("dashboard-slot-title").text_sm()
+                    .w(px(120.0)).min_w_0().truncate()
+                    .when(selected, |label| label.font_semibold()))
+                .children(self.slot_label_control(
+                    token, disabled, self.popout.then(|| appearance::to_hsla(palette.window_surface)),
+                ));
             let mut actions = div().flex().items_center().flex_wrap().flex_shrink_0().max_w_full().gap(px(4.0));
             if self.show_swap {
                 actions = actions
@@ -1552,12 +1629,15 @@ impl Editor {
                         }
                     })));
             }
-            let header = div().flex().items_center().flex_wrap().gap(px(4.0))
+            let header = div().id("dashboard-slot-header").flex().items_center().flex_wrap().gap(px(4.0))
+                .rounded(px(2.0)).border_1().border_color(gpui::transparent_black())
+                .hover(move |style| style.border_color(outline))
                 .child(identity).child(actions);
             let section = div().id(SharedString::from(format!("dashboard-slot-section-{token:?}")))
                 .flex().flex_col().gap_1().child(header)
                 .when(expanded, |section| {
                     section.child(self.slot_controls(slot, disabled, cx))
+                        .pb(px(7.0)).border_b_1().border_color(divider)
                 });
             list = list.child(section);
         }
@@ -1585,7 +1665,7 @@ impl Editor {
         let source = self.swap;
         Button::new("dashboard-editor-swap")
             .label(if source == Some(token) { "Swap source" } else if source.is_some() { "Swap with source" } else { "Swap" })
-            .small().h(px(28.0)).px(px(5.0)).selected(source == Some(token)).disabled(disabled)
+            .small().ghost().h(px(28.0)).px(px(5.0)).selected(source == Some(token)).disabled(disabled)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if !view.show_swap || view.swap != source
                     || !view.slot_control_current(token, &receipt, epoch, window, cx)
@@ -2184,11 +2264,19 @@ impl PreviewGrid {
     }
 }
 
+fn settings_available(cx: &App) -> Div {
+    let success = appearance::to_hsla(appearance::current(cx).palette.success);
+    div().flex().items_center().gap(px(6.0))
+        .child(div().size(px(7.0)).rounded_full().bg(success))
+        .child(Label::new("Settings available").id("dashboard-settings-available").text_sm().text_color(success))
+}
+
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_slot_labels(window, cx);
         let mut panel = div()
             .id("dashboard-editor-controls")
+            .w_full().max_w(px(EDITOR_CONTENT_MAX_WIDTH + 2.0 * EDITOR_BODY_PADDING)).self_start()
             .track_scroll(&self.body_scroll)
             .flex()
             .flex_1()
@@ -2196,7 +2284,7 @@ impl Render for Editor {
             .min_h(px(0.0))
             .overflow_y_scroll()
             .gap(px(6.0))
-            .px_2().pt(px(4.0)).pb_2();
+            .px(px(EDITOR_BODY_PADDING)).pt(px(4.0)).pb_2();
         if let Some(snapshot) = self.draft.as_ref().and_then(|draft| {
             draft.try_lock().ok().map(|draft| PaintedDraft {
                 grid: draft.grid().clone(),
@@ -2265,6 +2353,9 @@ impl Render for Editor {
             .id("dashboard-editor")
             .role(Role::Group)
             .aria_label("Dashboard Editor")
+            .when(self.popout, |surface| {
+                surface.bg(appearance::to_hsla(appearance::current(cx).palette.panel_surface))
+            })
             .track_focus(&self.focus)
             .flex()
             .flex_col()

@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::dashboard::config::{DashboardConfig, OverflowMode};
 use multi_launcher::dashboard::widgets::{
-    FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, QuickToolsWidget, RecentCommandsConfig, RecentNoteRow, RecentNotesConfig,
+    ClipboardSnippetsConfig, FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, QuickToolsWidget, RecentCommandsConfig, RecentNoteRow, RecentNotesConfig,
     TempfilesConfig, project_recent_notes,
     recent_note_modified_ts,
 };
@@ -17,6 +17,8 @@ mod tempfiles;
 mod recent_commands;
 mod pinned_commands;
 mod frequent_commands;
+mod clipboard_snippets;
+pub(super) use clipboard_snippets::Origin as ClipboardSnippetOrigin;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
 pub(super) use pinned_commands::DocumentOrigin as PinnedDocumentOrigin;
 pub(super) use tempfiles::Origin as TempfilesOrigin;
@@ -39,6 +41,7 @@ pub(super) enum SlotIdentity {
 #[derive(Clone, Debug)]
 pub(super) enum Widget {
     Timers(ActiveTimersConfig),
+    ClipboardSnippets(ClipboardSnippetsConfig),
     RecentNotes(RecentNotesConfig),
     RecentCommands(RecentCommandsConfig),
     PinnedCommands(PinnedCommandsConfig),
@@ -168,6 +171,15 @@ fn matching_tool(
             })
 }
 
+fn timer_recent_limit(slots: &[Slot]) -> Option<usize> {
+    slots.iter().filter_map(|slot| match &slot.widget {
+        // The stock heading appears for a nonempty queue even if a raw
+        // configured count of zero hides its rows.
+        Widget::Timers(config) if config.show_completed_recently => Some(config.count.max(1)),
+        _ => None,
+    }).max()
+}
+
 fn running_rows(
     rows: &[multi_launcher::plugins::timer_session::TimerRow],
     count: usize,
@@ -216,6 +228,9 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
         .filter_map(|slot| {
             let widget = match slot.widget.as_str() {
                 "timers" => Widget::Timers(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "clipboard_snippets" => Widget::ClipboardSnippets(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
                 "recent_notes" => Widget::RecentNotes(
@@ -306,6 +321,26 @@ pub(super) struct Source {
     wake: Arc<HashWakeSignal>,
     sender: SyncSender<()>,
     worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Clone)]
+pub(super) struct TimerActionOrigin {
+    source: Arc<Source>,
+    slot: SlotIdentity,
+    generation: u64,
+    epoch: u64,
+    revision: u64,
+}
+
+impl TimerActionOrigin {
+    pub(super) fn layout_current(&self) -> bool {
+        self.source.claim(|snapshot| {
+            snapshot.generation == self.generation
+                && snapshot.slots.iter().any(|slot| {
+                    slot.identity == self.slot && matches!(&slot.widget, Widget::Timers(_))
+                })
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -774,6 +809,17 @@ impl RootWindow {
         self.dashboard_ui.tempfiles.cancel_pending();
     }
 
+    pub(super) fn dashboard_timer_origin_current(
+        &self,
+        origin: &TimerActionOrigin,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.dashboard_action_current(
+            origin.generation, &origin.slot, origin.epoch, origin.revision, window, cx,
+        ) && origin.layout_current()
+    }
+
     fn dashboard_action_current(
         &self,
         generation: u64,
@@ -898,6 +944,7 @@ impl RootWindow {
             .iter()
             .any(|slot| matches!(&slot.widget, Widget::Timers(_)));
         if has_timers
+            && !self.timer_busy.load(Ordering::Acquire)
             && let Some(rows) = self
                 .timer_session
                 .as_ref()
@@ -907,16 +954,9 @@ impl RootWindow {
         }
         let running = running_rows(&self.dashboard_timer_rows, usize::MAX);
         let recent_timers = if self.timer_completion_dialog_enabled() {
-            Vec::new()
+            None
         } else {
-            let limit = snapshot.slots.iter().filter_map(|slot| match &slot.widget {
-                Widget::Timers(config) if config.show_completed_recently => Some(config.count.max(1)),
-                _ => None,
-            }).max();
-            self.timer_session.as_ref().zip(limit).and_then(|(session, limit)| {
-                use multi_launcher::plugins::timer_session::CompletionRead;
-                session.try_completion_messages(CompletionRead::Recent(limit))
-            }).unwrap_or_default()
+            self.timer_session.as_ref().and_then(|session| self.timer_finished.recent_messages(session))
         };
         if has_timers && !running.is_empty() && self.root_visibility.visible.load(Ordering::Acquire)
         {
@@ -962,11 +1002,11 @@ impl RootWindow {
         entries.sort_by_key(|(_, slot)| (slot.row, slot.col));
         for (slot_index, slot) in entries {
             let card_width = width * slot.col_span as f32 / columns;
-            let command_card = matches!(
+            let framed_card = matches!(
                 &slot.widget,
-                Widget::RecentCommands(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
+                Widget::RecentCommands(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_) | Widget::ClipboardSnippets(_)
             );
-            let command_heading = command_card.then(|| match &slot.identity {
+            let card_heading = framed_card.then(|| match &slot.identity {
                 SlotIdentity::Id { id, .. } => id.clone(),
                 SlotIdentity::Position { widget, row, col, .. } => {
                     format!("{widget} ({row}, {col})")
@@ -986,15 +1026,15 @@ impl RootWindow {
                 .border_color(border)
                 .rounded_sm()
                 .p_1()
-                .when(command_card, |card| card.px(px(6.0)).pt(px(10.0)))
+                .when(framed_card, |card| card.px(px(6.0)).pt(px(10.0)))
                 .flex()
                 .flex_col()
                 .gap_1()
                 .min_h(px(0.0))
                 .min_w(px(0.0))
-                .when(command_card, |card| card.overflow_hidden())
-                .when(!command_card, |card| card.overflow_y_scroll());
-            card = card.when_some(command_heading, |card, heading| {
+                .when(framed_card, |card| card.overflow_hidden())
+                .when(!framed_card, |card| card.overflow_y_scroll());
+            card = card.when_some(card_heading, |card, heading| {
                 card.child(
                     div()
                         .flex_shrink_0()
@@ -1004,6 +1044,13 @@ impl RootWindow {
                 )
             });
             match &slot.widget {
+                Widget::ClipboardSnippets(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index).child(
+                        self.dashboard_clipboard_snippets_tile(slot, config, generation, epoch, revision, cx),
+                    ));
+                }
                 Widget::Todo(_) => {
                     live_slots.insert(slot.identity.clone());
                     card = card.child(todo::TodoCard::new(cx.weak_entity(), slot.clone(), snapshot.generation, epoch, revision));
@@ -1092,16 +1139,40 @@ impl RootWindow {
                         card = card.child(Label::new("No running timers"));
                     }
                     for timer in running.iter().take(config.count) {
+                        use multi_launcher::plugins::timer_session::{DashboardTimerAction, TimerKind};
                         let time = format_remaining(timer.remaining);
-                        card =
-                            card.child(Label::new(format!("{} – {} left", timer.label, time)).id(
-                                SharedString::from(format!(
-                                    "dashboard-timer-{slot_index}-{}",
-                                    timer.id
-                                )),
-                            ));
+                        let origin = TimerActionOrigin {
+                            source: self.dashboard_source.clone(),
+                            slot: slot.identity.clone(),
+                            generation,
+                            epoch,
+                            revision,
+                        };
+                        let button = |operation, caption: &'static str| {
+                            let origin = origin.clone();
+                            let generation = timer.generation;
+                            Button::new(SharedString::from(format!(
+                                "dashboard-timer-{slot_index}-{}-{generation}-{caption}", timer.id,
+                            )))
+                            .label(caption).small()
+                            .on_click(cx.listener(move |root, _, window, cx| {
+                                root.start_dashboard_timer_action(operation, generation, origin.clone(), window, cx);
+                            }))
+                        };
+                        let mut row = div()
+                            .id(SharedString::from(format!("dashboard-timer-{slot_index}-{}", timer.id)))
+                            .flex().items_center().gap_x(px(4.0))
+                            .child(Label::new(format!("{} – {time} left", timer.label)))
+                            .child(Label::new(multi_launcher::plugins::timer::format_ts(timer.start_ts))
+                                .text_size(px(metrics.small_text_size)));
+                        if timer.kind == TimerKind::Countdown {
+                            row = row.child(button(DashboardTimerAction::Pause(timer.id), "Pause"));
+                        }
+                        card = card.child(row.child(button(DashboardTimerAction::Cancel(timer.id), "Cancel")));
                     }
-                    if config.show_completed_recently && !recent_timers.is_empty() {
+                    if config.show_completed_recently
+                        && let Some(recent_timers) = recent_timers.as_ref().filter(|messages| !messages.is_empty())
+                    {
                         card = card.child(
                             div().flex().flex_col().gap_1().border_t_1().border_color(border).pt_1()
                                 .child(Label::new("Recently completed"))
@@ -1240,15 +1311,29 @@ impl RootWindow {
         body.child(grid).into_any_element()
     }
 
+    fn refresh_dashboard_timer_recent_limit(&mut self) {
+        let settings = &self.dashboard_source.settings;
+        let limit = if settings.enabled && settings.show_when_query_empty {
+            self.dashboard_source.snapshot().and_then(|snapshot| timer_recent_limit(&snapshot.slots))
+        } else {
+            None
+        };
+        if self.timer_finished.set_recent_limit(limit) && !self.timer_completion_dialog_enabled() {
+            self.timer_wake.notify();
+        }
+    }
+
     pub(super) fn start_dashboard_wake(
         &mut self,
         wake: Arc<HashWakeSignal>,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_dashboard_timer_recent_limit();
         cx.spawn(async move |root, cx| {
             while wake.wait().await {
                 let Ok(editor) = root.update(cx, |root, cx| {
                     root.refresh_dashboard_recent_notes(false, cx);
+                    root.refresh_dashboard_timer_recent_limit();
                     cx.notify();
                     root.dashboard_editor.as_ref().and_then(|editor| {
                         let view = editor.read(cx);
@@ -1449,6 +1534,20 @@ mod tests {
     }
 
     #[test]
+    fn timer_recent_limit_uses_largest_opted_in_card_and_zero_count_heading() {
+        let timer = |count, show_completed_recently| super::Slot {
+            identity: SlotIdentity::Position { widget: "timers".into(), row: 0, col: 0, occurrence: 0 },
+            widget: Widget::Timers(super::ActiveTimersConfig { count, show_completed_recently }),
+            overflow: Default::default(),
+            row: 0, col: 0, row_span: 1, col_span: 1,
+        };
+        assert_eq!(super::timer_recent_limit(&[]), None);
+        assert_eq!(super::timer_recent_limit(&[timer(16, false)]), None);
+        assert_eq!(super::timer_recent_limit(&[timer(0, true)]), Some(1));
+        assert_eq!(super::timer_recent_limit(&[timer(1, true), timer(8, true), timer(16, false)]), Some(8));
+    }
+
+    #[test]
     fn timer_projection_filters_sorts_caps_and_formats() {
         use multi_launcher::plugins::timer_session::{TimerKind, TimerRow};
         let row = |id, seconds, paused| TimerRow {
@@ -1456,6 +1555,7 @@ mod tests {
             generation: 1,
             label: id.to_string(),
             remaining: std::time::Duration::from_secs(seconds),
+            start_ts: 1_900_000_000 + id,
             kind: TimerKind::Countdown,
             paused,
         };
@@ -1465,6 +1565,7 @@ mod tests {
             selected.iter().map(|row| row.id).collect::<Vec<_>>(),
             vec![3]
         );
+        assert_eq!(selected[0].start_ts, 1_900_000_003);
         assert_eq!(format_remaining(selected[0].remaining), "01:05");
         assert_eq!(format_remaining(rows[0].remaining), "01:01:41");
     }
