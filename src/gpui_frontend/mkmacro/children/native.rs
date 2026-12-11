@@ -179,7 +179,11 @@ impl Pane {
 
     fn inputs(&self) -> Vec<Entity<InputState>> {
         if let Some(delay) = &self.editor {
-            delay.fields.to_vec()
+            let mut fields = delay.fields.clone();
+            if let Some(condition) = &delay.condition {
+                fields.extend(condition.inputs());
+            }
+            fields
         } else {
             self.filter.iter().cloned().collect()
         }
@@ -379,7 +383,12 @@ impl Pane {
             }
         }
         if let Some(delay) = self.editor.as_mut() {
-            delay.fields = adopted;
+            let field_count = delay.fields.len();
+            let mut adopted = adopted.into_iter();
+            delay.fields = adopted.by_ref().take(field_count).collect();
+            if let Some(condition) = delay.condition.as_mut() {
+                condition.adopt_inputs(adopted);
+            }
             delay.text = adopted_text;
             if let Some(comment) = adopted_comment {
                 delay.comment = comment;

@@ -4,6 +4,7 @@ use floating_workspace::{
 };
 
 mod native;
+mod condition;
 mod repeat_form;
 mod position_picker;
 mod region;
@@ -65,7 +66,8 @@ impl Receipt {
 struct Editor {
     payload: action_draft::Payload,
     payload_field_count: usize,
-    repeat_intent: Option<repeat_authoring::Intent>,
+    block_intent: Option<repeat_authoring::Intent>,
+    condition: Option<condition::Tree>,
     fields: Vec<Entity<InputState>>,
     text: Option<Entity<TextareaState>>,
     comment: Entity<TextareaState>,
@@ -258,7 +260,7 @@ impl Pane {
         payload: action_draft::Payload,
         common: step_fields::Common,
         settings: action_draft::StepSettings,
-        repeat_intent: Option<repeat_authoring::Intent>,
+        block_intent: Option<repeat_authoring::Intent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -273,6 +275,10 @@ impl Pane {
             }))
         } else {
             None
+        };
+        let condition = match &payload {
+            action_draft::Payload::If(condition) => Some(condition::Tree::new(condition.clone(), window, cx)),
+            _ => None,
         };
         let comment = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -297,7 +303,8 @@ impl Pane {
         pane.editor = Some(Editor {
             payload,
             payload_field_count,
-            repeat_intent,
+            block_intent,
+            condition,
             fields,
             text,
             comment,
@@ -417,8 +424,10 @@ impl Pane {
             return Empty.into_any_element();
         };
         let enabled = self.interactive(cx);
-        let compact = self.compact_repeat_form();
-        let separator = appearance::to_hsla(appearance::current(cx).palette.control_border);
+        let compact = self.compact_block_form();
+        let palette = appearance::current(cx).palette;
+        let separator = appearance::to_hsla(palette.control_border);
+        let field_fill = appearance::to_hsla(palette.window_surface);
         let label_index = editor.payload_field_count;
         let bookmarked = editor.settings.metadata.bookmarked;
         let owner = cx.weak_entity();
@@ -458,7 +467,7 @@ impl Pane {
                             Input::new(&editor.fields[label_index])
                                 .aria_label("Label")
                                 .disabled(!enabled)
-                                .when(compact, |input| Styled::h(input.small().text_size(px(13.)), px(24.))),
+                                .when(compact, |input| Styled::h(input.small().text_size(px(13.)).bg(field_fill), px(24.))),
                         ),
                     )
                     .child(
@@ -501,7 +510,7 @@ impl Pane {
                         Textarea::new(&editor.comment)
                             .aria_label("Comment")
                             .disabled(!enabled)
-                            .when(compact, |textarea| Styled::h(textarea.small().text_size(px(13.)), px(64.))),
+                            .when(compact, |textarea| Styled::h(textarea.small().text_size(px(13.)).bg(field_fill), px(64.))),
                     ),
             );
         if compact {
@@ -562,7 +571,7 @@ impl Pane {
             MkErrorPolicy::Retry(retry) => Some(retry.clone()),
             MkErrorPolicy::Stop | MkErrorPolicy::Continue => None,
         };
-        if self.compact_repeat_form() {
+        if self.compact_block_form() {
             return div().flex().flex_col().gap_1()
                 .child(self.compact_repeat_error_policy(cx))
                 .children(current_retry.map(|retry| Label::new(format!(
@@ -680,8 +689,8 @@ impl Pane {
                 }
                 match action {
                     Action::Open(kind) => manager.begin_action(None, kind, window, cx),
-                    Action::Apply(payload, common, settings, repeat_intent) => {
-                        if let Err(error) = manager.apply_action(receipt, payload, common, settings, repeat_intent, cx) {
+                    Action::Apply(payload, common, settings, block_intent) => {
+                        if let Err(error) = manager.apply_action(receipt, payload, common, settings, block_intent, cx) {
                             if let Some(pane) = manager.action_editor.as_ref() {
                                 pane.update(cx, |pane, cx| {
                                     if let Some(editor) = pane.editor.as_mut() {
@@ -741,20 +750,23 @@ impl Pane {
             .collect::<Vec<_>>();
         let label_index = editor.payload_field_count;
         let repeat_index = label_index + 1;
-        let action = if let Some(text) = &editor.text {
-            editor.payload.compose_text(text.read(cx).value().as_str())
+        let action = if let Some(condition) = &editor.condition {
+            condition.compose(cx).map(MkAction::If)
+        } else if let Some(text) = &editor.text {
+            editor.payload.compose_text(text.read(cx).value().as_str()).map_err(str::to_owned)
         } else {
             let payload_values = values[..editor.payload_field_count]
                 .iter()
                 .map(|value| value.as_str())
                 .collect::<Vec<_>>();
-            editor.payload.compose(payload_values)
+            editor.payload.compose(payload_values).map_err(str::to_owned)
         };
         let result = action.and_then(|payload| {
             step_fields::Common::parse(
                 values[repeat_index].as_str(),
                 values[repeat_index + 1].as_str(),
             )
+            .map_err(str::to_owned)
             .map(|common| {
                 let mut settings = editor.settings.clone();
                 settings.metadata.label = values[label_index].to_string();
@@ -762,10 +774,10 @@ impl Pane {
                 (payload, common, settings)
             })
         });
-        let repeat_intent = editor.repeat_intent.clone();
+        let block_intent = editor.block_intent.clone();
         match result {
             Ok((payload, common, settings)) => {
-                self.deliver(Action::Apply(payload, common, settings, repeat_intent), window, cx)
+                self.deliver(Action::Apply(payload, common, settings, block_intent), window, cx)
             }
             Err(error) => {
                 editor.error = Some(error.into());
@@ -1584,7 +1596,7 @@ impl Pane {
             return Empty.into_any_element();
         };
         let disabled = !self.interactive(cx);
-        let compact = self.compact_repeat_form();
+        let compact = self.compact_block_form();
         let field = |index: usize, label: &'static str, cx: &App| {
             let digits = delay.fields[index].read(cx).value().as_str().chars().take(11).count();
             div()
@@ -1654,7 +1666,10 @@ impl Pane {
                 .flex_col()
                 .gap_2()
                 .p_2()
-                .child(if delay.text.is_some() {
+                .when(compact, |form| form.pt(px(0.)))
+                .child(if delay.condition.is_some() {
+                    self.condition_fields(cx)
+                } else if delay.text.is_some() {
                     self.text_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseScroll { .. }) {
                     self.mouse_scroll_fields(cx)
@@ -1681,6 +1696,19 @@ impl Pane {
                 })
         };
         let common = delay.fields.len() - 2;
+        let step_settings = vec![
+            Label::new("Step settings").id("mkmacro-step-settings-label").into_any_element(),
+            div().id("mkmacro-common-step-settings").flex().items_center().gap_2()
+                .child(field(common, "Repeat", cx))
+                .child(field(common + 1, "Delay after (ms)", cx)).into_any_element(),
+            self.on_error_fields(cx),
+        ];
+        let step_settings = if compact {
+            vec![div().id("mkmacro-compact-step-settings").flex().flex_col().gap_1()
+                .children(step_settings).into_any_element()]
+        } else {
+            step_settings
+        };
         fields
             .id("mkmacro-action-editor-scroll")
             .flex_1()
@@ -1705,17 +1733,7 @@ impl Pane {
                 })
             })
             .child(self.annotations_fields(cx))
-            .child(Label::new("Step settings").id("mkmacro-step-settings-label"))
-            .child(
-                div()
-                    .id("mkmacro-common-step-settings")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(field(common, "Repeat", cx))
-                    .child(field(common + 1, "Delay after (ms)", cx)),
-            )
-            .child(self.on_error_fields(cx))
+            .children(step_settings)
             .when(compact, |form| form.child(div().h(px(1.)).w_full().bg(
                 appearance::to_hsla(appearance::current(cx).palette.control_border),
             )))
@@ -1731,9 +1749,9 @@ impl Pane {
     #[inline(never)]
     fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
         let disabled = !self.interactive(cx);
-        let compact = self.compact_repeat_form();
+        let compact = self.compact_block_form();
         let mut footer = div().flex().gap_2().p_2()
-            .when(compact, |footer| footer.gap_1().border_t_1()
+            .when(compact, |footer| footer.gap_1().pt(px(6.)).pb(px(13.)).border_t_1()
                 .border_color(appearance::to_hsla(appearance::current(cx).palette.control_border)));
         if self.editor.is_some() {
             footer = footer.child(
@@ -2196,6 +2214,7 @@ impl Pane {
             .items_center()
             .gap_2()
             .p_2()
+            .when(self.compact_block_form(), |toolbar| toolbar.pb(px(5.)))
             .child(
                 div()
                     .relative()
@@ -2203,7 +2222,7 @@ impl Pane {
                     .child(
                         Button::new("mkmacro-child-rehost")
                             .label(if self.popout { "Dock" } else { "Pop Out" })
-                            .when(self.compact_repeat_form(), |button| button.small().h(px(28.)))
+                            .when(self.compact_block_form(), |button| button.small().h(px(28.)))
                             .tab_stop(enabled)
                             .disabled(!enabled)
                             .on_click(cx.listener(|pane, _, window, cx| {

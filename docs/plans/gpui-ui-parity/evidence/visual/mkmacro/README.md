@@ -380,3 +380,15 @@ Stock opens with [compact properties](egui/dec11-mkmacro-egui-playback-compact.j
 ### Compact Replace correction
 
 - The attached GPUI window retains all three footer actions at [334 by 220](gpui/dec11-mkmacro-gpui-replace-compact-corrected.jpg). The body scrolls down to the [third preview card](gpui/dec11-mkmacro-gpui-replace-compact-scroll-corrected.jpg), and [expanding](gpui/dec11-mkmacro-gpui-replace-expanded-corrected.jpg) keeps both terms and all three matches. [Cancel at compact size](gpui/dec11-mkmacro-gpui-replace-compact-cancel-corrected.jpg) returns to the clean native manager. Earlier saved replacement values and the uppercase witness also survived [cold reopen](gpui/dec11-mkmacro-gpui-replace-cold-readback-final.jpg).
+
+### Typed If authoring
+
+- The same 642 by 752 native Action Editor opens with only Add Condition for empty ALL in [stock](egui/dec11-mkmacro-egui-if-default-paired.jpg) and [GPUI](gpui/dec11-mkmacro-gpui-if-default-paired.jpg). Both author numeric `score >= 3` and nested String `NOT(mode = idle)` in [stock](egui/dec11-mkmacro-egui-if-all-not-paired.jpg) and [GPUI](gpui/dec11-mkmacro-gpui-if-all-not-paired.jpg).
+- Dock preserves both values in [stock](egui/dec11-mkmacro-egui-if-draft-dock-paired.jpg) and [GPUI](gpui/dec11-mkmacro-gpui-if-draft-dock-paired.jpg). GPUI also retains the partial String selection, directs [typing to that exact range](gpui/dec11-mkmacro-gpui-if-draft-dock-typing-paired.jpg), and takes the restored value and selection back through [Pop Out](gpui/dec11-mkmacro-gpui-if-draft-popout-paired.jpg).
+- Apply wraps selected Bravo and selects both markers in [stock](egui/dec11-mkmacro-egui-if-wrap-paired.jpg) and [GPUI](gpui/dec11-mkmacro-gpui-if-wrap-paired.jpg). Both retain the separate Add Action window after the editor rehost. The GPUI manager requires closing that [surviving catalog](gpui/dec11-mkmacro-gpui-if-catalog-still-open-first.jpg) before Save, while stock allows Save with the catalog open.
+- [Stock Save](egui/dec11-mkmacro-egui-if-saved-paired.jpg) and [GPUI Save](gpui/dec11-mkmacro-gpui-if-saved-paired.jpg) produce identical bytes. GPUI can add and [remove an exact child of nested ANY](gpui/dec11-mkmacro-gpui-if-any-child-removed-paired.jpg) and Cancel. [Cold restart](gpui/dec11-mkmacro-gpui-if-cold-paired.jpg) reads back both original values.
+
+### Outline menu and structural form spacing
+
+- Show Outline follows Jump to Step and reflects the open rail in [stock](egui/dec11-mkmacro-egui-outline-menu-checked-paired.jpg) and [GPUI](gpui/dec11-mkmacro-gpui-outline-menu-checked-paired.jpg). The selected If markers remain selected. Stock allows toggling without a selected macro, and layout differences remain.
+- The corrected 642 by 752 Repeat forms in [stock](egui/dec11-mkmacro-egui-repeat-form-density-paired.jpg) and [GPUI](gpui/dec11-mkmacro-gpui-repeat-form-density-paired.jpg) align the horizontal dividers within one pixel and use the same dark fill for Label and Comment.

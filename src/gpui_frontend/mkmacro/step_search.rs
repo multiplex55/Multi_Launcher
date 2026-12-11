@@ -136,6 +136,7 @@ enum EditStepsCommand {
     Search(Mode),
     Clipboard(step_clipboard::Command),
     Duplicate,
+    ShowOutline,
 }
 
 struct FindMenuCommand {
@@ -144,6 +145,7 @@ struct FindMenuCommand {
     selected: Option<u64>,
     command: EditStepsCommand,
     edit_basis: Option<(Arc<()>, Arc<()>, Arc<()>)>,
+    outline_basis: Option<(Arc<()>, outline::ToggleReceipt)>,
     opening: u64,
     popup_focus: Option<FocusHandle>,
     return_focus: Option<FocusHandle>,
@@ -169,6 +171,13 @@ impl FindMenuCommand {
             if focus == self.return_focus {
                 match self.command {
                     EditStepsCommand::Search(mode) => view.open_step_search(mode, window, cx),
+                    EditStepsCommand::ShowOutline => {
+                        if let Some((revision, receipt)) = self.outline_basis.as_ref()
+                            && Arc::ptr_eq(revision, view.draft.revision())
+                        {
+                            view.toggle_outline(receipt, cx);
+                        }
+                    }
                     command => {
                         let Some((revision, selection, clipboard)) = self.edit_basis.as_ref() else {
                             return false;
@@ -186,7 +195,7 @@ impl FindMenuCommand {
                                 EditStepsCommand::Duplicate => {
                                     view.duplicate_step_menu_selection(window, cx);
                                 }
-                                EditStepsCommand::Search(_) => unreachable!(),
+                                EditStepsCommand::Search(_) | EditStepsCommand::ShowOutline => unreachable!(),
                             }
                         }
                     }
@@ -1179,6 +1188,11 @@ impl Manager {
                 let rows_selected = edit_state.as_ref().is_some_and(|(_, selected, _)| *selected);
                 let can_paste = edit_state.as_ref().is_some_and(|(_, _, filled)| *filled);
                 let edit_basis = edit_state.map(|(basis, _, _)| basis);
+                let outline_basis = owner.upgrade().and_then(|owner| {
+                    let view = owner.read(app);
+                    (view.live(&mount, window) && view.selected == selected)
+                        .then(|| (view.draft.revision().clone(), view.outline.toggle_receipt()))
+                });
                 let mut menu = menu;
                 for (label, command, enabled, separator) in [
                     ("Copy  Ctrl+C", EditStepsCommand::Clipboard(step_clipboard::Command::Copy), rows_selected, false),
@@ -1188,6 +1202,7 @@ impl Manager {
                     ("Find  Ctrl+F", EditStepsCommand::Search(Mode::Find), true, true),
                     ("Replace  Ctrl+H", EditStepsCommand::Search(Mode::Replace), true, false),
                     ("Jump to Step  Ctrl+G", EditStepsCommand::Search(Mode::Jump), true, false),
+                    ("Show Outline", EditStepsCommand::ShowOutline, outline_basis.is_some(), false),
                 ] {
                     if separator {
                         menu = menu.separator();
@@ -1196,8 +1211,19 @@ impl Manager {
                     let owner = owner.clone();
                     let mount = mount.clone();
                     let return_focus = trigger.as_ref().map(|trigger| trigger.focus.clone());
+                    let outline_basis = outline_basis.clone();
+                    let item = PopupMenuItem::new(label).disabled(!enabled)
+                        .when(matches!(command, EditStepsCommand::ShowOutline), |item| {
+                            let checked = outline_basis.as_ref().is_some_and(|(_, receipt)| receipt.open);
+                            let icon = if checked {
+                                gpui_kit::assets::IconName::SquareCheck
+                            } else {
+                                gpui_kit::assets::IconName::Square
+                            };
+                            item.icon(icon).checked(checked)
+                        });
                     menu = menu.item(
-                        PopupMenuItem::new(label).disabled(!enabled).on_click(move |_, window, app| {
+                        item.on_click(move |_, window, app| {
                             let Some(return_focus) = return_focus.clone() else { return; };
                             let command = FindMenuCommand {
                                 owner: owner.clone(),
@@ -1205,6 +1231,7 @@ impl Manager {
                                 selected,
                                 command,
                                 edit_basis: edit_basis.clone(),
+                                outline_basis: outline_basis.clone(),
                                 opening,
                                 popup_focus: window.focused(app),
                                 return_focus,

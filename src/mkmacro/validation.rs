@@ -2634,6 +2634,13 @@ fn validate_pixel_reference(
         );
     }
 }
+/// Canonical semantic validation for an authored condition without external probes.
+pub fn validate_authored_condition(value: &MkCondition) -> Vec<MkDiagnostic> {
+    let mut diagnostics = Vec::new();
+    condition(value, MonitorValidation::NotRequested, 0, None, None, &mut diagnostics);
+    diagnostics
+}
+
 fn condition(
     c: &MkCondition,
     monitors: MonitorValidation<'_>,

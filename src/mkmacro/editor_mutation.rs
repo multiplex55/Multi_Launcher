@@ -182,15 +182,16 @@ pub fn apply_mouse_scroll_notches(
 pub const MAX_REPEAT_BLOCK_COUNT: u32 = 1_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RepeatBlockReceipt {
+pub struct PairedBlockReceipt {
     /// Physical order. These are the two rows the authoring UI selects.
     pub boundary_ids: [u64; 2],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RepeatBlockError {
+pub enum PairedBlockError {
     InvalidMacro(u64),
     InvalidOpener,
+    InvalidIfOpener,
     InvalidCount,
     InvalidSelection,
     InvalidStructure,
@@ -198,20 +199,24 @@ pub enum RepeatBlockError {
     IdExhausted,
 }
 
-impl std::fmt::Display for RepeatBlockError {
+impl std::fmt::Display for PairedBlockError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidMacro(id) => write!(f, "Macro {id} is missing or ambiguous"),
             Self::InvalidOpener => f.write_str("The authored action is not a Repeat opener"),
+            Self::InvalidIfOpener => f.write_str("The authored action is not an If opener"),
             Self::InvalidCount => write!(f, "Repeat count must be from 1 to {MAX_REPEAT_BLOCK_COUNT}"),
-            Self::InvalidSelection => f.write_str("Repeat wrapping requires one contiguous selection in physical order"),
+            Self::InvalidSelection => f.write_str("Block wrapping requires one contiguous selection in physical order"),
             Self::InvalidStructure => f.write_str("The selection cuts through an existing block boundary or the macro has malformed structure"),
             Self::InvalidCandidate(message) => f.write_str(message),
             Self::IdExhausted => f.write_str("Two fresh step IDs are unavailable"),
         }
     }
 }
-impl std::error::Error for RepeatBlockError {}
+impl std::error::Error for PairedBlockError {}
+
+pub use PairedBlockError as RepeatBlockError;
+pub use PairedBlockReceipt as RepeatBlockReceipt;
 
 /// Append an empty Repeat pair or wrap the exact contiguous rows supplied in
 /// physical order. Existing marker pairs and their Else boundaries must remain
@@ -220,7 +225,7 @@ pub fn insert_repeat_block(
     document: &mut MkMacroDocument,
     macro_id: u64,
     selected_step_ids: &[u64],
-    mut opener: MkStep,
+    opener: MkStep,
 ) -> Result<RepeatBlockReceipt, RepeatBlockError> {
     let MkAction::RepeatStart { count } = &opener.action else {
         return Err(RepeatBlockError::InvalidOpener);
@@ -228,11 +233,34 @@ pub fn insert_repeat_block(
     if !(1..=MAX_REPEAT_BLOCK_COUNT).contains(count) {
         return Err(RepeatBlockError::InvalidCount);
     }
+    insert_paired_block(document, macro_id, selected_step_ids, opener, MkAction::RepeatEnd)
+}
+
+/// Append or wrap an authored If with its canonical End If boundary.
+pub fn insert_if_block(
+    document: &mut MkMacroDocument,
+    macro_id: u64,
+    selected_step_ids: &[u64],
+    opener: MkStep,
+) -> Result<PairedBlockReceipt, PairedBlockError> {
+    if !matches!(&opener.action, MkAction::If(_)) {
+        return Err(PairedBlockError::InvalidIfOpener);
+    }
+    insert_paired_block(document, macro_id, selected_step_ids, opener, MkAction::EndIf)
+}
+
+fn insert_paired_block(
+    document: &mut MkMacroDocument,
+    macro_id: u64,
+    selected_step_ids: &[u64],
+    mut opener: MkStep,
+    terminator: MkAction,
+) -> Result<PairedBlockReceipt, PairedBlockError> {
     let mut targets = document.macros.iter().enumerate()
         .filter(|(_, item)| macro_id != 0 && item.id == macro_id);
-    let (macro_index, original) = targets.next().ok_or(RepeatBlockError::InvalidMacro(macro_id))?;
+    let (macro_index, original) = targets.next().ok_or(PairedBlockError::InvalidMacro(macro_id))?;
     if targets.next().is_some() {
-        return Err(RepeatBlockError::InvalidMacro(macro_id));
+        return Err(PairedBlockError::InvalidMacro(macro_id));
     }
 
     let steps = &original.steps;
@@ -240,18 +268,18 @@ pub fn insert_repeat_block(
     if unique_ids(steps).is_err() || steps.iter().any(|step| step.id == 0)
         || !structure.diagnostics.is_empty()
     {
-        return Err(RepeatBlockError::InvalidStructure);
+        return Err(PairedBlockError::InvalidStructure);
     }
     let first = if let Some(first_id) = selected_step_ids.first() {
-        steps.iter().position(|step| step.id == *first_id).ok_or(RepeatBlockError::InvalidSelection)?
+        steps.iter().position(|step| step.id == *first_id).ok_or(PairedBlockError::InvalidSelection)?
     } else {
         steps.len()
     };
-    let last = first.checked_add(selected_step_ids.len()).ok_or(RepeatBlockError::InvalidSelection)?;
+    let last = first.checked_add(selected_step_ids.len()).ok_or(PairedBlockError::InvalidSelection)?;
     if !steps.get(first..last).is_some_and(|selected| {
         selected.iter().map(|step| step.id).eq(selected_step_ids.iter().copied())
     }) {
-        return Err(RepeatBlockError::InvalidSelection);
+        return Err(PairedBlockError::InvalidSelection);
     }
 
     // When the existing and inserted markers have the same kind, a cut
@@ -261,12 +289,12 @@ pub fn insert_repeat_block(
         step.action.is_block_marker() && !structure.block_for_marker(step.id)
             .is_some_and(|block| first <= block.opener_index && block.closer_index < last)
     }) {
-        return Err(RepeatBlockError::InvalidStructure);
+        return Err(PairedBlockError::InvalidStructure);
     }
 
     let last_used = document.macros.iter().flat_map(|item| &item.steps)
         .map(|step| step.id).max().unwrap_or(0);
-    let closer = last_used.checked_add(2).ok_or(RepeatBlockError::IdExhausted)?;
+    let closer = last_used.checked_add(2).ok_or(PairedBlockError::IdExhausted)?;
     opener.id = closer - 1;
     let boundary_ids = [opener.id, closer];
     let ending = MkStep {
@@ -277,7 +305,7 @@ pub fn insert_repeat_block(
         delay_after_ms: 0,
         on_error: Default::default(),
         metadata: Default::default(),
-        action: MkAction::RepeatEnd,
+        action: terminator,
     };
     let mut candidate = document.clone();
     let candidate_steps = &mut candidate.macros[macro_index].steps;
@@ -288,10 +316,10 @@ pub fn insert_repeat_block(
     if let Some(error) = super::validate_document(&candidate, None).into_iter().find(|diagnostic| {
         diagnostic.macro_id == macro_id && diagnostic.severity == super::DiagnosticSeverity::Fatal
     }) {
-        return Err(RepeatBlockError::InvalidCandidate(error.message));
+        return Err(PairedBlockError::InvalidCandidate(error.message));
     }
     document.macros[macro_index].steps = std::mem::take(&mut candidate.macros[macro_index].steps);
-    Ok(RepeatBlockReceipt { boundary_ids })
+    Ok(PairedBlockReceipt { boundary_ids })
 }
 
 /// Append a same-folder draft copy with fresh local step identities and no shortcut.
@@ -1022,6 +1050,29 @@ mod tests {
 
     fn repeat_opener(count: u32) -> MkStep {
         step(987, MkAction::RepeatStart { count })
+    }
+
+    #[test]
+    fn if_block_preserves_authored_tree_and_rejects_cut_same_kind_boundaries() {
+        let (mut document, selected) = repeat_document(nested());
+        let authored = step(800, MkAction::If(MkCondition::Not {
+            condition: Box::new(MkCondition::Any { conditions: vec![] }),
+        }));
+        let before = document.clone();
+        assert_eq!(
+            insert_if_block(&mut document, selected, &[10], authored.clone()),
+            Err(PairedBlockError::InvalidStructure),
+        );
+        assert_eq!(document, before);
+        let receipt = insert_if_block(&mut document, selected, &[20, 30, 40], authored.clone()).unwrap();
+        let rows = &document.macros[0].steps;
+        let mut expected = authored;
+        expected.id = receipt.boundary_ids[0];
+        assert_eq!(rows[2], expected);
+        assert_eq!(&rows[3..6], &before.macros[0].steps[2..5]);
+        assert_eq!(rows[6].id, receipt.boundary_ids[1]);
+        assert_eq!(rows[6].action, MkAction::EndIf);
+        assert_eq!(document.macros[1], before.macros[1]);
     }
 
     #[test]

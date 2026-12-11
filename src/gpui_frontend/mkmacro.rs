@@ -916,8 +916,8 @@ impl Manager {
             return;
         };
         let macro_id = item.id;
-        let repeat_intent = if action == action_draft::Kind::Repeat {
-            match self.begin_repeat_intent(item, step) {
+        let block_intent = if matches!(action, action_draft::Kind::Repeat | action_draft::Kind::If) {
+            match self.begin_block_intent(item, step, action) {
                 Ok(intent) => Some(intent),
                 Err(error) => {
                     self.status = Some(error);
@@ -962,7 +962,7 @@ impl Manager {
         let owner = cx.weak_entity();
         let root = self.root.clone();
         self.action_editor = Some(cx.new(|cx| {
-            children::Pane::editor(owner, root, receipt, payload, common, settings, repeat_intent, window, cx)
+            children::Pane::editor(owner, root, receipt, payload, common, settings, block_intent, window, cx)
         }));
         self.child = phase;
         if let Some(pane) = self.action_editor.as_ref().map(Entity::downgrade) {
@@ -982,7 +982,7 @@ impl Manager {
         payload: MkAction,
         common: step_fields::Common,
         settings: action_draft::StepSettings,
-        repeat_intent: Option<repeat_authoring::Intent>,
+        block_intent: Option<repeat_authoring::Intent>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let Child::Editor { step, .. } = preview.origin else {
@@ -991,9 +991,9 @@ impl Manager {
         if !preview.matches(self.selected, self.child) {
             return Ok(());
         }
-        if matches!(&payload, MkAction::RepeatStart { .. }) || repeat_intent.is_some() {
-            self.apply_repeat_intent(
-                step, repeat_intent, repeat_authoring::authored_step(payload, common, settings),
+        if matches!(&payload, MkAction::RepeatStart { .. } | MkAction::If(_)) || block_intent.is_some() {
+            self.apply_block_intent(
+                step, block_intent, repeat_authoring::authored_step(payload, common, settings),
             )?;
             self.step_table_epoch = Arc::new(());
             self.dismiss_child(cx);

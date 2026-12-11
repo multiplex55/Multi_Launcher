@@ -13,6 +13,30 @@ pub(super) struct Outline {
     scroll: gpui_kit::UniformListScrollHandle,
 }
 
+#[derive(Clone)]
+pub(super) struct ToggleReceipt {
+    pub(super) open: bool,
+    opening: Arc<()>,
+}
+
+impl Outline {
+    pub(super) fn toggle_receipt(&self) -> ToggleReceipt {
+        ToggleReceipt {
+            open: self.open,
+            opening: self.opening.clone(),
+        }
+    }
+
+    fn toggle(&mut self, issued: &ToggleReceipt) -> bool {
+        if self.open != issued.open || !Arc::ptr_eq(&self.opening, &issued.opening) {
+            return false;
+        }
+        self.open = !self.open;
+        self.opening = Arc::new(());
+        true
+    }
+}
+
 pub(super) struct Row {
     pub(super) step_id: u64,
     pub(super) physical_index: usize,
@@ -272,10 +296,16 @@ impl Manager {
         cx.notify();
     }
 
+    pub(super) fn toggle_outline(&mut self, issued: &ToggleReceipt, cx: &mut Context<Self>) {
+        if self.outline.toggle(issued) {
+            cx.notify();
+        }
+    }
+
     pub(super) fn outline_rail(&self, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.outline.open;
+        let toggle = self.outline.toggle_receipt();
+        let open = toggle.open;
         let mount = self.mount.clone();
-        let toggle_opening = self.outline.opening.clone();
         let label = if open {
             "Collapse Outline"
         } else {
@@ -291,13 +321,8 @@ impl Manager {
             .px(px(0.))
             .tab_stop(true)
             .on_click(cx.listener(move |view, _, window, cx| {
-                if view.live(&mount, window)
-                    && view.outline.open == open
-                    && Arc::ptr_eq(&view.outline.opening, &toggle_opening)
-                {
-                    view.outline.open = !open;
-                    view.outline.opening = Arc::new(());
-                    cx.notify();
+                if view.live(&mount, window) {
+                    view.toggle_outline(&toggle, cx);
                 }
             }));
         if !open {

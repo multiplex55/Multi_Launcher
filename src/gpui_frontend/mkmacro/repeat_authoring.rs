@@ -1,12 +1,13 @@
 use super::*;
 use multi_launcher::mkmacro::{
     analyze_structure,
-    editor_mutation::{MAX_REPEAT_BLOCK_COUNT, insert_repeat_block},
+    editor_mutation::{MAX_REPEAT_BLOCK_COUNT, insert_if_block, insert_repeat_block},
 };
 use std::collections::BTreeSet;
 
 #[derive(Clone)]
 pub(super) struct Intent {
+    kind: action_draft::Kind,
     revision: Arc<()>,
     target: Target,
 }
@@ -74,10 +75,11 @@ impl Intent {
 }
 
 impl Manager {
-    pub(super) fn begin_repeat_intent(
+    pub(super) fn begin_block_intent(
         &self,
         item: &MkMacro,
         step: Option<u64>,
+        kind: action_draft::Kind,
     ) -> Result<Intent, String> {
         if self
             .draft
@@ -88,36 +90,37 @@ impl Manager {
             .count()
             != 1
         {
-            return Err("The Repeat macro owner is ambiguous.".into());
+            return Err("The block macro owner is ambiguous.".into());
         }
         let target = if let Some(id) = step {
             let mut matches = item.steps.iter().filter(|step| id != 0 && step.id == id);
             if !matches
                 .next()
-                .is_some_and(|step| matches!(step.action, MkAction::RepeatStart { .. }))
+                .is_some_and(|step| action_draft::Kind::of(&step.action) == Some(kind))
                 || matches.next().is_some()
                 || !analyze_structure(&item.steps)
                     .block_for_marker(id)
                     .is_some_and(|block| block.opener_id == id)
             {
-                return Err("The selected Repeat opener is no longer a complete block.".into());
+                return Err(format!("The selected {} opener is no longer a complete block.", kind.name()));
             }
             Target::Edit(id)
         } else {
             let physical_ids = physical_selection(&item.steps, &self.step_selection.ids)
-                .ok_or("The selected steps changed before Repeat opened.")?;
+                .ok_or("The selected steps changed before the block editor opened.")?;
             Target::Insert {
                 selection_epoch: self.step_selection_epoch.clone(),
                 physical_ids,
             }
         };
         Ok(Intent {
+            kind,
             revision: self.draft.revision().clone(),
             target,
         })
     }
 
-    pub(super) fn apply_repeat_intent(
+    pub(super) fn apply_block_intent(
         &mut self,
         editor_step: Option<u64>,
         intent: Option<Intent>,
@@ -131,21 +134,28 @@ impl Manager {
                 &self.step_selection.ids,
             )
         }) else {
-            return Err("The macro or step selection changed. Reopen the Repeat editor.".into());
+            return Err("The macro or step selection changed. Reopen the block editor.".into());
         };
-        let MkAction::RepeatStart { count } = &opener.action else {
-            return Err("The editor no longer contains a Repeat action.".into());
-        };
-        if !(1..=MAX_REPEAT_BLOCK_COUNT).contains(count) {
+        if action_draft::Kind::of(&opener.action) != Some(intent.kind) {
+            return Err("The editor no longer contains the original block action.".into());
+        }
+        if let MkAction::RepeatStart { count } = &opener.action
+            && !(1..=MAX_REPEAT_BLOCK_COUNT).contains(count)
+        {
             return Err("Repeat count must be a whole number from 1 to 1,000,000.".into());
         }
         match intent.target {
             Target::Insert { physical_ids, .. } => {
                 let owner = self
                     .selected
-                    .ok_or("The Repeat macro is no longer selected.")?;
+                    .ok_or("The block macro is no longer selected.")?;
                 let mut candidate = self.draft.clone();
-                let receipt = insert_repeat_block(&mut candidate, owner, &physical_ids, opener)
+                let insert = match intent.kind {
+                    action_draft::Kind::Repeat => insert_repeat_block,
+                    action_draft::Kind::If => insert_if_block,
+                    _ => return Err("This action has no paired-block editor.".into()),
+                };
+                let receipt = insert(&mut candidate, owner, &physical_ids, opener)
                     .map_err(|error| error.to_string())?;
                 self.draft.replace(candidate);
                 self.step_selection.replace(receipt.boundary_ids);
@@ -156,10 +166,10 @@ impl Manager {
                     .selected_mut()
                     .and_then(|item| {
                         item.steps.iter_mut().find(|step| {
-                            step.id == id && matches!(step.action, MkAction::RepeatStart { .. })
+                            step.id == id && action_draft::Kind::of(&step.action) == Some(intent.kind)
                         })
                     })
-                    .ok_or("The Repeat opener no longer exists.")?;
+                    .ok_or("The block opener no longer exists.")?;
                 opener.id = step.id;
                 opener.enabled = step.enabled;
                 opener.breakpoint = step.breakpoint;
@@ -198,6 +208,7 @@ mod tests {
         let revision = Arc::new(());
         let selection_epoch = Arc::new(());
         let intent = Intent {
+            kind: action_draft::Kind::Repeat,
             revision: revision.clone(),
             target: Target::Insert {
                 selection_epoch: selection_epoch.clone(),

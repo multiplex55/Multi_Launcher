@@ -3784,3 +3784,7 @@ Step Search Replace previews exact affected fields in the current draft and appl
 ## G19 flat Step Clipboard and Repeat marker reconciliation
 
 The retained manager uses canonical flat step fragments for Copy, Cut and Paste. Repeat opener and closer menus address the exact complete block for Edit, Unwrap and Delete. The grouped build also restores disabled End Repeat and keeps Replace actions visible in compact windows. Both frontends saved byte-identical results for the Clipboard and Repeat marker replays. [Grouped Windows verification](VALIDATION_LOG.md#mkmacro-flat-step-clipboard-and-repeat-marker-reconciliation)
+
+## G19 typed If and structural form reconciliation
+
+The retained Action Editor authors typed variable and logical If conditions and applies through the shared paired-block checks. Paired Windows replay verified the nested values and byte-identical Save. Show Outline reflects the retained rail and leaves the marker selection intact. The corrected Repeat form dividers align within one pixel and both annotation fields match the stock surface color. Native Catalog blocking after Apply remains open for the next grouped checkpoint. [Grouped Windows verification](VALIDATION_LOG.md#mkmacro-typed-if-outline-menu-and-structural-form-density)
