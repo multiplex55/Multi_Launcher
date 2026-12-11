@@ -720,12 +720,86 @@ Normal Run and macro hotkeys ignore breakpoints."
         .into_any_element()
     }
 
+    fn structured_action_cell(
+        &self,
+        receipt: &RowReceipt,
+        action: &str,
+        step: &MkStep,
+        projection: step_folding::Row,
+        locked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title = SharedString::from(action.to_owned());
+        let tooltip = title.clone();
+        let marker = matches!(step.action.block_marker(),
+            Some(multi_launcher::mkmacro::MkBlockMarker::Else | multi_launcher::mkmacro::MkBlockMarker::Close(_)));
+        let mut content = div().flex().items_center().gap(px(2.));
+        if let Some(disclosure) = projection.block {
+            let receipt = receipt.clone();
+            let (glyph, label) = if disclosure.collapsed {
+                ("▶", "Expand block")
+            } else {
+                ("▼", "Collapse block")
+            };
+            content = content.child(
+                Button::new("mkmacro-step-fold")
+                    .small()
+                    .w(px(19.))
+                    .h(px(22.))
+                    .px(px(0.))
+                    .flex_shrink_0()
+                    .label(glyph)
+                    .accessibility_label(label)
+                    .tab_stop(!locked)
+                    .disabled(locked)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !receipt.matches(view.selected, &view.step_table_epoch, &view.mount)
+                            || !view.live(&receipt.mount, window)
+                            || !view.authoring_unblocked()
+                            || window.has_active_dialog(cx)
+                            || window.has_active_prompt()
+                        {
+                            return;
+                        }
+                        let Some(item) = view.draft.macros.iter().find(|item| item.id == receipt.key.0) else {
+                            return;
+                        };
+                        if view.step_folds.toggle(item.id, &item.steps, &disclosure) {
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        StepColumn::Action
+            .size_cell(div().id("step-action"))
+            .overflow_hidden()
+            .tooltip(move |_, cx| {
+                cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())).into()
+            })
+            .child(content.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(18.))
+                    .child(div().w(px((projection.depth.min(7) * 4) as f32)))
+                    .child(
+                        Label::new(title)
+                            .id("value")
+                            .flex_1()
+                            .min_w(px(18.))
+                            .truncate()
+                            .when(marker, |label| label.font_weight(FontWeight::SEMIBOLD)),
+                    ),
+            ))
+            .into_any_element()
+    }
+
     #[inline(never)]
     pub(super) fn step_row(
         &self,
         owner: u64,
         step: &MkStep,
-        index: usize,
+        projection: step_folding::Row,
         action: &str,
         detail: String,
         status: &str,
@@ -740,19 +814,24 @@ Normal Run and macro hotkeys ignore breakpoints."
         let number = Self::step_cell(
             "step-index",
             StepColumn::Number,
-            (index + 1).to_string(),
+            (projection.source_index + 1).to_string(),
             &receipt,
             commands,
             cx,
         );
-        let action = Self::step_cell(
-            "step-action",
-            StepColumn::Action,
-            action.into(),
-            &receipt,
-            commands,
-            cx,
-        );
+        let striped = projection.visible_index % 2 == 0;
+        let action = if flat {
+            Self::step_cell(
+                "step-action",
+                StepColumn::Action,
+                action.into(),
+                &receipt,
+                commands,
+                cx,
+            )
+        } else {
+            self.structured_action_cell(&receipt, action, step, projection, locked, cx)
+        };
         let detail = Self::step_cell(
             "step-detail",
             StepColumn::Detail,
@@ -770,11 +849,20 @@ Normal Run and macro hotkeys ignore breakpoints."
             cx,
         );
         let palette = appearance::current(cx).palette;
-        let ordinal_is_even = index % 2 == 0;
+        let selected = self.step_selection.ids.contains(&step.id);
+        let base_fill = if striped {
+            palette.panel_surface
+        } else {
+            palette.window_surface
+        };
         let mut row = div()
             .id(("mkmacro-step-row", step.id))
-            .when(ordinal_is_even, |row| row.bg(appearance::to_hsla(palette.panel_surface)))
-            .when(self.step_selection.ids.contains(&step.id), |row| {
+            .bg(appearance::to_hsla(base_fill))
+            .when(!selected && commands, |row| {
+                let hover = appearance::to_hsla(palette.control_hover_fill);
+                row.hover(move |row| row.bg(hover))
+            })
+            .when(selected, |row| {
                 row.bg(appearance::to_hsla(palette.selection_fill))
             })
             .flex()

@@ -17,6 +17,7 @@ mod playback_properties;
 mod properties_presentation;
 mod runtime_inspector;
 mod step_fields;
+mod step_folding;
 pub(super) use children::{CATALOG_KEY, EDITOR_KEY};
 pub(super) use floating::{DEFAULT_SIZE, FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
 
@@ -275,6 +276,7 @@ pub(super) struct Manager {
     list_scroll: ScrollHandle,
     property_scroll: ScrollHandle,
     step_body_scroll: ScrollHandle,
+    step_folds: step_folding::Folds,
 }
 
 impl Manager {
@@ -346,6 +348,7 @@ impl Manager {
             list_scroll: ScrollHandle::new(),
             property_scroll: ScrollHandle::new(),
             step_body_scroll: ScrollHandle::new(),
+            step_folds: Default::default(),
         };
         view.watch(cx);
         view
@@ -1530,9 +1533,10 @@ impl Manager {
                 .flex_shrink_0(),
             );
         let mut rows = div().flex().flex_col().flex_shrink_0().w_full().gap(px(1.));
-        for (index, step) in item.steps.iter().enumerate() {
+        for projection in self.step_folds.project(item.id, &item.steps, flat) {
             use multi_launcher::mkmacro::runtime::StepState;
-            let (kind, text) = match &step.action {
+            let step = &item.steps[projection.source_index];
+            let (kind, mut text) = match &step.action {
                 MkAction::Delay(delay) => (
                     "Delay",
                     match delay.mode {
@@ -1598,8 +1602,19 @@ impl Manager {
                         format!("{mode} {}", payload.text.lines().next().unwrap_or_default()),
                     )
                 }
+                action if action.block_marker().is_some() => (
+                    multi_launcher::gui::mkmacro_dialog::action_catalog::action_name(action),
+                    multi_launcher::gui::mkmacro_dialog::action_catalog::action_details(action),
+                ),
                 _ => ("Other action", String::new()),
             };
+            if let Some(disclosure) = &projection.block
+                && disclosure.collapsed
+            {
+                use std::fmt::Write as _;
+                let hidden = disclosure.block.closer_index - disclosure.block.opener_index;
+                let _ = write!(text, " — {hidden} hidden steps");
+            }
             let status = match snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.steps.get(&step.id))
@@ -1630,7 +1645,9 @@ impl Manager {
                 format!("{} — ", step.metadata.label)
             };
             let text = format!("{annotations}{label}{text}");
-            let row = self.step_row(item.id, step, index, kind, text, status, locked, flat, breakpoints_locked, cx);
+            let row = self.step_row(
+                item.id, step, projection, kind, text, status, locked, flat, breakpoints_locked, cx,
+            );
             let id = step.id;
             rows = rows.child(
                 div()
@@ -2091,6 +2108,7 @@ impl Render for Manager {
                 self.prior_focus = Some(ManagerFocus::Input(index));
             }
         }
+        self.step_folds.reconcile(&self.draft, &self.step_table_epoch);
         self.sync_step_rows(window, cx);
         self.collapsed_folders
             .retain(|id| self.draft.folders.iter().any(|folder| folder.id == *id));
