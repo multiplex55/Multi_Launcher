@@ -375,6 +375,7 @@ impl FileSearchView {
                         let mount = self.mount_receipt.clone();
                         Button::new(id)
                             .label(label)
+                            .when(!self.popout, |button| button.small().ghost())
                             .tab_stop(true)
                             .selected(scope == choice)
                             .disabled(disabled)
@@ -414,7 +415,8 @@ impl FileSearchView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(Label::new(status).id("file-search-global-summary"))
+                .child(Label::new(status).id("file-search-global-summary")
+                    .when(!self.popout, |label| label.text_size(px(appearance::current(cx).metrics.small_text_size))))
                 .when(
                     self.form
                         .global_roots

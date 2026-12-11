@@ -8,6 +8,12 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### Timer authoring, File Search matching, and Dashboard input
+
+The locked stable launcher `43FB3BDF3FEF8CC3F4EB08AE16B0479FBDADF621C48C9AF4FA43C1247B5D5878` linked in 2m 40s. The first test compilation exited 101 on a test-only GPUI import. After the import correction, Windows Nextest `e513c433-ff65-4fd6-81f9-329910b90cb4` ran all 15 selected launcher tests with exit 0. The suite covered Timer geometry and action identity, checked File Search preference writes and request composition, Dashboard nested wheel handoff, and Fill Escape and Tab routing.
+
+Windows interaction confirmed File Search mode submission and Dock continuity, Dashboard idle scrollbar rails, and Escape from a focused Fill field. Timer and Alarm authoring preserved their drafts and saved the intended fixture timers. Native testing caught a Sound selection regression when the popup restored keyboard focus to another field. The corrected locked launcher `FAF3FEE562086E0DEF84BFAC2053141905D296AFD3E4DB5438907A34E29579AC` linked in 1m 26s and passed native mouse selection, keyboard selection and Escape dismissal on the paired Sound fixture. [Timer replay](evidence/visual/timer/README.md#paired-timer-sound-and-alarm-authoring) [File Search replay](evidence/visual/file-search/README.md#gpui-matching-modes-and-stock-filter-layout) [Dashboard replay](evidence/visual/dashboard/README.md#idle-rails-and-focused-fill-escape)
+
 ### Dashboard Editor Add, Overflow and native body with Timer completions
 
 The locked launcher `26CD598A3A5C598C8F6DCCC2BD6A3DF714470B1F7A9B7229AEF5379772570CBA` linked in 9m 03s. The earlier grouped build was stopped before link when stock interaction clarified repeated Add scroll and placement admission. Corrected Windows Nextest `e949ddd0-5f6a-425e-ba1e-9000a20a982a` passed 12 of 12 with exit 0 after the 26m 16s grouped test build. It covered exact Add and conflict repair, numeric controls and disclosure, Timer queue and stale pause/resume, and the Timer Finished capability transition. That suite also covered the developing Settings Search anchor bookkeeping. The paired native Settings Search replay found a real scroll-anchor failure, and its source remains for the next checkpoint.

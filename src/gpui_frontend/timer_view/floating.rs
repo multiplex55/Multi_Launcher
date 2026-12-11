@@ -1,26 +1,7 @@
 //! Attached movable frame for the retained Timer and Alarm form.
 use super::*;
 
-const TITLE_HEIGHT: f32 = 36.0;
-
-fn collapsed_geometry(
-    mut fitted: floating_workspace::FittedFloatingRect,
-    available: AppliedWindowSize,
-    collapsed: bool,
-) -> floating_workspace::FittedFloatingRect {
-    if collapsed {
-        fitted.fitted = floating_workspace::fit_rect(
-            floating_workspace::FloatingRect {
-                x: fitted.requested.x,
-                y: fitted.requested.y,
-                width: fitted.requested.width,
-                height: TITLE_HEIGHT,
-            },
-            available,
-        );
-    }
-    fitted
-}
+const TITLE_HEIGHT: f32 = 43.0;
 
 fn title_drag_geometry(
     mut fitted: floating_workspace::FittedFloatingRect,
@@ -53,17 +34,11 @@ pub(super) fn render_current_frame(
     {
         return None;
     }
-    let available = root
-        .root_body_viewport
-        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
-    let preferred = root
-        .floating_workspace
-        .preferred_size(key, FLOATING_DEFAULT_SIZE);
-    let fitted = root
-        .floating_workspace
-        .fitted_rect(key, preferred, available)?;
+    let preferred = root.floating_workspace.preferred_size(key, FLOATING_DEFAULT_SIZE);
     let collapsed = view.read(cx).collapsed();
-    let fitted = collapsed_geometry(fitted, available, collapsed);
+    let fitted = root.floating_workspace.fit_client_window(
+        key, preferred, collapsed.then_some(TITLE_HEIGHT),
+    )?;
     let title_capture = root.floating_workspace.reserve_capture(
         key,
         mount,
@@ -74,11 +49,8 @@ pub(super) fn render_current_frame(
         mount,
         floating_workspace::PointerKind::Resize,
     )?;
-    let title = if view.read(cx).alarm {
-        "Alarm"
-    } else {
-        "Timer"
-    };
+    let title = view.read(cx).form_title();
+    let local_origin = root.root_scroll.bounds().origin;
     let pane_focus = view.read(cx).frame_focus.clone();
     let title_focus = view.read(cx).title_focus.clone();
     let resize_focus = view.read(cx).resize_focus.clone();
@@ -90,6 +62,7 @@ pub(super) fn render_current_frame(
             root: cx.weak_entity(),
             mount,
             fitted,
+            local_origin,
             title_capture,
             resize_capture,
             title,
@@ -114,6 +87,7 @@ struct FloatingFrame {
     root: WeakEntity<RootWindow>,
     mount: floating_workspace::MountIdentity,
     fitted: floating_workspace::FittedFloatingRect,
+    local_origin: Point<Pixels>,
     title_capture: floating_workspace::PointerCapturePayload,
     resize_capture: floating_workspace::PointerCapturePayload,
     title: &'static str,
@@ -148,6 +122,7 @@ fn frame(frame: FloatingFrame, cx: &mut Context<RootWindow>) -> AnyElement {
     let FloatingFrame {
         mount,
         fitted,
+        local_origin,
         title_capture,
         resize_capture,
         title,
@@ -189,9 +164,19 @@ fn frame(frame: FloatingFrame, cx: &mut Context<RootWindow>) -> AnyElement {
         .h(px(TITLE_HEIGHT))
         .px(px(metrics.panel_padding))
         .gap_2()
-        .bg(appearance::to_hsla(palette.panel_surface))
+        .bg(appearance::to_hsla(if focused { palette.control_active_fill } else { palette.panel_surface }))
         .text_color(appearance::to_hsla(palette.primary_text))
         .track_focus(&title_focus)
+        .child(
+            Button::new(("timer-floating-collapse", mount.generation)).small().ghost()
+                .w(px(28.0)).h(px(28.0)).px_0()
+                .label(if collapsed { "▸" } else { "▾" })
+                .accessibility_label(if collapsed { "Expand Timer form" } else { "Collapse Timer form" })
+                .disabled(busy)
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    root.toggle_timer_floating_collapse(key, mount, cx);
+                })),
+        )
         .child(
             div()
                 .id(("timer-floating-drag", mount.generation))
@@ -200,7 +185,7 @@ fn frame(frame: FloatingFrame, cx: &mut Context<RootWindow>) -> AnyElement {
                 .flex()
                 .flex_1()
                 .h_full()
-                .items_center()
+                .items_center().justify_center()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |root, event: &MouseDownEvent, window, cx| {
@@ -217,16 +202,10 @@ fn frame(frame: FloatingFrame, cx: &mut Context<RootWindow>) -> AnyElement {
                 .child(Label::new(title).text_size(px(metrics.heading_text_size))),
         )
         .child(
-            Button::new(("timer-floating-collapse", mount.generation))
-                .label(if collapsed { "▢" } else { "—" })
-                .disabled(busy)
-                .on_click(cx.listener(move |root, _, _, cx| {
-                    root.toggle_timer_floating_collapse(key, mount, cx);
-                })),
-        )
-        .child(
-            Button::new(("timer-floating-close", mount.generation))
-                .label("Close")
+            Button::new(("timer-floating-close", mount.generation)).small().ghost()
+                .w(px(28.0)).h(px(28.0)).px_0()
+                .accessibility_label("Close")
+                .child(Label::new("×").id("timer-title-close-glyph").text_size(px(20.0)))
                 .disabled(busy)
                 .on_click(cx.listener(move |root, _, window, cx| {
                     root.close_timer_floating_form(key, mount, window, cx);
@@ -306,13 +285,9 @@ fn frame(frame: FloatingFrame, cx: &mut Context<RootWindow>) -> AnyElement {
     floating_workspace::floating_frame(
         SharedString::from("timer-floating-frame"),
         SharedString::from(format!("{title} floating window")),
-        fitted,
-        appearance::to_hsla(palette.panel_surface),
-        appearance::to_hsla(if focused {
-            palette.focus
-        } else {
-            palette.control_border
-        }),
+        fitted.relative_to(local_origin),
+        appearance::to_hsla(palette.window_surface),
+        appearance::to_hsla(palette.control_border),
         metrics.corner_radius,
         title_bar,
         body,
@@ -439,7 +414,7 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{FLOATING_DEFAULT_SIZE, FLOATING_MIN_SIZE, collapsed_geometry, title_drag_geometry};
+    use super::{FLOATING_DEFAULT_SIZE, FLOATING_MIN_SIZE, TITLE_HEIGHT, title_drag_geometry};
     use crate::gpui_frontend::{
         AppliedWindowSize,
         floating_workspace::{FloatingWindowKey, FloatingWorkspace, MountIdentity, PointerKind},
@@ -459,20 +434,19 @@ mod tests {
         let mount = MountIdentity { generation: 1, session_epoch: 2 };
         let viewport = AppliedWindowSize { width: 900.0, height: 700.0 };
         let mut workspace = FloatingWorkspace::default();
+        workspace.set_client_viewport(viewport);
         workspace.mount(key, mount);
-        let expanded = workspace.fitted_rect(key, FLOATING_DEFAULT_SIZE, viewport).unwrap();
-        let collapsed = collapsed_geometry(expanded, viewport, true);
+        let expanded = workspace.fit_client_window(key, FLOATING_DEFAULT_SIZE, None).unwrap();
+        assert_eq!((expanded.fitted.x, expanded.fitted.y), (16.0, 16.0));
+        let collapsed = workspace.fit_client_window(key, FLOATING_DEFAULT_SIZE, Some(TITLE_HEIGHT)).unwrap();
+        assert_eq!(collapsed.fitted.height, 43.0);
         let first = workspace.reserve_capture(key, mount, PointerKind::Move).unwrap();
         assert!(workspace.begin_capture(first, 10.0, 10.0, title_drag_geometry(collapsed, true)));
-        assert!(workspace.update_move(first, 10.0, 630.0, viewport));
+        assert!(workspace.update_move(first, 10.0, 695.0, viewport));
         assert!(workspace.finish_capture(first));
 
-        let collapsed = collapsed_geometry(
-            workspace.fitted_rect(key, FLOATING_DEFAULT_SIZE, viewport).unwrap(),
-            viewport,
-            true,
-        );
-        assert_eq!(collapsed.fitted.y, 640.0);
+        let collapsed = workspace.fit_client_window(key, FLOATING_DEFAULT_SIZE, Some(TITLE_HEIGHT)).unwrap();
+        assert_eq!(collapsed.fitted.y, viewport.height - TITLE_HEIGHT);
         let second = workspace.reserve_capture(key, mount, PointerKind::Move).unwrap();
         assert!(workspace.begin_capture(
             second,
@@ -480,10 +454,10 @@ mod tests {
             collapsed.fitted.y,
             title_drag_geometry(collapsed, true),
         ));
-        assert!(workspace.update_move(second, collapsed.fitted.x, collapsed.fitted.y + 8.0, viewport));
+        assert!(workspace.update_move(second, collapsed.fitted.x, collapsed.fitted.y - 8.0, viewport));
         assert_eq!(
             workspace.fitted_rect(key, FLOATING_DEFAULT_SIZE, viewport).unwrap().requested.y,
-            648.0,
+            viewport.height - TITLE_HEIGHT - 8.0,
         );
         assert!(workspace.finish_capture(second));
 

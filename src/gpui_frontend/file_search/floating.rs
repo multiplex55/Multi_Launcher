@@ -3,6 +3,9 @@ use floating_workspace::{
     FittedFloatingRect, FloatingWindowKey, MountIdentity, PointerCapturePayload, PointerKind,
 };
 
+const TITLE_HEIGHT: f32 = 43.0;
+const COLLAPSED_WIDTH: f32 = 169.0;
+
 pub(in crate::gpui_frontend) const KEY: FloatingWindowKey = FloatingWindowKey::FileSearch;
 pub(in crate::gpui_frontend) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 760.0,
@@ -174,26 +177,13 @@ pub(in crate::gpui_frontend) fn render_current_frame(
     let mount = root.sync_file_search_workspace_mount(cx)?;
     let view = root.file_search.clone()?;
     let collapsed = view.read(cx).collapsed;
-    let available = root
-        .root_body_viewport
-        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let workspace_origin = root.root_scroll.bounds().origin;
     let workspace = &mut root.floating_workspace;
-    let fitted = workspace.fitted_rect(KEY, DEFAULT_SIZE, available)?;
-    let fitted = if collapsed {
-        FittedFloatingRect {
-            fitted: floating_workspace::fit_rect(
-                floating_workspace::FloatingRect {
-                    width: 176.0,
-                    height: 36.0,
-                    ..fitted.requested
-                },
-                available,
-            ),
-            ..fitted
-        }
-    } else {
-        fitted
-    };
+    let fitted = workspace.fit_client_window_with_compact_title(
+        KEY,
+        DEFAULT_SIZE,
+        collapsed.then_some(PreferredWindowSize { width: COLLAPSED_WIDTH, height: TITLE_HEIGHT }),
+    )?;
     let movement = workspace.reserve_capture(KEY, mount, PointerKind::Move)?;
     let resize = if collapsed {
         None
@@ -206,6 +196,7 @@ pub(in crate::gpui_frontend) fn render_current_frame(
             view,
             mount,
             fitted,
+            workspace_origin,
             movement,
             resize,
             collapsed,
@@ -222,6 +213,7 @@ struct AttachedFrame {
     view: Entity<FileSearchView>,
     mount: MountIdentity,
     fitted: FittedFloatingRect,
+    workspace_origin: Point<Pixels>,
     movement: PointerCapturePayload,
     resize: Option<PointerCapturePayload>,
     collapsed: bool,
@@ -249,7 +241,8 @@ impl AttachedFrame {
         let view = self.view.downgrade();
         let mount = self.mount;
         let collapse = Button::new("file-search-collapse")
-            .label(if self.collapsed { "▸" } else { "▾" })
+            .child(Label::new(if self.collapsed { "▶" } else { "▼" }).text_size(px(14.0)))
+            .small().ghost().w(px(28.0)).px_0()
             .accessibility_label(if self.collapsed {
                 "Expand File Search"
             } else {
@@ -267,7 +260,8 @@ impl AttachedFrame {
                 })
             });
         let close = Button::new("file-search-title-close")
-            .label("×")
+            .child(Label::new("×").text_size(px(20.0)))
+            .small().ghost().w(px(28.0)).px_0()
             .accessibility_label("Close File Search")
             .tab_stop(true)
             .on_click(cx.listener(move |_, _, window, cx| {
@@ -305,9 +299,10 @@ impl AttachedFrame {
             .track_focus(&self.view.read(cx).title_focus)
             .flex()
             .flex_shrink_0()
-            .h(px(36.0))
+            .h(px(TITLE_HEIGHT))
             .items_center()
-            .px_2()
+            .px(px(4.0))
+            .bg(appearance::to_hsla(self.palette.control_active_fill))
             .child(collapse)
             .child(title)
             .child(close)
@@ -375,8 +370,8 @@ impl AttachedFrame {
         floating_workspace::floating_frame(
             "file-search-floating-frame".into(),
             "File Search",
-            self.fitted,
-            appearance::to_hsla(self.palette.panel_surface),
+            self.fitted.relative_to(self.workspace_origin),
+            appearance::to_hsla(self.palette.window_surface),
             appearance::to_hsla(self.palette.control_border),
             self.metrics.corner_radius,
             self.title(cx),

@@ -26,6 +26,25 @@ fn restored_value(original: &str, initial_display: &str, current_display: &str) 
     if current_display == initial_display { original.to_owned() } else { current_display.to_owned() }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StandaloneKey {
+    Tab { backwards: bool },
+    Escape,
+}
+
+impl StandaloneKey {
+    fn from_keystroke(keystroke: &gpui::Keystroke) -> Option<Self> {
+        let modifiers = keystroke.modifiers;
+        if modifiers == Modifiers::default() && keystroke.key == "escape" {
+            Some(Self::Escape)
+        } else if keystroke.key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
+            Some(Self::Tab { backwards: modifiers.shift })
+        } else {
+            None
+        }
+    }
+}
+
 fn next_focus(current: Option<usize>, count: usize, backwards: bool) -> usize {
     match current {
         Some(index) if backwards => (index + count - 1) % count,
@@ -119,14 +138,10 @@ impl SnippetFill {
         let host = window.window_handle().window_id();
         let prompt = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
-            let modifiers = event.keystroke.modifiers;
-            if event.keystroke.key != "tab" || modifiers.control || modifiers.alt || modifiers.platform
-                || window.window_handle().window_id() != host
-            {
-                return;
-            }
+            let Some(key) = StandaloneKey::from_keystroke(&event.keystroke) else { return; };
+            if window.window_handle().window_id() != host { return; }
             let handled = prompt.update(cx, |view, cx| {
-                view.handle_standalone_tab(modifiers.shift, window, cx)
+                view.handle_standalone_key(key, window, cx)
             }).unwrap_or(false);
             if handled {
                 window.prevent_default();
@@ -224,8 +239,8 @@ impl SnippetFill {
         }
     }
 
-    fn handle_standalone_tab(
-        &self, backwards: bool, window: &mut Window, cx: &mut Context<Self>,
+    fn handle_standalone_key(
+        &mut self, key: StandaloneKey, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
         let Some(mount) = self.floating_mount() else { return false; };
         if !window.is_window_active() || window.has_active_dialog(cx)
@@ -239,22 +254,48 @@ impl SnippetFill {
             FieldInput::Multi(input) => input.focus_handle(cx).is_focused(window),
         }).or_else(|| self.copy_focus.is_focused(window).then_some(field_count))
           .or_else(|| self.cancel_focus.is_focused(window).then_some(field_count + 1));
-        if focused.is_none() && !self.focus.is_focused(window) {
-            return false;
-        }
-        let Some(root) = self.root.upgrade() else { return false; };
-        let root = root.read(cx);
-        if root.snippet_fill.as_ref().map(Entity::entity_id) != Some(cx.entity_id())
-            || !root.floating_workspace.is_mounted(KEY, mount)
-            || root.restart_admission.is_fenced()
-            || root.action_sheet.is_some()
-            || !root.native_window.is_some_and(|native| {
-                native_window_is_valid(native) && current_foreground_identity() == Some(native.identity)
-            })
+        if focused.is_none() && !self.focus.is_focused(window)
+            && !(key == StandaloneKey::Escape && self.close_focus.is_focused(window))
         {
             return false;
         }
-        if self.pending || root.floating_workspace.active_capture().is_some_and(|active| active.payload.window == KEY) {
+        let Some(root) = self.root.upgrade() else { return false; };
+        let (escape_latched, effect_pending) = {
+            let host = root.read(cx);
+            if host.snippet_fill.as_ref().map(Entity::entity_id) != Some(cx.entity_id())
+                || !host.floating_workspace.is_mounted(KEY, mount)
+                || host.restart_admission.is_fenced()
+                || host.action_sheet.is_some()
+                || !host.native_window.is_some_and(|native| {
+                    native_window_is_valid(native) && current_foreground_identity() == Some(native.identity)
+                })
+            {
+                return false;
+            }
+            (host.pane_escape_latched,
+                self.pending || host.floating_workspace.active_capture().is_some_and(|active| active.payload.window == KEY))
+        };
+        let StandaloneKey::Tab { backwards } = key else {
+            if escape_latched {
+                return true;
+            }
+            // The root clears this on release and on a fresh native Escape.
+            // Record the press even when IME owns it, so a held repeat cannot
+            // dismiss the form after the input has unmarked its composition.
+            root.update(cx, |root, _| root.pane_escape_latched = true);
+            if effect_pending {
+                return true;
+            }
+            if focused.and_then(|index| self.fields.get(index)).is_some_and(|field| match &field.input {
+                FieldInput::Single(input) => input.read(cx).has_active_composition(),
+                FieldInput::Multi(input) => input.read(cx).has_active_composition(),
+            }) {
+                return false;
+            }
+            self.cancel(window, cx);
+            return true;
+        };
+        if effect_pending {
             return true;
         }
         let current = focused.or_else(|| {
@@ -434,6 +475,15 @@ mod tests {
     }
 
     #[test]
+    fn standalone_escape_requires_unmodified_escape() {
+        use super::{StandaloneKey, gpui::Keystroke};
+
+        assert_eq!(StandaloneKey::from_keystroke(&Keystroke::parse("escape").unwrap()), Some(StandaloneKey::Escape));
+        assert_eq!(StandaloneKey::from_keystroke(&Keystroke::parse("shift-escape").unwrap()), None);
+        assert_eq!(StandaloneKey::from_keystroke(&Keystroke::parse("shift-tab").unwrap()), Some(StandaloneKey::Tab { backwards: true }));
+    }
+
+    #[test]
     fn standalone_tab_wraps_name_copy_cancel_in_both_directions() {
         let (name, copy, cancel, count) = (0, 1, 2, 3);
         assert_eq!(super::next_focus(Some(name), count, false), copy);
@@ -582,10 +632,9 @@ impl Render for SnippetFill {
                     || !(view.focus.is_focused(window) || view.focus.contains_focused(window, cx)) { return; }
                 let key = event.keystroke.key.as_str();
                 let modifiers = event.keystroke.modifiers;
-                if key == "escape" && modifiers == Modifiers::default() {
+                if !standalone && key == "escape" && modifiers == Modifiers::default() {
                     window.prevent_default(); cx.stop_propagation();
                     if !event.is_held {
-                        if view.preview_parent.is_none() { let _ = view.root.update(cx, |root, _| root.pane_escape_latched = true); }
                         view.cancel(window, cx);
                     }
                 } else if !standalone && key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {

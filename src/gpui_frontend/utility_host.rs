@@ -133,6 +133,7 @@ pub(super) trait HostedUtility: Render + Sized + 'static {
     const INITIAL: (f32, f32);
     const MINIMUM: (f32, f32);
     const RESIZABLE: bool = true;
+    fn popup_title(&self) -> &'static str { Self::TITLE }
     fn workspace(root: &RootWindow) -> Option<Entity<Self>>;
     fn popup(root: &RootWindow) -> Option<&UtilityPopup>;
     fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup>;
@@ -1762,6 +1763,7 @@ impl HostedUtility for super::timer_view::TimerView {
     const INITIAL: (f32, f32) = (480.0, 320.0);
     const MINIMUM: (f32, f32) = (300.0, 220.0);
 
+    fn popup_title(&self) -> &'static str { self.form_title() }
     fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.timer_view.clone() }
     fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.timer_popup.as_ref() }
     fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.timer_popup }
@@ -3798,7 +3800,7 @@ impl RootWindow {
                         )),
                         window_min_size: Some(size(px(T::MINIMUM.0), px(T::MINIMUM.1))),
                         titlebar: Some(TitlebarOptions {
-                            title: Some(T::TITLE.into()),
+                            title: Some(workspace.read(app).popup_title().into()),
                             ..Default::default()
                         }),
                         is_resizable: T::RESIZABLE,
@@ -3995,6 +3997,7 @@ impl RootWindow {
                                         utility_mount::UtilityKind::FileSearch
                                             | utility_mount::UtilityKind::Json
                                             | utility_mount::UtilityKind::QuickNotes
+                                            | utility_mount::UtilityKind::Timer
                                     )
                                 {
                                     return None;

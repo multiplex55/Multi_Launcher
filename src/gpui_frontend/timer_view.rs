@@ -2,6 +2,7 @@
 use super::*;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::timer_session::{TimerKind, TimerRow, TimerSession};
+mod authoring;
 mod picker;
 mod floating;
 pub(super) const WAIT: &str = "Wait for the Timer or Alarm operation to finish.";
@@ -100,6 +101,8 @@ pub(super) struct TimerView {
     frame_focus: FocusHandle,
     title_focus: FocusHandle,
     resize_focus: FocusHandle,
+    sound_focus: FocusHandle,
+    sound_menu_epoch: std::rc::Rc<std::cell::Cell<u64>>,
     body_scroll: ScrollHandle,
     collapsed: bool,
     duration: Entity<InputState>,
@@ -165,6 +168,8 @@ impl TimerView {
             frame_focus: cx.focus_handle(),
             title_focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
+            sound_focus: cx.focus_handle(),
+            sound_menu_epoch: Default::default(),
             body_scroll: ScrollHandle::default(),
             collapsed: false,
             duration: inputs.duration,
@@ -192,7 +197,7 @@ impl TimerView {
         values: [&str; 5],
     ) -> timer_host::Inputs {
         let duration = cx.new(|cx| InputState::new(window, cx).default_value(values[0]));
-        let label = cx.new(|cx| InputState::new(window, cx).default_value(values[1]).placeholder("Label (optional)"));
+        let label = cx.new(|cx| InputState::new(window, cx).default_value(values[1]));
         let hours = cx.new(|cx| InputState::new(window, cx).default_value(values[2]).placeholder("Hours"));
         let minutes = cx.new(|cx| InputState::new(window, cx).default_value(values[3]).placeholder("Minutes"));
         let seconds = cx.new(|cx| InputState::new(window, cx).default_value(values[4]).placeholder("Seconds"));
@@ -204,6 +209,9 @@ impl TimerView {
         self.operation_generation = self.operation_generation.wrapping_add(1).max(1);
         self.open = true;
         self.alarm = alarm;
+        if self.host_popout && self.host.window_id() == window.window_handle().window_id() {
+            window.set_window_title(self.form_title());
+        }
         self.collapsed = false;
         self.picker_parts = picker::Parts::default();
         self.picker_projection = Default::default();
@@ -1549,6 +1557,7 @@ impl Render for TimerView {
                         && input_escape.matches(&view.mount)
                         && view.current(window, cx)
                         && !window.has_active_dialog(cx)
+                        && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
                         && (view.focus.is_focused(window)
                             || view.focus.contains_focused(window, cx))
                     {
@@ -1572,6 +1581,7 @@ impl Render for TimerView {
                     || !keys.matches(&view.mount)
                     || !view.current(window, cx)
                     || window.has_active_dialog(cx)
+                    || context_stack_has_primary(&window.context_stack(), "PopupMenu")
                     || !(view.focus.is_focused(window) || view.focus.contains_focused(window, cx))
                 {
                     return;
@@ -1595,129 +1605,7 @@ impl Render for TimerView {
             .p_2();
         if self.open {
             let busy = self.busy.load(Ordering::Acquire);
-            let start = self.mount.clone();
-            let close = self.mount.clone();
-            let sound = self.mount.clone();
-            let preview = self.mount.clone();
-            let picker_mount = self.mount.clone();
-            let rehost_mount = self.mount.clone();
-            let rehost_click_mount = rehost_mount.clone();
-            let rehost_source_popout = self.host_popout;
-            let current_text = inputs.duration.read(cx).value().to_string();
-            let picker_disabled = busy || self.rehosting || (self.alarm && !current_text.trim().is_empty()
-                && multi_launcher::plugins::timer::parse_alarm_spec(&current_text).is_err());
-            panel = panel
-                .child(Label::new(if self.alarm {
-                    "Time: HH:MM, 1d HH:MM, or YYYY-MM-DD HH:MM"
-                } else {
-                    "Duration (for example 5m)"
-                }))
-                .child(
-                    Input::new(&inputs.duration)
-                        .readonly(busy || self.rehosting)
-                        .aria_label(if self.alarm {
-                            "Alarm date and time"
-                        } else {
-                            "Duration"
-                        }),
-                )
-                    .child(div().flex().flex_wrap().items_center().gap_1()
-                    .child(Label::new(if self.alarm { "Hour (0–23)" } else { "Hours" }))
-                    .child(div().w(px(48.0)).child(Input::new(&inputs.hours).readonly(picker_disabled).aria_label(if self.alarm { "Alarm hour" } else { "Timer hours" })))
-                    .child(Label::new("Minutes"))
-                    .child(div().w(px(48.0)).child(Input::new(&inputs.minutes).readonly(picker_disabled).aria_label(if self.alarm { "Alarm minute" } else { "Timer minutes" })))
-                    .children((!self.alarm).then(|| div().flex().items_center().gap_1().child(Label::new("Seconds"))
-                        .child(div().w(px(48.0)).child(Input::new(&inputs.seconds).readonly(picker_disabled).aria_label("Timer seconds")))))
-                    .child(Button::new("timer-apply-picker").label(if self.alarm { "Set time" } else { "Set duration" }).disabled(picker_disabled)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if picker_mount.is_current() && picker_mount.matches(&view.mount) { view.apply_picker(window, cx, true); }
-                        }))))
-                .children(self.alarm.then(|| {
-                    use chrono::TimeZone;
-                    Label::new(picker::alarm_preview(&current_text, chrono::Local::now(), |time| chrono::Local.from_local_datetime(&time)))
-                }))
-                .child(Input::new(&inputs.label).readonly(busy || self.rehosting).aria_label("Label"))
-                .child(div().flex().flex_wrap().gap_1().child(
-                    Button::new("timer-sound")
-                        .label(format!(
-                            "Sound: {}",
-                            multi_launcher::sound::SOUND_NAMES[self.sound]
-                        ))
-                        .disabled(busy || self.rehosting)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if !view.busy.load(Ordering::Acquire)
-                                && sound.is_current()
-                                && sound.matches(&view.mount)
-                                && view.current(window, cx)
-                                && !window.has_active_dialog(cx)
-                            {
-                                view.sound =
-                                    (view.sound + 1) % multi_launcher::sound::SOUND_NAMES.len();
-                                cx.notify();
-                            }
-                        })),
-                ).child(
-                    Button::new("timer-preview")
-                        .label("Preview sound")
-                        .disabled(busy || self.rehosting)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if !view.busy.load(Ordering::Acquire)
-                                && preview.is_current()
-                                && preview.matches(&view.mount)
-                                && view.current(window, cx)
-                                && window.is_window_active()
-                                && !window.has_active_dialog(cx)
-                            {
-                                multi_launcher::sound::play_sound(
-                                    multi_launcher::sound::SOUND_NAMES[view.sound],
-                                );
-                            }
-                        })),
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            Button::new("timer-start")
-                                .label("Start")
-                                .disabled(busy || self.rehosting)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if start.is_current() && start.matches(&view.mount) {
-                                        view.start(window, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("timer-close")
-                                .label("Close")
-                                .disabled(busy || self.rehosting)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if close.is_current() && close.matches(&view.mount) {
-                                        view.close(window, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("timer-rehost")
-                                .label(if rehost_source_popout { "Dock" } else { "Pop Out" })
-                                .disabled(busy || self.rehosting)
-                                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
-                                    if rehost_mount.is_current() && rehost_mount.matches(&view.mount)
-                                        && view.host_popout == rehost_source_popout
-                                    {
-                                        view.requested_focus = Some(view.focus_target(window, cx));
-                                    }
-                                }))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if rehost_click_mount.is_current() && rehost_click_mount.matches(&view.mount)
-                                        && view.host_popout == rehost_source_popout
-                                    {
-                                        view.request_rehost(!rehost_source_popout, window, cx);
-                                    }
-                                })),
-                        ),
-                );
+            panel = panel.child(self.render_authoring(&inputs, busy, cx));
             if let Some(error) = &self.feedback {
                 panel = panel.child(Label::new(error.clone()));
             }

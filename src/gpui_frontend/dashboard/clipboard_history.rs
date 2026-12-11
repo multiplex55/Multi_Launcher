@@ -138,8 +138,23 @@ fn preview(text: &str) -> String {
     format!("{}…", &trimmed[..end])
 }
 
+const THIN_THUMB: f32 = 2.0;
+const HOVERED_THUMB: f32 = 10.0;
+const THIN_THUMB_OPACITY: f32 = 0.6;
+
+fn clipboard_scrollbar(scroll: &ScrollHandle, foreground: Hsla) -> Scrollbar {
+    // Match the stock floating thumb at rest and on thumb hover/drag.
+    // Track width, inset and minimum length also affect hit testing.
+    Scrollbar::new(scroll).viewport_from_layout().styles(|styles| {
+        styles
+            .thumb(|thumb| thumb.width(px(THIN_THUMB)).bg(foreground.opacity(THIN_THUMB_OPACITY)))
+            .thumb_hover(|thumb| thumb.width(px(HOVERED_THUMB)).bg(foreground))
+            .thumb_active(|thumb| thumb.width(px(HOVERED_THUMB)).bg(foreground))
+    })
+}
+
 pub(super) fn card_viewport(
-    overflow: OverflowMode, scroll: &ScrollHandle, slot_index: usize, track: Hsla,
+    overflow: OverflowMode, scroll: &ScrollHandle, slot_index: usize, foreground: Hsla,
     content: [AnyElement; 3],
 ) -> Stateful<Div> {
     let panel = div().id(("dashboard-clipboard-body", slot_index)).relative()
@@ -150,19 +165,25 @@ pub(super) fn card_viewport(
         return panel.child(viewport.overflow_hidden());
     }
     let always = overflow == OverflowMode::Scroll;
+    let hover_group = SharedString::from(format!("dashboard-clipboard-scroll-{slot_index}"));
     let max_offset = scroll.max_offset();
-    let mut bars = Scrollbar::new(scroll).viewport_from_layout();
+    let mut bars = clipboard_scrollbar(scroll, foreground);
+    let resting_thumb = foreground.opacity(THIN_THUMB_OPACITY);
     if always {
         bars = bars.mode(ScrollbarMode::Always);
     }
-    panel.child(viewport.overflow_scroll().track_scroll(scroll))
+    panel.group(hover_group.clone())
+        .child(viewport.overflow_scroll().track_scroll(scroll))
         .child(div().absolute().inset_0().child(bars))
-        // Stock Scroll shows a full thumb even on axes with no travel.
+        // Stock AlwaysVisible allocates no-travel thumbs, but its floating
+        // style paints them only while the body is hovered.
         .when(always && max_offset.x == px(0.0), |panel| {
-            panel.child(div().absolute().left_0().right_0().bottom_0().h(px(2.0)).bg(track))
+            panel.child(div().absolute().left_0().right_0().bottom_0().h(px(THIN_THUMB))
+                .group_hover(hover_group.clone(), |rail| rail.bg(resting_thumb)))
         })
         .when(always && max_offset.y == px(0.0), |panel| {
-            panel.child(div().absolute().right_0().top_0().bottom_0().w(px(2.0)).bg(track))
+            panel.child(div().absolute().right_0().top_0().bottom_0().w(px(THIN_THUMB))
+                .group_hover(hover_group, |rail| rail.bg(resting_thumb)))
         })
 }
 
@@ -182,7 +203,9 @@ impl RootWindow {
         let Some(painted) = self.dashboard_source.current_clipboard_history().filter(|snapshot| !snapshot.rows.is_empty()) else {
             return gpui::Empty.into_any_element();
         };
-        let metrics = appearance::current(cx).metrics;
+        let theme = appearance::current(cx);
+        let metrics = theme.metrics;
+        let foreground = appearance::to_hsla(theme.palette.primary_text);
         let inner_scroll = scroll.clone();
         let before_wheel = Rc::new(Cell::new(None));
         let before_capture = before_wheel.clone();
@@ -230,7 +253,7 @@ impl RootWindow {
                 .flex().flex_col().flex_1().min_h_0().min_w_0().overflow_hidden()
                 .child(history)
                 .child(capture)
-                .child(div().absolute().inset_0().child(Scrollbar::new(scroll).viewport_from_layout())))
+                .child(div().absolute().inset_0().child(clipboard_scrollbar(scroll, foreground))))
             .into_any_element()
     }
 

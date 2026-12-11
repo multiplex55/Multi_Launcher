@@ -14,6 +14,7 @@ use multi_launcher::file_search::{
 
 mod floating;
 mod form;
+mod matching_modes;
 mod refinement;
 mod row_menu;
 pub(super) use floating::{
@@ -278,6 +279,8 @@ pub(super) struct FileSearchView {
     filter: Entity<InputState>,
     refinement: refinement::Refinement,
     form: form::SearchForm,
+    mode_preferences: matching_modes::ModePreferences,
+    applied_matching_modes: Option<matching_modes::MatchingModes>,
     focus: FocusHandle,
     calculate_focus: FocusHandle,
     folder_size_focus: FocusHandle,
@@ -370,6 +373,7 @@ impl FileSearchView {
         let mount_receipt = mount_owner.attach();
         let host = window.window_handle();
         let form = form::SearchForm::new(&settings);
+        let mode_preferences = matching_modes::ModePreferences::new(&settings.ui_preferences);
         let mut view = Self {
             open: true,
             owner: cx.entity_id(),
@@ -386,6 +390,8 @@ impl FileSearchView {
             refinement: refinement::Refinement::default(),
             row_menu: row_menu::RowMenuState::default(),
             form,
+            mode_preferences,
+            applied_matching_modes: None,
             focus,
             calculate_focus: cx.focus_handle(),
             folder_size_focus: cx.focus_handle(),
@@ -601,6 +607,7 @@ impl FileSearchView {
             self.coordinator = SearchCoordinator::from_settings(self.settings.clone());
         }
         self.validating = false;
+        self.applied_matching_modes = None;
         self.results.clear();
         self.content_rows.clear();
         self.refinement.reset_results();
@@ -1904,8 +1911,11 @@ impl FileSearchView {
         let SearchSource { term, scope, roots, kind, expected_root } = source;
         let settings = self.settings.clone();
         let options = self.form.match_options;
+        let matching_modes = self.mode_preferences.draft;
+        self.applied_matching_modes = Some(matching_modes);
         let task = cx.background_executor().spawn(async move {
-            let preferences = settings.ui_preferences.clone();
+            let mut preferences = settings.ui_preferences.clone();
+            matching_modes.apply(&mut preferences);
             let explicit = expected_root.is_some().then(|| roots.first().cloned()).flatten();
             let request = if explicit.as_ref().is_some_and(|root| checked_directory_identity(root).is_none()) {
                 Err(multi_launcher::file_search::request::RequestError::EmptyDirectoryRoots)
@@ -2063,12 +2073,14 @@ impl FileSearchView {
     #[inline(never)]
     fn render_search_modes(&self, cx: &mut Context<Self>) -> AnyElement {
         div().flex().gap_2()
-                .child(Button::new("file-search-filename-mode").label("Filename").selected(self.kind == SearchKind::Filename)
+                .child(Button::new("file-search-filename-mode").label("Filename")
+                    .when(!self.popout, |button| button.small().ghost()).selected(self.kind == SearchKind::Filename)
                     .tab_stop(true).disabled(self.rehosting || self.form.picker_pending)
                     .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !this.form_gesture_current(&mount, window, cx) { return; } if this.kind != SearchKind::Filename {
                         this.invalidate("Mode changed. Search again.", cx); this.kind = SearchKind::Filename; cx.notify();
                     } }) }))
-                .child(Button::new("file-search-content-mode").label("Content").selected(self.kind == SearchKind::Content)
+                .child(Button::new("file-search-content-mode").label("Content")
+                    .when(!self.popout, |button| button.small().ghost()).selected(self.kind == SearchKind::Content)
                     .tab_stop(true).disabled(self.rehosting || self.form.picker_pending)
                     .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !this.form_gesture_current(&mount, window, cx) { return; } if this.kind != SearchKind::Content {
                         this.invalidate("Mode changed. Search again.", cx); this.kind = SearchKind::Content; cx.notify();
@@ -2082,10 +2094,13 @@ impl FileSearchView {
             SearchKind::Filename => "Filename search text",
             SearchKind::Content => "Content search text",
         };
-        let term = Input::new(&self.term).readonly(self.rehosting || self.form.picker_pending).aria_label(term_name);
+        let term = Input::new(&self.term).readonly(self.rehosting || self.form.picker_pending).aria_label(term_name)
+            .when(!self.popout, |input| input.small().h(px(24.0)));
         div().flex().items_center().gap_2()
             .child(Label::new("Search").id("file-search-term-label"))
-            .child(div().flex_1().min_w(px(0.0)).child(term))
+            .child(div().flex_1().min_w(px(0.0))
+                .when(!self.popout, |field| field.max_w(px(280.0)))
+                .child(term))
             .into_any_element()
     }
 
@@ -2317,6 +2332,7 @@ impl FileSearchView {
         let rehost_mount = self.mount_receipt.clone();
         Button::new("file-search-rehost")
             .label(if pop_out { "Pop Out" } else { "Dock" })
+            .when(pop_out, |button| button.small())
             .disabled(self.rehosting || self.explorer_pending || self.form.picker_pending)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if rehost_mount.is_current()
@@ -2556,16 +2572,27 @@ impl Render for FileSearchView {
             .flex_col()
             .gap_2()
             .w_full()
-            .p_3()
-            .when(self.popout, |pane| pane.child(Label::new("File Search")))
+            .when(self.popout, |pane| pane.p_3().child(Label::new("File Search")))
             .when(!self.popout, |pane| {
-                pane.child(div().flex().child(self.render_search_rehost(cx)))
+                let appearance = appearance::current(cx);
+                pane.p_2().gap(px(6.0))
+                    .child(div().flex().child(self.render_search_rehost(cx)))
+                    .child(div().flex().flex_col().gap(px(3.0))
+                        .child(Label::new("Search").text_size(px(appearance.metrics.heading_text_size)))
+                        .child(Label::new("Choose what to search and where to look.")
+                            .text_size(px(appearance.metrics.small_text_size))))
             })
-            .child(div().flex().flex_wrap().gap_3().child(self.render_search_modes(cx)).child(self.render_scope_controls(cx)))
+            .child(div().flex().items_center().flex_wrap().gap_3().child(self.render_search_modes(cx))
+                .when(!self.popout, |row| {
+                    row.child(div().w(px(1.0)).h(px(28.0))
+                        .bg(appearance::to_hsla(appearance::current(cx).palette.control_border)))
+                })
+                .child(self.render_scope_controls(cx)))
             .child(self.render_search_fields())
             .child(self.render_scope_roots(cx))
             .child(self.render_action_toolbar(selected_receipt, cx))
             .child(self.render_result_refinement(cx))
+            .child(self.render_matching_filters(cx))
             .when_some(self.presentation_error.clone(), |pane, error| pane.child(Label::new(error)))
             .when_some(self.geometry_error.clone(), |pane, error| pane.child(Label::new(error)))
             .child(Label::new(if self.explorer_pending { "Opening in Explorer…".to_owned() } else { self.status.clone() }).id("file-search-status"))

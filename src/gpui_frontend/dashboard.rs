@@ -1127,7 +1127,8 @@ impl RootWindow {
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     live_clipboard_history.insert(slot.identity.clone());
                     let history_scroll = self.dashboard_ui.clipboard_history_scroll.entry(slot.identity.clone()).or_default().clone();
-                    card = card.child(clipboard_history::card_viewport(slot.overflow, &scroll, slot_index, border, [
+                    let foreground = appearance::to_hsla(appearance::current(cx).palette.primary_text);
+                    card = card.child(clipboard_history::card_viewport(slot.overflow, &scroll, slot_index, foreground, [
                         self.dashboard_clipboard_history_tile(slot, config, generation, epoch, revision, &history_scroll, cx),
                         self.dashboard_clipboard_snippets_tile(slot, config, generation, epoch, revision, cx),
                         system_snapshot::tile(config, system_snapshot.as_deref(), cx),

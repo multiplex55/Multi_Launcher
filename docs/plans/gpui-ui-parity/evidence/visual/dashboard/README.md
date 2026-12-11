@@ -1,5 +1,9 @@
 # Dashboard visual baseline
 
+## Idle rails and focused Fill Escape
+
+The `43FB3B` GPUI launcher rendered both System cards without idle scroll rails. Escape from the focused Name field after typing Élan closed Fill and restored focus to the unchanged `cs parity prompt` query. No Copy action was invoked. [System idle](gpui/dec11-dashboard-gpui-system-idle-rails.jpg) [Focused field](gpui/dec11-dashboard-gpui-fill-escape-before.jpg) [Restored query](gpui/dec11-dashboard-gpui-fill-escape-after.jpg)
+
 On November 29, 2026, both Windows frontends ran from the same candidate at source commit `e719105abfbe43123a4ff7875b01474395ca612c` and executable SHA-256 `04CDF9995442100A5696F06EB3C487DDEC14918BAAF3D68BB9D05047996AC8D9`. Each capture measures 1516 × 937 physical pixels. Both used the same display and dark theme. The scaling percentage was not independently recorded.
 
 The Dashboard occupied the launcher root at startup with a blank Search field, default layout and no running timers. The disposable settings had both Paste Sequence shortcuts unset. Both candidates opened and closed cleanly.
@@ -339,7 +343,7 @@ On the stable `41B581` stock launcher, Shift+Space from blank Search showed hint
 
 ### Stock Reset and Alarm Pause references
 
-The `41B581` stock native Dashboard Editor centered a 340 × 150 Reset confirmation at x321, y316 inside the 982 × 752 window. Enter alone left it visible. Escape returned to the unchanged 8/0/true draft. Clicking Confirm selected 5/3/true. Save wrote the defaults and preserved the unrelated neighbor. [Reset](egui/dec11-dashboard-egui-reset-centered.jpg) · [After Enter](egui/dec11-dashboard-egui-reset-enter.jpg) · [After Confirm](egui/dec11-dashboard-egui-reset-confirm.jpg)
+The `41B581` stock native Dashboard Editor centered a 340 × 150 Reset confirmation at x321, y316 inside the 982 × 752 window. Enter alone left it visible. Clicking Cancel returned to the unchanged draft. Clicking Confirm selected 5/3/true. Save wrote the defaults and preserved the unrelated neighbor. [Reset](egui/dec11-dashboard-egui-reset-centered.jpg) · [After Enter](egui/dec11-dashboard-egui-reset-enter.jpg) · [After Confirm](egui/dec11-dashboard-egui-reset-confirm.jpg)
 
 A disposable silent Alarm named Parity exact pause ran from the checked typed row. Dashboard Pause opened the stock `timer pause` query and the canonical Alarm SHA remained `AA8CAAF251657908A2C597426BA9DA6441A024A2D72505BD065A7C6A296CDE64`. Search `timer resume` offered the same named row. Enter restored it with its original start timestamp. Cancel from the restored Dashboard row left `[]`. [Running](egui/dec11-dashboard-egui-alarm-search-running.jpg) · [Pause](egui/dec11-dashboard-egui-alarm-search-paused.jpg) · [Search Resume](egui/dec11-dashboard-egui-alarm-search-resume.jpg) · [Resumed](egui/dec11-dashboard-egui-alarm-search-resumed.jpg)
 
@@ -363,7 +367,7 @@ Using matched 20-field prompts on `7BB77E`, stock Tab moved from Field 1 to Fiel
 
 Stable launcher SHA-256 `8D1A0B8D543279D502CD1B767D6A413002E74405B5D1F4929309A9AE3C5C089F`. The matched System fixture stayed open with Windows accessibility active. CPU, Mem, and Disk all painted in the enabled card, and the disabled card had no metric rows. Typing in Search and clearing it reopened the Dashboard state without a duplicate node panic. The two GPUI cards still show idle rails absent in stock. [egui System](egui/dec11-dashboard-egui-clipboard-system-stable.jpg) · [GPUI System](gpui/dec11-dashboard-gpui-clipboard-system-stable.jpg) · [Repaint](gpui/dec11-dashboard-gpui-clipboard-system-responsive.jpg)
 
-Native GPUI Reset began with neutral focus, and bare Enter left it open. Escape preserved 8/0/true. GPUI Tab reached Close first and Confirm second. Enter on the focused Confirm staged 5/3/true, and Save kept the unrelated neighbor. [Neutral Enter](gpui/dec11-dashboard-gpui-reset-neutral-enter.jpg) · [Confirm focus](gpui/dec11-dashboard-gpui-reset-neutral-second-tab.jpg) · [Saved](gpui/dec11-dashboard-gpui-reset-neutral-saved.jpg)
+Native GPUI Reset began with neutral focus, and bare Enter left it open. GPUI Escape preserved 8/0/true. GPUI Tab reached Close first and Confirm second. A subsequent stock probe showed Escape leaving its confirmation open and Tab reaching the background Rows control. Keep the GPUI confirmation keyboard scope within the dialog. [Stock Escape](egui/dec11-dashboard-egui-reset-initial-escape.jpg) · [Stock Tab](egui/dec11-dashboard-egui-reset-tab-stock.jpg). Enter on the focused Confirm staged 5/3/true, and Save kept the unrelated neighbor. [Neutral Enter](gpui/dec11-dashboard-gpui-reset-neutral-enter.jpg) · [Confirm focus](gpui/dec11-dashboard-gpui-reset-neutral-second-tab.jpg) · [Saved](gpui/dec11-dashboard-gpui-reset-neutral-saved.jpg)
 
 The stable GPUI Fill path revealed Field 16 after 15 Tabs and kept its typed value. Seven more Tabs wrapped to Field 1 and retained the first value. Reverse Tab reached Cancel and Enter closed the frame, leaving the alias query. Stock centers its newly focused long-form row and plain Escape dismisses while editing. GPUI minimally scrolls and Escape from the focused field did not dismiss in this build. [Field 16](gpui/dec11-dashboard-gpui-fill-long-stable-typed.jpg) · [Wrapped first value](gpui/dec11-dashboard-gpui-fill-long-stable-wrap.jpg) · [Cancel returned](gpui/dec11-dashboard-gpui-fill-long-stable-closed.jpg) · [Stock Escape](egui/dec11-dashboard-egui-fill-long-escape.jpg)
 

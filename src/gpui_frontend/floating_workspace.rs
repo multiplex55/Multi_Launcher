@@ -210,6 +210,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::QuickNotes(_)
                 | FloatingWindowKey::MultiManager
                 | FloatingWindowKey::MultiManagerPaths
+                | FloatingWindowKey::FileSearch
                 | FloatingWindowKey::CalculationPad
                 | FloatingWindowKey::Settings
                 | FloatingWindowKey::PluginEditor
@@ -218,6 +219,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::TodoQuickAdd
                 | FloatingWindowKey::TempfileCreate
                 | FloatingWindowKey::DashboardEditor
+                | FloatingWindowKey::Timer
                 | FloatingWindowKey::TimerFinished
                 | FloatingWindowKey::SnippetFill
         )
@@ -1218,6 +1220,34 @@ mod tests {
         let paint = docked.relative_to(origin);
         assert_eq!(paint.fitted.y, -24.0);
         assert_eq!(paint.requested, docked.requested);
+    }
+
+    #[test]
+    fn file_search_uses_client_origin_and_retains_expanded_geometry_after_collapse_and_dock() {
+        let viewport = AppliedWindowSize { width: 1514.0, height: 906.0 };
+        let expanded = PreferredWindowSize { width: 760.0, height: 560.0 };
+        let title = PreferredWindowSize { width: 169.0, height: 43.0 };
+        let key = FloatingWindowKey::FileSearch;
+        let mut workspace = FloatingWorkspace::default();
+        workspace.set_client_viewport(viewport);
+        workspace.mount_preserving_focus(key, mount(1));
+        let initial = workspace.fit_client_window(key, expanded, None).unwrap();
+        assert_eq!((initial.fitted.x, initial.fitted.y), (16.0, 16.0));
+        assert_eq!((initial.fitted.width, initial.fitted.height), (760.0, 560.0));
+        let body_origin = gpui_kit::point(super::px(9.0), super::px(106.0));
+        let paint = initial.relative_to(body_origin);
+        assert_eq!((paint.fitted.x, paint.fitted.y), (7.0, -90.0));
+        assert_eq!(paint.requested, initial.requested);
+
+        let collapsed = workspace.fit_client_window_with_compact_title(key, expanded, Some(title)).unwrap();
+        assert_eq!((collapsed.fitted.x, collapsed.fitted.y), (16.0, 16.0));
+        assert_eq!((collapsed.fitted.width, collapsed.fitted.height), (169.0, 43.0));
+        assert_eq!(collapsed.requested, initial.requested);
+
+        workspace.unmount(key);
+        workspace.mount_preserving_focus(key, mount(2));
+        let docked = workspace.fit_client_window(key, expanded, None).unwrap();
+        assert_eq!(docked, initial);
     }
 
     #[test]
