@@ -1,10 +1,49 @@
 use super::*;
 use gpui_kit::component::menu::ContextMenuExt;
+pub(super) use multi_launcher::gui::mkmacro_dialog::Selection;
 use multi_launcher::mkmacro::editor_mutation::{
     MutationError, delete_selection, duplicate_selection, move_selection,
 };
 use std::collections::BTreeSet;
-pub(super) use multi_launcher::gui::mkmacro_dialog::Selection;
+
+pub(super) const STEP_EDIT_WIDTH: f32 = 48.;
+pub(super) const STEP_EDIT_GAP: f32 = 8.;
+
+#[derive(Clone, Copy)]
+pub(super) enum StepColumn {
+    Number,
+    Enabled,
+    Action,
+    Detail,
+    Repeat,
+    Delay,
+    Status,
+}
+
+impl StepColumn {
+    pub(super) const ALL: [Self; 7] = [
+        Self::Number,
+        Self::Enabled,
+        Self::Action,
+        Self::Detail,
+        Self::Repeat,
+        Self::Delay,
+        Self::Status,
+    ];
+
+    pub(super) fn size_cell<T: Styled>(self, cell: T) -> T {
+        match self {
+            // The seven column minima, their gaps and Edit use 409px.
+            Self::Action => cell.w(px(94.)).min_w(px(46.)),
+            Self::Detail => cell.flex_1().min_w(px(40.)).max_w(px(190.)),
+            Self::Status => cell.w(px(74.)).min_w(px(49.)),
+            Self::Number => cell.w(px(28.)).flex_shrink_0(),
+            Self::Enabled => cell.w(px(59.)).flex_shrink_0(),
+            Self::Repeat => cell.w(px(50.)).flex_shrink_0(),
+            Self::Delay => cell.w(px(57.)).flex_shrink_0(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Common {
@@ -57,6 +96,8 @@ pub(super) type RowId = (u64, u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowCommand {
+    InsertAbove,
+    InsertBelow,
     Duplicate,
     MoveUp,
     MoveDown,
@@ -121,8 +162,8 @@ fn reveal_vertical(
     if viewport.size.height <= px(0.) {
         return offset;
     }
-    let center_delta = (viewport.origin.y - row.origin.y)
-        + (viewport.size.height - row.size.height) / 2.;
+    let center_delta =
+        (viewport.origin.y - row.origin.y) + (viewport.size.height - row.size.height) / 2.;
     (offset + center_delta).clamp(-max_offset, px(0.))
 }
 
@@ -147,8 +188,57 @@ fn command_availability(
             .windows(2)
             .any(|pair| selected.contains(&pair[0].id) && !selected.contains(&pair[1].id)),
         RowCommand::Edit => action_draft::Kind::of(&steps[index].action).is_some(),
+        RowCommand::InsertAbove | RowCommand::InsertBelow => true,
         RowCommand::Duplicate | RowCommand::Delete => !selected.is_empty(),
     }
+}
+
+fn mutate_context_row(
+    document: &mut MkMacroDocument,
+    selection: &mut Selection,
+    (macro_id, clicked): RowId,
+    command: RowCommand,
+) -> Result<(), MutationError> {
+    let macro_index = document
+        .macros
+        .iter()
+        .position(|item| item.id == macro_id)
+        .ok_or(MutationError::MissingStep(clicked))?;
+    if matches!(command, RowCommand::InsertAbove | RowCommand::InsertBelow) {
+        let steps = &document.macros[macro_index].steps;
+        let index = steps
+            .iter()
+            .position(|step| step.id == clicked)
+            .ok_or(MutationError::MissingStep(clicked))?
+            + usize::from(command == RowCommand::InsertBelow);
+        // Stock repairs a zero ID using the entire document's allocation range.
+        // Publish only the new row so the checked insertion owns no other repairs.
+        let mut candidate = document.clone();
+        candidate.macros[macro_index].steps.insert(
+            index,
+            MkStep {
+                id: 0,
+                enabled: true,
+                breakpoint: false,
+                repeat: 1,
+                delay_after_ms: 0,
+                on_error: Default::default(),
+                metadata: Default::default(),
+                action: MkAction::Delay(MkDelayPayload {
+                    fixed_ms: 1000,
+                    ..Default::default()
+                }),
+            },
+        );
+        repair_ids(&mut candidate);
+        let inserted = candidate.macros[macro_index].steps.remove(index);
+        if inserted.id == 0 || steps.iter().any(|step| step.id == inserted.id) {
+            return Err(MutationError::IdExhausted);
+        }
+        document.macros[macro_index].steps.insert(index, inserted);
+        return Ok(());
+    }
+    mutate_rows(&mut document.macros[macro_index].steps, selection, command)
 }
 
 fn mutate_rows(
@@ -169,7 +259,7 @@ fn mutate_rows(
             move_selection(steps, &selection.ids, command == RowCommand::MoveDown)?;
         }
         RowCommand::Delete => selection.replace(delete_selection(steps, &selection.ids)?),
-        RowCommand::Edit => {}
+        RowCommand::Edit | RowCommand::InsertAbove | RowCommand::InsertBelow => {}
     }
     Ok(())
 }
@@ -301,10 +391,7 @@ impl Manager {
         }
 
         let mut selection = self.step_selection.clone();
-        let Some(item) = self.selected_mut() else {
-            return false;
-        };
-        match mutate_rows(&mut item.steps, &mut selection, command) {
+        match mutate_context_row(&mut self.draft, &mut selection, receipt.key, command) {
             Ok(()) => {
                 self.step_selection = selection;
                 self.step_selection_epoch = Arc::new(());
@@ -372,16 +459,20 @@ impl Manager {
                     let selected = &view.step_selection.ids;
                     Some((
                         view.step_selection_epoch.clone(),
+                        command_availability(RowCommand::Edit, steps, index, selected),
                         command_availability(RowCommand::MoveUp, steps, index, selected),
                         command_availability(RowCommand::MoveDown, steps, index, selected),
                     ))
                 })
                 .ok()
                 .flatten();
-            let Some((epoch, move_up, move_down)) = admitted else {
+            let Some((epoch, edit, move_up, move_down)) = admitted else {
                 return menu;
             };
             for (label, command, enabled) in [
+                ("Edit", RowCommand::Edit, edit),
+                ("Insert Above", RowCommand::InsertAbove, true),
+                ("Insert Below", RowCommand::InsertBelow, true),
                 ("Duplicate", RowCommand::Duplicate, true),
                 ("Move Up", RowCommand::MoveUp, move_up),
                 ("Move Down", RowCommand::MoveDown, move_down),
@@ -408,7 +499,7 @@ impl Manager {
     #[inline(never)]
     fn step_cell(
         id: &'static str,
-        width: f32,
+        column: StepColumn,
         value: String,
         receipt: &RowReceipt,
         commands: bool,
@@ -416,9 +507,8 @@ impl Manager {
     ) -> AnyElement {
         let single_line = matches!(id, "step-action" | "step-detail");
         let tooltip = (single_line && !value.is_empty()).then(|| SharedString::from(value.clone()));
-        let cell = div()
-            .id(id)
-            .w(px(width))
+        let cell = column
+            .size_cell(div().id(id))
             .overflow_hidden()
             .when_some(tooltip, |cell, text| {
                 cell.tooltip(move |_, cx| {
@@ -427,9 +517,9 @@ impl Manager {
                 })
             })
             .child(
-                Label::new(value).id("value").when(single_line, |label| {
-                    label.w_full().min_w_0().truncate()
-                }),
+                Label::new(value)
+                    .id("value")
+                    .when(single_line, |label| label.w_full().min_w_0().truncate()),
             );
         if !commands {
             return cell.into_any_element();
@@ -469,15 +559,36 @@ impl Manager {
         let commands = !locked && flat && !self.preserves_numeric_text(cx);
         let number = Self::step_cell(
             "step-index",
-            28.,
+            StepColumn::Number,
             (index + 1).to_string(),
             &receipt,
             commands,
             cx,
         );
-        let action = Self::step_cell("step-action", 94., action.into(), &receipt, commands, cx);
-        let detail = Self::step_cell("step-detail", 157., detail, &receipt, commands, cx);
-        let status = Self::step_cell("step-status", 74., status.into(), &receipt, commands, cx);
+        let action = Self::step_cell(
+            "step-action",
+            StepColumn::Action,
+            action.into(),
+            &receipt,
+            commands,
+            cx,
+        );
+        let detail = Self::step_cell(
+            "step-detail",
+            StepColumn::Detail,
+            detail,
+            &receipt,
+            commands,
+            cx,
+        );
+        let status = Self::step_cell(
+            "step-status",
+            StepColumn::Status,
+            status.into(),
+            &receipt,
+            commands,
+            cx,
+        );
         let selection = appearance::to_hsla(appearance::current(cx).palette.selection_fill);
         let mut row = div()
             .id(("mkmacro-step-row", step.id))
@@ -485,30 +596,32 @@ impl Manager {
                 row.bg(selection)
             })
             .flex()
+            .flex_1()
+            .min_w(px(0.))
             .items_center()
             .gap_1()
             .child(number)
             .child(
-                div()
-                    .w(px(59.))
+                StepColumn::Enabled
+                    .size_cell(div())
                     .child(self.step_enabled(key, step.enabled, locked, cx)),
             )
             .child(action)
             .child(detail);
         if let Some(fields) = self.step_rows.get(&key) {
-            for (index, (title, width)) in [("Step repeat", 50.), ("Step delay after (ms)", 57.)]
-                .into_iter()
-                .enumerate()
+            for (index, (title, column)) in [
+                ("Step repeat", StepColumn::Repeat),
+                ("Step delay after (ms)", StepColumn::Delay),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let field = fields.fields[index].clone();
                 let current = field.entity_id();
                 let mount = self.mount.clone();
                 row = row.child(
-                    div()
-                        .id(("mkmacro-row-number", index as u64))
-                        .w(px(width))
-                        .min_w(px(width))
-                        .flex_shrink_0()
+                    column
+                        .size_cell(div().id(("mkmacro-row-number", index as u64)))
                         .overflow_hidden()
                         .capture_any_mouse_down(cx.listener(
                             move |view, event: &MouseDownEvent, window, cx| {
@@ -536,7 +649,7 @@ impl Manager {
             && Arc::ptr_eq(&reveal.selection_epoch, &self.step_selection_epoch)
         {
             let view = cx.weak_entity();
-            let scroll = self.property_scroll.clone();
+            let scroll = self.step_body_scroll.clone();
             let epoch = reveal.selection_epoch.clone();
             row = row.relative().child(
                 canvas(
@@ -848,7 +961,8 @@ mod tests {
             command: Command,
         ) -> Result<Option<u64>, super::MutationError> {
             let mut selection = Selection::default();
-            selection.replace([steps[index].id]);
+            let clicked = steps[index].id;
+            selection.replace([clicked]);
             mutate_rows(steps, &mut selection, command)?;
             Ok(selection.primary)
         }
@@ -920,6 +1034,70 @@ mod tests {
         assert!(select_row(&mut selection, &rows, 4, Context));
         assert_eq!(selection.ids, [12].into());
         assert_eq!((selection.anchor, selection.primary), (Some(12), Some(12)));
+    }
+
+    #[test]
+    fn mkmacro_context_inserts_stock_delay_beside_clicked_row_without_replacing_selection() {
+        use super::{
+            MkAction, MkMacroDocument, MutationError, RowCommand as Command, Selection,
+            mutate_context_row,
+        };
+        let mut document: MkMacroDocument = serde_json::from_value(serde_json::json!({
+            "macros": [
+                {"id": 100, "name": "Target", "steps": [row(25), row(7), row(13)]},
+                {"id": 701, "name": "Unrelated", "description": "keep", "steps": [row(4000)]}
+            ]
+        }))
+        .unwrap();
+        let unrelated = document.macros[1].clone();
+        let settings = document.settings.clone();
+        let mut selection = Selection::default();
+        selection.replace([25, 13]);
+        let expected = selection.clone();
+        mutate_context_row(
+            &mut document,
+            &mut selection,
+            (100, 13),
+            Command::InsertBelow,
+        )
+        .unwrap();
+        mutate_context_row(
+            &mut document,
+            &mut selection,
+            (100, 25),
+            Command::InsertAbove,
+        )
+        .unwrap();
+        let steps = &document.macros[0].steps;
+        let upper = &steps[0];
+        let lower = &steps[4];
+        assert_eq!((upper.id, lower.id), (4002, 4001));
+        for inserted in [upper, lower] {
+            assert!(inserted.enabled && !inserted.breakpoint);
+            assert_eq!((inserted.repeat, inserted.delay_after_ms), (1, 0));
+            assert!(matches!(&inserted.action, MkAction::Delay(delay) if delay.fixed_ms == 1000));
+        }
+        assert_eq!(&steps[1..4], &[row(25), row(7), row(13)]);
+        assert_eq!(document.macros[1], unrelated);
+        assert_eq!(document.settings, settings);
+        assert_eq!(selection.ids, expected.ids);
+        assert_eq!(
+            (selection.primary, selection.anchor),
+            (expected.primary, expected.anchor)
+        );
+
+        let before = document.clone();
+        assert!(matches!(
+            mutate_context_row(
+                &mut document,
+                &mut selection,
+                (100, 999),
+                Command::InsertBelow
+            ),
+            Err(MutationError::MissingStep(999))
+        ));
+        assert_eq!(document, before);
+        assert_eq!(selection.ids, expected.ids);
     }
 
     #[test]

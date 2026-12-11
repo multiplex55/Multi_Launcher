@@ -272,6 +272,7 @@ pub(super) struct Manager {
     transfer: Option<Transfer>,
     list_scroll: ScrollHandle,
     property_scroll: ScrollHandle,
+    step_body_scroll: ScrollHandle,
 }
 
 impl Manager {
@@ -341,6 +342,7 @@ impl Manager {
             transfer: None,
             list_scroll: ScrollHandle::new(),
             property_scroll: ScrollHandle::new(),
+            step_body_scroll: ScrollHandle::new(),
         };
         view.watch(cx);
         view
@@ -463,6 +465,8 @@ impl Manager {
             self.step_selection.clear();
             self.step_selection_epoch = Arc::new(());
             self.step_table_epoch = Arc::new(());
+            self.step_reveal = None;
+            self.step_body_scroll.set_offset(point(px(0.), px(0.)));
         }
         self.selected = selected;
         self.description_epoch = Arc::new(());
@@ -1423,37 +1427,40 @@ impl Manager {
 
     #[inline(never)]
     fn properties(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut area = div()
+        let area = div()
             .id("mkmacro-properties")
             .flex()
             .flex_col()
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
+            .gap_2();
+        let properties = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w_full()
             .gap_2()
-            .overflow_y_scroll()
-            .track_scroll(&self.property_scroll)
             .child(self.properties_heading(cx));
         let Some(item) = self.selected() else {
             return area
-                .child(
+                .child(properties.child(
                     Label::new("Select a macro to edit its properties and steps.")
                         .id("mkmacro-properties-empty"),
-                )
+                ))
                 .into_any_element();
         };
         let cells = |id: ElementId, values: [String; 7]| {
             let mut row = div().id(id).flex().items_center().gap_1();
-            for (index, value) in values.into_iter().enumerate() {
-                let width = [28., 59., 94., 157., 50., 57., 74.][index];
+            for (column, value) in step_fields::StepColumn::ALL.into_iter().zip(values) {
                 row = row.child(
-                    div()
-                        .w(px(width))
+                    column
+                        .size_cell(div())
                         .overflow_hidden()
-                        .child(Label::new(value).id(("mkmacro-step-cell", index as u64))),
+                        .child(Label::new(value).id(("mkmacro-step-cell", column as u64))),
                 );
             }
-            row
+            row.w_full().pr(px(step_fields::STEP_EDIT_WIDTH + step_fields::STEP_EDIT_GAP))
         };
         let locked = !self.authoring_unblocked();
         let snapshot = self
@@ -1461,27 +1468,34 @@ impl Manager {
             .upgrade()
             .and_then(|root| root.read(cx).mkmacro_playback.snapshot())
             .filter(|snapshot| snapshot.macro_id == Some(item.id));
-        area = area
+        let properties = properties
             .child(self.identity_properties(item, locked, cx))
             .when(self.property_presentation.show_sections(), |area| {
                 area.child(self.playback_properties_view(item, locked, cx))
             });
         let flat = step_fields::flat_step_rows(&item.steps);
-        let mut table = div()
+        let table = div()
             .id("mkmacro-steps-table")
             .role(Role::Group)
             .aria_label("Macro steps")
             .track_focus(&self.step_table_focus)
             .flex()
             .flex_col()
+            .flex_1()
+            .min_h(px(53.))
+            .min_w(px(0.))
             .gap(px(1.))
-            .child(cells(
-                "mkmacro-step-columns".into(),
-                [
-                    "#", "Enabled", "Action", "Details", "Repeat", "Delay", "Status",
-                ]
-                .map(str::to_owned),
-            ));
+            .child(
+                cells(
+                    "mkmacro-step-columns".into(),
+                    [
+                        "#", "Enabled", "Action", "Details", "Repeat", "Delay", "Status",
+                    ]
+                    .map(str::to_owned),
+                )
+                .flex_shrink_0(),
+            );
+        let mut rows = div().flex().flex_col().flex_shrink_0().w_full().gap(px(1.));
         for (index, step) in item.steps.iter().enumerate() {
             use multi_launcher::mkmacro::runtime::StepState;
             let (kind, text) = match &step.action {
@@ -1584,19 +1598,58 @@ impl Manager {
             let text = format!("{annotations}{label}{text}");
             let row = self.step_row(item.id, step, index, kind, text, status, locked, flat, cx);
             let id = step.id;
-            table = table.child(div().flex().items_center().gap_2().child(row).children(
-                action_draft::Kind::of(&step.action).map(|kind| {
-                    self.button(
-                        ("mkmacro-edit-delay", id),
-                        "Edit",
-                        locked || self.preserves_numeric_text(cx),
-                        cx,
-                        move |view, window, cx| view.begin_action(Some(id), kind, window, cx),
-                    )
-                }),
-            ));
+            rows = rows.child(
+                div()
+                    .flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(step_fields::STEP_EDIT_GAP))
+                    .child(row)
+                    .child(
+                        div()
+                            .w(px(step_fields::STEP_EDIT_WIDTH))
+                            .flex_shrink_0()
+                            .children(action_draft::Kind::of(&step.action).map(|kind| {
+                                self.button(
+                                    ("mkmacro-edit-delay", id),
+                                    "Edit",
+                                    locked || self.preserves_numeric_text(cx),
+                                    cx,
+                                    move |view, window, cx| {
+                                        view.begin_action(Some(id), kind, window, cx)
+                                    },
+                                )
+                                .w_full()
+                            })),
+                    ),
+            );
         }
-        area.child(table).into_any_element()
+        area
+            .child(
+                div()
+                    .id("mkmacro-property-scroll")
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.property_scroll)
+                    .child(properties)
+                    .vertical_scrollbar(&self.property_scroll),
+            )
+            .child(
+                table.child(
+                    div()
+                        .id("mkmacro-step-body")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(33.))
+                        .min_w(px(0.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.step_body_scroll)
+                        .child(rows)
+                        .vertical_scrollbar(&self.step_body_scroll),
+                ),
+            )
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -1846,6 +1899,7 @@ impl Manager {
         if self.close_prompt {
             return Some(
                 panel
+                    .occlude()
                     .child(Label::new("Unsaved MkMacro changes").id("mkmacro-unsaved-title"))
                     .child(
                         Label::new(if self.rows_valid(cx) {
