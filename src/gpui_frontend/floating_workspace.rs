@@ -215,6 +215,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::TodoView
                 | FloatingWindowKey::TodoQuickAdd
                 | FloatingWindowKey::TempfileCreate
+                | FloatingWindowKey::DashboardEditor
         )
     }
 
@@ -329,6 +330,33 @@ impl FloatingWorkspace {
     ) {
         if self.update_mount(key, mount, initial_position) {
             self.raise(key);
+        }
+    }
+
+    /// Place a new client-area child alongside its painted sibling when there
+    /// is room. Keep previously fitted geometry on reopen or host rebind.
+    pub(super) fn mount_client_beside(
+        &mut self,
+        key: FloatingWindowKey,
+        mount: MountIdentity,
+        sibling: FloatingWindowKey,
+        preferred: PreferredWindowSize,
+    ) {
+        let placement = (|| {
+            if self.window_index(key).is_some() {
+                return None;
+            }
+            let viewport = self.client_viewport_for(key)?;
+            let sibling = &self.windows[self.window_index(sibling)?];
+            sibling.mount?;
+            let (x, y) = adjacent_right_position(sibling.client_rect?, preferred, viewport, 16.0)?;
+            Some(FloatingRect { x, y, width: preferred.width, height: preferred.height })
+        })();
+        self.mount_at_initial_position(key, mount, placement.map(|rect| (rect.x, rect.y)));
+        if let Some(rect) = placement
+            && let Some(index) = self.window_index(key)
+        {
+            self.windows[index].client_rect = Some(rect);
         }
     }
 
@@ -1078,6 +1106,32 @@ mod tests {
         ordinary_workspace.unmount(key);
         ordinary_workspace.mount_at_initial_position(key, mount(2), position);
         assert_eq!(ordinary_workspace.fitted_rect(key, preferred, available).unwrap().fitted, ordinary);
+    }
+
+    #[test]
+    fn dashboard_editor_client_mount_keeps_settings_beside_it_and_preserves_reopen_bounds() {
+        let mut workspace = FloatingWorkspace::default();
+        let settings = FloatingWindowKey::Settings;
+        let editor = FloatingWindowKey::DashboardEditor;
+        let settings_size = PreferredWindowSize { width: 640.0, height: 600.0 };
+        let editor_size = PreferredWindowSize { width: 448.0, height: 420.0 };
+        workspace.set_client_viewport(AppliedWindowSize { width: 1516.0, height: 906.0 });
+        workspace.mount(settings, mount(1));
+        let settings_frame = workspace.fit_client_window(settings, settings_size, None).unwrap();
+        workspace.mount_client_beside(editor, mount(2), settings, editor_size);
+        let editor_frame = workspace.fit_client_window(editor, editor_size, None).unwrap();
+        assert_eq!(settings_frame.fitted.x, 16.0);
+        assert_eq!((editor_frame.fitted.x, editor_frame.fitted.y), (672.0, 16.0));
+        assert!(workspace.is_mounted(settings, mount(1)));
+
+        workspace.unmount(editor);
+        workspace.mount_client_beside(editor, mount(3), settings, editor_size);
+        let collapsed = workspace.fit_client_window_with_compact_title(
+            editor, editor_size, Some(PreferredWindowSize { width: 223.0, height: 43.0 }),
+        ).unwrap();
+        assert_eq!((collapsed.fitted.x, collapsed.fitted.y), (672.0, 16.0));
+        assert_eq!((collapsed.requested.width, collapsed.requested.height), (448.0, 420.0));
+        assert_eq!(workspace.fit_client_window(editor, editor_size, None).unwrap().fitted, editor_frame.fitted);
     }
 
     #[test]

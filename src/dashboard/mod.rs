@@ -6,6 +6,7 @@ pub(crate) mod editor_presentation;
 pub mod layout;
 pub mod layout_snapshot;
 pub mod checked_editor;
+pub mod placement;
 pub mod repaint;
 pub mod widgets;
 

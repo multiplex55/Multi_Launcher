@@ -8,6 +8,12 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### Dashboard Editor attached shell and slot Swap
+
+Focused Nextest run `ca00cf96-76a8-45ac-b842-c0f7b087ae55` passed 22 of 22 with exit 0. It covered attached geometry, preview and stale selection, exact Swap and opaque data, nearest placement and Pinned Properties. Three checked presentation-store cases from the developing follow-up also entered the test build. The linked native artifact preceded those follow-up edits.
+
+The locked Windows launcher SHA-256 `D3A7B216837B5EF13A0CD7947D6A704E449816C095AF685E32BFDF0C854CF7BA` passed paired Computer Use replay for sibling Settings, title collapse and Escape, slot disclosure, visibility controls, and direct Swap after editing a Todo Query. GPUI separately replayed retained compact resize, Pop Out and Dock, and dirty title Close with Cancel and byte-identical Discard. Repeated pointer reopening while Settings stays mounted requires a follow-up. [Paired captures](evidence/visual/dashboard/README.md#paired-attached-shell-and-swap)
+
 ### Dashboard Frequent Commands and Pinned Reset
 
 Focused Windows Nextest run `560ca01d-a95b-4a6e-a7c0-c670d3b37418` passed 7 of 7 with exit 0. The filter covered Frequent Commands exact arguments and stale usage, Pinned Reset and catalog scope, prior exact saved-document and query activation, and Favorite snapshot use.

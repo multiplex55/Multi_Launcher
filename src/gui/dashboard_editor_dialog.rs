@@ -3323,53 +3323,18 @@ impl DashboardEditorDialog {
         if idx >= self.config.slots.len() {
             return Err("Select a slot to auto-place".into());
         }
-        let rows = self.config.grid.rows.max(1) as usize;
-        let cols = self.config.grid.cols.max(1) as usize;
-        let mut base_cfg = self.config.clone();
-        base_cfg.slots[idx] = slot.clone();
-        let mut slot = base_cfg.slots.remove(idx);
-        Self::clamp_slot(&mut slot, rows, cols);
-        let base_occupancy = Self::build_occupancy_map_for(&base_cfg.slots, rows, cols, None);
-        if base_occupancy.slot_conflicts.iter().any(|c| *c) {
-            return Err("layout has invalid slots".into());
-        }
-        let preferred_row = slot.row.max(0).min(rows.saturating_sub(1) as i32) as usize;
-        let preferred_col = slot.col.max(0).min(cols.saturating_sub(1) as i32) as usize;
-        let mut occupied = vec![vec![false; cols]; rows];
-        for r in 0..rows {
-            for c in 0..cols {
-                occupied[r][c] = !base_occupancy.owners[r][c].is_empty();
-            }
-        }
-
-        let span_r = slot.row_span.max(1) as usize;
-        let span_c = slot.col_span.max(1) as usize;
-        let mut best: Option<(usize, usize, usize)> = None;
-        for r in 0..rows {
-            for c in 0..cols {
-                if r + span_r > rows || c + span_c > cols {
-                    continue;
-                }
-                if Self::can_fit(&occupied, r, c, span_r, span_c) {
-                    let dist = (preferred_row.max(r) - preferred_row.min(r))
-                        + (preferred_col.max(c) - preferred_col.min(c));
-                    let candidate = (dist, r, c);
-                    if best.is_none_or(|current| candidate < current) {
-                        best = Some(candidate);
-                    }
-                }
-            }
-        }
-        if let Some((_, r, c)) = best {
-            return Ok(SlotConfig {
-                row: r as i32,
-                col: c as i32,
-                row_span: span_r as u8,
-                col_span: span_c as u8,
-                ..slot.clone()
-            });
-        }
-        Err("No free space for this span".into())
+        use crate::dashboard::placement::{Placement, nearest_fit};
+        let neighbors = self.config.slots.iter().enumerate()
+            .filter_map(|(index, other)| (index != idx).then(|| Placement::from(other)));
+        let placed = nearest_fit(&self.config.grid, Placement::from(&slot), neighbors)
+            .map_err(|error| error.to_string())?;
+        Ok(SlotConfig {
+            row: placed.row,
+            col: placed.col,
+            row_span: placed.row_span,
+            col_span: placed.col_span,
+            ..slot
+        })
     }
 
     fn auto_place(&mut self, idx: usize, registry: &WidgetRegistry) -> Result<(), String> {
@@ -3383,27 +3348,6 @@ impl DashboardEditorDialog {
         Ok(())
     }
 
-    fn can_fit(
-        occupied: &[Vec<bool>],
-        row: usize,
-        col: usize,
-        row_span: usize,
-        col_span: usize,
-    ) -> bool {
-        for r in row..row + row_span {
-            for c in col..col + col_span {
-                if occupied
-                    .get(r)
-                    .and_then(|row| row.get(c))
-                    .copied()
-                    .unwrap_or(true)
-                {
-                    return false;
-                }
-            }
-        }
-        true
-    }
 
     fn compact_layout(&mut self, registry: &WidgetRegistry) -> Result<(), String> {
         let rows = self.config.grid.rows.max(1) as usize;

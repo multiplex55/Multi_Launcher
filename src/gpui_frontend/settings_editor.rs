@@ -1052,7 +1052,7 @@ impl RenderOnce for SettingsEditorPanel {
                             let Some(_permit) = root.restart_admission.admit() else {
                                 return;
                             };
-                            root.open_dashboard_editor(window, cx);
+                            root.open_dashboard_editor_from_attached_settings(mount, window, cx);
                             let dashboard = root.dashboard_editor.as_ref().and_then(|view| {
                                 let editor = view.read(cx);
                                 editor
@@ -1074,7 +1074,6 @@ impl RenderOnce for SettingsEditorPanel {
                                         .map(|native| native.identity),
                                     focus_intent_epoch: root.settings_focus_intent_epoch,
                                 });
-                                root.floating_workspace.unmount(FLOATING_KEY);
                                 cx.notify();
                             }
                         });
@@ -1473,8 +1472,13 @@ impl RootWindow {
         let Some(handoff) = self.settings_dashboard_handoff.as_ref() else {
             return;
         };
-        if self.settings_mount_suspended_by_dashboard(handoff.settings_mount, cx) {
-            self.floating_workspace.unmount(FLOATING_KEY);
+        let settings_mount = handoff.settings_mount;
+        if self.dashboard_handoff_child_current(handoff, cx) {
+            if self.settings_mount_suspended_by_dashboard(settings_mount, cx) {
+                self.floating_workspace.unmount(FLOATING_KEY);
+            } else if self.settings_editor.is_current(settings_mount) {
+                self.floating_workspace.mount_preserving_focus(FLOATING_KEY, settings_mount);
+            }
             return;
         }
 
@@ -1558,11 +1562,16 @@ impl RootWindow {
             .as_ref()
             .is_some_and(|handoff| {
                 handoff.settings_mount == mount
-                    && self.dashboard_editor.as_ref().is_some_and(|view| {
-                        view.entity_id() == handoff.dashboard_entity
-                            && view.read(cx).mount_is_current(&handoff.dashboard_mount)
-                    })
+                    && self.dashboard_handoff_child_current(handoff, cx)
+                    && self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).rehosting)
             })
+    }
+
+    fn dashboard_handoff_child_current(&self, handoff: &DashboardHandoff, cx: &App) -> bool {
+        self.dashboard_editor.as_ref().is_some_and(|view| {
+            view.entity_id() == handoff.dashboard_entity
+                && view.read(cx).mount_is_current(&handoff.dashboard_mount)
+        })
     }
 
     pub(super) fn release_settings_dashboard_handoff(

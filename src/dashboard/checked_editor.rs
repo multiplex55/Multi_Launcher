@@ -1,5 +1,6 @@
 //! Checked, unsanitized Dashboard editor transactions.
 use super::config::{DashboardConfig, GridConfig, SlotConfig, dashboard_config_transaction_guard};
+use super::placement::{Placement, PlacementError, PlacementOutcome, check_exact, nearest_fit};
 use super::widgets::{
     NoteOpenMode, PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig,
     TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetRegistry,
@@ -547,6 +548,72 @@ impl DashboardDraft {
         Ok(())
     }
 
+    /// Explicit nearest placement for the exact checked slot on which the
+    /// frontend rendered the action.
+    pub fn place_nearest(
+        &mut self,
+        token: SlotToken,
+        expected: Placement,
+    ) -> anyhow::Result<PlacementOutcome> {
+        self.check_placement_target(token, expected)?;
+        let placement = self.nearest_placement(token, expected)?;
+        let changed = self.apply_placement(token, expected, placement)?;
+        Ok(PlacementOutcome::Placed { changed })
+    }
+
+    /// Accept a valid exact placement, or apply the stock nearest placement
+    /// after a rejection when Snap On Edit is enabled.
+    pub fn place_checked(
+        &mut self,
+        token: SlotToken,
+        expected: Placement,
+        proposed: Placement,
+        snap_on_rejection: bool,
+    ) -> anyhow::Result<PlacementOutcome> {
+        self.check_placement_target(token, expected)?;
+        let neighbors = self.slots.iter().filter(|item| item.token != token).map(|item| {
+            let placement = Placement::from(&item.slot);
+            if item.placement_changed { placement } else { placement.clipped_legacy(&self.grid) }
+        });
+        match check_exact(&self.grid, proposed, neighbors) {
+            Ok(()) => {
+                let changed = self.apply_placement(token, expected, proposed)?;
+                Ok(PlacementOutcome::Placed { changed })
+            }
+            Err(_) if snap_on_rejection => {
+                let placement = self.nearest_placement(token, proposed)?;
+                let changed = self.apply_placement(token, expected, placement)?;
+                Ok(PlacementOutcome::Snapped { changed })
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn check_placement_target(&self, token: SlotToken, expected: Placement) -> Result<(), PlacementError> {
+        let matches = self.slots.iter().find(|item| item.token == token)
+            .is_some_and(|item| Placement::from(&item.slot) == expected);
+        if !matches {
+            return Err(PlacementError::SlotChanged);
+        }
+        if self.grid.rows == 0 || self.grid.cols == 0 {
+            return Err(PlacementError::EmptyGrid);
+        }
+        Ok(())
+    }
+
+    fn nearest_placement(&self, token: SlotToken, preferred: Placement) -> Result<Placement, PlacementError> {
+        let neighbors = self.slots.iter().filter(|item| item.token != token).map(|item| Placement::from(&item.slot));
+        nearest_fit(&self.grid, preferred, neighbors)
+    }
+
+    fn apply_placement(&mut self, token: SlotToken, expected: Placement, placement: Placement) -> anyhow::Result<bool> {
+        if expected == placement {
+            return Ok(false);
+        }
+        self.set_placement(token, placement.row, placement.col, placement.row_span, placement.col_span)?;
+        Ok(true)
+    }
+
     pub fn add(
         &mut self,
         widget: &str,
@@ -832,6 +899,66 @@ impl DashboardDraft {
 mod tests {
     use super::{DashboardDraft, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
     use crate::dashboard::widgets::{NoteOpenMode, PinnedLayout, TodoSort, TodoStatusFilter, WidgetRegistry};
+    use crate::dashboard::placement::{Placement, PlacementError, PlacementOutcome};
+
+    #[test]
+    fn dashboard_checked_placement_keeps_identity_spans_and_raw_siblings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let sibling = r#"{"id":"blocker","widget":"recent_commands","row":1,"col":1,"opaque":[2, 3]}"#;
+        let initial = format!(r#"{{"slots":[["selected","timers",1,1,1,2,{{"opaque": [1, 2]}}],{sibling}]}}"#);
+        std::fs::write(&path, &initial).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let sibling_token = draft.slots()[1].token;
+        let original = Placement::from(&draft.slots()[0].slot);
+        assert_eq!(draft.place_nearest(token, original).unwrap(), PlacementOutcome::Placed { changed: true });
+        let nearest = Placement { row: 0, ..original };
+        assert_eq!(Placement::from(&draft.slots()[0].slot), nearest);
+        assert_eq!(
+            draft.place_checked(token, nearest, original, true).unwrap(),
+            PlacementOutcome::Snapped { changed: false },
+        );
+        assert_eq!(
+            draft.place_checked(token, original, nearest, true).unwrap_err().downcast_ref::<PlacementError>(),
+            Some(&PlacementError::SlotChanged),
+        );
+        assert_eq!(draft.slots()[0].token, token);
+        assert_eq!(draft.slots()[1].token, sibling_token);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(sibling));
+        assert!(saved.contains(r#"{"opaque": [1, 2]}"#));
+    }
+
+    #[test]
+    fn dashboard_checked_placement_rolls_back_no_fit_and_invalid_neighbors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let initial = r#"{"grid":{"rows":2,"cols":2},"slots":[{"widget":"timers","row":0,"col":0,"row_span":2,"col_span":2},["blocker","recent_commands",1,1,1,1,{"opaque":[1, 2]}]]}"#;
+        std::fs::write(&path, initial).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let selected = draft.slots()[0].token;
+        let neighbor = draft.slots()[1].token;
+        let original = Placement::from(&draft.slots()[0].slot);
+        let raw_before = draft.slots()[0].raw.raw().unwrap().get().to_owned();
+        for attempt in [draft.place_nearest(selected, original), draft.place_checked(selected, original, original, true)] {
+            assert_eq!(attempt.unwrap_err().downcast_ref::<PlacementError>(), Some(&PlacementError::NoSpace));
+        }
+        assert!(!draft.slots_changed);
+        assert!(!draft.slots()[0].placement_changed);
+        draft.set_placement(neighbor, 1, 1, 2, 1).unwrap();
+        let raw_neighbor = draft.slots()[1].raw.raw().unwrap().get().to_owned();
+        assert_eq!(
+            draft.place_nearest(selected, original).unwrap_err().downcast_ref::<PlacementError>(),
+            Some(&PlacementError::InvalidNeighbors),
+        );
+        assert_eq!(draft.slots()[0].raw.raw().unwrap().get(), raw_before);
+        assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), raw_neighbor);
+        assert!(!draft.slots()[0].placement_changed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+    }
 
     #[test]
     fn pinned_commands_properties_scope_duplicates_add_layout_and_seed() {
