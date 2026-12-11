@@ -25,15 +25,15 @@ At restart, check the installed Codex version, trusted project and user configur
 | Orchestrator and unnamed subagents | `gpt-6.2-sol` | Low | Coordinate priorities, source ownership, Git, evidence and build scheduling |
 | `planner` | `gpt-6.2-sol` | Low | Define bounded batches and identify shared boundaries, dependencies and verification |
 | `implementer` | `gpt-6-luna` | Max | Implement nontrivial, well-defined milestones |
-| `complex_implementer` | `gpt-6.2-sol` | Low | Own cross-component, architectural, shared-infrastructure or high-risk implementation |
+| `complex_implementer` | `gpt-6.3-astra` | Medium | Own bounded cross-component, architectural, shared-infrastructure or high-risk implementation |
 | `explorer` | `gpt-6-luna` | High | Answer bounded routine repository questions read-only |
 | `bulk_implementer` | `gpt-6-luna` | High | Deliver independent, well-specified migrations, focused tests and documentation |
-| `escalation_implementer` | `gpt-6.2-sol` | Medium | Resolve difficult ownership, persistence, native lifecycle and repeated failures |
+| `escalation_implementer` | `gpt-6.3-astra` | Medium | Diagnose difficult ownership, persistence or native lifecycle failures using prior evidence |
 | `reviewer` | `gpt-6.2-sol` | Low | Review bounded, stable diffs and acceptance evidence |
 
-Aim for 60–80% of eligible initial implementation assignments to start on Luna. Route on correctness and risk, and escalate to Sol Medium or supported High when stronger reasoning is likely to avoid repeated rework. Reuse approved handoffs and prior discovery before starting another planner or explorer. Minimize polling and repeated context processing.
+Prefer Luna for eligible established-pattern work without a percentage quota. Assign bounded complex work or difficult diagnoses to Astra when it can prevent material rework. Both Astra roles use Medium. Repeat a failed attempt at the same configuration only with a new diagnostic hypothesis, or use a justified bounded increase in supported reasoning. Reuse approved handoffs and prior discovery before starting another planner or explorer. Minimize polling and repeated context processing.
 
-Use the default service tier and up to six concurrent subagents, with at most one primary and two bulk implementers working simultaneously when the work is independent. Escalate a bounded planning, implementation or review task when the risk or repeated rework justifies stronger supported reasoning. Give each agent a concise scope, exact ownership, relevant contracts, done criteria and assigned checks. Collect its handoff and retire it when the assignment ends.
+Use the default service tier, High reasoning in explicit Plan mode, and up to six concurrent subagents in addition to the orchestrator. Spawn agents when useful work and disjoint ownership justify it. Give each agent a concise scope, exact ownership, relevant contracts, done criteria and assigned checks. Use fresh workers for new assignments after a configuration update. Record configured settings separately from observed runtime settings and identify settings the client cannot confirm. Collect each handoff and retire the agent when the assignment ends.
 
 The Planner and orchestrator may schedule parallel writers only for disjoint files and component ownership with independent inputs, deterministic integration and a stable snapshot for verification. Serialize work that depends on uncommitted changes or touches the same domain owner, persistence contract, runtime state, host lifecycle or common files. Examples include the root GPUI frontend, shared utility hosts, Cargo configuration and canonical ledgers. Establish common interfaces first, delegate independent feature modules where practical, and serialize shared integration. Keep one heavy Cargo process and one live desktop controller. The orchestrator coordinates integration, ledgers, commits and best-effort pushes in the existing checkout.
 
