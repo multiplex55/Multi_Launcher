@@ -280,24 +280,17 @@ impl Editor {
         let Some(authority) = self.host_authority(cx) else { return; };
         let revision = self.revision;
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let authority = authority.clone();
-            let weak = weak.clone();
-            alert.title(Label::new("Reset widget settings"))
-                .description(Label::new("Restore the default settings for the selected widget."))
-                .confirm().close_button(true).keyboard(true)
-                .on_ok(move |_, window, app| weak.update(app, |view, cx| {
-                    if view.selected != Some(token) || view.unverified
-                        || !view.review_is_current(&authority, revision, window, cx)
-                        || !view.set_todo_property(token, TodoProperty::Reset, cx)
-                    {
-                        return false;
-                    }
-                    view.todo_fields = None;
-                    view.schedule_recent_notes_fields(window, cx);
-                    true
-                }).unwrap_or(false))
-        });
+        self.open_widget_reset_confirmation(window, cx, move |window, app| weak.update(app, |view, cx| {
+                if view.selected != Some(token) || view.unverified
+                    || !view.review_is_current(&authority, revision, window, cx)
+                    || !view.set_todo_property(token, TodoProperty::Reset, cx)
+                {
+                    return false;
+                }
+                view.todo_fields = None;
+                view.schedule_recent_notes_fields(window, cx);
+                true
+            }).unwrap_or(false));
     }
 
     #[inline(never)]

@@ -92,6 +92,7 @@ mod tempfile_view;
 mod tempfile_alias;
 mod tempfile_floating;
 mod timer_view;
+mod timer_search;
 mod timer_host;
 mod timer_finished;
 mod todo_view;
@@ -307,6 +308,7 @@ enum LauncherResultOrigin {
     NoteRemove { version: u64, note: Arc<multi_launcher::plugins::note::Note> },
     NoteNew { version: u64 },
     TodoEdit(todo_view::TodoSearchEntry),
+    TimerMutation(timer_search::SearchRow),
     CachedCommand,
     Provider(String),
 }
@@ -2862,6 +2864,7 @@ struct RootWindow {
     gesture_retiring: Vec<RetiringHashWindow>,
     timer_session: Option<Arc<multi_launcher::plugins::timer_session::TimerSession>>,
     timer_wake: Arc<HashWakeSignal>,
+    timer_search_retry: timer_search::Retry,
     timer_busy: Arc<AtomicBool>,
     gesture_owner: Option<Arc<multi_launcher::plugins::mouse_gestures::GpuiGestureOwner>>,
     gesture_wake: Arc<HashWakeSignal>,
@@ -10956,6 +10959,11 @@ impl RootWindow {
                 self.enabled_capabilities.as_ref(),
             ));
         }
+        let timer_mutations: HashMap<_, _> = self.timer_search_rows_for_publication(&query)
+            .into_iter().map(|entry| {
+                raw_provider_actions.push(("timer".into(), entry.action.clone()));
+                (entry.action.action.clone(), entry)
+            }).collect();
         let raw_provider_results_empty = raw_provider_actions.is_empty();
         let omni_projection = self.search_catalog.providers.omni.projection(&query);
         let history_projection = self.search_catalog.providers.history.projection(&query);
@@ -11000,6 +11008,7 @@ impl RootWindow {
                         self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "timer" {
                     timer_view::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                        || timer_mutations.get(&action.action).is_some_and(|entry| &entry.action == action)
                 } else if provider == "todo" {
                     todo_view::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                         || todo_entries.get(&action.action).is_some_and(|(projected, _)| projected == action)
@@ -11073,6 +11082,11 @@ impl RootWindow {
                 && projected == &result.action
             {
                 result.origin = LauncherResultOrigin::TodoEdit(entry.clone());
+            } else if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "timer")
+                && let Some(entry) = timer_mutations.get(&result.action.action)
+                && entry.action == result.action
+            {
+                result.origin = LauncherResultOrigin::TimerMutation(entry.clone());
             }
         }
         let layout = self
@@ -12089,6 +12103,10 @@ impl RootWindow {
             return;
         }
         let search_command_epoch = self.claim_search_command_epoch();
+        if let LauncherResultOrigin::TimerMutation(entry) = &result.origin {
+            self.start_timer_search_mutation(entry.clone(), query, generation, index, search_command_epoch, source, window, cx);
+            return;
+        }
         if let LauncherResultOrigin::TodoEdit(entry) = result.origin {
             self.present_search_todo(entry, generation, index, search_command_epoch, window, cx);
             return;
@@ -15893,7 +15911,7 @@ impl Render for RootWindow {
             .collect::<Vec<_>>();
         let result_layout = self.launcher_results.layout;
         let result_generation = self.launcher_results.generation;
-        let dashboard_body = self.render_dashboard(search_width, metrics.item_spacing_x, window, cx);
+        let (dashboard_body, dashboard_jump) = self.render_dashboard(search_width, metrics.item_spacing_x, window, cx);
         let result_count = if dashboard_body.is_some() { 0 } else { self.launcher_results.actions.len() };
         let jump_mode_enabled = self.search_jump_mode.enabled && dashboard_body.is_none();
         if dashboard_body.is_some() { self.retire_search_jump_mode(); }
@@ -16355,7 +16373,9 @@ impl Render for RootWindow {
                         .readonly(self.restart_admission.is_fenced()),
                 )
                 .children(search_hint_badge);
-        let search_field = if let Some(draft) = jump_geometry_draft.as_ref() {
+        let search_field = if let Some(draft) = dashboard_jump {
+            self.wrap_dashboard_jump_search(search_field, draft, cx)
+        } else if let Some(draft) = jump_geometry_draft.as_ref() {
             let search_target_metadata = TargetMetadata::new(
                 search_target_id,
                 "Search",
@@ -20070,6 +20090,7 @@ pub(crate) fn run_foundation_window(
                 gesture_status: None,
                 timer_session: timer_session_for_run.clone(),
                 timer_wake: timer_wake_for_run.clone(),
+                timer_search_retry: timer_search::Retry::default(),
                 timer_busy: timer_busy_for_run.clone(),
                 timer_finished: timer_finished::State::default(),
                 note_open_epoch: Arc::new(AtomicU64::new(0)),

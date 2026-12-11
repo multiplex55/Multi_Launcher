@@ -133,10 +133,16 @@ pub(super) fn dispatch(
     let xml = context_stack_has_primary(contexts, "XmlUtilityWindow");
     let regex = context_stack_has_primary(contexts, "RegexUtilityWindow");
     let image = context_stack_has_primary(contexts, "NoteImageViewer");
-    if !dialog && !json && !xml && !regex && !image {
-        return false;
+    if !dialog && !popup && !json && !xml && !regex && !image {
+        return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
+            .unwrap_or(false);
     }
     root.update(app, |root, cx| {
+        if root.root_window.is_some_and(|owner| owner.window_id() == window.window_handle().window_id())
+            && root.retire_dashboard_pinned_jump()
+        {
+            cx.notify();
+        }
         if dialog {
             let Some(view) = root.xml_view.clone() else {
                 return false;

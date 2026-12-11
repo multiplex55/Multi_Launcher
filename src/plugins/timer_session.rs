@@ -8,7 +8,7 @@ use crate::notifications::InboxService;
 use crate::platform::app_data::AppDataRoot;
 use crate::plugins::timer::{self, ACTIVE_TIMERS};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerKind {
     Countdown,
     Alarm,
@@ -263,12 +263,28 @@ impl TimerSession {
         Ok(true)
     }
 
-    /// Toggle an exact countdown receipt while the caller's authority is live.
+    /// Toggle an exact countdown receipt from the Timer form.
     pub fn set_countdown_paused_if(&self, id: u64, generation: u64, expected_paused: bool, current: impl Fn() -> bool) -> Result<bool, String> {
+        self.set_timer_paused_if(id, generation, TimerKind::Countdown, expected_paused, current, || true)
+    }
+
+    /// Toggle the captured live occurrence without changing the alarm file.
+    pub fn set_timer_paused_if(
+        &self,
+        id: u64,
+        generation: u64,
+        kind: TimerKind,
+        expected_paused: bool,
+        current: impl Fn() -> bool,
+        claim: impl Fn() -> bool,
+    ) -> Result<bool, String> {
         let owned = self.owned.lock().map_err(|_| "Timer session unavailable")?;
         let owned = owned.as_ref().ok_or("Timer session closed")?;
         if !owned.contains(&id) { return Ok(false); }
-        timer::set_session_countdown_paused_if(id, generation, expected_paused, current).map_err(|error| error.to_string())
+        timer::set_session_timer_paused_if(
+            std::path::Path::new(&self.alarm_path), id, generation, kind == TimerKind::Alarm,
+            expected_paused, current, claim,
+        ).map_err(|error| error.to_string())
     }
 
     /// None means the exact session queue is temporarily locked. The UI uses
@@ -449,6 +465,72 @@ mod tests {
         assert_eq!(std::fs::read(dir.path().join("alarms.json")).unwrap(), alarm_bytes);
         session.shutdown().unwrap();
         assert!(session.set_countdown_paused_if(id, resumed.generation, false, || true).is_err());
+    }
+
+    #[test]
+    fn dashboard_alarm_pause_keeps_wall_preimage_and_rejects_due_or_stale_occurrences() {
+        use super::TimerKind;
+        let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let path = dir.path().join("alarms.json");
+        let session = TimerSession::start(root.clone(), Arc::new(|| {})).unwrap();
+        session.restore_alarms().unwrap();
+        let id = session.start_alarm("1d 12:00", "pause target", "None").unwrap();
+        let before = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut external = original.clone();
+        external.push(b' ');
+        let no_claim = || -> bool { panic!("stale alarm attempted to claim pause") };
+        assert!(!session.set_timer_paused_if(id, before.generation + 1, TimerKind::Alarm, false, || true, no_claim).unwrap());
+        assert!(session.set_timer_paused_if(id, before.generation, TimerKind::Countdown, false, || true, no_claim).is_err());
+        std::fs::write(&path, &external).unwrap();
+        assert!(session.set_timer_paused_if(id, before.generation, TimerKind::Alarm, false, || true, no_claim).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+        std::fs::write(&path, &original).unwrap();
+        assert!(session.set_timer_paused_if(id, before.generation, TimerKind::Alarm, false, || true, || {
+            std::fs::write(&path, &external).unwrap();
+            true
+        }).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+        let unchanged = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert_eq!(unchanged.generation, before.generation);
+        assert!(!unchanged.paused);
+
+        std::fs::write(&path, &original).unwrap();
+        assert!(session.set_timer_paused_if(id, before.generation, TimerKind::Alarm, false, || true, || true).unwrap());
+        let paused = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert!(paused.paused);
+        assert_eq!(paused.generation, before.generation + 1);
+        assert_eq!(paused.start_ts, before.start_ts);
+        assert_eq!(timer::session_heap_generation_for_test(id), None);
+        timer::fire_session_timer_for_test(id, before.generation);
+        timer::fire_session_timer_for_test(id, paused.generation);
+        let still_paused = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert_eq!(still_paused, paused);
+        assert!(session.try_completion_messages(CompletionRead::Drain).unwrap().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        assert!(session.set_timer_paused_if(id, paused.generation, TimerKind::Alarm, true, || true, || true).unwrap());
+        let resumed = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert!(!resumed.paused);
+        assert_eq!(resumed.start_ts, paused.start_ts);
+        assert_eq!(timer::session_heap_generation_for_test(id), Some(resumed.generation));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(session.set_timer_paused_if(id, resumed.generation, TimerKind::Alarm, false, || true, || true).unwrap());
+        session.shutdown().unwrap();
+
+        let next = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        next.restore_alarms().unwrap();
+        let restored = next.rows().into_iter().find(|row| row.label == "pause target").unwrap();
+        assert!(!restored.paused);
+        assert_eq!(restored.start_ts, before.start_ts);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        timer::fire_session_timer_for_test(restored.id, restored.generation);
+        assert!(!next.set_timer_paused_if(restored.id, restored.generation, TimerKind::Alarm, false, || true, no_claim).unwrap());
+        timer::fire_session_timer_for_test(restored.id, restored.generation);
+        assert_eq!(next.try_completion_messages(CompletionRead::Drain).unwrap(), ["Alarm triggered: pause target"]);
+        next.shutdown().unwrap();
     }
 
     #[test]

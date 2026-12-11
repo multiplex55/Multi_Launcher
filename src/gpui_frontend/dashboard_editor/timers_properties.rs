@@ -282,39 +282,25 @@ impl Editor {
         let Some((expected, _)) = self.slot_metadata(token) else {
             return;
         };
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let authority = authority.clone();
-            let count = count.clone();
-            let weak = weak.clone();
-            let expected = expected.clone();
-            alert
-                .title(Label::new("Reset widget settings"))
-                .description(Label::new(
-                    "Restore the default settings for the selected widget.",
-                ))
-                .confirm()
-                .close_button(true)
-                .keyboard(true)
-                .on_ok(move |_, window, app| {
-                    weak.update(app, |view, cx| {
-                        if view.selected != Some(token)
-                            || view.unverified
-                            || view.timers_count_composing(cx)
-                            || view.timers_count_receipt(cx) != count
-                            || !view
-                                .slot_metadata(token)
-                                .is_some_and(|(slot, _)| slot == expected)
-                            || !view.review_is_current(&authority, revision, window, cx)
-                            || !view.set_timers_property(token, TimersProperty::Reset, cx)
-                        {
-                            return false;
-                        }
-                        view.timers_fields = None;
-                        view.schedule_recent_notes_fields(window, cx);
-                        true
-                    })
-                    .unwrap_or(false)
-                })
+        self.open_widget_reset_confirmation(window, cx, move |window, app| {
+            weak.update(app, |view, cx| {
+                if view.selected != Some(token)
+                    || view.unverified
+                    || view.timers_count_composing(cx)
+                    || view.timers_count_receipt(cx) != count
+                    || !view
+                        .slot_metadata(token)
+                        .is_some_and(|(slot, _)| slot == expected)
+                    || !view.review_is_current(&authority, revision, window, cx)
+                    || !view.set_timers_property(token, TimersProperty::Reset, cx)
+                {
+                    return false;
+                }
+                view.timers_fields = None;
+                view.schedule_recent_notes_fields(window, cx);
+                true
+            })
+            .unwrap_or(false)
         });
     }
 

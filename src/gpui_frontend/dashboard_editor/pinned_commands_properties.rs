@@ -483,30 +483,18 @@ impl Editor {
             return;
         };
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let receipt = receipt.clone();
-            let authority = authority.clone();
-            let weak = weak.clone();
-            alert
-                .title(Label::new("Reset widget settings"))
-                .description(Label::new(
-                    "Restore the default settings for the selected widget.",
-                ))
-                .confirm()
-                .close_button(true)
-                .keyboard(true)
-                .on_ok(move |_, window, app| {
-                    let _ = weak.update(app, |view, cx| {
-                        if receipt.current(view) && view.review_is_current(&authority, receipt.revision, window, cx) {
-                            view.refresh_pinned_commands_catalog(cx);
-                            if view.apply_pinned_commands_edit(&receipt, Edit::Reset, window, cx) {
-                                window.close_dialog(cx);
-                                view.schedule_pinned_commands_activation(window, cx);
-                            }
-                        }
-                    });
-                    false
-                })
+        self.open_widget_reset_confirmation(window, cx, move |window, app| {
+            weak.update(app, |view, cx| {
+                if !receipt.current(view) || !view.review_is_current(&authority, receipt.revision, window, cx) {
+                    return false;
+                }
+                view.refresh_pinned_commands_catalog(cx);
+                if !view.apply_pinned_commands_edit(&receipt, Edit::Reset, window, cx) {
+                    return false;
+                }
+                view.schedule_pinned_commands_activation(window, cx);
+                true
+            }).unwrap_or(false)
         });
     }
 

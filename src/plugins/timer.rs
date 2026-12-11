@@ -4,6 +4,7 @@ use crate::plugin::Plugin;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::{
     Arc, Condvar, Mutex, TryLockError,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -334,6 +335,17 @@ fn read_session_alarm_bytes(path: &std::path::Path) -> anyhow::Result<Option<Vec
     }
 }
 
+fn ensure_session_alarm_preimage(
+    path: &Path,
+    before: Option<&[u8]>,
+    baseline: Option<&(String, Option<Vec<u8>>)>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(baseline.is_some_and(|(expected_path, bytes)| {
+        Some(expected_path.as_str()) == path.to_str() && bytes.as_deref() == before
+    }), "Alarm file changed since it was loaded; existing alarms were preserved");
+    Ok(())
+}
+
 fn save_session_alarms(path: &str, timers: &HashMap<u64, TimerEntry>, candidate: Option<&TimerEntry>, excluded: Option<u64>) -> anyhow::Result<()> {
     save_session_alarms_if(path, timers, candidate, excluded, || true, || true)
 }
@@ -349,9 +361,7 @@ fn save_session_alarms_if(
     let path = std::path::Path::new(path);
     let before = read_session_alarm_bytes(path)?;
     let mut baseline = SESSION_ALARM_BASELINE.lock().map_err(|_| anyhow::anyhow!("alarm baseline unavailable"))?;
-    if !baseline.as_ref().is_some_and(|(expected_path, bytes)| Some(expected_path.as_str()) == path.to_str() && *bytes == before) {
-        anyhow::bail!("Alarm file changed since it was loaded; existing alarms were preserved");
-    }
+    ensure_session_alarm_preimage(path, before.as_deref(), baseline.as_ref())?;
     if let Some(bytes) = before.as_ref().filter(|bytes| !bytes.iter().all(u8::is_ascii_whitespace)) {
         let _: Vec<SavedAlarm> = serde_json::from_slice(bytes)?;
     }
@@ -1172,21 +1182,38 @@ fn resume_entry_in_map(
     TimerMutation::Updated
 }
 
-/// Change only an exact session-owned countdown. The session lock is held by
-/// the caller; completion and active-map locks serialize this with firing.
-pub(crate) fn set_session_countdown_paused_if(
+/// Change one exact, session-owned timer while serializing with firings.
+/// Alarm pause is session state; its durable wall-clock tuple is unchanged.
+pub(crate) fn set_session_timer_paused_if(
+    alarm_path: &Path,
     id: u64,
     generation: u64,
+    expected_alarm: bool,
     expected_paused: bool,
     current: impl Fn() -> bool,
+    claim: impl Fn() -> bool,
 ) -> anyhow::Result<bool> {
     let _completion = TIMER_COMPLETION_LOCK.lock().map_err(|_| anyhow::anyhow!("timer completion unavailable"))?;
     let mut timers = ACTIVE_TIMERS.lock().map_err(|_| anyhow::anyhow!("timer state unavailable"))?;
     let Some(entry) = timers.get(&id).filter(|entry| entry.generation == generation && entry.paused == expected_paused) else { return Ok(false); };
-    anyhow::ensure!(!entry.persist, "Alarms cannot be paused or resumed");
+    anyhow::ensure!(entry.persist == expected_alarm, "Timer kind changed");
+    anyhow::ensure!(current(), "Timer request was superseded");
+    let alarm_preimage = if entry.persist {
+        let before = read_session_alarm_bytes(alarm_path)?;
+        let baseline = SESSION_ALARM_BASELINE.lock().map_err(|_| anyhow::anyhow!("alarm baseline unavailable"))?;
+        ensure_session_alarm_preimage(alarm_path, before.as_deref(), baseline.as_ref())?;
+        Some(before)
+    } else {
+        None
+    };
+    anyhow::ensure!(current() && claim(), "Timer request was superseded");
+    if let Some(before) = alarm_preimage {
+        anyhow::ensure!(read_session_alarm_bytes(alarm_path)? == before,
+            "Alarm file changed since it was loaded; existing alarms were preserved");
+    }
+    anyhow::ensure!(current(), "Timer request was superseded");
     let now = Instant::now();
     if expected_paused { anyhow::ensure!(now.checked_add(entry.remaining).is_some(), "Timer deadline is out of range"); }
-    anyhow::ensure!(current(), "Timer request was superseded");
     let changed = if expected_paused { resume_entry_in_map(&mut timers, id, now) } else { pause_entry_in_map(&mut timers, id, now) };
     if changed != TimerMutation::Updated { return Ok(false); }
     if expected_paused {

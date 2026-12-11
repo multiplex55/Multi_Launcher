@@ -257,39 +257,26 @@ impl Editor {
         let revision = self.revision;
         let count = self.recent_commands_count_receipt(cx);
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let authority = authority.clone();
-            let count = count.clone();
-            let weak = weak.clone();
-            alert
-                .title(Label::new("Reset widget settings"))
-                .description(Label::new(
-                    "Restore the default settings for the selected widget.",
-                ))
-                .confirm()
-                .close_button(true)
-                .keyboard(true)
-                .on_ok(move |_, window, app| {
-                    weak.update(app, |view, cx| {
-                        if view.selected != Some(token)
-                            || view.unverified
-                            || view.recent_commands_count_composing(cx)
-                            || view.recent_commands_count_receipt(cx) != count
-                            || !view.review_is_current(&authority, revision, window, cx)
-                            || !view.set_recent_commands_property(
-                                token,
-                                RecentCommandsProperty::Reset,
-                                cx,
-                            )
-                        {
-                            return false;
-                        }
-                        view.recent_commands_fields = None;
-                        view.schedule_recent_notes_fields(window, cx);
-                        true
-                    })
-                    .unwrap_or(false)
-                })
+        self.open_widget_reset_confirmation(window, cx, move |window, app| {
+            weak.update(app, |view, cx| {
+                if view.selected != Some(token)
+                    || view.unverified
+                    || view.recent_commands_count_composing(cx)
+                    || view.recent_commands_count_receipt(cx) != count
+                    || !view.review_is_current(&authority, revision, window, cx)
+                    || !view.set_recent_commands_property(
+                        token,
+                        RecentCommandsProperty::Reset,
+                        cx,
+                    )
+                {
+                    return false;
+                }
+                view.recent_commands_fields = None;
+                view.schedule_recent_notes_fields(window, cx);
+                true
+            })
+            .unwrap_or(false)
         });
     }
 

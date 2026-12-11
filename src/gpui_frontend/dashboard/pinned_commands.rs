@@ -1,5 +1,91 @@
 //! Ordered projection and checked activation for the Pinned Commands card.
 use super::*;
+use crate::gpui_frontend::scoped_jump::{self, ScopedJump};
+use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
+use std::{cell::RefCell, rc::Rc};
+pub(in crate::gpui_frontend) type Draft = Rc<RefCell<JumpGeometryDraft>>;
+
+const PIN_ORDER: u64 = 1 << 32;
+const SEARCH_ORDER: u64 = u64::MAX;
+
+#[derive(Clone)]
+enum JumpOrigin {
+    Pin(Origin),
+    NewTimer(SlotIdentity, JumpScope),
+    Search(JumpScope),
+}
+
+impl JumpOrigin {
+    fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        match self {
+            Self::Pin(origin) => origin.current(root, window, cx),
+            Self::NewTimer(slot, scope) => {
+                root.dashboard_action_current(scope.generation, slot, scope.epoch, scope.revision, window, cx)
+                    && root.dashboard_source.claim(|snapshot| {
+                        snapshot.generation == scope.generation
+                            && snapshot.slots.iter().any(|entry| entry.identity == *slot
+                                && matches!(&entry.widget, Widget::Timers(_)))
+                    })
+            }
+            Self::Search(scope) => {
+                root.dashboard_body_owned(cx)
+                    && !root.restart_admission.is_fenced()
+                    && root.dashboard_epoch == scope.epoch
+                    && root.root_window.is_some_and(|host| host.window_id() == scope.window
+                        && scope.window == window.window_handle().window_id())
+                    && window.is_window_active()
+                    && root.root_visibility.active.load(Ordering::Acquire)
+                    && json_utility::native_host_current(
+                        &root.root_visibility, scope.revision, root.native_window, false,
+                    )
+                    && root.dashboard_source.snapshot().is_some_and(|snapshot| snapshot.generation == scope.generation)
+            }
+        }
+    }
+}
+
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct JumpScope {
+    generation: u64,
+    epoch: u64,
+    revision: u64,
+    catalog: u64,
+    window: WindowId,
+}
+
+struct PinnedJump {
+    core: ScopedJump,
+    scope: JumpScope,
+    opening_focus: Option<FocusHandle>,
+    blur: Option<Subscription>,
+    rows: HashMap<TargetId, (JumpOrigin, FocusHandle)>,
+    timer_focuses: HashMap<SlotIdentity, FocusHandle>,
+    focuses: HashMap<(SlotIdentity, usize, usize), FocusHandle>,
+}
+
+fn target_name(slot_index: usize, index: usize, occurrence: usize) -> String {
+    format!("{slot_index}-{index}-{occurrence}")
+}
+
+fn painted_target<T: Clone>(
+    frame: Option<&JumpGeometryFrame>,
+    generation: u64,
+    rows: &HashMap<TargetId, T>,
+    id: &TargetId,
+) -> Option<T> {
+    frame.filter(|frame| frame.generation == generation && frame.has_target(id))?;
+    rows.get(id).cloned()
+}
+
+impl PinnedJump {
+    fn retire(&mut self) -> bool {
+        self.opening_focus = None;
+        self.blur = None;
+        self.core.controller.retire()
+    }
+}
+
 use multi_launcher::actions::{ActionIdLookup, load_actions};
 use multi_launcher::dashboard::widgets::{PinnedCommandsConfig, PinnedLayout, resolve_pinned_action};
 use multi_launcher::plugins::fav::{FAV_FILE, FavEntry, load_favs};
@@ -7,6 +93,7 @@ use multi_launcher::plugins::fav::{FAV_FILE, FavEntry, load_favs};
 #[derive(Default)]
 pub(super) struct UiState {
     lookup: Option<(u64, Arc<ActionIdLookup>)>,
+    jump: Option<PinnedJump>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +249,139 @@ impl DocumentOrigin {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn retire_dashboard_pinned_jump(&mut self) -> bool {
+        let Some(state) = self.dashboard_ui.pinned_commands.jump.as_mut() else { return false; };
+        *state.core.frame.borrow_mut() = None;
+        state.retire()
+    }
+
+    pub(super) fn begin_dashboard_pinned_jump(
+        &mut self, generation: u64, epoch: u64, revision: u64, window: &Window,
+    ) -> Option<Draft> {
+        if !self.search_jump_mode.enabled { return None; }
+        let scope = JumpScope {
+            generation, epoch, revision, catalog: self.search_catalog.canonical_revision,
+            window: window.window_handle().window_id(),
+        };
+        let jump = &mut self.dashboard_ui.pinned_commands.jump;
+        if jump.as_ref().is_none_or(|state| state.scope != scope) {
+            let mut controller = self.search_jump_mode.fresh();
+            if let Some(previous) = jump.as_mut() {
+                controller.held_owned_vkeys = std::mem::take(&mut previous.core.controller.held_owned_vkeys);
+            }
+            *jump = Some(PinnedJump {
+                core: ScopedJump::new("dashboard-pinned", controller),
+                scope, opening_focus: None, blur: None, rows: HashMap::new(), focuses: HashMap::new(), timer_focuses: HashMap::new(),
+            });
+        }
+        let state = jump.as_mut()?;
+        state.rows.clear();
+        state.core.begin()
+    }
+
+    pub(super) fn dashboard_jump_draft_matches(&self, draft: &Draft, generation: u64) -> bool {
+        self.dashboard_ui.pinned_commands.jump.as_ref().is_some_and(|state| {
+            state.scope.generation == generation && state.core.generation == draft.borrow().generation
+        })
+    }
+
+    pub(in crate::gpui_frontend) fn wrap_dashboard_jump_search<E: IntoElement>(
+        &mut self, input: E, draft: Draft, cx: &App,
+    ) -> AnyElement {
+        let Some(state) = self.dashboard_ui.pinned_commands.jump.as_mut() else {
+            return input.into_any_element();
+        };
+        let name = "search".to_owned();
+        state.rows.insert(state.core.id(name.clone()), (
+            JumpOrigin::Search(state.scope), self.query.focus_handle(cx),
+        ));
+        state.core.wrap(input, name, "Search", TargetKind::TextEntry, SEARCH_ORDER, Some(draft), cx)
+    }
+
+    pub(super) fn wrap_dashboard_jump_new_timer(
+        &mut self, button: Button, slot: &SlotIdentity, slot_index: usize, draft: Option<Draft>, cx: &App,
+    ) -> AnyElement {
+        let Some(state) = self.dashboard_ui.pinned_commands.jump.as_mut() else {
+            return button.into_any_element();
+        };
+        let Some(draft) = draft else { return button.into_any_element(); };
+        let focus = state.timer_focuses.entry(slot.clone()).or_insert_with(|| cx.focus_handle()).clone();
+        let name = format!("timer-{slot_index}");
+        state.rows.insert(state.core.id(name.clone()), (JumpOrigin::NewTimer(slot.clone(), state.scope), focus.clone()));
+        state.core.wrap(button.track_focus(&focus), name, "New Timer", TargetKind::Button, slot_index as u64, Some(draft), cx)
+    }
+
+    pub(super) fn publish_dashboard_pinned_jump(
+        &self, draft: Option<Draft>, cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let state = self.dashboard_ui.pinned_commands.jump.as_ref()?;
+        let scope = state.scope;
+        Some(state.core.publish(draft?, cx, move |root, frame, window, cx, changed| {
+            let live = root.dashboard_pinned_jump_live(window, cx);
+            let Some(state) = root.dashboard_ui.pinned_commands.jump.as_mut() else { return; };
+            if state.scope != scope || scope.window != window.window_handle().window_id()
+                || frame.generation != state.core.generation { return; }
+            let retired = if !live { state.retire() } else { state.core.controller.reconcile_frame(Some(frame)) };
+            if retired || (changed && frame.matches_active_session) { cx.notify(); }
+        }))
+    }
+
+    fn dashboard_pinned_jump_live(&self, window: &Window, cx: &App) -> bool {
+        let Some(state) = self.dashboard_ui.pinned_commands.jump.as_ref() else { return false; };
+        let Some(focus) = window.focused(cx) else { return false; };
+        let eligible_focus = self.query.focus_handle(cx) == focus
+            || state.rows.values().any(|(_, row_focus)| *row_focus == focus);
+        eligible_focus && self.external_owner_is_current(Some(&focus), window, cx)
+            && state.opening_focus.as_ref().is_none_or(|opening| opening == &focus)
+            && state.scope.catalog == self.search_catalog.canonical_revision
+            && state.rows.values().any(|(origin, _)| origin.current(self, window, cx))
+    }
+
+    pub(in crate::gpui_frontend) fn handle_dashboard_pinned_jump(
+        &mut self, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let visible = self.root_visibility.visible.load(Ordering::Acquire)
+            && self.root_visibility.active.load(Ordering::Acquire);
+        let host = self.root_window.is_some_and(|owner| owner.window_id() == window.window_handle().window_id());
+        if !scoped_jump::host_matches(self.native_window, host, visible, window.is_window_active(), receipt) {
+            return false;
+        }
+        let live = !window.has_active_dialog(cx) && self.dashboard_pinned_jump_live(window, cx);
+        let Some(state) = self.dashboard_ui.pinned_commands.jump.as_mut() else { return false; };
+        if !live {
+            if state.retire() { cx.notify(); }
+            return scoped_jump::consume_owned_held(&mut state.core.controller, receipt);
+        }
+        if receipt.held && matches!(receipt.virtual_key, 0x0d | 0x20)
+            && state.rows.values().any(|(origin, focus)| !matches!(origin, JumpOrigin::Search(_)) && focus.is_focused(window))
+        { return true; }
+        if !state.core.controller.should_process_key_down(receipt) { return false; }
+        let frame_slot = state.core.frame.clone();
+        let frame = frame_slot.borrow();
+        let retired = state.core.controller.reconcile_frame(frame.as_ref());
+        let outcome = state.core.controller.process_key_down(receipt, frame.as_ref(), state.core.generation);
+        let chosen = outcome.selected_target.as_ref().and_then(|target| {
+            painted_target(frame.as_ref(), state.core.generation, &state.rows, target)
+        });
+        drop(frame);
+        if state.core.controller.is_active() && state.opening_focus.is_none() {
+            if let Some(focus) = window.focused(cx) {
+                state.blur = Some(cx.on_blur(&focus, window, |root, _, cx| {
+                    if root.retire_dashboard_pinned_jump() { cx.notify(); }
+                }));
+                state.opening_focus = Some(focus);
+            }
+        } else if !state.core.controller.is_active() {
+            state.opening_focus = None;
+            state.blur = None;
+        }
+        if let Some((origin, focus)) = chosen && origin.current(self, window, cx) {
+            focus.focus(window, cx);
+        }
+        if retired || outcome.repaint || outcome.session_transition { cx.notify(); }
+        outcome.consumed
+    }
+
     fn pinned_actions(&mut self) -> Arc<ActionIdLookup> {
         let revision = self.search_catalog.canonical_revision;
         let lookup = &mut self.dashboard_ui.pinned_commands.lookup;
@@ -181,6 +401,8 @@ impl RootWindow {
         epoch: u64,
         revision: u64,
         favorites: Option<&Arc<Vec<FavEntry>>>,
+        slot_index: usize,
+        jump: Option<Draft>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let metrics = appearance::current(cx).metrics;
@@ -221,13 +443,27 @@ impl RootWindow {
             let label = origin.row.action.label.clone();
             let supported = query_invocation(&origin.row.action).is_some()
                 || saved_document_for_row(&origin.row, &actions).is_some();
-            card = card.child(Button::new(("dashboard-pinned-command", origin.row.index))
+            let click = origin.clone();
+            let button = Button::new(("dashboard-pinned-command", origin.row.index))
                 .small().h(px(28.)).px(px(metrics.button_padding_x))
                 .max_w_full().label(label.clone()).accessibility_label(label)
                 .tab_stop(supported).disabled(!supported)
                 .on_click(cx.listener(move |root, _, window, cx| {
-                    root.activate_dashboard_pin(origin.clone(), window, cx);
-                })));
+                    root.activate_dashboard_pin(click.clone(), window, cx);
+                }));
+            if let Some(state) = self.dashboard_ui.pinned_commands.jump.as_mut()
+                && jump.is_some() && query_invocation(&origin.row.action).is_some()
+            {
+                let name = target_name(slot_index, origin.row.index, origin.row.occurrence);
+                let focus = state.focuses.entry((origin.slot.clone(), origin.row.index, origin.row.occurrence))
+                    .or_insert_with(|| cx.focus_handle()).clone();
+                let order = PIN_ORDER + state.rows.len() as u64;
+                state.rows.insert(state.core.id(name.clone()), (JumpOrigin::Pin(origin), focus.clone()));
+                card = card.child(state.core.wrap(button.track_focus(&focus), name, "Pinned command",
+                    TargetKind::Button, order, jump.clone(), cx));
+            } else {
+                card = card.child(button);
+            }
         }
         card.into_any_element()
     }
@@ -309,6 +545,50 @@ mod tests {
         checked_query, project, query_invocation};
     use multi_launcher::commands::{ActivationSource, QueryPolicy};
     use std::sync::Arc;
+
+    #[test]
+    fn dashboard_jump_assigns_timer_then_pin_occurrences_then_search() {
+        use super::{PIN_ORDER, SEARCH_ORDER, TargetKind, scoped_jump};
+        use multi_launcher::launcher::jump_mode::{HintMap, TargetMetadata};
+
+        let target = |name, kind, order| TargetMetadata::new(
+            scoped_jump::target_id("dashboard-pinned", 1, name), name, kind, order,
+        );
+        let map = HintMap::assign_with_alphabet([
+            target("Search", TargetKind::TextEntry, SEARCH_ORDER),
+            target("pinned-duplicate", TargetKind::Button, PIN_ORDER + 1),
+            target("pinned-first", TargetKind::Button, PIN_ORDER),
+            target("New Timer", TargetKind::Button, 1),
+        ], &Default::default()).unwrap();
+        assert_eq!(
+            map.assignments().iter().map(|assignment| assignment.target().visual_order()).collect::<Vec<_>>(),
+            [1, PIN_ORDER, PIN_ORDER + 1, SEARCH_ORDER],
+        );
+    }
+
+    #[test]
+    fn dashboard_pinned_jump_resolves_only_current_painted_duplicate_occurrences() {
+        use super::{JumpGeometryFrame, painted_target, scoped_jump, target_name};
+        use std::collections::HashMap;
+
+        let id = |slot, row, occurrence| scoped_jump::target_id("dashboard-pinned", 42, target_name(slot, row, occurrence));
+        let first = id(0, 0, 0);
+        let duplicate = id(0, 1, 1);
+        let other_slot = id(1, 0, 0);
+        let rows = HashMap::from([(first.clone(), "first"), (duplicate.clone(), "duplicate"), (other_slot.clone(), "other")]);
+        // Geometry publication admitted only the second occurrence.
+        let frame = JumpGeometryFrame {
+            generation: 42,
+            targets: Vec::new(),
+            target_ids: vec![duplicate.clone()],
+            target_indices: HashMap::from([(duplicate.clone(), 0)]),
+            matches_active_session: true,
+        };
+        assert_eq!(painted_target(Some(&frame), 42, &rows, &duplicate), Some("duplicate"));
+        assert_eq!(painted_target(Some(&frame), 42, &rows, &first), None);
+        assert_eq!(painted_target(Some(&frame), 42, &rows, &other_slot), None);
+        assert_eq!(painted_target(Some(&frame), 43, &rows, &duplicate), None);
+    }
 
     #[cfg(windows)]
     #[test]

@@ -13,6 +13,17 @@ pub(super) fn clipboard_catalog_is_current(
 pub(super) struct CalculatorMetadata(multi_launcher::plugins_builtin::CalculatorPlugin);
 
 pub(super) struct TimerBare;
+
+/// Timer Search rows captured from the exact launcher TimerSession.
+pub(super) struct TimerMutationRows<'a>(pub &'a [Action]);
+
+impl multi_launcher::plugin::Plugin for TimerMutationRows<'_> {
+    fn name(&self) -> &str { multi_launcher::plugin::Plugin::name(&TimerBare) }
+    fn description(&self) -> &str { multi_launcher::plugin::Plugin::description(&TimerBare) }
+    fn capabilities(&self) -> &[&str] { multi_launcher::plugin::Plugin::capabilities(&TimerBare) }
+    fn query_prefixes(&self) -> &[&str] { multi_launcher::plugin::Plugin::query_prefixes(&TimerBare) }
+    fn search(&self, _: &str) -> Vec<Action> { self.0.to_vec() }
+}
 pub(super) struct CalendarBare;
 struct ScreenshotProvider;
 

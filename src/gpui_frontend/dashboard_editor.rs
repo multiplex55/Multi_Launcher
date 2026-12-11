@@ -11,6 +11,7 @@ mod recent_commands_properties;
 mod pinned_commands_properties;
 mod placement_fields;
 mod presentation;
+mod reset_confirmation;
 mod slot_fields;
 mod timers_properties;
 mod clipboard_snippets_properties;
@@ -23,6 +24,7 @@ pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 420.0,
 };
 const ATTACHED_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize { width: 340.0, height: 420.0 };
+const ATTACHED_EMPTY_HEIGHT: f32 = 390.0;
 const ATTACHED_UNNAMED_SLOT_WIDTH: f32 = 417.0;
 const ATTACHED_POPULATED_WIDTH: f32 = 508.0;
 const ATTACHED_DIRECT_SWAP_ALLOWANCE: f32 = 112.0;
@@ -1832,6 +1834,7 @@ impl Editor {
             let weak = cx.weak_entity();
             toggles = toggles.child(Checkbox::new(id)
                 .accessibility_label(label).checked(checked).disabled(self.busy || self.rehosting)
+                .when(!self.popout, |checkbox| checkbox.min_h(px(26.0)))
                 .child(div().flex().items_center().gap(px(4.0))
                     .child(CheckboxIndicator::new().checked(checked)
                         .size(px(16.0)).rounded(px(3.0)).border_1()
@@ -2352,24 +2355,29 @@ impl Render for Editor {
             let slots = &draft.slots;
             self.sync_grid_fields(grid, window, cx);
             self.sync_placement_fields(slots, window, cx);
+            let attached = !self.popout;
             let rule = appearance::to_hsla(appearance::current(cx).palette.control_border);
+            let divider = || div().w_full().h(px(1.0)).bg(rule)
+                .when(attached, |line| line.flex_shrink_0());
             panel = panel.child(self.grid_controls(grid, disabled, cx))
-                .child(div().w_full().h(px(1.0)).bg(rule))
-                .child(self.preview(&draft, cx))
-                .child(div().w_full().h(px(1.0)).bg(rule))
-                .child(self.draft_toolbar(disabled, !draft.problems.is_empty(), cx));
-            panel = panel.child(div().w_full().h(px(1.0)).bg(rule))
-                .child(self.slot_list(slots, &draft.problem_tokens(), disabled, cx));
+                .child(divider())
+                .child(self.preview(&draft, cx).when(attached, |preview| preview.flex_shrink_0()))
+                .child(divider())
+                .child(self.draft_toolbar(disabled, !draft.problems.is_empty(), cx)
+                    .when(attached, |toolbar| toolbar.flex_shrink_0()));
+            panel = panel.child(divider())
+                .child(self.slot_list(slots, &draft.problem_tokens(), disabled, cx)
+                    .when(attached, |list| list.flex_shrink_0()));
             if let Some(slot) = slots.iter().find(|slot| Some(slot.token) == self.selected)
                 && let Some(properties) = self.selected_properties(slot, disabled, cx)
             {
-                panel = panel.child(div().w_full().h(px(1.0)).bg(rule)).child(properties);
+                panel = panel.child(divider()).child(properties);
             } else if slots.is_empty() {
-                panel = panel.child(div().w_full().h(px(1.0)).bg(rule))
+                panel = panel.child(divider())
                     .child(Label::new("Settings").id("dashboard-editor-settings-empty-heading"))
                     .child(Label::new("Add a slot to edit its settings.").id("dashboard-editor-settings-empty"));
             } else if self.selected.is_none() {
-                panel = panel.child(div().w_full().h(px(1.0)).bg(rule))
+                panel = panel.child(divider())
                     .child(Label::new("Settings").id("dashboard-editor-settings-unselected-heading"))
                     .child(Label::new("Select a slot to edit settings.").id("dashboard-editor-settings-unselected"));
             }
@@ -2425,7 +2433,11 @@ fn automatic_attached_size(
     } else { 0.0 };
     PreferredWindowSize {
         width: controls.max(preview).min(EDITOR_CONTENT_MAX_WIDTH + 2.0 * EDITOR_BODY_PADDING),
-        height: ATTACHED_DEFAULT_SIZE.height,
+        height: if slots.is_empty() && !show_preview {
+            ATTACHED_EMPTY_HEIGHT
+        } else {
+            ATTACHED_DEFAULT_SIZE.height
+        },
     }
 }
 

@@ -4,6 +4,10 @@ Use the [current resume point](PROGRESS.md#current-resume-point) and [Execution 
 
 Read and follow [EXECUTION_STRATEGY.md](EXECUTION_STRATEGY.md) before continuing, planning, implementing, reviewing, or verifying migration work. Include its link and relevant requirements in every agent handoff and continuation record.
 
+## P1 Dashboard Alarm, System snapshot, and Jump reconciliation
+
+The `7BB77E` build passed 21 focused tests and actual Alarm, Editor, and exact Pinned Jump paths. The `8D1A0B` launcher passed nine focused tests and corrected the native System startup accessibility crash. It also verified neutral Reset, 20-field Fill Tab/reveal, and independent Search and New Timer hints. Remaining Dashboard appearance, stock Escape in a focused Fill field and live OS clipboard acceptance stay open. Continue the grouped Timer and Alarm authoring and File Search reconciliation. [Native comparison](evidence/visual/dashboard/README.md#stable-system-metrics-reset-focus-and-expanded-jump) · [Test receipt](VALIDATION_LOG.md#dashboard-stable-system-metrics-and-native-keyboard-reconciliation)
+
 ## P1 Dashboard Clipboard settings, Timer retention, and standalone Fill
 
 The `41B581` stable launcher passed 17 focused tests. Matched Windows replay verified the nested Clipboard wheel and thumb, scoped Properties, retained Timer effective Count, repeat completion origin, and centered Fill pointer resize. Paired evidence records further corrections for Fill insets and keys, attached Editor placement and density, and the stock Dashboard Jump entry. [Windows captures](evidence/visual/dashboard/README.md#checked-clipboard-retained-timer-and-attached-editor-geometry) · [Test receipt](VALIDATION_LOG.md#dashboard-clipboard-settings-timer-retention-and-standalone-fill)

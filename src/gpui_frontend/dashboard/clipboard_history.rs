@@ -140,7 +140,7 @@ fn preview(text: &str) -> String {
 
 pub(super) fn card_viewport(
     overflow: OverflowMode, scroll: &ScrollHandle, slot_index: usize, track: Hsla,
-    content: [AnyElement; 2],
+    content: [AnyElement; 3],
 ) -> Stateful<Div> {
     let panel = div().id(("dashboard-clipboard-body", slot_index)).relative()
         .flex().flex_col().flex_1().min_h_0().min_w_0().overflow_hidden();

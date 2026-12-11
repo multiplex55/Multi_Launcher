@@ -16,9 +16,11 @@ mod todo;
 mod tempfiles;
 mod recent_commands;
 mod pinned_commands;
+pub(super) use pinned_commands::Draft as DashboardJumpDraft;
 mod frequent_commands;
 mod clipboard_snippets;
 mod clipboard_history;
+mod system_snapshot;
 pub(super) use clipboard_history::CopyOrigin as ClipboardHistoryCopyOrigin;
 pub(super) use clipboard_snippets::Origin as ClipboardSnippetOrigin;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
@@ -223,27 +225,33 @@ fn command_viewport(
     }
 }
 
-fn timer_runtime_key(slot: &SlotIdentity) -> (Option<&str>, usize, usize) {
+fn runtime_key(slot: &SlotIdentity) -> (&str, Option<&str>, usize, usize) {
     match slot {
-        SlotIdentity::Id { id, .. } => (Some(id.as_str()), 0, 0),
-        SlotIdentity::Position { row, col, .. } => (None, *row, *col),
+        SlotIdentity::Id { id, widget, .. } => (widget.as_str(), Some(id.as_str()), 0, 0),
+        SlotIdentity::Position { widget, row, col, .. } => (widget.as_str(), None, *row, *col),
     }
 }
 
-fn retain_timer_runtime_config(previous: &[Slot], next: &mut [Slot]) {
-    // Stock reuses the Timer widget by this key and its config-update hook
-    // leaves the constructor settings in effect for that instance.
-    let mut reusable: HashMap<_, _> = previous.iter().filter_map(|slot| match &slot.widget {
-        Widget::Timers(config) => Some((timer_runtime_key(&slot.identity), config)),
-        _ => None,
-    }).collect();
+fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(SlotIdentity, SlotIdentity)> {
+    // These stock widgets use the default config-update hook, retaining their
+    // constructor settings while the persisted layout moves forward.
+    let mut reusable: HashMap<_, _> = previous.iter()
+        .filter(|slot| matches!(&slot.widget, Widget::Timers(_) | Widget::ClipboardSnippets(_)))
+        .map(|slot| (runtime_key(&slot.identity), slot))
+        .collect();
+    let mut retained_clipboard = Vec::new();
     for slot in next {
-        if let Widget::Timers(config) = &mut slot.widget
-            && let Some(previous) = reusable.remove(&timer_runtime_key(&slot.identity))
-        {
-            *config = previous.clone();
+        let Some(previous) = reusable.remove(&runtime_key(&slot.identity)) else { continue; };
+        match (&mut slot.widget, &previous.widget) {
+            (Widget::Timers(config), Widget::Timers(old)) => *config = old.clone(),
+            (Widget::ClipboardSnippets(config), Widget::ClipboardSnippets(old)) => {
+                *config = old.clone();
+                retained_clipboard.push((previous.identity.clone(), slot.identity.clone()));
+            }
+            _ => {}
         }
     }
+    retained_clipboard
 }
 
 fn project(layout: &DashboardLayout) -> Vec<Slot> {
@@ -343,6 +351,7 @@ pub(super) struct Source {
     clipboard_path: std::path::PathBuf,
     clipboard_epoch: Arc<AtomicU64>,
     clipboard_history: Arc<Mutex<Option<clipboard_history::Snapshot>>>,
+    system_snapshot: Arc<system_snapshot::Bridge>,
     state: Arc<Mutex<Option<Arc<Snapshot>>>>,
     active: Arc<AtomicBool>,
     pinned_choices_subscribers: Arc<AtomicU64>,
@@ -417,7 +426,8 @@ impl Source {
         let state = Arc::new(Mutex::new(None::<Arc<Snapshot>>));
         let clipboard_epoch = Arc::new(AtomicU64::new(1));
         let clipboard_history = Arc::new(Mutex::new(None));
-        let clipboard_enabled = settings.enabled && settings.show_when_query_empty;
+        let system_snapshot = Arc::new(system_snapshot::Bridge::default());
+        let dashboard_enabled = settings.enabled && settings.show_when_query_empty;
         let active = Arc::new(AtomicBool::new(true));
         let pinned_choices_subscribers = Arc::new(AtomicU64::new(0));
         let pinned_favorites_epoch = Arc::new(AtomicU64::new(1));
@@ -427,6 +437,7 @@ impl Source {
             let clipboard_path = clipboard_path.clone();
             let clipboard_epoch = clipboard_epoch.clone();
             let clipboard_history = clipboard_history.clone();
+            let system_snapshot = system_snapshot.clone();
             let state = state.clone();
             let active = active.clone();
             let pinned_choices_subscribers = pinned_choices_subscribers.clone();
@@ -445,6 +456,7 @@ impl Source {
                 };
                 let mut watcher = install();
                 let mut clipboard_watch = clipboard_history::Watch::new(clipboard_path, clipboard_epoch, clipboard_history);
+                let mut system_worker = system_snapshot::Worker::default();
                 let mut favorite_watcher = None;
                 let mut favorite_revision = 0u64;
                 let mut last_favorites = None;
@@ -461,7 +473,8 @@ impl Source {
                     if !active.load(Ordering::Acquire) {
                         break;
                     }
-                    clipboard_watch.refresh(clipboard_enabled
+                    system_worker.refresh(&slots, generation, dashboard_enabled, &system_snapshot, &active, &wake);
+                    clipboard_watch.refresh(dashboard_enabled
                         && slots.iter().any(|slot| matches!(&slot.widget, Widget::ClipboardSnippets(_))), &sender, &active);
                     let has_pins = slots.iter().any(|slot| {
                         matches!(&slot.widget, Widget::PinnedCommands(config) if !config.action_ids.is_empty())
@@ -536,7 +549,8 @@ impl Source {
                     if next != layout {
                         if next.config != layout.config || next.slots != layout.slots {
                             let mut projected = project(&next);
-                            retain_timer_runtime_config(&slots, &mut projected);
+                            let retained_clipboard = retain_widget_runtime_config(&slots, &mut projected);
+                            system_worker.remap_slots(retained_clipboard);
                             slots = projected;
                         }
                         generation = generation.wrapping_add(1);
@@ -553,6 +567,7 @@ impl Source {
             clipboard_path,
             clipboard_epoch,
             clipboard_history,
+            system_snapshot,
             state,
             active,
             pinned_choices_subscribers,
@@ -653,6 +668,7 @@ struct DashboardBody {
     root: WeakEntity<RootWindow>,
     width: f32,
     spacing: f32,
+    jump: Option<DashboardJumpDraft>,
 }
 
 impl RenderOnce for DashboardBody {
@@ -660,7 +676,7 @@ impl RenderOnce for DashboardBody {
         self.root
             .update(app, |root, cx| {
                 root.dashboard_body_owned(cx)
-                    .then(|| root.build_dashboard_body(self.width, self.spacing, window, cx))
+                    .then(|| root.build_dashboard_body(self.width, self.spacing, self.jump, window, cx))
             })
             .ok()
             .flatten()
@@ -852,6 +868,7 @@ impl RootWindow {
 
     pub(super) fn invalidate_dashboard_actions(&mut self) {
         self.dashboard_epoch = self.dashboard_epoch.wrapping_add(1);
+        self.retire_dashboard_pinned_jump();
         self.dashboard_ui.todo.cancel_pending();
         self.dashboard_ui.tempfiles.cancel_pending();
     }
@@ -946,27 +963,31 @@ impl RootWindow {
     }
 
     pub(super) fn render_dashboard(
-        &self,
+        &mut self,
         width: f32,
         spacing: f32,
-        _: &mut Window,
+        window: &Window,
         cx: &Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> (Option<AnyElement>, Option<DashboardJumpDraft>) {
+        if !self.dashboard_body_owned(cx) { return (None, None); }
+        let jump = self.dashboard_source.snapshot().and_then(|snapshot| {
+            let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+            self.begin_dashboard_pinned_jump(snapshot.generation, self.dashboard_epoch, revision, window)
+        });
         // GPUI lays out the child after the launcher render method has returned.
-        self.dashboard_body_owned(cx).then(|| {
-            DashboardBody {
-                root: cx.weak_entity(),
-                width,
-                spacing,
-            }
-            .into_any_element()
-        })
+        (Some(DashboardBody {
+            root: cx.weak_entity(),
+            width,
+            spacing,
+            jump: jump.clone(),
+        }.into_any_element()), jump)
     }
 
     fn build_dashboard_body(
         &mut self,
         width: f32,
         spacing: f32,
+        jump: Option<DashboardJumpDraft>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1030,6 +1051,13 @@ impl RootWindow {
             .flex_1()
             .min_h(px(0.0));
         let generation = snapshot.generation;
+        let jump = jump.filter(|draft| self.dashboard_jump_draft_matches(draft, generation));
+        let system_snapshot = if snapshot.slots.iter().any(system_snapshot::enabled) {
+            self.dashboard_source.system_snapshot.request(generation, &self.dashboard_source.sender);
+            self.dashboard_source.system_snapshot.snapshot()
+        } else {
+            None
+        };
         let history = snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentCommands(_)))
             .then(recent_commands::history_snapshot).flatten();
         for (index, warning) in snapshot.layout.warnings.iter().enumerate() {
@@ -1050,9 +1078,11 @@ impl RootWindow {
         entries.sort_by_key(|(_, slot)| (slot.row, slot.col));
         for (slot_index, slot) in entries {
             let card_width = width * slot.col_span as f32 / columns;
+            let framed_card_padding_x = 6.0;
             let framed_card = matches!(
                 &slot.widget,
-                Widget::RecentCommands(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_) | Widget::ClipboardSnippets(_)
+                Widget::RecentCommands(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
+                    | Widget::ClipboardSnippets(_) | Widget::QuickTools { .. }
             );
             let card_heading = framed_card.then(|| match &slot.identity {
                 SlotIdentity::Id { id, .. } => id.clone(),
@@ -1074,7 +1104,7 @@ impl RootWindow {
                 .border_color(border)
                 .rounded_sm()
                 .p_1()
-                .when(framed_card, |card| card.px(px(6.0)).pt(px(10.0)))
+                .when(framed_card, |card| card.px(px(framed_card_padding_x)).pt(px(10.0)))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -1100,6 +1130,7 @@ impl RootWindow {
                     card = card.child(clipboard_history::card_viewport(slot.overflow, &scroll, slot_index, border, [
                         self.dashboard_clipboard_history_tile(slot, config, generation, epoch, revision, &history_scroll, cx),
                         self.dashboard_clipboard_snippets_tile(slot, config, generation, epoch, revision, cx),
+                        system_snapshot::tile(config, system_snapshot.as_deref(), cx),
                     ]));
                 }
                 Widget::Todo(_) => {
@@ -1128,7 +1159,8 @@ impl RootWindow {
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     let viewport = command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_pinned_commands_tile(
-                            slot, config, generation, epoch, revision, snapshot.pinned_favorites.as_ref(), cx,
+                            slot, config, generation, epoch, revision, snapshot.pinned_favorites.as_ref(),
+                            slot_index, jump.clone(), cx,
                         ));
                     card = card.child(viewport);
                 }
@@ -1148,49 +1180,45 @@ impl RootWindow {
                         SlotIdentity::Id { id, .. } => id.clone(),
                         SlotIdentity::Position { widget, row, col, .. } => format!("{widget} ({row}, {col})"),
                     };
-                    card =
-                        card.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Label::new(heading).text_size(px(metrics.heading_text_size)))
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "dashboard-new-timer-{slot_index}"
-                                    )))
-                                    .label("New Timer")
-                                    .small()
-                                    .on_click(cx.listener(move |root, _, window, cx| {
-                                        if window.has_active_dialog(cx)
-                                            || !root.dashboard_action_current(
-                                                generation, &identity, epoch, revision, window, cx,
-                                            )
-                                        {
-                                            return;
-                                        }
-                                        if let Some(_permit) = root.restart_admission.admit()
-                                            && root.dashboard_source.claim(|snapshot| {
-                                                current_slot(snapshot, generation, &identity)
-                                                    && snapshot.slots.iter().any(|slot| {
-                                                        slot.identity == identity
-                                                            && matches!(
-                                                                &slot.widget,
-                                                                Widget::Timers(_)
-                                                            )
-                                                    })
-                                            })
-                                        {
-                                            root.open_timer(false, window, cx);
-                                        }
-                                    })),
-                                ),
-                        );
+                    let new_timer = Button::new(SharedString::from(format!(
+                            "dashboard-new-timer-{slot_index}"
+                        )))
+                        .label("New Timer")
+                        .small()
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            if window.has_active_dialog(cx)
+                                || !root.dashboard_action_current(
+                                    generation, &identity, epoch, revision, window, cx,
+                                )
+                            {
+                                return;
+                            }
+                            if let Some(_permit) = root.restart_admission.admit()
+                                && root.dashboard_source.claim(|snapshot| {
+                                    current_slot(snapshot, generation, &identity)
+                                        && snapshot.slots.iter().any(|slot| {
+                                            slot.identity == identity
+                                                && matches!(
+                                                    &slot.widget,
+                                                    Widget::Timers(_)
+                                                )
+                                        })
+                                })
+                            {
+                                root.open_timer(false, window, cx);
+                            }
+                        }));
+                    let new_timer = self.wrap_dashboard_jump_new_timer(
+                        new_timer, &slot.identity, slot_index, jump.clone(), cx,
+                    );
+                    card = card.child(div().flex().items_center().gap_2()
+                        .child(Label::new(heading).text_size(px(metrics.heading_text_size)))
+                        .child(new_timer));
                     if running.is_empty() {
                         card = card.child(Label::new("No running timers"));
                     }
                     for timer in running.iter().take(config.count) {
-                        use multi_launcher::plugins::timer_session::{DashboardTimerAction, TimerKind};
+                        use multi_launcher::plugins::timer_session::DashboardTimerAction;
                         let time = format_remaining(timer.remaining);
                         let origin = TimerActionOrigin {
                             source: self.dashboard_source.clone(),
@@ -1202,24 +1230,23 @@ impl RootWindow {
                         let button = |operation, caption: &'static str| {
                             let origin = origin.clone();
                             let generation = timer.generation;
+                            let kind = timer.kind;
                             Button::new(SharedString::from(format!(
                                 "dashboard-timer-{slot_index}-{}-{generation}-{caption}", timer.id,
                             )))
                             .label(caption).small()
                             .on_click(cx.listener(move |root, _, window, cx| {
-                                root.start_dashboard_timer_action(operation, generation, origin.clone(), window, cx);
+                                root.start_dashboard_timer_action(operation, generation, kind, origin.clone(), window, cx);
                             }))
                         };
-                        let mut row = div()
+                        let row = div()
                             .id(SharedString::from(format!("dashboard-timer-{slot_index}-{}", timer.id)))
                             .flex().items_center().gap_x(px(4.0))
                             .child(Label::new(format!("{} – {time} left", timer.label)))
                             .child(Label::new(multi_launcher::plugins::timer::format_ts(timer.start_ts))
                                 .text_size(px(metrics.small_text_size)));
-                        if timer.kind == TimerKind::Countdown {
-                            row = row.child(button(DashboardTimerAction::Pause(timer.id), "Pause"));
-                        }
-                        card = card.child(row.child(button(DashboardTimerAction::Cancel(timer.id), "Cancel")));
+                        card = card.child(row.child(button(DashboardTimerAction::Pause(timer.id), "Pause"))
+                            .child(button(DashboardTimerAction::Cancel(timer.id), "Cancel")));
                     }
                     if config.show_completed_recently
                         && let Some(recent_timers) = recent_timers.as_ref().filter(|messages| !messages.is_empty())
@@ -1241,22 +1268,33 @@ impl RootWindow {
                         .entry(slot.identity.clone())
                         .or_default()
                         .clone();
-                    card = card.child(Label::new("Quick Tools"));
+                    if actions.is_empty() {
+                        grid = grid.child(card.child(Label::new("Add tools in the widget settings.")));
+                        continue;
+                    }
+                    let viewport_width = (card_width - 2.0 * (framed_card_padding_x + 1.0)).max(0.0);
                     let per_row = multi_launcher::dashboard::widgets::effective_columns(
                         config.preferred_columns,
-                        (card_width - spacing).max(0.0),
+                        viewport_width,
                         spacing,
-                    );
+                    ).min(actions.len());
+                    let horizontal_gaps = spacing * per_row.saturating_sub(1) as f32;
+                    let cell_width = ((viewport_width - horizontal_gaps) / per_row as f32).max(0.0);
+                    let row_height = metrics.row_min_height.max(metrics.body_text_size + 2.0 * metrics.button_padding_y);
+                    let visible_rows = config.visible_rows.max(1);
+                    let scroll_height = row_height * visible_rows as f32
+                        + metrics.item_spacing_y * visible_rows.saturating_sub(1) as f32;
                     let mut tools = div()
                         .id(SharedString::from(format!("dashboard-tools-{slot_index}")))
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap_y(px(metrics.item_spacing_y))
+                        .min_h(px(0.0))
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
-                        .max_h(px(config.visible_rows.max(1) as f32 * 36.0));
+                        .max_h(px(scroll_height));
                     for (tool_row_index, chunk) in actions.chunks(per_row).enumerate() {
-                        let mut tool_row = div().flex().gap_2().w_full();
+                        let mut tool_row = div().flex().flex_shrink_0().gap_x(px(spacing)).w_full();
                         for tool in chunk {
                             let identity = slot.identity.clone();
                             let generation = snapshot.generation;
@@ -1309,7 +1347,10 @@ impl RootWindow {
                                     .accessibility_label(label.clone())
                                     .tooltip(label)
                                     .track_focus(&focus)
-                                    .flex_1()
+                                    .small()
+                                    .w(px(cell_width))
+                                    .h(px(row_height))
+                                    .flex_shrink_0()
                                     .min_w(px(0.0))
                                     .overflow_hidden()
                                     .on_click(cx.listener(move |root, _, window, cx| {
@@ -1360,7 +1401,7 @@ impl RootWindow {
         self.dashboard_ui
             .focuses
             .retain(|key, _| live_focuses.contains(key));
-        body.child(grid).into_any_element()
+        body.child(grid).children(self.publish_dashboard_pinned_jump(jump, cx)).into_any_element()
     }
 
     fn refresh_dashboard_timer_recent_limit(&mut self) {
@@ -1598,7 +1639,7 @@ mod tests {
         };
         let before = [timer(Some("timer card"), 0, 1, true), timer(None, 1, 2, false)];
         let mut after = [timer(Some("timer card"), 2, 3, false), timer(None, 0, 4, true)];
-        super::retain_timer_runtime_config(&before, &mut after);
+        super::retain_widget_runtime_config(&before, &mut after);
         let config = |slot: &super::Slot| match &slot.widget {
             Widget::Timers(config) => (config.count, config.show_completed_recently),
             _ => panic!("expected Timer widget"),
@@ -1609,8 +1650,34 @@ mod tests {
         assert_eq!(super::timer_recent_limit(&after), Some(4));
 
         let mut restarted = [timer(Some("timer card"), 2, 3, false)];
-        super::retain_timer_runtime_config(&[], &mut restarted);
+        super::retain_widget_runtime_config(&[], &mut restarted);
         assert_eq!(config(&restarted[0]), (3, false));
+    }
+
+    #[test]
+    fn clipboard_runtime_config_retains_counts_and_system_until_stock_key_replacement() {
+        let clipboard = |id: Option<&str>, row, clipboard_count, snippet_count, show_system| super::Slot {
+            identity: if let Some(id) = id {
+                SlotIdentity::Id { id: id.into(), widget: "clipboard_snippets".into(), occurrence: 0 }
+            } else {
+                SlotIdentity::Position { widget: "clipboard_snippets".into(), row, col: 0, occurrence: 0 }
+            },
+            widget: Widget::ClipboardSnippets(super::ClipboardSnippetsConfig { clipboard_count, snippet_count, show_system }),
+            overflow: Default::default(), row, col: 0, row_span: 1, col_span: 1,
+        };
+        let before = [clipboard(Some("card"), 0, 5, 3, true), clipboard(None, 1, 2, 1, false)];
+        let canonical = [clipboard(Some("card"), 2, 1, 0, false), clipboard(None, 3, 4, 7, true)];
+        let mut runtime = canonical.clone();
+        let retained = super::retain_widget_runtime_config(&before, &mut runtime);
+        let values = |slot: &super::Slot| match &slot.widget {
+            Widget::ClipboardSnippets(config) => (config.clipboard_count, config.snippet_count, config.show_system),
+            _ => panic!("expected Clipboard and Snippets widget"),
+        };
+        assert_eq!(values(&canonical[0]), (1, 0, false));
+        assert_eq!(values(&runtime[0]), (5, 3, true));
+        assert_eq!(runtime[0].row, 2);
+        assert_eq!(values(&runtime[1]), (4, 7, true));
+        assert_eq!(retained, [(before[0].identity.clone(), runtime[0].identity.clone())]);
     }
 
     #[test]

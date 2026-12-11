@@ -116,6 +116,23 @@ impl SnippetFill {
         }).collect();
         let alias = session.alias().to_owned();
         let has_system_variables = session.has_system_variables();
+        let host = window.window_handle().window_id();
+        let prompt = cx.weak_entity();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            let modifiers = event.keystroke.modifiers;
+            if event.keystroke.key != "tab" || modifiers.control || modifiers.alt || modifiers.platform
+                || window.window_handle().window_id() != host
+            {
+                return;
+            }
+            let handled = prompt.update(cx, |view, cx| {
+                view.handle_standalone_tab(modifiers.shift, window, cx)
+            }).unwrap_or(false);
+            if handled {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        }));
         let mut view = Self { open: true, pending: false, session: Some(session), request: Some(request), preview_parent: None, owner, mount, root, return_focus,
             focus: cx.focus_handle(), copy_focus: cx.focus_handle(), cancel_focus: cx.focus_handle(), resize_focus: cx.focus_handle(), close_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(), preview_scroll: ScrollHandle::new(), alias, has_system_variables, fields,
@@ -165,7 +182,11 @@ impl SnippetFill {
     pub(super) fn focus_initial(&self, window: &mut Window, cx: &mut App) {
         let initial = self.session.as_ref().and_then(|session| session.initial_focus());
         if let Some((index, field)) = self.fields.iter().enumerate().find(|(_, field)| Some(field.key.as_str()) == initial) {
-            self.scroll.scroll_to_top_of_item(index);
+            if self.preview_parent.is_some() {
+                self.scroll.scroll_to_top_of_item(index);
+            } else {
+                self.scroll.scroll_to_item(index);
+            }
             match &field.input {
                 FieldInput::Single(input) => input.focus_handle(cx).focus(window, cx),
                 FieldInput::Multi(input) => input.focus_handle(cx).focus(window, cx),
@@ -203,22 +224,67 @@ impl SnippetFill {
         }
     }
 
-    fn cycle_focus(&self, backwards: bool, window: &mut Window, cx: &mut App) {
+    fn handle_standalone_tab(
+        &self, backwards: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mount) = self.floating_mount() else { return false; };
+        if !window.is_window_active() || window.has_active_dialog(cx)
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+        {
+            return false;
+        }
         let field_count = self.fields.len();
-        let standalone = self.preview_parent.is_none();
-        let actions: &[&FocusHandle] = if standalone {
-            &[&self.copy_focus, &self.cancel_focus, &self.close_focus, &self.resize_focus]
+        let focused = self.fields.iter().position(|field| match &field.input {
+            FieldInput::Single(input) => input.focus_handle(cx).is_focused(window),
+            FieldInput::Multi(input) => input.focus_handle(cx).is_focused(window),
+        }).or_else(|| self.copy_focus.is_focused(window).then_some(field_count))
+          .or_else(|| self.cancel_focus.is_focused(window).then_some(field_count + 1));
+        if focused.is_none() && !self.focus.is_focused(window) {
+            return false;
+        }
+        let Some(root) = self.root.upgrade() else { return false; };
+        let root = root.read(cx);
+        if root.snippet_fill.as_ref().map(Entity::entity_id) != Some(cx.entity_id())
+            || !root.floating_workspace.is_mounted(KEY, mount)
+            || root.restart_admission.is_fenced()
+            || root.action_sheet.is_some()
+            || !root.native_window.is_some_and(|native| {
+                native_window_is_valid(native) && current_foreground_identity() == Some(native.identity)
+            })
+        {
+            return false;
+        }
+        if self.pending || root.floating_workspace.active_capture().is_some_and(|active| active.payload.window == KEY) {
+            return true;
+        }
+        let current = focused.or_else(|| {
+            let initial = self.session.as_ref()?.initial_focus()?;
+            self.fields.iter().position(|field| field.key == initial)
+        });
+        let index = next_focus(current, field_count + 2, backwards);
+        if index == field_count {
+            self.copy_focus.focus(window, cx);
+        } else if index == field_count + 1 {
+            self.cancel_focus.focus(window, cx);
         } else {
-            &[&self.cancel_focus]
-        };
+            self.scroll.scroll_to_item(index);
+            match &self.fields[index].input {
+                FieldInput::Single(input) => input.focus_handle(cx).focus(window, cx),
+                FieldInput::Multi(input) => input.focus_handle(cx).focus(window, cx),
+            }
+        }
+        true
+    }
+
+    fn cycle_preview_focus(&self, backwards: bool, window: &mut Window, cx: &mut App) {
+        let field_count = self.fields.len();
         let current = self.fields.iter().position(|field| match &field.input {
             FieldInput::Single(input) => input.focus_handle(cx).is_focused(window),
             FieldInput::Multi(input) => input.focus_handle(cx).is_focused(window),
-        }).or_else(|| actions.iter().position(|focus| focus.is_focused(window))
-            .map(|index| field_count + index));
-        let index = next_focus(current, field_count + actions.len(), backwards);
-        if index >= field_count {
-            actions[index - field_count].focus(window, cx);
+        }).or_else(|| self.cancel_focus.is_focused(window).then_some(field_count));
+        let index = next_focus(current, field_count + 1, backwards);
+        if index == field_count {
+            self.cancel_focus.focus(window, cx);
             return;
         }
         self.scroll.scroll_to_top_of_item(index);
@@ -368,23 +434,22 @@ mod tests {
     }
 
     #[test]
-    fn standalone_focus_cycle_reaches_close_and_resize_in_both_directions() {
-        // Two input fields followed by Copy, Cancel, title Close, and resize.
-        let (cancel, close, resize, count) = (3, 4, 5, 6);
-        assert_eq!(super::next_focus(Some(cancel), count, false), close);
-        assert_eq!(super::next_focus(Some(close), count, false), resize);
-        assert_eq!(super::next_focus(Some(resize), count, false), 0);
-        assert_eq!(super::next_focus(Some(0), count, true), resize);
-        assert_eq!(super::next_focus(Some(resize), count, true), close);
-        assert_eq!(super::next_focus(Some(close), count, true), cancel);
+    fn standalone_tab_wraps_name_copy_cancel_in_both_directions() {
+        let (name, copy, cancel, count) = (0, 1, 2, 3);
+        assert_eq!(super::next_focus(Some(name), count, false), copy);
+        assert_eq!(super::next_focus(Some(copy), count, false), cancel);
+        assert_eq!(super::next_focus(Some(cancel), count, false), name);
+        assert_eq!(super::next_focus(Some(name), count, true), cancel);
+        assert_eq!(super::next_focus(Some(cancel), count, true), copy);
     }
 
     #[test]
-    fn focus_cycles_fields_and_both_actions() {
-        assert_eq!(super::next_focus(Some(1), 4, false), 2);
-        assert_eq!(super::next_focus(Some(3), 4, false), 0);
-        assert_eq!(super::next_focus(Some(0), 4, true), 3);
-        assert_eq!(super::next_focus(None, 2, true), 1);
+    fn inline_preview_focus_cycles_fields_and_return_to_editor() {
+        let (first, last, return_to_editor, count) = (0, 1, 2, 3);
+        assert_eq!(super::next_focus(Some(last), count, false), return_to_editor);
+        assert_eq!(super::next_focus(Some(return_to_editor), count, false), first);
+        assert_eq!(super::next_focus(Some(first), count, true), return_to_editor);
+        assert_eq!(super::next_focus(None, count, true), return_to_editor);
     }
 
     #[test]
@@ -429,12 +494,16 @@ pub(super) fn render_current_frame(
     let grip = FloatingWorkspacePointerPayload { capture, resize: None, geometry: fitted };
     let press = grip.clone();
     let grip_view = view.downgrade();
-    let content = div().relative().flex().flex_col().flex_1().min_h_0().child(view)
+    // Standalone Tab is intercepted before the toolkit keymap. This tab group
+    // still provides the authored control order in the platform focus tree.
+    let content = div().id("snippet-fill-frame-content")
+        .relative().flex().flex_col().flex_1().min_h_0().tab_group()
+        .child(view)
         .child(div().id("snippet-fill-resize")
             .absolute().bottom_0().right_0().size(px(18.0))
             .cursor(CursorStyle::ResizeUpLeftDownRight)
             .role(Role::Button).aria_label("Resize Fill Snippet")
-            .track_focus(&resize_focus).tab_index(0)
+            .track_focus(&resize_focus).tab_index(0).tab_stop(false)
             .text_color(appearance::to_hsla(palette.control_border))
             .child("↘")
             .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &MouseDownEvent, window, cx| {
@@ -452,22 +521,7 @@ pub(super) fn render_current_frame(
                 }
                 let modifiers = event.keystroke.modifiers;
                 let key = event.keystroke.key.as_str();
-                if key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    if !root.floating_workspace.active_capture().is_some_and(|active| active.payload.window == KEY) {
-                        let grip_view = grip_view.clone();
-                        window.defer(cx, move |window, app| {
-                            let _ = grip_view.update(app, |view, cx| {
-                                if view.floating_mount() == Some(mount) && view.resize_focused(window)
-                                    && !view.pending && window.is_window_active() && !window.has_active_dialog(cx)
-                                {
-                                    view.cycle_focus(modifiers.shift, window, cx);
-                                }
-                            });
-                        });
-                    }
-                } else if modifiers != Modifiers::default() {
+                if modifiers != Modifiers::default() {
                     return;
                 } else if key == "escape" {
                     window.prevent_default();
@@ -534,9 +588,9 @@ impl Render for SnippetFill {
                         if view.preview_parent.is_none() { let _ = view.root.update(cx, |root, _| root.pane_escape_latched = true); }
                         view.cancel(window, cx);
                     }
-                } else if key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
+                } else if !standalone && key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
                     window.prevent_default(); cx.stop_propagation();
-                    view.cycle_focus(modifiers.shift, window, cx);
+                    view.cycle_preview_focus(modifiers.shift, window, cx);
                 } else if key == "enter" && modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.shift {
                     window.prevent_default(); cx.stop_propagation();
                     if !event.is_held { view.submit(window, cx); }
@@ -549,7 +603,7 @@ impl Render for SnippetFill {
                         .child(Label::new(format!("Fill Snippet — {}", self.alias)).id("snippet-fill-alias-title")
                             .text_size(px(17.0)).truncate()))
                     .child(Button::new("snippet-fill-title-close").small().ghost().w(px(28.0)).h(px(28.0)).px_0()
-                        .accessibility_label("Close Fill Snippet").track_focus(&self.close_focus).disabled(self.pending)
+                        .accessibility_label("Close Fill Snippet").track_focus(&self.close_focus).tab_stop(false).disabled(self.pending)
                         .child(Label::new("×").id("snippet-fill-title-close-glyph").text_size(px(20.0)))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if close_mount.is_current() && close_mount.matches(&view.mount)
@@ -558,19 +612,22 @@ impl Render for SnippetFill {
                         })))))
             .when(!standalone, |panel| panel.child(Label::new("Preview Snippet")));
         let mut fields_panel = div().id("snippet-fill-fields").flex().flex_col().gap_2()
-            .when(standalone, |fields| fields.flex_1().min_h_0().px(px(8.0)).py(px(8.0)))
+            .when(standalone, |fields| fields.flex_1().min_h_0().px(px(8.0)).pt(px(9.0)).pb(px(8.0)))
             .when(!standalone, |fields| fields.max_h(px(360.0)))
             .overflow_y_scroll().track_scroll(&self.scroll);
+        let warning = appearance::to_hsla(palette.warning);
+        let error = appearance::to_hsla(palette.error);
         for field in &self.fields {
             let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
             let row = div().id(SharedString::from(format!("snippet-fill-field-{}", field.key)))
                 .flex().flex_col().gap_1()
-                .when(standalone, |row| row.child(div().flex().items_center().gap_2()
-                    .child(Label::new(field.label.clone()).id("snippet-fill-field-caption").text_sm())
-                    .when(field.required, |labels| labels.child(
-                        Label::new("Required").id("snippet-fill-required").text_sm()
-                            .text_color(appearance::to_hsla(palette.warning)),
-                    ))))
+                .when(standalone, |row| row.flex_shrink_0().gap(px(10.0))
+                    .child(div().flex().items_center().gap(px(5.0))
+                        .child(Label::new(field.label.clone()).id("snippet-fill-field-caption").text_sm())
+                        .when(field.required, |labels| labels
+                            .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(warning))
+                            .child(Label::new("Required").id("snippet-fill-required").text_sm().text_color(warning))))
+                )
                 .when(!standalone, |row| row.child(Label::new(label.clone())));
             fields_panel = fields_panel.child(match &field.input {
                 FieldInput::Single(input) if standalone => row.child(Input::new(input).small().h(px(24.0))
@@ -586,11 +643,13 @@ impl Render for SnippetFill {
                 .border_1().border_color(rule).rounded(px(3.0))
                 .child(Label::new(self.preview.clone()).id("snippet-fill-preview-value").text_sm());
             fields_panel = fields_panel
-                .child(div().h(px(1.0)).bg(rule))
-                .child(Label::new("Preview").id("snippet-fill-preview-heading").text_size(px(17.0)))
+                .child(div().flex_shrink_0().mt(px(3.0)).h(px(1.0)).bg(rule))
+                .child(Label::new("Preview").id("snippet-fill-preview-heading").text_size(px(17.0)).line_height(px(19.0)))
                 .children(self.preview_issues.iter().enumerate().map(|(index, issue)| {
-                    Label::new(issue.clone()).id(("snippet-fill-preview-issue", index))
-                        .text_sm().text_color(appearance::to_hsla(palette.error))
+                    div().flex().items_center().gap(px(5.0)).min_h(px(20.0))
+                        .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(error))
+                        .child(Label::new(issue.clone()).id(("snippet-fill-preview-issue", index))
+                            .text_sm().text_color(error))
                 }))
                 .child(preview.vertical_scrollbar(&self.preview_scroll));
             if self.has_system_variables {
@@ -609,12 +668,12 @@ impl Render for SnippetFill {
         }
         let submit_mount = mount.clone();
         panel.child(div().flex().gap_2()
-            .when(standalone, |footer| footer.flex_shrink_0().px(px(8.0)).py(px(8.0)))
-            .when(self.preview_parent.is_none(), |row| row.child(Button::new("snippet-fill-copy").label("Copy").track_focus(&self.copy_focus).disabled(self.pending)
+            .when(standalone, |footer| footer.flex_shrink_0().gap(px(6.0)).px(px(8.0)).py(px(8.0)))
+            .when(self.preview_parent.is_none(), |row| row.child(Button::new("snippet-fill-copy").small().h(px(28.0)).label("Copy").track_focus(&self.copy_focus).tab_index(0).tab_stop(true).disabled(self.pending)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if submit_mount.is_current() && submit_mount.matches(&view.mount) { view.submit(window, cx); }
                 }))))
-            .child(Button::new("snippet-fill-cancel").label(if self.preview_parent.is_some() { "Return to Editor" } else { "Cancel" }).track_focus(&self.cancel_focus).disabled(self.pending)
+            .child(Button::new("snippet-fill-cancel").when(standalone, |button| button.small().h(px(28.0)).tab_index(0).tab_stop(true)).label(if self.preview_parent.is_some() { "Return to Editor" } else { "Cancel" }).track_focus(&self.cancel_focus).disabled(self.pending)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) { view.cancel(window, cx); }
                 }))))

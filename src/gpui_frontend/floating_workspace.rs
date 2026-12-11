@@ -378,8 +378,8 @@ impl FloatingWorkspace {
         }
     }
 
-    /// Place a new client-area child alongside its painted sibling when there
-    /// is room. Keep previously fitted geometry on reopen or host rebind.
+    /// Place a new client-area child near its painted sibling.
+    /// Keep previously fitted geometry on reopen or host rebind.
     pub(super) fn mount_client_beside(
         &mut self,
         key: FloatingWindowKey,
@@ -394,7 +394,12 @@ impl FloatingWorkspace {
             let viewport = self.client_viewport_for(key)?;
             let state = sibling_state?;
             state.mount?;
-            let (x, y) = adjacent_right_position(state.client_rect?, preferred, viewport, 16.0)?;
+            let sibling_rect = state.client_rect?;
+            let (x, y) = if key == FloatingWindowKey::DashboardEditor {
+                self.dashboard_editor_initial_position(viewport)
+            } else {
+                adjacent_right_position(sibling_rect, preferred, viewport, 16.0)?
+            };
             Some(FloatingRect { x, y, width: preferred.width, height: preferred.height })
         })();
         self.mount_at_initial_position(key, mount, placement.map(|rect| (rect.x, rect.y)));
@@ -419,24 +424,23 @@ impl FloatingWorkspace {
             return;
         }
         let Some(available) = self.client_viewport_for(key) else { return; };
-        let Some(rect) = self.window_index(sibling).and_then(|index| self.windows[index].client_rect) else {
-            return;
-        };
-        let below = rect.y + rect.height + 16.0;
-        let beside = adjacent_right_position(rect, automatic, available, 16.0);
-        let (x, y) = beside.unwrap_or_else(|| {
-            if below + automatic.height <= available.height {
-                (rect.x, below)
-            } else {
-                automatic_client_position(available, self.windows.iter().filter_map(|window| {
-                    (window.key != key && window.mount.is_some()).then_some(window.client_rect).flatten()
-                }))
-            }
-        });
+        let (x, y) = self.dashboard_editor_initial_position(available);
         let state = &mut self.windows[index];
         state.x = x;
         state.y = y;
         state.client_rect = Some(FloatingRect { x, y, width: automatic.width, height: automatic.height });
+    }
+
+    fn dashboard_editor_initial_position(&self, available: AppliedWindowSize) -> (f32, f32) {
+        let (x, y) = automatic_client_position(available, self.windows.iter().filter_map(|window| {
+            (window.key != FloatingWindowKey::DashboardEditor && window.mount.is_some())
+                .then_some(window.client_rect)
+                .flatten()
+        }));
+        // egui constrains a new Area while it still has Spacing::default_area_size.
+        // The Dashboard Editor then shrinks to its intrinsic size at that same origin.
+        let initial = fit_rect(FloatingRect { x, y, width: 600.0, height: 400.0 }, available);
+        (initial.x, initial.y)
     }
 
     fn update_mount(
@@ -984,7 +988,7 @@ pub(super) fn adjacent_right_position(
     })
 }
 
-// Match the egui area placement policy for Notes family frames. Rectangles
+// Match the egui area placement policy for attached frames. Rectangles
 // are from the last painted attached frame, including a collapsed title.
 fn automatic_client_position(
     available: AppliedWindowSize,
@@ -1131,11 +1135,11 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_attached_initial_beside_checks_loaded_width_without_moving_retained_origin() {
+    fn dashboard_attached_initial_position_uses_stock_sizing_before_intrinsic_width() {
         let editor = FloatingWindowKey::DashboardEditor;
         let settings = FloatingWindowKey::Settings;
         let medium = AppliedWindowSize { width: 1100.0, height: 906.0 };
-        let settings_size = PreferredWindowSize { width: 640.0, height: 420.0 };
+        let settings_size = PreferredWindowSize { width: 640.0, height: 452.0 };
         let loading = PreferredWindowSize { width: 340.0, height: 420.0 };
         let loaded = PreferredWindowSize { width: 508.0, height: 420.0 };
         let mut space = FloatingWorkspace::default();
@@ -1144,9 +1148,9 @@ mod tests {
         let sibling = space.fit_client_window(settings, settings_size, None).unwrap().fitted;
         space.mount_client_beside(editor, mount(2), settings, loading);
         let initial = space.fit_dashboard_editor_client_window(None, loading, None).unwrap();
-        assert_eq!(initial.fitted.x, sibling.x + sibling.width + 16.0);
+        assert_eq!((initial.fitted.x, initial.fitted.y), (500.0, sibling.y));
         let settled = space.fit_dashboard_editor_client_window(Some(loaded), loading, None).unwrap();
-        assert_eq!((settled.fitted.x, settled.fitted.y), (sibling.x, sibling.y + sibling.height + 16.0));
+        assert_eq!((settled.fitted.x, settled.fitted.y, settled.fitted.width), (500.0, sibling.y, 508.0));
         space.unmount(editor);
         space.mount_client_beside(editor, mount(3), settings, loading);
         let reopened = space.fit_dashboard_editor_client_window(Some(loading), loading, None).unwrap();

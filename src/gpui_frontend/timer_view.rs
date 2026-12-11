@@ -1818,8 +1818,10 @@ impl RootWindow {
                     if let Some(view) = &root.timer_view {
                         view.update(cx, |_, cx| cx.notify());
                     }
+                    let search_retry = !busy.load(Ordering::Acquire)
+                        && root.refresh_timer_search_after_wake(cx);
                     cx.notify();
-                    Some(retry)
+                    Some(retry || search_retry)
                 });
                 match retry {
                     Err(_) | Ok(None) => break,

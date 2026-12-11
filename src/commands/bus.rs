@@ -82,6 +82,31 @@ impl CommandBus {
         Ok(outcome)
     }
 
+    /// Complete a checked Search Pause/Resume without dispatching it a second time.
+    pub fn complete_checked_timer_search_mutation(
+        &self,
+        command: super::TimerCommand,
+        action: &Action,
+        source: ActivationSource,
+        preferences: LauncherRunPreferences,
+        result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        if !matches!(command, super::TimerCommand::Pause(_) | super::TimerCommand::Resume(_))
+            || !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || action.desc != "Timer" || action.args.is_some()
+            || super::parse_action(action).ok() != Some(Command::Timer(command.clone()))
+        {
+            return Err(CommandError::new("launcher", "Invalid checked Timer Search action"));
+        }
+        let invocation = CommandInvocation {
+            command: Command::Timer(command), original_action: action.clone(), query_override: None, source,
+        };
+        let mut outcome = handle_checked_headless_effect(preferences, &invocation, result)?;
+        outcome.search = true;
+        outcome.invalidate_results = true;
+        Ok(outcome)
+    }
+
     /// Complete an atomically committed checked History clear without repeating its effect.
     pub fn complete_checked_history_clear(&self, action: &Action, source: ActivationSource,
         preferences: LauncherRunPreferences, result: anyhow::Result<()>) -> Result<CommandOutcome, CommandError> {
