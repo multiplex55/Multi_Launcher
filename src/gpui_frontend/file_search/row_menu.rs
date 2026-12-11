@@ -47,6 +47,10 @@ struct RowCopy {
 }
 
 impl RowMenuState {
+    pub(super) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.open
             .as_ref()
