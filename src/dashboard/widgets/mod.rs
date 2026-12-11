@@ -59,7 +59,7 @@ pub use clipboard_snippets::ClipboardSnippetsWidget;
 pub use command_history::CommandHistoryWidget;
 pub use context_links::ContextLinksWidget;
 pub use diagnostics::DiagnosticsWidget;
-pub use frequent_commands::FrequentCommandsWidget;
+pub use frequent_commands::{FrequentCommandsConfig, FrequentCommandsWidget};
 pub use gesture_cheat_sheet::GestureCheatSheetWidget;
 pub use gesture_health::GestureHealthWidget;
 pub use gesture_recent::GestureRecentWidget;

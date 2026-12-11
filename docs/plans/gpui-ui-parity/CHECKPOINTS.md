@@ -4,6 +4,10 @@ Use the [current resume point](PROGRESS.md#current-resume-point) and [Execution 
 
 Read and follow [EXECUTION_STRATEGY.md](EXECUTION_STRATEGY.md) before continuing, planning, implementing, reviewing, or verifying migration work. Include its link and relevant requirements in every agent handoff and continuation record.
 
+## P1 Dashboard command cards and editor reconciliation
+
+The December 10 matched Windows replay verified Frequent Commands usage order and exact query activation by click and keyboard. Pinned Properties Reset returned to List and restored the first Favorite in both frontends. Neither replay changed the fixture data. The attached Editor shell is the next source package, with stock sibling placement and collapsed geometry captured. [Paired evidence](evidence/visual/dashboard/README.md#frequent-commands-and-pinned-reset) · [Editor reference](evidence/visual/dashboard/README.md#attached-dashboard-editor-reference) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
 ## P0.10 MultiManager workspace authoring
 
 GPUI workspace authoring now follows the stock control order. Paired Windows replay verified Disabled, Rotate, and byte-identical Save. Expanded-row indentation, Delete wrapping, and member scrolling have Windows evidence. Paired Windows replay verified the desktop picker before refresh, and GPUI listed three live choices after refresh. The picker caret and keyboard Save have Windows evidence. Manual workspace Save now uses the launcher toast, with paired enabled, disabled and expiry evidence. Continue with remaining G24 native checks, including live hotkey activation. Shared toast geometry and notification inbox integration remain open. [Save notification replay](evidence/visual/multi-manager/README.md#manual-workspace-save-notification) [Desktop picker replay](evidence/visual/multi-manager/README.md#desktop-picker-before-refresh) [Workspace authoring replay](evidence/visual/multi-manager/README.md#workspace-authoring-controls)

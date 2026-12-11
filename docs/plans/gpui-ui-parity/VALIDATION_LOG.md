@@ -8,6 +8,12 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### Dashboard Frequent Commands and Pinned Reset
+
+Focused Windows Nextest run `560ca01d-a95b-4a6e-a7c0-c670d3b37418` passed 7 of 7 with exit 0. The filter covered Frequent Commands exact arguments and stale usage, Pinned Reset and catalog scope, prior exact saved-document and query activation, and Favorite snapshot use.
+
+Built the stable Windows launcher with the locked fast-dev profile, SHA-256 `A7D85DE490C5D8D174049C16CDF75E742C277985D1B3788DD1E75F8DB2DE38AD`. Computer Use exercised both modes in matching disposable profiles. The first Frequent Commands row set the exact higher-ranked query by click and the second set its different query with Tab, Tab, Space. Usage bytes stayed intact. Confirmed Pinned Reset restored List and the first Favorite in both modes without writing the dashboard layout. The same candidate captured the attached and collapsed stock Editor shell and the prior GPUI shell. [Windows captures](evidence/visual/dashboard/README.md#frequent-commands-and-pinned-reset)
+
 | Evidence | Checkpoint | Observation | Scope |
 | --- | --- | --- | --- |
 | G00-A-GIT | G00-A | Fetched `origin/master`, checked refs and clean checkout, recorded tool versions, committed and pushed `3e67f7396f127d6dcb7bec432e9bb1684e9e6ae3`. `git diff --check` passed for the checkpoint. | Branch and baseline only. |

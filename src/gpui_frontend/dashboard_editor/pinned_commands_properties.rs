@@ -344,9 +344,10 @@ impl Editor {
         if !receipt.current(self) {
             return false;
         }
+        let reset = matches!(edit, Edit::Reset);
         let config = match self.pinned_commands_config(receipt.slot) {
             Some(Ok(config)) => config,
-            Some(Err(_)) if matches!(edit, Edit::Reset) => PinnedCommandsConfig::default(),
+            Some(Err(_)) if reset => PinnedCommandsConfig::default(),
             _ => return false,
         };
         let mut rows = match self
@@ -354,7 +355,7 @@ impl Editor {
             .matching_rows(receipt.slot, &config.action_ids)
         {
             Some(rows) => rows.to_vec(),
-            None if matches!(edit, Edit::Reset) => Vec::new(),
+            None if reset => Vec::new(),
             None => return false,
         };
         let choice = |catalog: &Catalog| {
@@ -424,7 +425,15 @@ impl Editor {
             Edit::Layout(layout) => PinnedCommandsProperty::Layout(layout),
             Edit::Reset => {
                 rows.clear();
-                PinnedCommandsProperty::Reset
+                let current = self.pinned_catalog_revision(cx);
+                let first_choice = self.pinned_commands.catalog.as_ref()
+                    .filter(|catalog| Some(catalog.revision) == current)
+                    .and_then(Catalog::first).map(str::to_owned);
+                if let Some(key) = first_choice.as_ref() {
+                    let Some(row) = self.pinned_commands.allocate(key.clone()) else { return false; };
+                    rows.push(row);
+                }
+                PinnedCommandsProperty::Reset { first_choice }
             }
         };
         let Some(draft) = self.draft.clone() else {
@@ -446,7 +455,7 @@ impl Editor {
                     self.dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                     self.status = None;
-                    if self.pinned_commands.rows[&receipt.slot].is_empty() {
+                    if !reset && self.pinned_commands.rows[&receipt.slot].is_empty() {
                         self.schedule_pinned_commands_activation(window, cx);
                     }
                 }
@@ -487,12 +496,16 @@ impl Editor {
                 .close_button(true)
                 .keyboard(true)
                 .on_ok(move |_, window, app| {
-                    weak.update(app, |view, cx| {
-                        receipt.current(view)
-                            && view.review_is_current(&authority, receipt.revision, window, cx)
-                            && view.apply_pinned_commands_edit(&receipt, Edit::Reset, window, cx)
-                    })
-                    .unwrap_or(false)
+                    let _ = weak.update(app, |view, cx| {
+                        if receipt.current(view) && view.review_is_current(&authority, receipt.revision, window, cx) {
+                            view.refresh_pinned_commands_catalog(cx);
+                            if view.apply_pinned_commands_edit(&receipt, Edit::Reset, window, cx) {
+                                window.close_dialog(cx);
+                                view.schedule_pinned_commands_activation(window, cx);
+                            }
+                        }
+                    });
+                    false
                 })
         });
     }
@@ -699,7 +712,7 @@ impl RenderOnce for ChoiceMenu {
         let menu = Button::new(self.id)
             .small()
             .min_w(px(100.))
-            .max_w(px(270.))
+            .max_w(px(300.))
             .h(px(28.))
             .px(px(6.))
             .disabled(self.disabled)

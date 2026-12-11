@@ -184,7 +184,7 @@ pub enum PinnedCommandsProperty {
     Add(String),
     Seed(String),
     Layout(PinnedLayout),
-    Reset,
+    Reset { first_choice: Option<String> },
 }
 
 #[derive(Clone)]
@@ -391,8 +391,12 @@ impl DashboardDraft {
         let slot = self.slots.iter_mut().find(|slot| slot.token == token)
             .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
         anyhow::ensure!(slot.slot.widget == "pinned_commands", "Pinned Commands slot changed");
-        let updated = if matches!(property, PinnedCommandsProperty::Reset) {
-            to_raw_value(&PinnedCommandsConfig::default())?
+        let updated = if let PinnedCommandsProperty::Reset { first_choice } = property {
+            let defaults = PinnedCommandsConfig {
+                action_ids: first_choice.into_iter().collect(),
+                ..PinnedCommandsConfig::default()
+            };
+            to_raw_value(&defaults)?
         } else {
             let raw = slot.raw.get("settings", 6);
             let mut settings = match raw {
@@ -427,7 +431,7 @@ impl DashboardDraft {
                             if !config.action_ids.is_empty() { return Ok(false); }
                             config.action_ids.push(key);
                         }
-                        PinnedCommandsProperty::Layout(_) | PinnedCommandsProperty::Reset => unreachable!(),
+                        PinnedCommandsProperty::Layout(_) | PinnedCommandsProperty::Reset { .. } => unreachable!(),
                     }
                     ("action_ids", to_raw_value(&config.action_ids)?)
                 }
@@ -857,6 +861,18 @@ mod tests {
         assert_eq!(saved["slots"][0][6]["action_ids"], serde_json::json!(["query:one", "fav:First", "fav:First"]));
         assert_eq!(saved["slots"][0][6]["layout"], "grid");
         assert_eq!(saved["slots"][1]["settings"], serde_json::json!({"action_ids":["fav:First"], "opaque":true}));
+        assert!(draft.set_pinned_commands_property(selected, PinnedCommandsProperty::Reset {
+            first_choice: Some("fav:First".into()),
+        }).unwrap());
+        draft.save(|| true).unwrap();
+        let reset: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reset["slots"][0][6], serde_json::json!({"action_ids":["fav:First"], "layout":"list"}));
+        assert_eq!(reset["slots"][1], saved["slots"][1]);
+        assert!(draft.set_pinned_commands_property(selected, PinnedCommandsProperty::Reset {
+            first_choice: None,
+        }).unwrap());
+        assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"action_ids":[], "layout":"list"}));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), reset);
     }
 
     #[test]

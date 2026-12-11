@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::dashboard::config::{DashboardConfig, OverflowMode};
 use multi_launcher::dashboard::widgets::{
-    NoteOpenMode, PinnedCommandsConfig, QuickToolsWidget, RecentCommandsConfig, RecentNoteRow, RecentNotesConfig,
+    FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, QuickToolsWidget, RecentCommandsConfig, RecentNoteRow, RecentNotesConfig,
     TempfilesConfig, project_recent_notes,
     recent_note_modified_ts,
 };
@@ -16,6 +16,7 @@ mod todo;
 mod tempfiles;
 mod recent_commands;
 mod pinned_commands;
+mod frequent_commands;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
 pub(super) use pinned_commands::DocumentOrigin as PinnedDocumentOrigin;
 pub(super) use tempfiles::Origin as TempfilesOrigin;
@@ -41,6 +42,7 @@ pub(super) enum Widget {
     RecentNotes(RecentNotesConfig),
     RecentCommands(RecentCommandsConfig),
     PinnedCommands(PinnedCommandsConfig),
+    FrequentCommands(FrequentCommandsConfig),
     Todo(multi_launcher::dashboard::widgets::TodoWidgetConfig),
     Tempfiles(TempfilesConfig),
     QuickTools {
@@ -223,6 +225,7 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
                 "pinned_commands" => Widget::PinnedCommands(pinned_commands::configured(&slot.settings)),
+                "frequent_commands" => Widget::FrequentCommands(frequent_commands::configured(&slot.settings)),
                 "todo" => Widget::Todo(todo::configured_card(&slot.settings)),
                 "tempfiles" => Widget::Tempfiles(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
@@ -949,7 +952,7 @@ impl RootWindow {
             let card_width = width * slot.col_span as f32 / columns;
             let command_card = matches!(
                 &slot.widget,
-                Widget::RecentCommands(_) | Widget::PinnedCommands(_)
+                Widget::RecentCommands(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
             );
             let command_heading = command_card.then(|| match &slot.identity {
                 SlotIdentity::Id { id, .. } => id.clone(),
@@ -1016,6 +1019,15 @@ impl RootWindow {
                     let viewport = command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_pinned_commands_tile(
                             slot, config, generation, epoch, revision, snapshot.pinned_favorites.as_ref(), cx,
+                        ));
+                    card = card.child(viewport);
+                }
+                Widget::FrequentCommands(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    let viewport = command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_frequent_commands_tile(
+                            slot, config, generation, epoch, revision, cx,
                         ));
                     card = card.child(viewport);
                 }
