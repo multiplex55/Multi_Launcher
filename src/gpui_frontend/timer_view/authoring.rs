@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::component::{Icon, IconName};
+use gpui_kit::component::Side;
 
 #[derive(Clone)]
 struct SoundChoice {
@@ -78,6 +78,8 @@ impl TimerView {
         let epoch = self.sound_menu_epoch.clone();
         let editor = cx.weak_entity();
         let current = self.sound;
+        let palette = appearance::current(cx).palette;
+        let triangle_fill = appearance::to_hsla(palette.primary_text);
         Button::new("timer-sound")
             .small()
             .w(px(160.0))
@@ -98,7 +100,25 @@ impl TimerView {
                             .id("timer-sound-caption")
                             .text_sm(),
                     )
-                    .child(Icon::new(IconName::ChevronDown).size_3()),
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let mut triangle = gpui::PathBuilder::fill();
+                                triangle.move_to(bounds.origin);
+                                triangle.line_to(point(bounds.right(), bounds.top()));
+                                triangle.line_to(point(bounds.center().x, bounds.bottom()));
+                                triangle.close();
+                                if let Ok(path) = triangle.build() {
+                                    window.paint_path(path, triangle_fill);
+                                }
+                            },
+                        )
+                        .w(px(12.0))
+                        .h(px(7.0))
+                        .mr(px(2.0))
+                        .flex_shrink_0(),
+                    ),
             )
             .dropdown_menu(move |mut menu, _, _| {
                 let opening = epoch.get().wrapping_add(1);
@@ -107,6 +127,7 @@ impl TimerView {
                     .min_w(px(160.0))
                     .max_w(px(160.0))
                     .max_h(px(214.0))
+                    .check_side(Side::Right)
                     .scrollable(true);
                 for (index, label) in multi_launcher::sound::SOUND_NAMES.iter().enumerate() {
                     let choice = SoundChoice {
@@ -280,6 +301,7 @@ impl TimerView {
                         })
                         .id("timer-input-format")
                         .text_size(px(11.0))
+                        .line_height(px(15.0))
                         .text_color(appearance::to_hsla(palette.primary_text).opacity(0.65)),
                     )
                     .when(self.alarm, |help| {

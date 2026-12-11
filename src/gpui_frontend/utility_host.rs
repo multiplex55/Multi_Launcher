@@ -133,7 +133,7 @@ pub(super) trait HostedUtility: Render + Sized + 'static {
     const INITIAL: (f32, f32);
     const MINIMUM: (f32, f32);
     const RESIZABLE: bool = true;
-    fn popup_title(&self) -> &'static str { Self::TITLE }
+    fn popup_title(&self) -> SharedString { Self::TITLE.into() }
     fn workspace(root: &RootWindow) -> Option<Entity<Self>>;
     fn popup(root: &RootWindow) -> Option<&UtilityPopup>;
     fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup>;
@@ -998,6 +998,7 @@ impl HostedUtility for super::file_search::FileSearchView {
     const TITLE: &'static str = "File Search";
     const INITIAL: (f32, f32) = (760.0, 560.0);
     const MINIMUM: (f32, f32) = (520.0, 360.0);
+    fn popup_title(&self) -> SharedString { self.native_title() }
     fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.file_search.clone() }
     fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.file_search_popup.as_ref() }
     fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.file_search_popup }
@@ -1763,7 +1764,7 @@ impl HostedUtility for super::timer_view::TimerView {
     const INITIAL: (f32, f32) = (480.0, 320.0);
     const MINIMUM: (f32, f32) = (300.0, 220.0);
 
-    fn popup_title(&self) -> &'static str { self.form_title() }
+    fn popup_title(&self) -> SharedString { self.form_title().into() }
     fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.timer_view.clone() }
     fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.timer_popup.as_ref() }
     fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.timer_popup }
@@ -3800,7 +3801,7 @@ impl RootWindow {
                         )),
                         window_min_size: Some(size(px(T::MINIMUM.0), px(T::MINIMUM.1))),
                         titlebar: Some(TitlebarOptions {
-                            title: Some(workspace.read(app).popup_title().into()),
+                            title: Some(workspace.read(app).popup_title()),
                             ..Default::default()
                         }),
                         is_resizable: T::RESIZABLE,

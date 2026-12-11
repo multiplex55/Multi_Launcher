@@ -16,6 +16,9 @@ mod floating;
 mod form;
 mod matching_modes;
 mod refinement;
+mod request_filters;
+
+static NEXT_FILE_SEARCH_INSTANCE: AtomicU64 = AtomicU64::new(1);
 mod row_menu;
 pub(super) use floating::{
     DEFAULT_SIZE as FLOATING_DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE as FLOATING_MAX_SIZE,
@@ -280,7 +283,9 @@ pub(super) struct FileSearchView {
     refinement: refinement::Refinement,
     form: form::SearchForm,
     mode_preferences: matching_modes::ModePreferences,
+    instance: u64,
     applied_matching_modes: Option<matching_modes::MatchingModes>,
+    request_filters: request_filters::FilterState,
     focus: FocusHandle,
     calculate_focus: FocusHandle,
     folder_size_focus: FocusHandle,
@@ -374,6 +379,7 @@ impl FileSearchView {
         let host = window.window_handle();
         let form = form::SearchForm::new(&settings);
         let mode_preferences = matching_modes::ModePreferences::new(&settings.ui_preferences);
+        let request_filters = request_filters::FilterState::new(&settings.ui_preferences);
         let mut view = Self {
             open: true,
             owner: cx.entity_id(),
@@ -391,7 +397,9 @@ impl FileSearchView {
             row_menu: row_menu::RowMenuState::default(),
             form,
             mode_preferences,
+            instance: NEXT_FILE_SEARCH_INSTANCE.fetch_add(1, Ordering::Relaxed),
             applied_matching_modes: None,
+            request_filters,
             focus,
             calculate_focus: cx.focus_handle(),
             folder_size_focus: cx.focus_handle(),
@@ -436,7 +444,12 @@ impl FileSearchView {
         };
         let subscription = view.subscribe_refinement(cx);
         view._subscriptions.push(subscription);
+        view.initialize_request_filters(cx);
         view
+    }
+
+    pub(super) fn native_title(&self) -> SharedString {
+        format!("File Search — {}", self.instance).into()
     }
 
     pub(super) fn mount_receipt(&self) -> utility_mount::MountReceipt { self.mount_receipt.clone() }
@@ -471,6 +484,7 @@ impl FileSearchView {
         }
         self.term = term;
         self.restore_directory_rows(roots, window, cx);
+        self.rebind_filter_inputs(window, cx);
         let receipt = self.mount_receipt.clone();
         let mut subscriptions = Vec::new();
         let focus_receipt = receipt.clone();
@@ -507,7 +521,9 @@ impl FileSearchView {
                 self.collapsed = false;
                 cx.notify();
             }
-            self.term.focus_handle(cx).focus(window, cx);
+            if !self.restore_filter_rehost_focus(window, cx) {
+                self.term.focus_handle(cx).focus(window, cx);
+            }
         }
     }
     pub(super) fn settle_host_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -551,6 +567,7 @@ impl FileSearchView {
         self.term.update(cx, |input, cx| input.set_readonly(value, cx));
         self.filter.update(cx, |input, cx| input.set_readonly(value, cx));
         self.set_directory_readonly(value, cx);
+        self.set_request_filter_inputs_readonly(value, cx);
         if !value {
             self.refresh_global_roots(cx);
             if let Some(child) = self.preview.clone() {
@@ -571,7 +588,12 @@ impl FileSearchView {
             || self.preview.as_ref().is_some_and(|preview| preview.read(cx).effect_pending())
     }
     pub(super) fn request_rehost(&mut self, popout: bool, cx: &mut Context<Self>) {
+        self.request_rehost_with_filter_focus(popout, None, cx);
+    }
+
+    fn request_rehost_with_filter_focus(&mut self, popout: bool, focus: Option<request_filters::Field>, cx: &mut Context<Self>) {
         if !self.open || self.rehosting || self.form.picker_pending || self.preview_host_pending || self.explorer_pending || self.admission.is_fenced() || self.popout == popout || !self.mount_receipt.is_current() { return; }
+        if !self.settle_request_filter_inputs(cx) { return; }
         let filter = self.filter.read(cx);
         if filter.preflight_transfer_to(filter).is_err() {
             self.presentation_error = Some("Finish editing the result filter before moving File Search.".into());
@@ -589,6 +611,7 @@ impl FileSearchView {
             source, foreground_authorized: native_window_is_valid(source) && current_foreground_identity() == Some(source.identity),
             visibility_revision,
         });
+        self.prepare_filter_rehost_focus(focus);
         self.retire_explorer();
         self.set_host_rehosting(true, cx);
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
@@ -608,6 +631,7 @@ impl FileSearchView {
         }
         self.validating = false;
         self.applied_matching_modes = None;
+        self.request_filters.applied = None;
         self.results.clear();
         self.content_rows.clear();
         self.refinement.reset_results();
@@ -1866,7 +1890,9 @@ impl FileSearchView {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
-        if !self.open || self.rehosting || self.form.picker_pending || self.running() {
+        if !self.open || self.rehosting || self.form.picker_pending || self.running()
+            || !self.settle_request_filter_inputs(cx)
+        {
             return;
         }
         let source = SearchSource { term: self.term.read(cx).value().to_string(),
@@ -1887,6 +1913,7 @@ impl FileSearchView {
             }
             TypedIntent::Start { draft, canonical_root } => (draft, canonical_root),
         };
+        if !self.settle_request_filter_inputs(cx) { return; }
         let Some(source) = typed_source(draft, canonical_root, self.form.scope, self.directory_draft(cx)) else {
             self.status = "The search directory is unavailable; enter the query again.".into(); cx.notify(); return;
         };
@@ -1913,28 +1940,37 @@ impl FileSearchView {
         let options = self.form.match_options;
         let matching_modes = self.mode_preferences.draft;
         self.applied_matching_modes = Some(matching_modes);
-        let task = cx.background_executor().spawn(async move {
-            let mut preferences = settings.ui_preferences.clone();
-            matching_modes.apply(&mut preferences);
-            let explicit = expected_root.is_some().then(|| roots.first().cloned()).flatten();
-            let request = if explicit.as_ref().is_some_and(|root| checked_directory_identity(root).is_none()) {
-                Err(multi_launcher::file_search::request::RequestError::EmptyDirectoryRoots)
-            } else { build_request(&RequestInput {
-                text: &term,
-                kind,
-                scope,
-                custom_roots: roots,
-                case_sensitive: options.case_sensitive,
-                include_hidden: options.include_hidden,
-                excluded_directory_names: settings.excluded_directory_names.clone(),
-                settings: &settings,
-                preferences: &preferences,
-            }) };
-            (request, permit, expected_root, explicit)
-        });
+        let submitted_filters = self.request_filters.draft.clone();
+        let unresolved_root = (!self.request_filters.loaded).then(|| self.root.clone());
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let (request, permit, expected_root, explicit) = task.await;
+            let unresolved_settings_path = unresolved_root.and_then(|root| {
+                cx.update(|app| root.upgrade().map(|root| root.read(app).settings_path.clone()))
+            });
+            let task = cx.background_executor().spawn(async move {
+                let mut preferences = settings.ui_preferences.clone();
+                matching_modes.apply(&mut preferences);
+                let filters = unresolved_settings_path.as_deref()
+                    .and_then(|path| request_filters::Criteria::load(path).ok())
+                    .unwrap_or(submitted_filters);
+                filters.apply(&mut preferences);
+                let explicit = expected_root.is_some().then(|| roots.first().cloned()).flatten();
+                let request = if explicit.as_ref().is_some_and(|root| checked_directory_identity(root).is_none()) {
+                    Err(multi_launcher::file_search::request::RequestError::EmptyDirectoryRoots)
+                } else { build_request(&RequestInput {
+                    text: &term,
+                    kind,
+                    scope,
+                    custom_roots: roots,
+                    case_sensitive: options.case_sensitive,
+                    include_hidden: options.include_hidden,
+                    excluded_directory_names: filters.directories(&settings.excluded_directory_names),
+                    settings: &settings,
+                    preferences: &preferences,
+                }) };
+                (request, permit, expected_root, explicit, filters)
+            });
+            let (request, permit, expected_root, explicit, filters) = task.await;
             let Some(view) = owner.upgrade() else { return };
             let host = cx.update(|cx| view.read(cx).host);
             let started = update_kit_window_content(host, &view, cx, |this, window, cx| {
@@ -1949,6 +1985,7 @@ impl FileSearchView {
                             false
                         }
                         Ok(request) => {
+                            this.request_filters.applied = Some(filters);
                             this.reset_refinement_before_search(window, cx);
                             if let Some(explicit) = explicit {
                                 this.form.scope = RootScope::Directory;
@@ -2069,18 +2106,24 @@ impl Drop for FileSearchView {
 }
 
 impl FileSearchView {
+    fn search_choice(id: &'static str, selected: bool, cx: &App) -> Button {
+        let palette = appearance::current(cx).palette;
+        let style = gpui_kit::component::button::ButtonCustomVariant::new(cx)
+            .hover(appearance::to_hsla(palette.control_hover_fill))
+            .active(appearance::to_hsla(palette.selection_fill));
+        Button::new(id).small().custom(style).selected(selected)
+    }
+
     // Keep builders on separate frames to bound stack use when mounting the pane.
     #[inline(never)]
     fn render_search_modes(&self, cx: &mut Context<Self>) -> AnyElement {
-        div().flex().gap_2()
-                .child(Button::new("file-search-filename-mode").label("Filename")
-                    .when(!self.popout, |button| button.small().ghost()).selected(self.kind == SearchKind::Filename)
+        div().flex().gap(px(6.0))
+                .child(Self::search_choice("file-search-filename-mode", self.kind == SearchKind::Filename, cx).label("Filename")
                     .tab_stop(true).disabled(self.rehosting || self.form.picker_pending)
                     .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !this.form_gesture_current(&mount, window, cx) { return; } if this.kind != SearchKind::Filename {
                         this.invalidate("Mode changed. Search again.", cx); this.kind = SearchKind::Filename; cx.notify();
                     } }) }))
-                .child(Button::new("file-search-content-mode").label("Content")
-                    .when(!self.popout, |button| button.small().ghost()).selected(self.kind == SearchKind::Content)
+                .child(Self::search_choice("file-search-content-mode", self.kind == SearchKind::Content, cx).label("Content")
                     .tab_stop(true).disabled(self.rehosting || self.form.picker_pending)
                     .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !this.form_gesture_current(&mount, window, cx) { return; } if this.kind != SearchKind::Content {
                         this.invalidate("Mode changed. Search again.", cx); this.kind = SearchKind::Content; cx.notify();
@@ -2095,12 +2138,10 @@ impl FileSearchView {
             SearchKind::Content => "Content search text",
         };
         let term = Input::new(&self.term).readonly(self.rehosting || self.form.picker_pending).aria_label(term_name)
-            .when(!self.popout, |input| input.small().h(px(24.0)));
+            .small().h(px(24.0));
         div().flex().items_center().gap_2()
             .child(Label::new("Search").id("file-search-term-label"))
-            .child(div().flex_1().min_w(px(0.0))
-                .when(!self.popout, |field| field.max_w(px(280.0)))
-                .child(term))
+            .child(div().flex_1().min_w(px(0.0)).max_w(px(280.0)).child(term))
             .into_any_element()
     }
 
@@ -2123,7 +2164,7 @@ impl FileSearchView {
                     .flatten(),
             )
             .children(self.render_search_open_actions(selected_receipt, cx))
-            .when(self.popout, |toolbar| toolbar.children(self.render_search_window_actions(cx)))
+            .when(self.popout, |toolbar| toolbar.child(self.render_search_close(cx)))
             .into_any_element()
     }
 
@@ -2330,35 +2371,39 @@ impl FileSearchView {
     fn render_search_rehost(&self, cx: &mut Context<Self>) -> AnyElement {
         let pop_out = !self.popout;
         let rehost_mount = self.mount_receipt.clone();
-        Button::new("file-search-rehost")
+        let button = Button::new("file-search-rehost")
             .label(if pop_out { "Pop Out" } else { "Dock" })
-            .when(pop_out, |button| button.small())
+            .small()
             .disabled(self.rehosting || self.explorer_pending || self.form.picker_pending)
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event, window, cx| {
+                let focus = this.take_filter_pointer_focus();
                 if rehost_mount.is_current()
                     && this.is_mounted_in(window.window_handle().window_id(), !pop_out)
                 {
-                    this.request_rehost(pop_out, cx);
+                    this.request_rehost_with_filter_focus(
+                        pop_out, if matches!(event, ClickEvent::Mouse(_)) { focus } else { None }, cx,
+                    );
                 }
-            }))
-            .into_any_element()
+            }));
+        div().flex().capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+            if event.button == MouseButton::Left {
+                this.remember_filter_focus_before_pointer_rehost(window, cx);
+            }
+        })).child(button).into_any_element()
     }
 
     #[inline(never)]
-    fn render_search_window_actions(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+    fn render_search_close(&self, cx: &mut Context<Self>) -> AnyElement {
         let close_mount = self.mount_receipt.clone();
-        [
-            self.render_search_rehost(cx),
-            Button::new("file-search-close")
-                .tab_stop(true)
-                .label("Close")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if close_mount.is_current() {
-                        this.close(window, cx);
-                    }
-                }))
-                .into_any_element(),
-        ]
+        Button::new("file-search-close")
+            .tab_stop(true)
+            .label("Close")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if close_mount.is_current() {
+                    this.close(window, cx);
+                }
+            }))
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -2501,6 +2546,7 @@ impl FileSearchView {
 
 impl Render for FileSearchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_filter_inputs(window, cx);
         let row_menu = self.render_row_menu(window, cx);
         if self.file_lock_error.as_ref().is_some_and(|(receipt, _)| !self.receipt_is_current(receipt, cx.entity_id())) {
             self.file_lock_error = None;
@@ -2572,21 +2618,19 @@ impl Render for FileSearchView {
             .flex_col()
             .gap_2()
             .w_full()
-            .when(self.popout, |pane| pane.p_3().child(Label::new("File Search")))
-            .when(!self.popout, |pane| {
-                let appearance = appearance::current(cx);
-                pane.p_2().gap(px(6.0))
-                    .child(div().flex().child(self.render_search_rehost(cx)))
-                    .child(div().flex().flex_col().gap(px(3.0))
-                        .child(Label::new("Search").text_size(px(appearance.metrics.heading_text_size)))
-                        .child(Label::new("Choose what to search and where to look.")
-                            .text_size(px(appearance.metrics.small_text_size))))
+            .p_2().gap(px(6.0))
+            .child(div().flex().child(self.render_search_rehost(cx)))
+            .child({
+                let metrics = appearance::current(cx).metrics;
+                div().flex().flex_col().gap(px(3.0))
+                    .child(Label::new("Search").text_size(px(metrics.heading_text_size)))
+                    .child(Label::new("Choose what to search and where to look.")
+                        .text_size(px(metrics.small_text_size)))
             })
-            .child(div().flex().items_center().flex_wrap().gap_3().child(self.render_search_modes(cx))
-                .when(!self.popout, |row| {
-                    row.child(div().w(px(1.0)).h(px(28.0))
-                        .bg(appearance::to_hsla(appearance::current(cx).palette.control_border)))
-                })
+            .child(div().flex().items_center().flex_wrap().gap(px(8.0))
+                .child(self.render_search_modes(cx))
+                .child(div().w(px(1.0)).h(px(28.0))
+                    .bg(appearance::to_hsla(appearance::current(cx).palette.control_border)))
                 .child(self.render_scope_controls(cx)))
             .child(self.render_search_fields())
             .child(self.render_scope_roots(cx))

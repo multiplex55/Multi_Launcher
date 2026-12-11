@@ -8,6 +8,12 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### File Search Type and compact Windows hosts
+
+The locked stable launcher `E26467306A023F93BAA7F4BCFEC8B2F251469D15F73F40D5B6121F5560F83203` linked in 2m 37s. Corrected Windows Nextest `ef09a97d-c0cd-40a1-9127-d83ea95c33d6` passed all 12 selected launcher tests with exit 0. This includes exact filter settlement, checked conflict handling, attached expansion and manual size, earlier matching and request behavior, Timer geometry and nested Clipboard wheel handoff.
+
+Paired Windows captures and interaction verified File Search Type, extension normalization, excluded-directory editing and saved readback, the stable native title, automatic expansion and manual resizing. Native checks also confirmed Timer Sound selection and Clipboard rail hiding after crossing the card with a thumb drag. Explicit File Search rehost preserved draft text and results. Stock manual Pop Out used neutral text focus. GPUI focused Search and retained a Dock error after a later successful retry. Both differences have a reviewed follow-up pending a new artifact. [File Search](evidence/visual/file-search/README.md#paired-type-extensions-and-compact-hosts) [Timer](evidence/visual/timer/README.md#paired-sound-spacing-and-stock-picker-scrub) [Dashboard](evidence/visual/dashboard/README.md#idle-rails-and-focused-fill-escape)
+
 ### Timer authoring, File Search matching, and Dashboard input
 
 The locked stable launcher `43FB3BDF3FEF8CC3F4EB08AE16B0479FBDADF621C48C9AF4FA43C1247B5D5878` linked in 2m 40s. The first test compilation exited 101 on a test-only GPUI import. After the import correction, Windows Nextest `e513c433-ff65-4fd6-81f9-329910b90cb4` ran all 15 selected launcher tests with exit 0. The suite covered Timer geometry and action identity, checked File Search preference writes and request composition, Dashboard nested wheel handoff, and Fill Escape and Tab routing.

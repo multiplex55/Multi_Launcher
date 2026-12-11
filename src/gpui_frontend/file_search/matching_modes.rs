@@ -188,6 +188,8 @@ pub(super) struct ModePreferences {
 }
 
 impl ModePreferences {
+    pub(super) fn filters_expanded(&self) -> bool { self.expanded }
+
     pub(super) fn new(prefs: &FileSearchUiPreferences) -> Self {
         let committed = MatchingModes::from(prefs);
         Self {
@@ -357,11 +359,19 @@ impl FileSearchView {
                     })),
             );
         if expanded {
-            filters = filters.child(self.render_matching_choices(cx));
+            filters = filters.child(self.render_matching_choices(cx)).child(self.render_request_filters(cx));
         }
         if self
             .applied_matching_modes
             .is_some_and(|applied| self.mode_preferences.draft.differs_for(applied, self.kind))
+            || self.request_filters.applied.as_ref().is_some_and(|applied| {
+                self.request_filters.draft.differs_for(
+                    applied,
+                    self.kind,
+                    self.settings.ui_preferences.metadata.size.mode != SizeMode::Any,
+                    &self.settings.excluded_directory_names,
+                )
+            })
         {
             filters = filters.child(
                 Label::new("Search again to apply changed filters")
@@ -374,6 +384,11 @@ impl FileSearchView {
                 Label::new(error.clone())
                     .id("file-search-matching-save-error")
                     .text_sm(),
+            );
+        }
+        if let Some(error) = self.request_filters_error() {
+            filters = filters.child(
+                Label::new(error.to_owned()).id("file-search-request-filters-error").text_sm(),
             );
         }
         filters.into_any_element()

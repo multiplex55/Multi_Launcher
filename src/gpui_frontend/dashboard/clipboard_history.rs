@@ -172,9 +172,19 @@ pub(super) fn card_viewport(
     if always {
         bars = bars.mode(ScrollbarMode::Always);
     }
+    let mut scrollbar_overlay = div().absolute().inset_0();
+    if always {
+        // The stock floating thumb is visible while the card is hovered,
+        // including during a drag, and disappears when the pointer leaves.
+        // Keep the active scrollbar's wider hit target and scrolling behavior.
+        scrollbar_overlay = scrollbar_overlay
+            .opacity(0.0)
+            .group_hover(hover_group.clone(), |overlay| overlay.opacity(1.0));
+    }
+    scrollbar_overlay = scrollbar_overlay.child(bars);
     panel.group(hover_group.clone())
         .child(viewport.overflow_scroll().track_scroll(scroll))
-        .child(div().absolute().inset_0().child(bars))
+        .child(scrollbar_overlay)
         // Stock AlwaysVisible allocates no-travel thumbs, but its floating
         // style paints them only while the body is hovered.
         .when(always && max_offset.x == px(0.0), |panel| {

@@ -373,11 +373,9 @@ impl FileSearchView {
                             RootScope::Directory => ("file-search-directory", "Directory"),
                         };
                         let mount = self.mount_receipt.clone();
-                        Button::new(id)
+                        Self::search_choice(id, scope == choice, cx)
                             .label(label)
-                            .when(!self.popout, |button| button.small().ghost())
                             .tab_stop(true)
-                            .selected(scope == choice)
                             .disabled(disabled)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if view.form.scope == choice
@@ -416,7 +414,7 @@ impl FileSearchView {
                 .flex_col()
                 .gap_1()
                 .child(Label::new(status).id("file-search-global-summary")
-                    .when(!self.popout, |label| label.text_size(px(appearance::current(cx).metrics.small_text_size))))
+                    .text_size(px(appearance::current(cx).metrics.small_text_size)))
                 .when(
                     self.form
                         .global_roots

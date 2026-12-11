@@ -620,7 +620,8 @@ impl FloatingWorkspace {
             .and_then(|index| {
                 let state = &self.windows[index];
                 state.preferred_size.or_else(|| {
-                    (key == FloatingWindowKey::DashboardEditor).then_some(state.automatic_size).flatten()
+                    matches!(key, FloatingWindowKey::DashboardEditor | FloatingWindowKey::FileSearch)
+                        .then_some(state.automatic_size).flatten()
                 })
             })
             .unwrap_or(fallback)
@@ -1248,6 +1249,27 @@ mod tests {
         workspace.mount_preserving_focus(key, mount(2));
         let docked = workspace.fit_client_window(key, expanded, None).unwrap();
         assert_eq!(docked, initial);
+    }
+
+    #[test]
+    fn file_search_filter_expansion_retains_auto_height_but_defers_to_manual_resize() {
+        let viewport = AppliedWindowSize { width: 1514.0, height: 906.0 };
+        let default = PreferredWindowSize { width: 760.0, height: 560.0 };
+        let expanded = PreferredWindowSize { height: 906.0, ..default };
+        let manual = PreferredWindowSize { width: 680.0, height: 520.0 };
+        let key = FloatingWindowKey::FileSearch;
+        let mut workspace = FloatingWorkspace::default();
+        workspace.set_client_viewport(viewport);
+        workspace.mount_preserving_focus(key, mount(1));
+        assert_eq!(workspace.fit_content_sized_client_window(key, default, None).unwrap().fitted.y, 16.0);
+        let tall = workspace.fit_content_sized_client_window(key, expanded, None).unwrap().fitted;
+        assert_eq!((tall.x, tall.y, tall.height), (16.0, 0.0, 906.0));
+        assert_eq!(workspace.fit_content_sized_client_window(key, default, None).unwrap().fitted, tall);
+        assert_eq!(workspace.preferred_size(key, default), expanded);
+        workspace.set_preferred_size(key, manual);
+        let resized = workspace.fit_content_sized_client_window(key, expanded, None).unwrap().fitted;
+        assert_eq!((resized.width, resized.height), (680.0, 520.0));
+        assert_eq!(workspace.preferred_size(key, default), manual);
     }
 
     #[test]

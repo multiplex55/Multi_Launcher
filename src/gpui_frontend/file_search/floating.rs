@@ -176,14 +176,29 @@ pub(in crate::gpui_frontend) fn render_current_frame(
 ) -> Option<AnyElement> {
     let mount = root.sync_file_search_workspace_mount(cx)?;
     let view = root.file_search.clone()?;
-    let collapsed = view.read(cx).collapsed;
+    let search = view.read(cx);
+    let collapsed = search.collapsed;
+    let expanded = search.mode_preferences.filters_expanded();
     let workspace_origin = root.root_scroll.bounds().origin;
     let workspace = &mut root.floating_workspace;
-    let fitted = workspace.fit_client_window_with_compact_title(
-        KEY,
-        DEFAULT_SIZE,
-        collapsed.then_some(PreferredWindowSize { width: COLLAPSED_WIDTH, height: TITLE_HEIGHT }),
-    )?;
+    // Stock Filters grows the attached surface to the bottom of the reference
+    // launcher client and retains that size after the disclosure is closed.
+    let content_size = if expanded {
+        let viewport = workspace.client_viewport_for(KEY)?;
+        PreferredWindowSize {
+            height: viewport.height.clamp(DEFAULT_SIZE.height, MAX_SIZE.height),
+            ..DEFAULT_SIZE
+        }
+    } else {
+        DEFAULT_SIZE
+    };
+    let fitted = if collapsed {
+        let preferred = workspace.preferred_size(KEY, DEFAULT_SIZE);
+        workspace.fit_client_window_with_compact_title(KEY, preferred,
+            Some(PreferredWindowSize { width: COLLAPSED_WIDTH, height: TITLE_HEIGHT }))?
+    } else {
+        workspace.fit_content_sized_client_window(KEY, content_size, None)?
+    };
     let movement = workspace.reserve_capture(KEY, mount, PointerKind::Move)?;
     let resize = if collapsed {
         None
