@@ -42,6 +42,7 @@ acceptance evidence, and only the surrounding code needed to assess risk.
 Do not start Cargo builds or tests without the coordinator's shared verification
 slot. Distinguish actual verified evidence from pending validation; do not treat
 missing mandatory verification as success. If a high-risk issue requires deeper
-reasoning, report it and recommend a bounded Sol Medium or High follow-up.
+reasoning, report the precise issue and recommend a bounded deeper review to
+the coordinator.
 Return findings (or an explicit no-findings result) and finish the assignment.
 """

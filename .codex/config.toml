@@ -12,15 +12,18 @@ AGENTS.md, branch policy, functional parity and acceptance requirements.
 
 Use bulk_implementer (Luna High) for established-pattern or mechanical work,
 implementer (Luna Max) for bounded nontrivial work, and complex_implementer
-(Sol Low) for architectural, cross-component, shared or high-risk work.
-Prefer Luna for 60–80% of eligible initial implementation assignments when
-correctness permits. Escalate difficult blockers to escalation_implementer
-(Sol Medium), or supported Sol High when warranted. Avoid repeated weak retries.
+(Astra 6.3 Medium) for architectural, cross-component, shared or high-risk work.
+Prefer Luna for eligible established-pattern implementation when correctness
+permits; do not enforce a fixed model allocation. Escalate difficult blockers to
+escalation_implementer (Astra 6.3 Medium). Avoid repeated weak retries. If the
+prior attempt used the same model and effort, require a new diagnostic hypothesis
+or a justified, bounded increase in supported reasoning before repeating it.
 Use explorer (Luna High) for bounded routine discovery. Reuse approved
 handoffs before invoking planner (Sol Low), and use reviewer (Sol Low) for
 coherent batches and earlier review where risk requires it.
 
-Keep no more than six concurrent threads. Assign disjoint ownership, reuse
+Keep no more than six concurrent subagents in addition to the primary agent.
+Spawn only when useful work and ownership justify it. Assign disjoint ownership, reuse
 discovery, minimize polling and repeated context, and retire completed agents.
 Centralize shared edits, Git, Cargo and native verification. Keep one heavy
 Cargo process and one native desktop controller, and preserve the goal's

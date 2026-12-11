@@ -89,7 +89,7 @@ For each milestone, recommend the named implementation role:
 - complex_implementer for architectural, cross-component, shared-infrastructure
   or high-risk work;
 - escalation_implementer for difficult implementation or debugging that warrants
-  Sol Medium reasoning.
+  a bounded stronger-model diagnosis using prior attempts and evidence.
 Identify work packages that can run in parallel without overlapping file ownership.
 Explicitly identify shared files, dependencies, and required integration order.
 When verification is batched by the active goal, state the checks to defer to the

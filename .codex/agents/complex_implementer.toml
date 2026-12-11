@@ -1,8 +1,8 @@
 name = "complex_implementer"
-description = "Sol Low implementer for cross-component, architectural, shared-infrastructure, and high-risk milestones."
+description = "Astra 6.3 Medium implementer for cross-component, architectural, shared-infrastructure, and high-risk milestones."
 
-model = "gpt-6.2-sol"
-model_reasoning_effort = "low"
+model = "gpt-6.3-astra"
+model_reasoning_effort = "medium"
 
 sandbox_mode = "workspace-write"
 
@@ -69,6 +69,8 @@ Git operations with the parent and follow the active goal's commit policy.
 Do not start overlapping Cargo builds or test runs. Obtain the shared verification
 slot from the orchestrator; report deferred checks as pending, never as passed.
 If repeated attempts reveal a genuine architectural or diagnostic blocker,
-return the evidence and recommend escalation_implementer rather than looping.
+return the evidence to the orchestrator rather than looping. The default
+escalation_implementer uses the same model and effort; recommend another attempt
+only with a new diagnostic hypothesis or a justified, bounded reasoning increase.
 Return results and finish when the assigned milestone is complete.
 """

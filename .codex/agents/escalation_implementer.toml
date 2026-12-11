@@ -1,8 +1,8 @@
 name = "escalation_implementer"
-description = "Sol Medium escalation worker for complex implementation, difficult debugging, or architectural blockers where the primary implementer needs stronger reasoning."
+description = "Astra 6.3 Medium escalation worker for bounded difficult debugging or architectural blockers, using prior evidence to avoid repeated failed work."
 
 
-model = "gpt-6.2-sol"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "medium"
 # Previous primary implementation configuration:
 #model = "gpt-6-luna"
@@ -77,7 +77,8 @@ Git operations with the parent and follow the active goal's commit policy.
 Do not start overlapping Cargo builds or test runs. Obtain the shared verification
 slot from the orchestrator; report deferred checks as pending, never as passed.
 If repeated attempts reveal a genuine architectural or diagnostic blocker,
-return the evidence and recommend escalation_implementer rather than looping.
+return the evidence and the smallest useful next action to the orchestrator
+rather than recommending another identical escalation attempt.
 Return results and finish when the assigned milestone is complete.
 
 Use the supplied blocker evidence and prior attempts to avoid repeating failed

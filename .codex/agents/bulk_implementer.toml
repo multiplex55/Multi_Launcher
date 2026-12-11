@@ -83,7 +83,8 @@ Return results and finish when the assigned milestone is complete.
 Prefer established GPUI migration patterns and the planner's specific scope.
 Do not independently redesign shared architecture, docking/window infrastructure,
 or cross-plugin behavior. When the milestone is no longer mechanical or bounded,
-report the precise blocker and request handoff to implementer (Sol Low), or to
-escalation_implementer (Sol Medium) if genuinely difficult. Avoid prolonged
+report the precise blocker. Request implementer for bounded nontrivial work,
+complex_implementer for architectural or shared-infrastructure work, or
+escalation_implementer for an unresolved diagnostic blocker. Avoid prolonged
 unproductive retries; preserve the existing implementation contract.
 """
