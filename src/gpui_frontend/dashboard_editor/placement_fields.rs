@@ -993,7 +993,7 @@ fn grid_numeric(
     numeric_element(caption, name, &input, disabled, capture)
 }
 
-fn numeric_element(
+pub(super) fn numeric_element(
     caption: &'static str,
     name: &'static str,
     input: &Entity<InputState>,

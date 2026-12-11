@@ -13,6 +13,7 @@ mod placement_fields;
 mod presentation;
 mod slot_fields;
 mod timers_properties;
+mod clipboard_snippets_properties;
 mod todo_properties;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
@@ -21,7 +22,11 @@ pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 510.0,
     height: 420.0,
 };
-const ATTACHED_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize { width: 448.0, height: 420.0 };
+const ATTACHED_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize { width: 340.0, height: 420.0 };
+const ATTACHED_UNNAMED_SLOT_WIDTH: f32 = 417.0;
+const ATTACHED_POPULATED_WIDTH: f32 = 508.0;
+const ATTACHED_DIRECT_SWAP_ALLOWANCE: f32 = 112.0;
+const ATTACHED_LABEL_MIN_WIDTH: f32 = 88.0;
 const EDITOR_CONTENT_MAX_WIDTH: f32 = 900.0;
 const EDITOR_BODY_PADDING: f32 = 8.0;
 const ATTACHED_TITLE_HEIGHT: f32 = 43.0;
@@ -308,6 +313,9 @@ pub(super) struct Editor {
     timers_fields: Option<timers_properties::Fields>,
     timers_count_focused: bool,
     timers_pointer_focus: Option<bool>,
+    clipboard_snippets_fields: Option<clipboard_snippets_properties::Fields>,
+    clipboard_snippets_focused: Option<usize>,
+    clipboard_snippets_pointer_focus: Option<Option<usize>>,
     recent_notes_transfer: Option<recent_notes_properties::Transfer>,
     recent_notes_transfer_id: u64,
     recent_notes_tag_focused: bool,
@@ -388,6 +396,9 @@ impl Editor {
             timers_fields: None,
             timers_count_focused: false,
             timers_pointer_focus: None,
+            clipboard_snippets_fields: None,
+            clipboard_snippets_focused: None,
+            clipboard_snippets_pointer_focus: None,
             recent_notes_transfer: None,
             recent_notes_transfer_id: 0,
             recent_notes_tag_focused: false,
@@ -475,13 +486,14 @@ impl Editor {
     fn effective_dirty(&self, cx: &App) -> bool {
         self.dirty || self.slot_label_pending(cx) || self.placement_fields_pending(cx) || self.todo_query_pending(cx)
             || self.recent_commands_count_pending(cx) || self.timers_count_pending(cx)
+            || self.clipboard_snippets_pending(cx)
     }
 
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
         self.rehosting || self.busy
             || (self.open && (self.effective_dirty(cx) || self.unverified
                 || self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx)
-                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx)))
+                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.clipboard_snippets_composing(cx)))
     }
     pub(super) fn revoke(&mut self) {
         self.preview_pointer = None;
@@ -602,6 +614,8 @@ impl Editor {
             .unwrap_or_else(|| self.recent_commands_count_focus(window, cx));
         self.timers_count_focused = self.timers_pointer_focus.take()
             .unwrap_or_else(|| self.timers_count_focus(window, cx));
+        self.clipboard_snippets_focused = self.clipboard_snippets_pointer_focus.take()
+            .unwrap_or_else(|| self.focused_clipboard_snippets_field(window, cx));
         self.transfer_source = Some(authority);
         self.preview_pointer = None;
         self.rehosting = true;
@@ -755,6 +769,7 @@ impl Editor {
                         view.grid_fields = None;
                         view.recent_commands_fields = None;
                         view.timers_fields = None;
+                        view.clipboard_snippets_fields = None;
                         view.pinned_commands.reset_rows();
                         view.swap = None;
                         view.dirty = false;
@@ -781,14 +796,14 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) {
+        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.clipboard_snippets_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before reloading.".into());
             cx.notify();
             return;
         }
         if !self.effective_dirty(cx) || (self.unverified && !self.todo_query_pending(cx)
             && !self.recent_commands_count_pending(cx) && !self.slot_label_pending(cx)
-            && !self.placement_fields_pending(cx) && !self.timers_count_pending(cx)) {
+            && !self.placement_fields_pending(cx) && !self.timers_count_pending(cx) && !self.clipboard_snippets_pending(cx)) {
             self.load(window, cx);
             return;
         }
@@ -797,6 +812,7 @@ impl Editor {
         let query = self.todo_query_discard_receipt(cx);
         let count = self.recent_commands_count_receipt(cx);
         let timers = self.timers_count_receipt(cx);
+        let clipboard_snippets = self.clipboard_snippets_receipt(cx);
         let labels = self.slot_label_receipt(cx);
         let placement = self.placement_fields_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
@@ -808,6 +824,7 @@ impl Editor {
             let query = query.clone();
             let count = count.clone();
             let timers = timers.clone();
+            let clipboard_snippets = clipboard_snippets.clone();
             let labels = labels.clone();
             let placement = placement.clone();
             alert
@@ -827,6 +844,8 @@ impl Editor {
                             || view.recent_commands_count_receipt(cx) != count
                             || view.timers_count_composing(cx)
                             || view.timers_count_receipt(cx) != timers
+                            || view.clipboard_snippets_composing(cx)
+                            || view.clipboard_snippets_receipt(cx) != clipboard_snippets
                             || view.slot_label_composing(cx)
                             || view.slot_label_receipt(cx) != labels
                             || view.placement_fields_composing(cx)
@@ -1088,7 +1107,7 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) {
+        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.clipboard_snippets_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before closing.".into());
             cx.notify();
             return;
@@ -1102,6 +1121,7 @@ impl Editor {
         let query = self.todo_query_discard_receipt(cx);
         let count = self.recent_commands_count_receipt(cx);
         let timers = self.timers_count_receipt(cx);
+        let clipboard_snippets = self.clipboard_snippets_receipt(cx);
         let labels = self.slot_label_receipt(cx);
         let placement = self.placement_fields_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
@@ -1113,6 +1133,7 @@ impl Editor {
             let query = query.clone();
             let count = count.clone();
             let timers = timers.clone();
+            let clipboard_snippets = clipboard_snippets.clone();
             let labels = labels.clone();
             let placement = placement.clone();
             alert
@@ -1130,6 +1151,8 @@ impl Editor {
                             || view.recent_commands_count_receipt(cx) != count
                             || view.timers_count_composing(cx)
                             || view.timers_count_receipt(cx) != timers
+                            || view.clipboard_snippets_composing(cx)
+                            || view.clipboard_snippets_receipt(cx) != clipboard_snippets
                             || view.slot_label_composing(cx)
                             || view.slot_label_receipt(cx) != labels
                             || view.placement_fields_composing(cx)
@@ -1238,6 +1261,7 @@ impl Editor {
 
     fn settle_property_counts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.settle_recent_commands_count(window, cx) && self.settle_timers_count(window, cx)
+            && self.settle_clipboard_snippets_fields(window, cx)
     }
 
     fn commit_placement(
@@ -1322,6 +1346,7 @@ impl Editor {
                                     view.todo_fields = None;
                                     view.recent_commands_fields = None;
                                     view.timers_fields = None;
+                        view.clipboard_snippets_fields = None;
                                     view.pinned_commands.selection_changed();
                                 }
                                 if view.swap == Some(token) { view.swap = None; }
@@ -1578,7 +1603,8 @@ impl Editor {
             let label = slot.label.as_deref().filter(|label| !label.is_empty()).unwrap_or(&slot.widget);
             let ordinal = self.preview_ordinals.get(&token).copied().unwrap_or(index + 1);
             let marker = format!("{}S{ordinal}{}", if selected { "* " } else { "" }, if conflict { " !" } else { "" });
-            let identity = div().flex().items_center().flex_1().min_w(px(142.0)).gap(px(4.0))
+            let identity = div().flex().items_center().flex_1()
+                .min_w(px(if self.popout { 142.0 } else { 182.0 })).gap(px(4.0))
                 .child(Button::new(SharedString::from(format!("dashboard-editor-disclosure-{token:?}")))
                     .label(if expanded { "▼" } else { "▶" })
                     .accessibility_label(format!("{} slot {} {label}", if expanded { "Collapse" } else { "Expand" }, index + 1))
@@ -1603,7 +1629,8 @@ impl Editor {
                     .w(px(120.0)).min_w_0().truncate()
                     .when(selected, |label| label.font_semibold()))
                 .children(self.slot_label_control(
-                    token, disabled, self.popout.then(|| appearance::to_hsla(palette.window_surface)),
+                    token, disabled, if self.popout { 48.0 } else { ATTACHED_LABEL_MIN_WIDTH },
+                    self.popout.then(|| appearance::to_hsla(palette.window_surface)),
                 ));
             let mut actions = div().flex().items_center().flex_wrap().flex_shrink_0().max_w_full().gap(px(4.0));
             if self.show_swap {
@@ -1762,6 +1789,7 @@ impl Editor {
             self.todo_fields = None;
             self.recent_commands_fields = None;
             self.timers_fields = None;
+            self.clipboard_snippets_fields = None;
             self.pinned_commands.selection_changed();
             self.schedule_recent_notes_fields(window, cx);
             self.schedule_pinned_commands_activation(window, cx);
@@ -1775,6 +1803,7 @@ impl Editor {
             "todo" => todo_properties::Properties { editor, disabled }.into_any_element(),
             "recent_commands" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "timers" => timers_properties::Properties { editor, disabled }.into_any_element(),
+            "clipboard_snippets" => clipboard_snippets_properties::Properties { editor, disabled }.into_any_element(),
             "pinned_commands" => pinned_commands_properties::Properties { editor, disabled }.into_any_element(),
             _ => return None,
         })
@@ -2030,6 +2059,7 @@ impl Editor {
                     view.grid_field_pointer_focus = Some(view.focused_grid_field(window, cx));
                     view.recent_commands_pointer_focus = Some(view.recent_commands_count_focus(window, cx));
                     view.timers_pointer_focus = Some(view.timers_count_focus(window, cx));
+                    view.clipboard_snippets_pointer_focus = Some(view.focused_clipboard_snippets_field(window, cx));
                 }
             }))
             .child(Button::new("dashboard-editor-host").small().h(px(28.0))
@@ -2045,6 +2075,7 @@ impl Editor {
                         view.grid_field_pointer_focus = None;
                         view.recent_commands_pointer_focus = None;
                         view.timers_pointer_focus = None;
+                        view.clipboard_snippets_pointer_focus = None;
                     }
                     view.request_rehost(previous_focus, window, cx);
                 })))
@@ -2373,6 +2404,31 @@ impl Render for Editor {
 }
 
 #[inline(never)]
+fn automatic_attached_size(
+    draft: &DashboardDraft,
+    show_preview: bool,
+    has_direct_swap: bool,
+) -> PreferredWindowSize {
+    let slots = draft.slots();
+    // A short fallback label fits the compact slot row. Authored labels or
+    // multiple rows need enough room for the normal stock controls.
+    let content_width = if slots.is_empty() {
+        ATTACHED_DEFAULT_SIZE.width
+    } else if slots.len() == 1 && slots[0].slot.id.is_none() {
+        ATTACHED_UNNAMED_SLOT_WIDTH
+    } else {
+        ATTACHED_POPULATED_WIDTH
+    };
+    let controls = content_width + if has_direct_swap { ATTACHED_DIRECT_SWAP_ALLOWANCE } else { 0.0 };
+    let preview = if show_preview {
+        f32::from(draft.grid().cols.max(1)) * 60.0 + 2.0 * EDITOR_BODY_PADDING
+    } else { 0.0 };
+    PreferredWindowSize {
+        width: controls.max(preview).min(EDITOR_CONTENT_MAX_WIDTH + 2.0 * EDITOR_BODY_PADDING),
+        height: ATTACHED_DEFAULT_SIZE.height,
+    }
+}
+
 pub(super) fn render_current_frame(
     root: &mut RootWindow,
     window: &Window,
@@ -2393,9 +2449,14 @@ pub(super) fn render_current_frame(
     let unavailable = editor.busy || editor.rehosting;
     let workspace_origin = root.root_scroll.bounds().origin;
     let workspace = &mut root.floating_workspace;
-    let preferred = workspace.preferred_size(FLOATING_KEY, ATTACHED_DEFAULT_SIZE);
-    let fitted = workspace.fit_client_window_with_compact_title(
-        FLOATING_KEY, preferred, collapsed.then_some(ATTACHED_COMPACT_TITLE),
+    let size = editor.draft.as_ref().and_then(|draft| {
+        draft.try_lock().ok().map(|draft| {
+            automatic_attached_size(&draft, editor.show_preview,
+                editor.show_swap && editor.selected.is_some() && draft.slots().len() > 1)
+        })
+    });
+    let fitted = workspace.fit_dashboard_editor_client_window(
+        size, ATTACHED_DEFAULT_SIZE, collapsed.then_some(ATTACHED_COMPACT_TITLE),
     )?;
     let movement =
         workspace.reserve_capture(FLOATING_KEY, mount, floating_workspace::PointerKind::Move)?;
@@ -2852,7 +2913,9 @@ impl RootWindow {
         } else {
             self.floating_workspace.mount(FLOATING_KEY, mount);
         }
-        self.floating_workspace.set_preferred_size(FLOATING_KEY, preferred);
+        if let Some(stored_size) = stored_size {
+            self.floating_workspace.seed_preferred_size(FLOATING_KEY, stored_size);
+        }
         self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
         let weak = view.downgrade();
         window.defer(cx, move |window, cx| {

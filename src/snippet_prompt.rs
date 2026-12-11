@@ -175,6 +175,8 @@ fn capture_context_with(
 }
 
 impl PromptSession {
+    pub fn alias(&self) -> &str { &self.definition.entry.alias }
+    pub fn has_system_variables(&self) -> bool { self.definition.has_system_variables() }
     pub fn fields(&self) -> &[SnippetFieldDefinition] { self.definition.fields() }
     pub fn initial_focus(&self) -> Option<&str> { self.initial_focus.as_deref() }
     pub fn value(&self, key: &str) -> Option<&str> { self.values.get(key).map(String::as_str) }

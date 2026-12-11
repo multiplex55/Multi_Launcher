@@ -62,6 +62,7 @@ enum PropertyKind {
     Todo,
     RecentCommands,
     Timers,
+    ClipboardSnippets,
 }
 
 fn new_tag(value: String, window: &mut Window, cx: &mut App) -> Entity<InputState> {
@@ -140,6 +141,7 @@ impl Editor {
         self.recent_notes_fields = None;
         self.sync_todo_fields(window, cx);
         self.sync_timers_fields(window, cx);
+        self.sync_clipboard_snippets_fields(window, cx);
         self.sync_recent_commands_fields(window, cx);
         if let Some(token) = self.selected
             && let Some(config) = self.recent_notes_config(token)
@@ -560,6 +562,13 @@ impl Editor {
             fields.input.focus_handle(cx).focus(window, cx);
             return;
         }
+        if let Some(index) = self.clipboard_snippets_focused.take()
+            && let Some(fields) = self.clipboard_snippets_fields.as_ref()
+            && self.mount_is_current(&fields.mount)
+        {
+            fields.inputs[index].focus_handle(cx).focus(window, cx);
+            return;
+        }
         if std::mem::take(&mut self.timers_count_focused)
             && let Some(fields) = self.timers_fields.as_ref()
             && self.mount_is_current(&fields.mount)
@@ -594,6 +603,7 @@ impl Editor {
         let notes = self.recent_notes_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
         let recent_commands = self.recent_commands_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
         let timers = self.timers_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
+        let clipboard_snippets = self.clipboard_snippets_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
         let active_label = self.slot_label_focused.and_then(|token| {
             self.slot_labels.get(&token).map(|field| (token, field))
         });
@@ -617,6 +627,8 @@ impl Editor {
             (Some(fields.token), &fields.mount, vec![fields.tag.clone()], self.recent_notes_tag_focused.then_some(0), PropertyKind::RecentNotes)
         } else if let Some(fields) = recent_commands {
             (Some(fields.token), &fields.mount, vec![fields.input.clone()], self.recent_commands_count_focused.then_some(0), PropertyKind::RecentCommands)
+        } else if let Some(fields) = clipboard_snippets {
+            (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.clipboard_snippets_focused, PropertyKind::ClipboardSnippets)
         } else if let Some(fields) = timers {
             (Some(fields.token), &fields.mount, vec![fields.input.clone()], self.timers_count_focused.then_some(0), PropertyKind::Timers)
         } else {
@@ -761,6 +773,8 @@ impl Editor {
                 .map(|fields| vec![fields.tag.clone()]),
             PropertyKind::RecentCommands => self.recent_commands_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| vec![fields.input.clone()]),
+            PropertyKind::ClipboardSnippets => self.clipboard_snippets_fields.as_ref().filter(|fields| Some(fields.token) == token)
+                .map(|fields| fields.inputs.to_vec()),
             PropertyKind::Timers => self.timers_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| vec![fields.input.clone()]),
         };
@@ -832,6 +846,14 @@ impl Editor {
                     .ok_or_else(|| "The prepared Recent Commands count changed.".to_owned())?;
                 self.install_recent_commands_fields(token, input, window, cx);
             }
+            PropertyKind::ClipboardSnippets => {
+                let token = slot()?;
+                self.clipboard_snippets_config(token).and_then(Result::ok)
+                    .ok_or_else(|| "The selected Clipboard and Snippets slot changed.".to_owned())?;
+                let inputs = fields.try_into()
+                    .map_err(|_| "The prepared Clipboard and Snippets fields changed.".to_owned())?;
+                self.install_clipboard_snippets_fields(token, inputs, window, cx);
+            }
             PropertyKind::Timers => {
                 let token = slot()?;
                 self.timers_config(token).and_then(Result::ok)
@@ -880,6 +902,7 @@ impl Editor {
             || self.todo_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.recent_commands_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.timers_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
+            || self.clipboard_snippets_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
         {
             return Ok(true);
         }

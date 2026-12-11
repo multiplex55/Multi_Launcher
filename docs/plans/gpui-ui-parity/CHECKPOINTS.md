@@ -4,6 +4,14 @@ Use the [current resume point](PROGRESS.md#current-resume-point) and [Execution 
 
 Read and follow [EXECUTION_STRATEGY.md](EXECUTION_STRATEGY.md) before continuing, planning, implementing, reviewing, or verifying migration work. Include its link and relevant requirements in every agent handoff and continuation record.
 
+## P1 Dashboard Clipboard settings, Timer retention, and standalone Fill
+
+The `41B581` stable launcher passed 17 focused tests. Matched Windows replay verified the nested Clipboard wheel and thumb, scoped Properties, retained Timer effective Count, repeat completion origin, and centered Fill pointer resize. Paired evidence records further corrections for Fill insets and keys, attached Editor placement and density, and the stock Dashboard Jump entry. [Windows captures](evidence/visual/dashboard/README.md#checked-clipboard-retained-timer-and-attached-editor-geometry) · [Test receipt](VALIDATION_LOG.md#dashboard-clipboard-settings-timer-retention-and-standalone-fill)
+
+## P1 Dashboard native close, Timer Finished and Snippets
+
+Pushed `8a7510d02` after the `72E3E6` launcher passed 14 selected tests and paired Windows Editor close-size, color, Timer Finished first-placement and Snippets prompt interaction. GPUI refused a stale Copy from the changed disposable snippet and retained the draft. The current Dashboard candidate addresses observed next gaps in Clipboard History, Properties, attached Editor width, Timer same-instance settings and alert position, and the standalone Fill frame. [Paired evidence](evidence/visual/dashboard/README.md#corrected-editor-size-timer-finished-and-paired-snippets) · [Verification](VALIDATION_LOG.md#corrected-native-editor-timer-finished-and-dashboard-snippets)
+
 ## P1 Dashboard editor and Timer behavior
 
 The matched Windows `F4608C` checkpoint verified checked Weather Site placement identity, Timers Properties edit and Reset, exact Settings Search reveal, and live delivery and acknowledgement through the Timer capability. The Editor source review and native evidence review are complete. The next batch applies the measured Editor geometry and routes native title close through the retained draft review. The independent Timer card package follows the captured stock running rows, exact scoped controls and timestamp. [Paired evidence](evidence/visual/dashboard/README.md#timers-properties-placement-identity-and-live-completion) · [Test receipt](VALIDATION_LOG.md#dashboard-timers-properties-and-live-capability)

@@ -233,6 +233,34 @@ impl CommandBus {
         handle_checked_headless_effect(preferences, &invocation, Ok(()))
             .map(|outcome| normalize_outcome_for_root_policy(outcome, completion.root_policy))
     }
+    /// Account for a checked Dashboard copy without exposing its clipboard contents.
+    pub fn complete_checked_dashboard_clipboard_copy(
+        &self,
+        index: usize,
+        action: &Action,
+        preferences: LauncherRunPreferences,
+        result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        let stock = crate::dashboard::widgets::clipboard_history_widget_action(index);
+        let command = Command::Clipboard(super::ClipboardCommand::Copy { index });
+        if action != &stock.action || super::parse_action(action).ok() != Some(command.clone()) {
+            return Err(CommandError::new("clipboard", "Invalid checked Dashboard clipboard copy"));
+        }
+        let invocation = CommandInvocation {
+            command,
+            original_action: stock.action,
+            query_override: stock.query_override,
+            source: ActivationSource::Dashboard,
+        };
+        let mut outcome = handle_checked_headless_effect(preferences, &invocation, result)?;
+        if !preferences.clear_query_after_run {
+            outcome.query = super::QueryPolicy::Set("cb list".into());
+        }
+        outcome.search = true;
+        outcome.invalidate_results = true;
+        Ok(outcome)
+    }
+
     /// Apply the normal launcher outcome to an already checked clipboard text effect.
     pub fn complete_checked_clipboard_text(
         &self,

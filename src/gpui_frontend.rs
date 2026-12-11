@@ -6080,6 +6080,8 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::TimerFinished => self
                     .timer_finished
                     .is_current_mount(mount),
+                snippet_fill::KEY => self.snippet_fill.as_ref()
+                    .is_some_and(|view| view.read(cx).floating_mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::QuickNotes(_) => self
                     .quick_notes_view
                     .as_ref()
@@ -6486,6 +6488,11 @@ impl RootWindow {
                 image_crop::KEY => {
                     if let Some(crop) = &self.image_crop {
                         crop.focus.focus(window, cx);
+                    }
+                }
+                snippet_fill::KEY => {
+                    if let Some(view) = &self.snippet_fill {
+                        view.update(cx, |view, cx| view.focus_host(window, cx));
                     }
                 }
                 floating_workspace::FloatingWindowKey::TimerFinished => {}
@@ -7102,6 +7109,11 @@ impl RootWindow {
                     }
                 }
             }
+            snippet_fill::KEY => {
+                if let Some(view) = &self.snippet_fill {
+                    view.update(cx, |view, cx| view.focus_resize(window, cx));
+                }
+            }
             floating_workspace::FloatingWindowKey::TimerFinished => {}
             floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
@@ -7397,6 +7409,10 @@ impl RootWindow {
                 image_crop::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, image_crop::DEFAULT_SIZE),
             )),
+            snippet_fill::KEY => Some((
+                snippet_fill::MIN_SIZE, snippet_fill::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, snippet_fill::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::TimerFinished => None,
             floating_workspace::FloatingWindowKey::NoteForm(_) => Some((
                 note_editor::child_form::MIN_SIZE,
@@ -7539,6 +7555,8 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::ScreenshotEditor(id) => self
                 .screenshot_editors.get(&id).is_some_and(|view| view.read(cx).resize_is_focused(window)),
             image_crop::KEY => self.image_crop.as_ref().is_some_and(|crop| crop.resize.is_focused(window)),
+            snippet_fill::KEY => self.snippet_fill.as_ref()
+                .is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::TimerFinished => false,
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
@@ -7743,6 +7761,7 @@ impl RootWindow {
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
             | file_search_preview::FLOATING_KEY
+            | snippet_fill::KEY
             | floating_workspace::FloatingWindowKey::TimerFinished => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
@@ -7957,6 +7976,11 @@ impl RootWindow {
             Some(image_crop::KEY) => {
                 if let Some(crop) = &self.image_crop {
                     crop.focus.focus(window, cx);
+                }
+            }
+            Some(snippet_fill::KEY) => {
+                if let Some(view) = &self.snippet_fill {
+                    view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
             Some(floating_workspace::FloatingWindowKey::TimerFinished) => {}
@@ -16390,6 +16414,7 @@ impl Render for RootWindow {
         let floating_folder_bookmark_form_frame =
             self.folder_bookmark_attached_form(cx, metrics, palette);
         timer_finished::sync_floating_mount(self, window, cx);
+        snippet_fill::sync_floating_mount(self, cx);
         let floating_gesture_editor_frame =
             gesture_editor::render_current_frame(self, window, cx, metrics, palette);
         let floating_dashboard_editor_frame = dashboard_editor::render_current_frame(self, window, cx, metrics, palette);
@@ -16865,9 +16890,6 @@ impl Render for RootWindow {
         if let Some(view) = self.clipboard_history.as_ref().filter(|view| view.read(cx).is_mounted_in(window.window_handle().window_id(), false)) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.snippet_fill.as_ref().filter(|view| view.read(cx).open) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.calendar_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -17088,6 +17110,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(tempfile_floating::AttachedForm {
                     root: cx.weak_entity(), key, metrics, palette,
                 });
+            } else if key == snippet_fill::KEY {
+                if let Some(frame) = snippet_fill::render_current_frame(self, cx, metrics, palette) {
+                    workspace = workspace.child(frame);
+                }
             } else if matches!(key, timer_view::FLOATING_KEY | timer_finished::KEY) {
                 workspace = workspace.child(timer_view::AttachedFrame {
                     root: cx.weak_entity(), key, metrics, palette,
@@ -19543,6 +19569,7 @@ pub(crate) fn run_foundation_window(
     let dashboard_source = Arc::new(dashboard::Source::start(
         dashboard_settings,
         startup_settings.reduce_dashboard_work_when_unfocused,
+        app_data_root.path().join(multi_launcher::plugins::clipboard::CLIPBOARD_FILE),
         dashboard_wake.clone(),
     ));
     let multi_manager_auto = Arc::new(multi_manager_auto::Owner::default());

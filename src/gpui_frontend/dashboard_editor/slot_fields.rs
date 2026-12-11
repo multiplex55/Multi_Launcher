@@ -257,6 +257,7 @@ impl Editor {
         &self,
         token: SlotToken,
         disabled: bool,
+        minimum_width: f32,
         native_fill: Option<gpui::Hsla>,
     ) -> Option<impl IntoElement + use<>> {
         let field = self
@@ -267,7 +268,7 @@ impl Editor {
             div()
                 .flex()
                 .items_center()
-                .min_w(px(78.))
+                .min_w(px(minimum_width + 34.0))
                 .max_w(px(320.))
                 .flex_1()
                 .gap(px(4.))
@@ -278,7 +279,7 @@ impl Editor {
                             .flex_shrink_0(),
                 )
                 .child(
-                    div().flex_1().min_w(px(48.)).max_w(px(280.)).child({
+                    div().flex_1().min_w(px(minimum_width)).max_w(px(280.)).child({
                         let input = Input::new(&field.input)
                             .small()
                             .h(px(24.))
@@ -564,6 +565,7 @@ impl WidgetMenuReceipt {
                     view.todo_fields = None;
                     view.recent_commands_fields = None;
                     view.timers_fields = None;
+                    view.clipboard_snippets_fields = None;
                     view.pinned_commands.selection_changed();
                     view.schedule_recent_notes_fields(window, cx);
                     view.schedule_pinned_commands_activation(window, cx);

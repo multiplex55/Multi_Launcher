@@ -4465,6 +4465,7 @@ impl Render for NoteEditor {
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
             | file_search_preview::FLOATING_KEY
+            | floating_workspace::FloatingWindowKey::SnippetFill
             | floating_workspace::FloatingWindowKey::TimerFinished => 0,
             #[cfg(windows)]
             zip_extractor::FLOATING_KEY => 0,
@@ -6000,6 +6001,7 @@ impl RootWindow {
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
             | file_search_preview::FLOATING_KEY
+            | floating_workspace::FloatingWindowKey::SnippetFill
             | floating_workspace::FloatingWindowKey::TimerFinished => None,
             #[cfg(windows)]
             zip_extractor::FLOATING_KEY => None,

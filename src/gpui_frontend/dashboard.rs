@@ -18,6 +18,8 @@ mod recent_commands;
 mod pinned_commands;
 mod frequent_commands;
 mod clipboard_snippets;
+mod clipboard_history;
+pub(super) use clipboard_history::CopyOrigin as ClipboardHistoryCopyOrigin;
 pub(super) use clipboard_snippets::Origin as ClipboardSnippetOrigin;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
 pub(super) use pinned_commands::DocumentOrigin as PinnedDocumentOrigin;
@@ -84,6 +86,7 @@ pub(super) struct Snapshot {
 #[derive(Default)]
 pub(super) struct UiState {
     slots: HashMap<SlotIdentity, ScrollHandle>,
+    clipboard_history_scroll: HashMap<SlotIdentity, ScrollHandle>,
     focuses: HashMap<(SlotIdentity, usize, usize), ToolFocus>,
     recent_notes_request: u64,
     recent_notes_target: Option<(u64, u64)>,
@@ -220,6 +223,29 @@ fn command_viewport(
     }
 }
 
+fn timer_runtime_key(slot: &SlotIdentity) -> (Option<&str>, usize, usize) {
+    match slot {
+        SlotIdentity::Id { id, .. } => (Some(id.as_str()), 0, 0),
+        SlotIdentity::Position { row, col, .. } => (None, *row, *col),
+    }
+}
+
+fn retain_timer_runtime_config(previous: &[Slot], next: &mut [Slot]) {
+    // Stock reuses the Timer widget by this key and its config-update hook
+    // leaves the constructor settings in effect for that instance.
+    let mut reusable: HashMap<_, _> = previous.iter().filter_map(|slot| match &slot.widget {
+        Widget::Timers(config) => Some((timer_runtime_key(&slot.identity), config)),
+        _ => None,
+    }).collect();
+    for slot in next {
+        if let Widget::Timers(config) = &mut slot.widget
+            && let Some(previous) = reusable.remove(&timer_runtime_key(&slot.identity))
+        {
+            *config = previous.clone();
+        }
+    }
+}
+
 fn project(layout: &DashboardLayout) -> Vec<Slot> {
     let mut occurrences = HashMap::new();
     layout
@@ -314,6 +340,9 @@ pub(super) struct Source {
     pub settings: multi_launcher::settings::DashboardSettings,
     pub reduce_work_when_unfocused: bool,
     path: std::path::PathBuf,
+    clipboard_path: std::path::PathBuf,
+    clipboard_epoch: Arc<AtomicU64>,
+    clipboard_history: Arc<Mutex<Option<clipboard_history::Snapshot>>>,
     state: Arc<Mutex<Option<Arc<Snapshot>>>>,
     active: Arc<AtomicBool>,
     pinned_choices_subscribers: Arc<AtomicU64>,
@@ -380,17 +409,24 @@ impl Source {
     pub fn start(
         settings: multi_launcher::settings::DashboardSettings,
         reduce_work_when_unfocused: bool,
+        clipboard_path: std::path::PathBuf,
         wake: Arc<HashWakeSignal>,
     ) -> Self {
         let path =
             DashboardConfig::path_for(settings.config_path.as_deref().unwrap_or("dashboard.json"));
         let state = Arc::new(Mutex::new(None::<Arc<Snapshot>>));
+        let clipboard_epoch = Arc::new(AtomicU64::new(1));
+        let clipboard_history = Arc::new(Mutex::new(None));
+        let clipboard_enabled = settings.enabled && settings.show_when_query_empty;
         let active = Arc::new(AtomicBool::new(true));
         let pinned_choices_subscribers = Arc::new(AtomicU64::new(0));
         let pinned_favorites_epoch = Arc::new(AtomicU64::new(1));
         let (sender, receiver) = sync_channel::<()>(1);
         let worker = {
             let path = path.clone();
+            let clipboard_path = clipboard_path.clone();
+            let clipboard_epoch = clipboard_epoch.clone();
+            let clipboard_history = clipboard_history.clone();
             let state = state.clone();
             let active = active.clone();
             let pinned_choices_subscribers = pinned_choices_subscribers.clone();
@@ -408,6 +444,7 @@ impl Source {
                     })
                 };
                 let mut watcher = install();
+                let mut clipboard_watch = clipboard_history::Watch::new(clipboard_path, clipboard_epoch, clipboard_history);
                 let mut favorite_watcher = None;
                 let mut favorite_revision = 0u64;
                 let mut last_favorites = None;
@@ -419,11 +456,13 @@ impl Source {
                         .push(format!("Dashboard watch failed: {error}"));
                 }
                 let mut generation = 1u64;
+                let mut slots = project(&layout);
                 loop {
                     if !active.load(Ordering::Acquire) {
                         break;
                     }
-                    let slots = project(&layout);
+                    clipboard_watch.refresh(clipboard_enabled
+                        && slots.iter().any(|slot| matches!(&slot.widget, Widget::ClipboardSnippets(_))), &sender, &active);
                     let has_pins = slots.iter().any(|slot| {
                         matches!(&slot.widget, Widget::PinnedCommands(config) if !config.action_ids.is_empty())
                     });
@@ -462,7 +501,7 @@ impl Source {
                         .then_some((favorite_revision, observed_epoch));
                     let snapshot = Snapshot {
                         generation,
-                        slots,
+                        slots: slots.clone(),
                         layout: layout.clone(),
                         pinned_favorites,
                         pinned_favorites_stamp,
@@ -495,6 +534,11 @@ impl Source {
                             .push(format!("Dashboard watch failed: {error}"));
                     }
                     if next != layout {
+                        if next.config != layout.config || next.slots != layout.slots {
+                            let mut projected = project(&next);
+                            retain_timer_runtime_config(&slots, &mut projected);
+                            slots = projected;
+                        }
                         generation = generation.wrapping_add(1);
                         layout = next;
                     }
@@ -506,6 +550,9 @@ impl Source {
             settings,
             reduce_work_when_unfocused,
             path,
+            clipboard_path,
+            clipboard_epoch,
+            clipboard_history,
             state,
             active,
             pinned_choices_subscribers,
@@ -972,6 +1019,7 @@ impl RootWindow {
             .request_revision
             .load(Ordering::Acquire);
         let mut live_slots = HashSet::new();
+        let mut live_clipboard_history = HashSet::new();
         let mut live_focuses = HashSet::new();
         let mut body = div()
             .id("dashboard-body")
@@ -1047,9 +1095,12 @@ impl RootWindow {
                 Widget::ClipboardSnippets(config) => {
                     live_slots.insert(slot.identity.clone());
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
-                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index).child(
+                    live_clipboard_history.insert(slot.identity.clone());
+                    let history_scroll = self.dashboard_ui.clipboard_history_scroll.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(clipboard_history::card_viewport(slot.overflow, &scroll, slot_index, border, [
+                        self.dashboard_clipboard_history_tile(slot, config, generation, epoch, revision, &history_scroll, cx),
                         self.dashboard_clipboard_snippets_tile(slot, config, generation, epoch, revision, cx),
-                    ));
+                    ]));
                 }
                 Widget::Todo(_) => {
                     live_slots.insert(slot.identity.clone());
@@ -1297,6 +1348,7 @@ impl RootWindow {
         self.dashboard_ui
             .slots
             .retain(|key, _| live_slots.contains(key));
+        self.dashboard_ui.clipboard_history_scroll.retain(|key, _| live_clipboard_history.contains(key));
         self.dashboard_ui.todo.retain(&live_slots);
         self.dashboard_ui.tempfiles.retain(&live_slots);
         if self.dashboard_ui.tempfiles.needs_tick(&snapshot)
@@ -1534,6 +1586,34 @@ mod tests {
     }
 
     #[test]
+    fn timer_runtime_config_survives_stock_key_reuse_and_refreshes_on_replacement() {
+        let timer = |id: Option<&str>, row, count, show_completed_recently| super::Slot {
+            identity: if let Some(id) = id {
+                SlotIdentity::Id { id: id.into(), widget: "timers".into(), occurrence: 0 }
+            } else {
+                SlotIdentity::Position { widget: "timers".into(), row, col: 0, occurrence: 0 }
+            },
+            widget: Widget::Timers(super::ActiveTimersConfig { count, show_completed_recently }),
+            overflow: Default::default(), row, col: 0, row_span: 1, col_span: 1,
+        };
+        let before = [timer(Some("timer card"), 0, 1, true), timer(None, 1, 2, false)];
+        let mut after = [timer(Some("timer card"), 2, 3, false), timer(None, 0, 4, true)];
+        super::retain_timer_runtime_config(&before, &mut after);
+        let config = |slot: &super::Slot| match &slot.widget {
+            Widget::Timers(config) => (config.count, config.show_completed_recently),
+            _ => panic!("expected Timer widget"),
+        };
+        assert_eq!(config(&after[0]), (1, true));
+        assert_eq!(after[0].row, 2);
+        assert_eq!(config(&after[1]), (4, true));
+        assert_eq!(super::timer_recent_limit(&after), Some(4));
+
+        let mut restarted = [timer(Some("timer card"), 2, 3, false)];
+        super::retain_timer_runtime_config(&[], &mut restarted);
+        assert_eq!(config(&restarted[0]), (3, false));
+    }
+
+    #[test]
     fn timer_recent_limit_uses_largest_opted_in_card_and_zero_count_heading() {
         let timer = |count, show_completed_recently| super::Slot {
             identity: SlotIdentity::Position { widget: "timers".into(), row: 0, col: 0, occurrence: 0 },
@@ -1576,7 +1656,7 @@ mod tests {
         let path = dir.path().join("dashboard.json");
         let mut settings = multi_launcher::settings::DashboardSettings::default();
         settings.config_path = Some(path.to_string_lossy().into_owned());
-        let source = Source::start(settings, true, Arc::new(HashWakeSignal::default()));
+        let source = Source::start(settings, true, dir.path().join("clipboard_history.json"), Arc::new(HashWakeSignal::default()));
         source.shutdown();
         assert!(!source.active.load(std::sync::atomic::Ordering::Acquire));
         assert!(source.worker.lock().unwrap().is_none());
@@ -1590,7 +1670,7 @@ mod tests {
         std::fs::write(&path, br#"{"slots":[{"widget":"timers","row":0,"col":0}]}"#).unwrap();
         let mut settings = multi_launcher::settings::DashboardSettings::default();
         settings.config_path = Some(path.to_string_lossy().into_owned());
-        let source = Source::start(settings, true, Arc::new(HashWakeSignal::default()));
+        let source = Source::start(settings, true, dir.path().join("clipboard_history.json"), Arc::new(HashWakeSignal::default()));
         let wait = |predicate: &dyn Fn(&super::Snapshot) -> bool| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
@@ -1634,7 +1714,7 @@ mod tests {
         let path = dir.path().join("new-parent").join("dashboard.json");
         let mut settings = multi_launcher::settings::DashboardSettings::default();
         settings.config_path = Some(path.to_string_lossy().into_owned());
-        let source = Source::start(settings, true, Arc::new(HashWakeSignal::default()));
+        let source = Source::start(settings, true, dir.path().join("clipboard_history.json"), Arc::new(HashWakeSignal::default()));
         let wait = |predicate: &dyn Fn(&super::Snapshot) -> bool| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {

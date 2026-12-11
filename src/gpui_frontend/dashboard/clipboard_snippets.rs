@@ -67,7 +67,7 @@ impl RootWindow {
         }
         let theme = appearance::current(cx);
         let metrics = theme.metrics;
-        let mut card = div().id("dashboard-clipboard-snippets").flex().flex_col().items_start()
+        let mut card = div().id("dashboard-clipboard-snippets").flex_shrink_0().flex().flex_col().items_start()
             .gap(px(metrics.item_spacing_y)).pt(px(metrics.item_spacing_y))
             .border_t_1().border_color(appearance::to_hsla(theme.palette.control_border))
             .child(Label::new("Snippets").text_size(px(metrics.body_text_size)));

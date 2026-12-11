@@ -276,7 +276,7 @@ pub(super) fn sync_floating_mount(
         root.timer_finished.update_focus_origin(focus_origin);
     }
     let Some(mount) = root.timer_finished.mount() else {
-        root.floating_workspace.retire(KEY);
+        root.floating_workspace.unmount(KEY);
         return;
     };
     if !root.floating_workspace.is_mounted(KEY, mount) {
@@ -542,7 +542,7 @@ fn dismiss(
     let owned_focus = root.timer_finished.owns_focus(window, cx);
     if root.timer_finished.dismiss(revision) {
         let focus_origin = root.timer_finished.take_focus_origin();
-        root.floating_workspace.retire(KEY);
+        root.floating_workspace.unmount(KEY);
         if owned_focus {
             restore_focus_after_dismiss(root, focus_origin, window, cx);
         }

@@ -45,7 +45,7 @@ pub fn snippet_widget_action(snippet: &SnippetEntry) -> WidgetAction {
     }
 }
 
-fn clipboard_history_widget_action(index: usize) -> WidgetAction {
+pub fn clipboard_history_widget_action(index: usize) -> WidgetAction {
     WidgetAction {
         action: Action {
             label: "Copy from clipboard history".into(),

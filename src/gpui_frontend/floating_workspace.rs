@@ -63,6 +63,7 @@ pub(super) enum FloatingWindowKey {
     ZipExtractor,
     FilePreview,
     TimerFinished,
+    SnippetFill,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -182,6 +183,7 @@ struct FloatingWindowState {
     preferred_size: Option<PreferredWindowSize>,
     automatic_size: Option<PreferredWindowSize>,
     client_rect: Option<FloatingRect>,
+    initial_client_sibling: Option<(FloatingWindowKey, MountIdentity)>,
     stack_order: u64,
 }
 
@@ -217,6 +219,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::TempfileCreate
                 | FloatingWindowKey::DashboardEditor
                 | FloatingWindowKey::TimerFinished
+                | FloatingWindowKey::SnippetFill
         )
     }
 
@@ -242,6 +245,24 @@ impl FloatingWorkspace {
         self.fit_client_window_rect(key, preferred, None, title)
     }
 
+    pub fn fit_dashboard_editor_client_window(
+        &mut self,
+        automatic: Option<PreferredWindowSize>,
+        fallback: PreferredWindowSize,
+        compact_title: Option<PreferredWindowSize>,
+    ) -> Option<FittedFloatingRect> {
+        let key = FloatingWindowKey::DashboardEditor;
+        let index = self.window_index(key)?;
+        if let Some(automatic) = automatic {
+            // Keep the un-clamped content request separate from explicit
+            // pointer/keyboard/remembered size and compact title geometry.
+            self.windows[index].automatic_size = Some(automatic);
+            self.settle_dashboard_editor_initial_beside(index, automatic);
+        }
+        let preferred = self.preferred_size(key, fallback);
+        self.fit_client_window_with_compact_title(key, preferred, compact_title)
+    }
+
     fn fit_client_window_rect(
         &mut self,
         key: FloatingWindowKey,
@@ -260,6 +281,10 @@ impl FloatingWorkspace {
             let (x, y) = match key {
                 FloatingWindowKey::PluginEditor => (0.0, 16.0),
                 FloatingWindowKey::MouseGestureSettings => (16.0, 16.0),
+                FloatingWindowKey::SnippetFill => (
+                    (available.width - preferred.width).max(0.0) / 2.0,
+                    (available.height - preferred.height).max(0.0) / 2.0,
+                ),
                 FloatingWindowKey::TimerFinished => {
                     let initial = (16.0, 16.0);
                     let plugin = self.windows.iter().find(|window| {
@@ -362,22 +387,56 @@ impl FloatingWorkspace {
         sibling: FloatingWindowKey,
         preferred: PreferredWindowSize,
     ) {
+        let initial = self.window_index(key).is_none();
+        let sibling_state = initial.then(|| self.window_index(sibling)).flatten()
+            .map(|index| self.windows[index]);
         let placement = (|| {
-            if self.window_index(key).is_some() {
-                return None;
-            }
             let viewport = self.client_viewport_for(key)?;
-            let sibling = &self.windows[self.window_index(sibling)?];
-            sibling.mount?;
-            let (x, y) = adjacent_right_position(sibling.client_rect?, preferred, viewport, 16.0)?;
+            let state = sibling_state?;
+            state.mount?;
+            let (x, y) = adjacent_right_position(state.client_rect?, preferred, viewport, 16.0)?;
             Some(FloatingRect { x, y, width: preferred.width, height: preferred.height })
         })();
         self.mount_at_initial_position(key, mount, placement.map(|rect| (rect.x, rect.y)));
-        if let Some(rect) = placement
-            && let Some(index) = self.window_index(key)
-        {
-            self.windows[index].client_rect = Some(rect);
+        if initial && let Some(index) = self.window_index(key) {
+            self.windows[index].client_rect = placement;
+            if key == FloatingWindowKey::DashboardEditor {
+                self.windows[index].initial_client_sibling = sibling_state
+                    .and_then(|state| state.mount.map(|mount| (sibling, mount)));
+            }
         }
+    }
+
+    fn settle_dashboard_editor_initial_beside(&mut self, index: usize, automatic: PreferredWindowSize) {
+        let key = FloatingWindowKey::DashboardEditor;
+        if self.pointer_capture.is_some_and(|capture| capture.payload.window == key) {
+            return;
+        }
+        let Some((sibling, mount)) = self.windows[index].initial_client_sibling.take() else {
+            return;
+        };
+        if self.windows[index].preferred_size.is_some() || !self.is_mounted(sibling, mount) {
+            return;
+        }
+        let Some(available) = self.client_viewport_for(key) else { return; };
+        let Some(rect) = self.window_index(sibling).and_then(|index| self.windows[index].client_rect) else {
+            return;
+        };
+        let below = rect.y + rect.height + 16.0;
+        let beside = adjacent_right_position(rect, automatic, available, 16.0);
+        let (x, y) = beside.unwrap_or_else(|| {
+            if below + automatic.height <= available.height {
+                (rect.x, below)
+            } else {
+                automatic_client_position(available, self.windows.iter().filter_map(|window| {
+                    (window.key != key && window.mount.is_some()).then_some(window.client_rect).flatten()
+                }))
+            }
+        });
+        let state = &mut self.windows[index];
+        state.x = x;
+        state.y = y;
+        state.client_rect = Some(FloatingRect { x, y, width: automatic.width, height: automatic.height });
     }
 
     fn update_mount(
@@ -401,6 +460,7 @@ impl FloatingWorkspace {
                 preferred_size: None,
                 automatic_size: None,
                 client_rect: None,
+                initial_client_sibling: None,
                 stack_order: 0,
             });
             self.windows.len() - 1
@@ -410,6 +470,7 @@ impl FloatingWorkspace {
             return false;
         }
         self.clear_capture_for(key);
+        self.windows[index].initial_client_sibling = None;
         self.windows[index].mount = Some(mount);
         true
     }
@@ -550,7 +611,12 @@ impl FloatingWorkspace {
         fallback: PreferredWindowSize,
     ) -> PreferredWindowSize {
         self.window_index(key)
-            .and_then(|index| self.windows[index].preferred_size)
+            .and_then(|index| {
+                let state = &self.windows[index];
+                state.preferred_size.or_else(|| {
+                    (key == FloatingWindowKey::DashboardEditor).then_some(state.automatic_size).flatten()
+                })
+            })
             .unwrap_or(fallback)
     }
 
@@ -748,6 +814,7 @@ impl FloatingWorkspace {
         );
         self.windows[index].x = fitted.x;
         self.windows[index].y = fitted.y;
+        self.windows[index].initial_client_sibling = None;
         true
     }
 
@@ -1021,9 +1088,98 @@ mod tests {
         let below = workspace.fit_client_window(alert, alert_size, None).unwrap().fitted;
         assert_eq!((below.x, below.y), (16.0, 472.0));
         assert_eq!(workspace.focused_window(), Some(plugin));
+        workspace.unmount(alert);
+        assert!(!workspace.is_mounted(alert, mount(3)));
+        assert_eq!(workspace.focused_window(), Some(plugin));
         workspace.retire(plugin);
         workspace.mount_preserving_focus(alert, mount(4));
         assert_eq!(workspace.fit_client_window(alert, alert_size, None).unwrap().fitted, below);
+        workspace.set_client_viewport(AppliedWindowSize { width: 600.0, height: 320.0 });
+        let smaller = workspace.fit_client_window(alert, alert_size, None).unwrap();
+        assert!(smaller.fitted.y < below.y);
+        assert_eq!(smaller.requested.y, below.y);
+        workspace.set_client_viewport(viewport);
+        assert_eq!(workspace.fit_client_window(alert, alert_size, None).unwrap().fitted, below);
+    }
+
+    #[test]
+    fn dashboard_attached_auto_width_yields_to_explicit_resize_and_survives_fit() {
+        let key = FloatingWindowKey::DashboardEditor;
+        let wide = AppliedWindowSize { width: 1516.0, height: 906.0 };
+        let narrow = AppliedWindowSize { width: 330.0, height: 530.0 };
+        let empty = PreferredWindowSize { width: 340.0, height: 420.0 };
+        let populated = PreferredWindowSize { width: 508.0, height: 420.0 };
+        let title = PreferredWindowSize { width: 223.0, height: 43.0 };
+        let explicit = PreferredWindowSize { width: 470.0, height: 400.0 };
+        let mut space = FloatingWorkspace::default();
+        space.set_client_viewport(wide);
+        space.mount(key, mount(1));
+        assert_eq!(space.fit_dashboard_editor_client_window(Some(empty), empty, None).unwrap().fitted.width, 340.0);
+        assert_eq!(space.fit_dashboard_editor_client_window(Some(populated), empty, None).unwrap().fitted.width, 508.0);
+        assert_eq!(space.preferred_size(key, empty), populated);
+        assert!(!space.has_explicit_size(key));
+        space.set_client_viewport(narrow);
+        assert_eq!(space.fit_dashboard_editor_client_window(None, empty, None).unwrap().fitted.width, 330.0);
+        assert_eq!(space.fit_dashboard_editor_client_window(None, empty, Some(title)).unwrap().fitted.width, 223.0);
+        assert_eq!(space.preferred_size(key, empty), populated);
+        space.set_preferred_size(key, explicit);
+        space.unmount(key);
+        space.mount(key, mount(2));
+        space.set_client_viewport(wide);
+        assert_eq!(space.fit_dashboard_editor_client_window(Some(empty), empty, None).unwrap().fitted.width, 470.0);
+        assert_eq!(space.preferred_size(key, empty), explicit);
+    }
+
+    #[test]
+    fn dashboard_attached_initial_beside_checks_loaded_width_without_moving_retained_origin() {
+        let editor = FloatingWindowKey::DashboardEditor;
+        let settings = FloatingWindowKey::Settings;
+        let medium = AppliedWindowSize { width: 1100.0, height: 906.0 };
+        let settings_size = PreferredWindowSize { width: 640.0, height: 420.0 };
+        let loading = PreferredWindowSize { width: 340.0, height: 420.0 };
+        let loaded = PreferredWindowSize { width: 508.0, height: 420.0 };
+        let mut space = FloatingWorkspace::default();
+        space.set_client_viewport(medium);
+        space.mount(settings, mount(1));
+        let sibling = space.fit_client_window(settings, settings_size, None).unwrap().fitted;
+        space.mount_client_beside(editor, mount(2), settings, loading);
+        let initial = space.fit_dashboard_editor_client_window(None, loading, None).unwrap();
+        assert_eq!(initial.fitted.x, sibling.x + sibling.width + 16.0);
+        let settled = space.fit_dashboard_editor_client_window(Some(loaded), loading, None).unwrap();
+        assert_eq!((settled.fitted.x, settled.fitted.y), (sibling.x, sibling.y + sibling.height + 16.0));
+        space.unmount(editor);
+        space.mount_client_beside(editor, mount(3), settings, loading);
+        let reopened = space.fit_dashboard_editor_client_window(Some(loading), loading, None).unwrap();
+        assert_eq!((reopened.fitted.x, reopened.fitted.y), (settled.fitted.x, settled.fitted.y));
+
+        let mut moved = FloatingWorkspace::default();
+        moved.set_client_viewport(medium);
+        moved.mount(settings, mount(1));
+        moved.fit_client_window(settings, settings_size, None).unwrap();
+        moved.mount_client_beside(editor, mount(2), settings, loading);
+        let start = moved.fit_dashboard_editor_client_window(None, loading, None).unwrap();
+        let capture = moved.reserve_capture(editor, mount(2), PointerKind::Move).unwrap();
+        assert!(moved.begin_capture(capture, start.fitted.x, start.fitted.y, start));
+        assert!(moved.update_move(capture, 260.0, 100.0, medium));
+        let retained = moved.fit_dashboard_editor_client_window(Some(loaded), loading, None).unwrap();
+        assert_eq!((retained.fitted.x, retained.fitted.y), (260.0, 100.0));
+    }
+
+    #[test]
+    fn snippet_fill_client_frame_centers_and_keeps_its_size_preference() {
+        let key = FloatingWindowKey::SnippetFill;
+        let full = AppliedWindowSize { width: 1516.0, height: 906.0 };
+        let short = AppliedWindowSize { width: 450.0, height: 500.0 };
+        let default = PreferredWindowSize { width: 620.0, height: 700.0 };
+        let mut space = FloatingWorkspace::default();
+        space.set_client_viewport(full);
+        space.mount(key, mount(1));
+        let frame = space.fit_client_window(key, default, None).unwrap();
+        assert_eq!((frame.fitted.x, frame.fitted.y), (448.0, 103.0));
+        space.set_client_viewport(short);
+        let clamped = space.fit_client_window(key, default, None).unwrap();
+        assert_eq!((clamped.fitted.width, clamped.fitted.height), (450.0, 500.0));
+        assert_eq!(space.preferred_size(key, default), default);
     }
 
     #[test]

@@ -247,6 +247,15 @@ pub enum RecentCommandsProperty {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum ClipboardSnippetsProperty {
+    Materialize,
+    ClipboardCount(usize),
+    SnippetCount(usize),
+    ShowSystem(bool),
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum TimersProperty {
     Materialize,
     Count(usize),
@@ -480,6 +489,47 @@ impl DashboardDraft {
         if slot.slot.settings == settings {
             return Ok(false);
         }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_clipboard_snippets_property(
+        &mut self, token: SlotToken, expected: &SlotConfig, property: ClipboardSnippetsProperty,
+    ) -> anyhow::Result<bool> {
+        use crate::dashboard::widgets::ClipboardSnippetsConfig;
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "clipboard_snippets", "Clipboard and Snippets slot changed");
+        let updated = if matches!(property, ClipboardSnippetsProperty::Reset) {
+            to_raw_value(&ClipboardSnippetsConfig::default())?
+        } else {
+            let (mut config, mut raw) = match slot.raw.get("settings", 6) {
+                None => (ClipboardSnippetsConfig::default(), RawObject::new()),
+                Some(value) if value.get().trim() == "null" => (ClipboardSnippetsConfig::default(), RawObject::new()),
+                Some(value) => (serde_json::from_value(slot.slot.settings.clone())?, unique_object(value.get().as_bytes())?),
+            };
+            match property {
+                ClipboardSnippetsProperty::Materialize => {}
+                ClipboardSnippetsProperty::ClipboardCount(count) => {
+                    anyhow::ensure!((1..=50).contains(&count), "Show between 1 and 50 clipboard items.");
+                    config.clipboard_count = count;
+                }
+                ClipboardSnippetsProperty::SnippetCount(count) => {
+                    anyhow::ensure!(count <= 50, "Show between 0 and 50 snippets.");
+                    config.snippet_count = count;
+                }
+                ClipboardSnippetsProperty::ShowSystem(show) => config.show_system = show,
+                ClipboardSnippetsProperty::Reset => unreachable!(),
+            }
+            raw.insert("clipboard_count".into(), to_raw_value(&config.clipboard_count)?);
+            raw.insert("snippet_count".into(), to_raw_value(&config.snippet_count)?);
+            raw.insert("show_system".into(), to_raw_value(&config.show_system)?);
+            to_raw_value(&raw)?
+        };
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings { return Ok(false); }
         slot.slot.settings = settings;
         slot.raw.set("settings", 6, Some(updated), &slot_defaults());
         self.slots_changed = true;
@@ -1259,7 +1309,40 @@ impl DashboardDraft {
 mod tests {
     use super::{DashboardDraft, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
     use super::DashboardPlacementProblem;
-    use super::TimersProperty;
+    use super::{ClipboardSnippetsProperty, TimersProperty};
+
+    #[test]
+    fn dashboard_clipboard_snippets_materializes_and_preserves_exact_settings() {
+        use ClipboardSnippetsProperty as Prop;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let source = br#"{"slots":[{"widget":"clipboard_snippets","row":0,"col":0},{"widget":"clipboard_snippets","row":1,"col":0,"settings":null},{"widget":"clipboard_snippets","row":2,"col":0,"settings":{"opaque":[1,2]}}]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        for (index, show) in [(0, true), (1, true), (2, false)] {
+            let (token, expected) = (draft.slots()[index].token, draft.slots()[index].slot.clone());
+            assert!(draft.set_clipboard_snippets_property(token, &expected, Prop::Materialize).unwrap());
+            assert_eq!(draft.slots()[index].slot.settings["clipboard_count"], 5);
+            assert_eq!(draft.slots()[index].slot.settings["snippet_count"], 3);
+            assert_eq!(draft.slots()[index].slot.settings["show_system"], show);
+        }
+        let sibling_raw = draft.slots()[1].raw.raw().unwrap();
+        let (token, expected) = (draft.slots()[2].token, draft.slots()[2].slot.clone());
+        assert!(draft.set_clipboard_snippets_property(token, &expected, Prop::ClipboardCount(0)).is_err());
+        assert!(draft.set_clipboard_snippets_property(token, &expected, Prop::SnippetCount(51)).is_err());
+        assert!(draft.set_clipboard_snippets_property(token, &expected, Prop::SnippetCount(0)).unwrap());
+        assert!(draft.set_clipboard_snippets_property(token, &expected, Prop::Reset).is_err());
+        let expected = draft.slots()[2].slot.clone();
+        assert_eq!(expected.settings["opaque"], serde_json::json!([1,2]));
+        assert_eq!(expected.settings["snippet_count"], 0);
+        assert!(draft.set_clipboard_snippets_property(token, &expected, Prop::ShowSystem(true)).unwrap());
+        let expected = draft.slots()[2].slot.clone();
+        assert_eq!(expected.settings["show_system"], true);
+        assert!(draft.set_clipboard_snippets_property(token, &expected, Prop::Reset).unwrap());
+        assert_eq!(draft.slots()[2].slot.settings, serde_json::json!({"clipboard_count":5,"snippet_count":3,"show_system":true}));
+        assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), sibling_raw.get());
+        draft.save(|| true).unwrap();
+    }
     use crate::dashboard::widgets::{NoteOpenMode, PinnedLayout, TodoSort, TodoStatusFilter, WidgetRegistry};
     use crate::dashboard::config::GridConfig;
     use crate::dashboard::placement::{Placement, PlacementError, PlacementOutcome, SplitDirection};

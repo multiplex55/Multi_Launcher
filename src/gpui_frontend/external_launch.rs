@@ -682,6 +682,7 @@ pub(super) enum RunCommand {
     WindowClose(multi_launcher::window_close::CheckedWindowClose),
     Calculator(super::calculator_search::ScalarResult),
     CalculatorHistory(super::calculator_search::HistoryResult),
+    DashboardClipboardCopy { origin: super::dashboard::ClipboardHistoryCopyOrigin, guard: OmniGuard },
     ClipboardUndo(Arc<dyn Fn() -> bool + Send + Sync>, Arc<std::sync::atomic::AtomicBool>),
     ClipboardExecute {
         intent: multi_launcher::clipboard_modify::parser::ClipboardModifyIntent,
@@ -847,6 +848,7 @@ impl Request {
     fn dashboard_query_override(&self) -> Option<&str> {
         let from_dashboard_card = match &self.command {
             RunCommand::DashboardTimer { operation, .. } => return Some(operation.query()),
+            RunCommand::DashboardClipboardCopy { .. } => return Some("cb list"),
             RunCommand::SnippetRun { dashboard: Some(_), history_query, .. } => return Some(history_query),
             RunCommand::HistoryReplay { receipt, dashboard: Some(_), .. } => return Some(&receipt.entry.query),
             RunCommand::DashboardPinnedDocument { .. } => true,
@@ -1045,7 +1047,7 @@ impl ExternalLaunch {
         stamp: Stamp,
         request: &Request,
     ) -> Option<u64> {
-        let clipboard = matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. });
+        let clipboard = matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. });
         if self.pending.is_some()
             || request.query != stamp.query
             || (clipboard && self.clipboard_effect_pending())
@@ -1061,15 +1063,15 @@ impl ExternalLaunch {
             stamp,
             permit,
             window_catalog: matches!(&request.command, RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_)),
-            clipboard_effect: matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. }),
-            clipboard_lease: match &request.command { RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } => Some(lease.clone()), _ => None },
+            clipboard_effect: matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }),
+            clipboard_lease: match &request.command { RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } => Some(lease.clone()), RunCommand::DashboardClipboardCopy { guard, .. } => Some(guard.lease.clone()), _ => None },
             focus_guard: None,
             query_guard: None,
             snippet_effect: matches!(&request.command, RunCommand::SnippetRun { .. }),
-            omni_lease: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::DashboardPinnedDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
+            omni_lease: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::DashboardPinnedDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
             omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
-            omni_gate: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::DashboardPinnedDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
-            query_retire_lease: matches!(&request.command, RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::HistoryClear { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
+            omni_gate: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::DashboardPinnedDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
+            query_retire_lease: matches!(&request.command, RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
             shell_handoff: matches!(&request.command, RunCommand::DashboardPinnedDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                 || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable),
             history_effect: matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. }),
@@ -1648,6 +1650,27 @@ fn execute_request(
             };
             Err(CommandError::new(domain, message.clone()).with_gui_failure_policy())
         }
+        RunCommand::DashboardClipboardCopy { origin, guard } => {
+            use multi_launcher::plugins::clipboard::GuardedHistoryOutcome;
+            let exact = multi_launcher::dashboard::widgets::clipboard_history_widget_action(origin.index());
+            if request.action != exact.action || request.source != ActivationSource::Dashboard {
+                return Err(CommandError::new("clipboard", "Invalid checked Dashboard clipboard copy"));
+            }
+            let current = || guard.current() && origin.current();
+            let effect = match origin.copy(&multi_launcher::clipboard_modify::clipboard::ArboardClipboardBackend, &current) {
+                GuardedHistoryOutcome::Updated => Ok(()),
+                GuardedHistoryOutcome::Conflict | GuardedHistoryOutcome::Stale => Err(anyhow::anyhow!("Clipboard history changed. Choose the current row again.")),
+                GuardedHistoryOutcome::Unreadable | GuardedHistoryOutcome::Failed => Err(anyhow::anyhow!("Clipboard history could not be copied.")),
+            };
+            CommandBus.complete_checked_dashboard_clipboard_copy(
+                origin.index(), &request.action,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                }, effect,
+            )
+        }
         RunCommand::ClipboardUndo(current, _) => {
             clipboard_undo_outcome(multi_launcher::clipboard_modify::runtime::clipboard_service().undo_checked(current.as_ref()))
         }
@@ -1734,7 +1757,7 @@ pub(super) fn run(request: &Request) -> WorkerResult {
         settings: request.settings.clone(),
         association: match &request.command {
             RunCommand::External { association, .. } => *association,
-        RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::HistoryReplay { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::SnippetUpsert { .. } => None,
+        RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::HistoryReplay { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetUpsert { .. } => None,
         },
         query: request.query.clone(),
     };
@@ -1875,6 +1898,33 @@ impl RootWindow {
         }, query, ActivationSource::Dashboard, None, window, cx);
     }
 
+    pub(super) fn start_dashboard_clipboard_copy(
+        &mut self, action: Action, origin: super::dashboard::ClipboardHistoryCopyOrigin,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.clipboard_modify_startup.pending
+            || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
+            || self.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open)
+            || window.has_active_dialog(cx)
+            || !self.dashboard_clipboard_history_origin_current(&origin, window, cx)
+            || !origin.current()
+        {
+            return;
+        }
+        let Some(native) = self.native_window else { return; };
+        let guard = OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)),
+            lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()),
+            visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            native,
+            admission: self.restart_admission.clone(),
+        };
+        let query = self.query.read(cx).value().to_string();
+        self.start_run(action, RunCommand::DashboardClipboardCopy { origin, guard }, query, ActivationSource::Dashboard, None, window, cx);
+    }
+
     fn settle_snippet_lane(&mut self, cx: &mut Context<Self>) {
         if self.launcher_search_error.as_deref() == Some(super::clipboard_modify_view::LAUNCHER_EFFECT_WAIT) {
             self.launcher_search_error = None;
@@ -1977,10 +2027,6 @@ impl RootWindow {
                     let view = cx.new(|cx| super::snippet_fill::SnippetFill::new(session, receipt.request, root_weak, return_focus, window, cx));
                     view.update(cx, |view, cx| view.focus_initial(window, cx));
                     root.snippet_fill = Some(view);
-                    let id = window.window_handle().window_id();
-                    let history = root.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-                    root.root_scroll.scroll_to_top_of_item(root.clipboard_scroll_item(id, cx)
-                        + usize::from(history));
                     cx.notify();
                 });
             });
@@ -2632,11 +2678,11 @@ impl RootWindow {
                 pending.query_guard = Some(guard);
             }
         }
-        if let RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::DashboardPinnedDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } = &request.command {
+        if let RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::DashboardPinnedDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } = &request.command {
             if let Some(focus) = window.focused(cx) {
                 let lease = guard.lease.clone();
                 let effect_gate = guard.effect_gate.clone();
-                let strict_focus = matches!(&request.command, RunCommand::CalendarJump { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileClear { .. });
+                let strict_focus = matches!(&request.command, RunCommand::CalendarJump { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileClear { .. });
                 let shell_focus = matches!(&request.command, RunCommand::DashboardPinnedDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                     || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable);
                 let native = guard.native;
@@ -2651,12 +2697,12 @@ impl RootWindow {
                 }
             } else { guard.effect_gate.revoke_pending(); guard.lease.store(false, Ordering::Release); }
         }
-        if matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. }) {
+        if matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }) {
             if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, cx| { view.retire_read_for_effect(); cx.notify(); }); }
         } else {
             self.query_history.reset();
         }
-        if matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. } | RunCommand::SnippetUpsert { .. }) {
+        if matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. } | RunCommand::SnippetUpsert { .. }) {
             let root = cx.entity().downgrade();
             window.defer(cx, move |window, app| {
                 let _ = root.update(app, |root, cx| {
@@ -2690,6 +2736,9 @@ impl RootWindow {
                                         && root.tempfile_clear.claimed(*serial, &guard.lease)
                                         && origin.current(root, &request.query, &request.action, window, cx)
                                 }
+                                RunCommand::DashboardClipboardCopy { origin, guard } => guard.current()
+                                    && !window.has_active_dialog(cx) && origin.current()
+                                    && root.dashboard_clipboard_history_origin_current(origin, window, cx),
                                 RunCommand::DashboardTimer { session, origin, guard, .. } => guard.current()
                                     && root.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
                                     && !window.has_active_dialog(cx)
@@ -2756,7 +2805,7 @@ impl RootWindow {
         window_handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::GestureExternal { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
+        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::DashboardPinnedDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::GestureExternal { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
         let tempfile_clear_owner = match &request.command {
             RunCommand::TempfileClear { serial, guard, .. } => Some((*serial, guard.lease.clone())),
             _ => None,
@@ -2809,10 +2858,10 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(&receipt.request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. }) && self.launcher_search_error.as_deref() == Some(super::clipboard_modify_view::LAUNCHER_EFFECT_WAIT) {
+        if matches!(&receipt.request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }) && self.launcher_search_error.as_deref() == Some(super::clipboard_modify_view::LAUNCHER_EFFECT_WAIT) {
             self.launcher_search_error = None;
         }
-        if matches!(&receipt.request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. }) {
+        if matches!(&receipt.request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }) {
             if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, cx| view.launcher_effect_settled(cx)); }
         }
         if self.restart_status.as_deref() == Some(CLOSE_STATUS) {
@@ -2914,6 +2963,8 @@ impl RootWindow {
                     && window.is_window_active()
             }
             RunCommand::TimerCreate { guard, .. } => guard.current() && window.is_window_active(),
+            RunCommand::DashboardClipboardCopy { guard, origin } => guard.current()
+                && !window.has_active_dialog(cx) && self.dashboard_clipboard_history_origin_current(origin, window, cx),
             RunCommand::DashboardTimer { session, origin, guard, .. } => guard.current()
                 && self.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
                 && !window.has_active_dialog(cx)
@@ -3012,7 +3063,7 @@ impl RootWindow {
         let query_to_apply = match receipt.result.outcome.as_ref().ok().map(|outcome| &outcome.query) {
             Some(multi_launcher::commands::QueryPolicy::Set(query)) => Some(query.as_str()),
             _ if receipt.result.outcome.is_err()
-                && matches!(&receipt.request.command, RunCommand::DashboardPinnedDocument { .. } | RunCommand::DashboardTimer { .. } | RunCommand::SnippetRun { dashboard: Some(_), .. }) => None,
+                && matches!(&receipt.request.command, RunCommand::DashboardPinnedDocument { .. } | RunCommand::DashboardTimer { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetRun { dashboard: Some(_), .. }) => None,
             _ => receipt.request.dashboard_query_override(),
         };
         if let Some(query) = query_to_apply {
@@ -3184,7 +3235,7 @@ impl RootWindow {
                         self.query.update(cx, |input, cx| input.set_selected_range(len..len, cx));
                     }
                 }
-                if settings.show_inline_errors || matches!(&receipt.request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. }) {
+                if settings.show_inline_errors || matches!(&receipt.request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }) {
                     if changed_query.is_some() { deferred_inline = Some(error.message.clone()); }
                     else { self.launcher_search_error = Some(error.message.clone()); }
                 }
