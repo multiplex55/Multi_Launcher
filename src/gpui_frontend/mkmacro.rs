@@ -920,6 +920,9 @@ impl Manager {
         let Child::Editor { step, .. } = preview.origin else {
             return;
         };
+        if !preview.matches(self.selected, self.child) {
+            return;
+        }
         let Some(item) = self.selected_mut() else {
             return;
         };
@@ -945,8 +948,16 @@ impl Manager {
                 action: payload,
             };
             settings.apply(&mut new_step);
+            let added_index = item.steps.len();
             item.steps.push(new_step);
             repair_ids(&mut self.draft);
+            // ID repair assigns the appended row's stable identity without
+            // moving it. Select that exact row, not an equal action payload.
+            if let Some(added) = self.selected().and_then(|item| item.steps.get(added_index))
+                && added.id != 0
+            {
+                self.step_selection = Some((preview.macro_id, added.id));
+            }
         }
         self.step_table_epoch = Arc::new(());
         self.dismiss_child(cx);
@@ -1474,8 +1485,8 @@ impl Manager {
                     "Mouse Click",
                     format!("{:?} × {}", payload.button, payload.clicks),
                 ),
-                action @ MkAction::MouseMove(_) => (
-                    "Mouse Move",
+                action @ (MkAction::MouseMove(_) | MkAction::MouseDrag(_) | MkAction::MouseDown(_) | MkAction::MouseUp(_)) => (
+                    multi_launcher::gui::mkmacro_dialog::action_catalog::action_name(action),
                     multi_launcher::gui::mkmacro_dialog::action_catalog::action_details(action),
                 ),
                 MkAction::MouseScroll { axis, i32_delta } => {

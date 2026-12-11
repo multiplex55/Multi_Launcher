@@ -102,6 +102,13 @@ enum FieldFocus {
     Comment,
 }
 
+#[derive(Clone, Copy)]
+enum CoordinateSelector {
+    Click,
+    Move,
+    Drag(action_draft::DragEndpoint),
+}
+
 enum Action {
     Open(action_draft::Kind),
     Close,
@@ -279,18 +286,16 @@ impl Pane {
     }
 
     fn observe_click_matcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use action_draft::{CLICK_REGEX, CLICK_TITLE, ClickTarget};
+        use action_draft::{CLICK_REGEX, CLICK_TITLE, COORDINATE_FIELD_COUNT, ClickTarget};
 
-        let Some(editor) = self
-            .editor
-            .as_ref()
-            .filter(|editor| editor.payload.coordinate_target().is_some())
-        else {
-            return;
-        };
-        self.click_matcher_observers = [(CLICK_TITLE, CLICK_REGEX), (CLICK_REGEX, CLICK_TITLE)]
-            .into_iter()
-            .map(|(index, other)| {
+        let Some(editor) = &self.editor else { return; };
+        self.click_matcher_observers = [0, COORDINATE_FIELD_COUNT].into_iter()
+            .filter(|&start| editor.payload.coordinate_target_at(start).is_some())
+            .flat_map(|start| [
+                (start, start + CLICK_TITLE, start + CLICK_REGEX),
+                (start, start + CLICK_REGEX, start + CLICK_TITLE),
+            ])
+            .map(|(start, index, other)| {
                 cx.subscribe_in(
                     &editor.fields[index],
                     window,
@@ -305,7 +310,7 @@ impl Pane {
                             return;
                         };
                         if source.entity_id() != editor.fields[index].entity_id()
-                            || editor.payload.coordinate_target()
+                            || editor.payload.coordinate_target_at(start)
                                 != Some(ClickTarget::MatchedWindow)
                         {
                             return;
@@ -1103,7 +1108,7 @@ impl Pane {
                 .id("mkmacro-click-retained-target")
                 .into_any_element()
         } else {
-            self.coordinate_target_choices(target, enabled, false, cx)
+            self.coordinate_target_choices(target, enabled, CoordinateSelector::Click, cx)
         };
         let matcher = (target == ClickTarget::MatchedWindow)
             .then(|| Self::click_matcher_fields(fields, enabled));
@@ -1176,7 +1181,7 @@ impl Pane {
             None
         };
         let selector =
-            selector.unwrap_or_else(|| self.coordinate_target_choices(target, enabled, true, cx));
+            selector.unwrap_or_else(|| self.coordinate_target_choices(target, enabled, CoordinateSelector::Move, cx));
         let matcher = (target == ClickTarget::MatchedWindow)
             .then(|| Self::click_matcher_fields(fields, enabled));
         let point = matches!(
@@ -1253,11 +1258,56 @@ impl Pane {
     }
 
     #[inline(never)]
+    fn mouse_drag_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        use action_draft::{CLICK_COUNT, COORDINATE_FIELD_COUNT, ClickTarget, DragEndpoint, Payload};
+
+        let Some(Editor { payload: Payload::MouseDrag(draft), fields, .. }) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        let mut panel = div().id("mkmacro-drag-fields").flex().flex_col().items_start().gap_2();
+        for (endpoint, label, id) in [
+            (DragEndpoint::Start, "Start", "mkmacro-drag-start"),
+            (DragEndpoint::Destination, "Destination", "mkmacro-drag-destination"),
+        ] {
+            let start = endpoint.fields_start();
+            let values = &fields[start..start + COORDINATE_FIELD_COUNT];
+            let target = draft.target(endpoint);
+            let mut row = div().id(id).flex().flex_col().items_start().gap_1()
+                .child(Label::new(label).id("mkmacro-drag-endpoint-label"));
+            if let Some(retained) = draft.retained_target_label(endpoint) {
+                row = row.child(Label::new(retained).id("mkmacro-drag-retained-target"));
+            } else {
+                row = row.child(self.coordinate_target_choices(
+                    target, enabled, CoordinateSelector::Drag(endpoint), cx,
+                ));
+            }
+            if target == ClickTarget::CurrentPosition {
+                row = row.child(Label::new("Legacy target: Current Position; choose a target to Apply.")
+                    .id("mkmacro-drag-current-position"));
+            }
+            if target == ClickTarget::MatchedWindow {
+                row = row.child(Self::click_matcher_fields(values, enabled));
+            }
+            if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow) {
+                row = row.child(Self::click_point_fields(values, enabled));
+            }
+            panel = panel.child(row);
+        }
+        panel
+            .child(div().flex().items_center().gap(px(6.0))
+                .child(self.mouse_button_choice(&draft.button, enabled, cx))
+                .child(Label::new("Button").id("mkmacro-drag-button-label").text_sm()))
+            .child(Self::click_input(fields, CLICK_COUNT, "Duration (ms)", 100., enabled))
+            .into_any_element()
+    }
+
+    #[inline(never)]
     fn coordinate_target_choices(
         &self,
         target: action_draft::ClickTarget,
         enabled: bool,
-        move_only: bool,
+        selector: CoordinateSelector,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use action_draft::{ClickTarget, Payload};
@@ -1266,37 +1316,43 @@ impl Pane {
             ClickTarget::ActiveWindow,
             ClickTarget::MatchedWindow,
         ];
-        let targets = if move_only {
-            move_targets.as_slice()
-        } else {
-            ClickTarget::ALL.as_slice()
+        let (id, targets) = match selector {
+            CoordinateSelector::Click => ("mkmacro-click-target", ClickTarget::ALL.as_slice()),
+            CoordinateSelector::Move => ("mkmacro-move-target", move_targets.as_slice()),
+            CoordinateSelector::Drag(action_draft::DragEndpoint::Start) =>
+                ("mkmacro-drag-start-target", move_targets.as_slice()),
+            CoordinateSelector::Drag(action_draft::DragEndpoint::Destination) =>
+                ("mkmacro-drag-destination-target", move_targets.as_slice()),
         };
+        let mount = self.mount.clone();
         div()
             .flex()
             .flex_wrap()
             .gap_1()
             .children(targets.into_iter().enumerate().map(|(index, choice)| {
                 let choice = *choice;
-                Button::new((
-                    if move_only {
-                        "mkmacro-move-target"
-                    } else {
-                        "mkmacro-click-target"
-                    },
-                    index,
-                ))
+                let mount = mount.clone();
+                Button::new((id, index))
                 .label(choice.label())
                 .xsmall()
                 .selected(target == choice)
                 .disabled(!enabled)
                 .tab_stop(enabled)
-                .on_click(cx.listener(move |pane, _, _, cx| {
-                    if pane.interactive(cx)
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    if mount.is_current() && mount.matches(&pane.mount)
+                        && pane.in_host(window) && pane.interactive(cx)
+                        && !window.has_active_dialog(cx)
                         && let Some(editor) = pane.editor.as_mut()
                     {
-                        match &mut editor.payload {
-                            Payload::MouseClick { draft, .. } => draft.select_target(choice),
-                            Payload::MouseMove(draft) => draft.select_target(choice),
+                        match (selector, &mut editor.payload) {
+                            (CoordinateSelector::Click, Payload::MouseClick { draft, .. }) => draft.select_target(choice),
+                            (CoordinateSelector::Move, Payload::MouseMove(draft)) => draft.select_target(choice),
+                            (CoordinateSelector::Drag(endpoint), Payload::MouseDrag(draft)) => {
+                                if draft.target(endpoint) != target {
+                                    return;
+                                }
+                                draft.select_target(endpoint, choice);
+                            }
                             _ => return,
                         }
                         editor.error = None;
@@ -1507,6 +1563,8 @@ impl Pane {
                     self.mouse_click_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseMove(_)) {
                     self.mouse_move_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::MouseDrag(_)) {
+                    self.mouse_drag_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseButton { .. }) {
                     self.mouse_button_fields(cx)
                 } else {

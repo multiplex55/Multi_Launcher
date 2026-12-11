@@ -1,6 +1,6 @@
 use super::*;
 use multi_launcher::mkmacro::{
-    MkCoordinateTarget, MkErrorPolicy, MkKey, MkMouseButton, MkMouseMovePayload, MkMousePayload,
+    MkCoordinateTarget, MkErrorPolicy, MkKey, MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload,
     MkMouseScrollAxis, MkPoint, MkRetry, MkStep, MkStepMetadata, MkTextMode, MkTextPayload,
     MkWindowMatcher,
     keyboard::{display_name, key_inventory, key_validation_error},
@@ -68,12 +68,13 @@ pub(super) enum Kind {
     MouseScroll,
     MouseClick,
     MouseMove,
+    MouseDrag,
     MouseDown,
     MouseUp,
 }
 
 impl Kind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -81,6 +82,7 @@ impl Kind {
         Self::Hotkey,
         Self::Text,
         Self::MouseMove,
+        Self::MouseDrag,
         Self::MouseClick,
         Self::MouseDown,
         Self::MouseUp,
@@ -97,6 +99,7 @@ impl Kind {
             Self::MouseScroll => 6,
             Self::MouseClick => 7,
             Self::MouseMove => 8,
+            Self::MouseDrag => 11,
             Self::MouseDown => 9,
             Self::MouseUp => 10,
         }
@@ -112,6 +115,7 @@ impl Kind {
             Self::MouseScroll => "Mouse Scroll",
             Self::MouseClick => "Mouse Click",
             Self::MouseMove => "Mouse Move",
+            Self::MouseDrag => "Mouse Drag",
             Self::MouseDown => "Mouse Down",
             Self::MouseUp => "Mouse Up",
         }
@@ -127,6 +131,7 @@ impl Kind {
             MkAction::MouseScroll { .. } => Some(Self::MouseScroll),
             MkAction::MouseClick(_) => Some(Self::MouseClick),
             MkAction::MouseMove(_) => Some(Self::MouseMove),
+            MkAction::MouseDrag(_) => Some(Self::MouseDrag),
             MkAction::MouseDown(_) => Some(Self::MouseDown),
             MkAction::MouseUp(_) => Some(Self::MouseUp),
             _ => None,
@@ -160,6 +165,12 @@ impl Kind {
                 },
                 duration_ms: 0,
             }),
+            Self::MouseDrag => MkAction::MouseDrag(MkMouseDragPayload {
+                from: MkCoordinateTarget::Screen { point: MkPoint::default() },
+                to: MkCoordinateTarget::Screen { point: MkPoint::default() },
+                button: MkMouseButton::Left,
+                duration_ms: 400,
+            }),
             Self::MouseDown => MkAction::MouseDown(MkMouseButton::Left),
             Self::MouseUp => MkAction::MouseUp(MkMouseButton::Left),
         }
@@ -167,7 +178,7 @@ impl Kind {
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay => "Timing",
-            Self::MouseClick | Self::MouseMove | Self::MouseScroll | Self::MouseDown | Self::MouseUp => "Mouse",
+            Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp => "Mouse",
             Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
         }
     }
@@ -465,6 +476,88 @@ pub(super) enum MouseButtonEdge {
     Up,
 }
 
+pub(super) const COORDINATE_FIELD_COUNT: usize = CLICK_CLASS + 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DragEndpoint {
+    Start,
+    Destination,
+}
+
+impl DragEndpoint {
+    pub fn fields_start(self) -> usize {
+        match self {
+            Self::Start => 0,
+            Self::Destination => COORDINATE_FIELD_COUNT,
+        }
+    }
+}
+
+pub(super) struct MouseDragDraft {
+    start: CoordinateDraft,
+    destination: CoordinateDraft,
+    pub button: MkMouseButton,
+    duration_ms: u64,
+}
+
+impl MouseDragDraft {
+    fn new(payload: &MkMouseDragPayload) -> Self {
+        Self {
+            start: CoordinateDraft::new(&payload.from),
+            destination: CoordinateDraft::new(&payload.to),
+            button: payload.button.clone(),
+            duration_ms: payload.duration_ms,
+        }
+    }
+
+    fn values(&self) -> Vec<String> {
+        let mut fields = self.start.values(self.duration_ms.to_string());
+        fields.extend(self.destination.values(String::new()));
+        fields
+    }
+
+    pub fn target(&self, endpoint: DragEndpoint) -> ClickTarget {
+        self.coordinate(endpoint).target()
+    }
+
+    pub fn retained_target_label(&self, endpoint: DragEndpoint) -> Option<&'static str> {
+        self.coordinate(endpoint).retained_target_label()
+    }
+
+    fn coordinate(&self, endpoint: DragEndpoint) -> &CoordinateDraft {
+        match endpoint {
+            DragEndpoint::Start => &self.start,
+            DragEndpoint::Destination => &self.destination,
+        }
+    }
+
+    pub fn select_target(&mut self, endpoint: DragEndpoint, target: ClickTarget) {
+        match endpoint {
+            DragEndpoint::Start => &mut self.start,
+            DragEndpoint::Destination => &mut self.destination,
+        }.select_target(target, false);
+    }
+
+    fn compose(&self, fields: &[&str]) -> Result<MkAction, &'static str> {
+        if fields.len() != 2 * COORDINATE_FIELD_COUNT {
+            return Err("Mouse Drag fields changed.");
+        }
+        let (start, destination) = fields.split_at(COORDINATE_FIELD_COUNT);
+        let from = self.start.compose_target(start, "Mouse Drag start fields changed.")?;
+        let to = self.destination.compose_target(destination, "Mouse Drag destination fields changed.")?;
+        if matches!(from, MkCoordinateTarget::CurrentPosition)
+            || matches!(to, MkCoordinateTarget::CurrentPosition)
+        {
+            return Err("Choose a supported Start and Destination for Mouse Drag.");
+        }
+        let duration_ms = start[CLICK_COUNT].trim().parse::<u64>()
+            .map_err(|_| "Enter a whole Mouse Drag duration in milliseconds.")?;
+        Ok(MkAction::MouseDrag(MkMouseDragPayload {
+            from, to, button: self.button.clone(), duration_ms,
+        }))
+    }
+}
+
 pub(super) enum Payload {
     Delay {
         original: MkDelayPayload,
@@ -491,6 +584,7 @@ pub(super) enum Payload {
         clicks: u32,
     },
     MouseMove(MouseMoveDraft),
+    MouseDrag(MouseDragDraft),
     MouseButton {
         edge: MouseButtonEdge,
         button: MkMouseButton,
@@ -526,6 +620,7 @@ impl Payload {
                 draft: MouseClickDraft::new(&payload),
             },
             MkAction::MouseMove(payload) => Self::MouseMove(MouseMoveDraft::new(&payload)),
+            MkAction::MouseDrag(payload) => Self::MouseDrag(MouseDragDraft::new(&payload)),
             MkAction::MouseDown(button) => Self::MouseButton { edge: MouseButtonEdge::Down, button },
             MkAction::MouseUp(button) => Self::MouseButton { edge: MouseButtonEdge::Up, button },
             _ => return None,
@@ -554,6 +649,7 @@ impl Payload {
             Self::Text(_) => Vec::new(),
             Self::MouseClick { draft, clicks } => draft.values(*clicks),
             Self::MouseMove(draft) => draft.values(),
+            Self::MouseDrag(draft) => draft.values(),
             Self::MouseButton { .. } => Vec::new(),
         }
     }
@@ -580,7 +676,8 @@ impl Payload {
                     | Kind::MouseClick
                     | Kind::MouseDown
                     | Kind::MouseUp
-                    | Kind::MouseMove => {
+                    | Kind::MouseMove
+                    | Kind::MouseDrag => {
                         return Err("The action type changed.");
                     }
                 })
@@ -607,6 +704,7 @@ impl Payload {
             Self::Text(_) => Err("The Text editor is unavailable."),
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
+            Self::MouseDrag(draft) => draft.compose(fields),
             Self::MouseButton { edge, button } => {
                 if !fields.is_empty() {
                     return Err("Mouse button fields changed.");
@@ -629,10 +727,13 @@ impl Payload {
         }))
     }
 
-    pub fn coordinate_target(&self) -> Option<ClickTarget> {
+    pub fn coordinate_target_at(&self, fields_start: usize) -> Option<ClickTarget> {
         match self {
-            Self::MouseClick { draft, .. } => Some(draft.target()),
-            Self::MouseMove(draft) => Some(draft.target()),
+            Self::MouseClick { draft, .. } if fields_start == 0 => Some(draft.target()),
+            Self::MouseMove(draft) if fields_start == 0 => Some(draft.target()),
+            Self::MouseDrag(draft) if fields_start == 0 => Some(draft.target(DragEndpoint::Start)),
+            Self::MouseDrag(draft) if fields_start == COORDINATE_FIELD_COUNT =>
+                Some(draft.target(DragEndpoint::Destination)),
             _ => None,
         }
     }
@@ -640,6 +741,7 @@ impl Payload {
     pub fn mouse_button_mut(&mut self) -> Option<&mut MkMouseButton> {
         match self {
             Self::MouseClick { draft, .. } => Some(&mut draft.button),
+            Self::MouseDrag(draft) => Some(&mut draft.button),
             Self::MouseButton { button, .. } => Some(button),
             _ => None,
         }
@@ -714,7 +816,7 @@ mod tests {
         use super::MkMouseButton::{Left, Middle, Right, X1, X2};
         assert_eq!(
             Kind::ALL.into_iter().filter(|kind| kind.category() == "Mouse").collect::<Vec<_>>(),
-            [Kind::MouseMove, Kind::MouseClick, Kind::MouseDown, Kind::MouseUp, Kind::MouseScroll]
+            [Kind::MouseMove, Kind::MouseDrag, Kind::MouseClick, Kind::MouseDown, Kind::MouseUp, Kind::MouseScroll]
         );
         for (kind, action) in [
             (Kind::MouseDown, MkAction::MouseDown as fn(super::MkMouseButton) -> MkAction),
@@ -733,6 +835,60 @@ mod tests {
                 assert_eq!(reopened.compose([]).unwrap(), expected);
             }
         }
+    }
+
+    #[test]
+    fn mkmacro_mouse_drag_defaults_and_edits_endpoints_independently() {
+        use super::{CLICK_COUNT, CLICK_X, CLICK_Y, DragEndpoint, ClickTarget,
+            MkCoordinateTarget, MkMouseButton, MkMouseDragPayload, MkPoint};
+        let point = MkCoordinateTarget::Screen { point: MkPoint::default() };
+        let stock = MkAction::MouseDrag(MkMouseDragPayload {
+            from: point.clone(), to: point, button: MkMouseButton::Left, duration_ms: 400,
+        });
+        assert_eq!(Kind::MouseDrag.default_action(), stock);
+        assert_eq!(Kind::of(&stock), Some(Kind::MouseDrag));
+        let mut editor = Payload::from_action(stock.clone()).unwrap();
+        let mut fields = editor.values();
+        let compose = |editor: &Payload, fields: &[String]| {
+            editor.compose(fields.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        assert_eq!(compose(&editor, &fields), Ok(stock));
+        let Payload::MouseDrag(draft) = &mut editor else { panic!("expected Drag"); };
+        draft.select_target(DragEndpoint::Destination, ClickTarget::ActiveWindow);
+        draft.button = MkMouseButton::Right;
+        fields[CLICK_X] = "-12".into();
+        fields[DragEndpoint::Destination.fields_start() + CLICK_Y] = "34".into();
+        fields[CLICK_COUNT] = "750".into();
+        assert_eq!(compose(&editor, &fields), Ok(MkAction::MouseDrag(MkMouseDragPayload {
+            from: MkCoordinateTarget::Screen { point: MkPoint { x: -12, y: 0 } },
+            to: MkCoordinateTarget::ActiveWindow { point: MkPoint { x: 0, y: 34 } },
+            button: MkMouseButton::Right, duration_ms: 750,
+        })));
+        fields[DragEndpoint::Destination.fields_start() + CLICK_Y] = "invalid".into();
+        assert!(compose(&editor, &fields).is_err());
+    }
+
+    #[test]
+    fn mkmacro_mouse_drag_retains_opaque_targets_and_refuses_legacy_current_position() {
+        use super::{DragEndpoint, ClickTarget, MkCoordinateTarget, MkMouseButton,
+            MkMouseDragPayload, MkPoint};
+        let action = MkAction::MouseDrag(MkMouseDragPayload {
+            from: MkCoordinateTarget::Variable { name: "opaque-start".into() },
+            to: MkCoordinateTarget::Screen { point: MkPoint { x: 3, y: -5 } },
+            button: MkMouseButton::X2, duration_ms: u64::MAX,
+        });
+        let mut editor = Payload::from_action(action.clone()).unwrap();
+        let Payload::MouseDrag(draft) = &mut editor else { panic!("expected Drag"); };
+        draft.select_target(DragEndpoint::Start, ClickTarget::Screen);
+        let fields = editor.values();
+        assert_eq!(editor.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()), Ok(action));
+        let invalid = Payload::from_action(MkAction::MouseDrag(MkMouseDragPayload {
+            from: MkCoordinateTarget::CurrentPosition,
+            to: MkCoordinateTarget::Screen { point: MkPoint::default() },
+            button: MkMouseButton::Left, duration_ms: 400,
+        })).unwrap();
+        let fields = invalid.values();
+        assert!(invalid.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
     }
 
     #[test]
@@ -1118,7 +1274,8 @@ mod tests {
                 | Kind::MouseClick
                 | Kind::MouseDown
                 | Kind::MouseUp
-                | Kind::MouseMove => {
+                | Kind::MouseMove
+                    | Kind::MouseDrag => {
                     unreachable!()
                 }
             };
