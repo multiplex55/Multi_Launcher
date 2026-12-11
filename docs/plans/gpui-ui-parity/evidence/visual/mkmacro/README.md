@@ -428,3 +428,15 @@ Both confirmations occupy the same centered 340 × 166 area, and the corrected G
 | Fresh Delay editor after reopening Catalog | [Capture](egui/catalog-rehost-reopened.jpg) | [Capture](gpui/catalog-rehost-reopened.jpg) |
 
 The 522 × 612 Catalog windows both show the red refusal above Search. GPUI's taller controls and larger gaps extend the error state below stock. The backdrop, Close footer and reopened editor layout remain open. [Test and replay receipt](../../../VALIDATION_LOG.md#mkmacro-retained-catalog-after-manager-rehost)
+
+## If marker context-menu actions
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Else context menu | [Capture](egui/if-context-else.jpg) | [Capture](gpui/if-context-else.jpg) |
+| Else collapsed to owning If | [Capture](egui/if-context-collapsed.jpg) | [Capture](gpui/if-context-collapsed.jpg) |
+| End If breakpoint | [Capture](egui/if-context-breakpoint.jpg) | [Capture](gpui/if-context-breakpoint.jpg) |
+| Exact Else annotations | [Capture](egui/if-context-annotations.jpg) | [Capture](gpui/if-context-annotations.jpg) |
+| Both branches duplicated from Else | [Capture](egui/if-context-duplicate.jpg) | [Capture](gpui/if-context-duplicate.jpg) |
+
+The If, Else and End If menus had the same 14 commands and separators. The stock Else popup measured approximately 162 × 487 pixels and the GPUI popup 171 × 424. GPUI clamps its top-left anchored menu inside the window. Stock centers the menu vertically at the pointer before clamping. The popup density, anchor, dimming and surrounding editor chrome remain open. [Test and replay receipt](../../../VALIDATION_LOG.md#mkmacro-if-marker-context-menu-actions)

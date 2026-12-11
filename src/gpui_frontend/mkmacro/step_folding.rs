@@ -136,6 +136,26 @@ impl Folds {
         }
     }
 
+    /// Remap a hidden selection primary to its outermost collapsed opener while
+    /// retaining the complete selected ID set, matching stock fold behavior.
+    pub(super) fn visible_primary(&self, macro_id: u64, id: u64, steps: &[MkStep]) -> u64 {
+        let analysis = analyze_structure(steps);
+        let Some(step) = analysis.step(id) else {
+            return id;
+        };
+        analysis
+            .blocks
+            .iter()
+            .find(|block| {
+                block.opener_index < step.index
+                    && step.index <= block.closer_index
+                    && self.collapsed.get(&(macro_id, block.opener_id))
+                        == Some(&BlockIdentity::from(*block))
+                    && foldable(&analysis, block.opener_id).is_some()
+            })
+            .map_or(id, |block| block.opener_id)
+    }
+
     pub(super) fn toggle(&mut self, macro_id: u64, steps: &[MkStep], issued: &Disclosure) -> bool {
         if !has_unique_ids(steps) {
             return false;
@@ -226,6 +246,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 1, 4, 5, 6, 7]
         );
+    }
+
+    #[test]
+    fn mkmacro_fold_from_else_maps_primary_to_opener_and_restores_on_expand() {
+        let steps = steps([
+            MkAction::If(MkCondition::All { conditions: vec![] }),
+            MkAction::Delay(Default::default()),
+            MkAction::Else,
+            MkAction::Delay(Default::default()),
+            MkAction::EndIf,
+            MkAction::Delay(Default::default()),
+        ]);
+        let mut folds = Folds::default();
+        let initial = folds.project(7, &steps, false);
+        let if_disclosure = initial[0].block.as_ref().unwrap();
+        assert!(folds.toggle(7, &steps, if_disclosure));
+        assert_eq!(folds.visible_primary(7, 3, &steps), 1);
+        assert_eq!(
+            folds
+                .project(7, &steps, false)
+                .iter()
+                .map(|row| row.source_index)
+                .collect::<Vec<_>>(),
+            [0, 5]
+        );
+
+        let collapsed = folds.project(7, &steps, false);
+        assert!(folds.toggle(7, &steps, collapsed[0].block.as_ref().unwrap()));
+        assert_eq!(folds.visible_primary(7, 3, &steps), 3);
+        assert_eq!(folds.project(7, &steps, false).len(), steps.len());
     }
 
     #[test]

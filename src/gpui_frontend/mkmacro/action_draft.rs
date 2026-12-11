@@ -592,6 +592,9 @@ impl MouseDragDraft {
 }
 
 pub(super) enum Payload {
+    /// Kept byte-for-byte for annotation editing when the action editor has no
+    /// supported editor for the saved action (including Else / End If rows).
+    Legacy(MkAction),
     Delay {
         original: MkDelayPayload,
         mode: MkDelayMode,
@@ -630,7 +633,9 @@ pub(super) enum Payload {
 
 impl Payload {
     pub fn from_action(action: MkAction) -> Option<Self> {
-        let kind = Kind::of(&action)?;
+        let Some(kind) = Kind::of(&action) else {
+            return Some(Self::Legacy(action));
+        };
         Some(match action {
             MkAction::Delay(original) => Self::Delay {
                 mode: original.mode,
@@ -670,6 +675,7 @@ impl Payload {
 
     pub fn values(&self) -> Vec<String> {
         match self {
+            Self::Legacy(_) => Vec::new(),
             Self::Delay { original, .. } => vec![
                 original.fixed_ms.to_string(),
                 original.minimum_ms.to_string(),
@@ -708,6 +714,8 @@ impl Payload {
     pub fn compose<'a>(&self, fields: impl AsRef<[&'a str]>) -> Result<MkAction, &'static str> {
         let fields = fields.as_ref();
         match self {
+            Self::Legacy(action) if fields.is_empty() => Ok(action.clone()),
+            Self::Legacy(_) => Err("Legacy action fields changed."),
             Self::Delay { original, mode } => {
                 let fields = fields.try_into().map_err(|_| "Delay fields changed.")?;
                 update_delay(original.clone(), *mode, fields).map(MkAction::Delay)
@@ -863,6 +871,19 @@ fn mkmacro_repeat_action_draft_keeps_count_defaults_and_bounds() {
         assert!(draft.compose([invalid]).is_err());
     }
     assert!(Kind::of(&MkAction::RepeatEnd).is_none());
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_annotation_editor_roundtrips_else_and_end_if_payloads_exactly() {
+    for action in [MkAction::Else, MkAction::EndIf] {
+        assert!(Kind::of(&action).is_none());
+        let draft = Payload::from_action(action.clone()).unwrap();
+        assert!(matches!(&draft, Payload::Legacy(saved) if saved == &action));
+        assert!(draft.values().is_empty());
+        assert_eq!(draft.compose(&[] as &[&str]), Ok(action));
+        assert!(draft.compose(["unexpected"]).is_err());
+    }
 }
 
 #[cfg(test)]

@@ -3804,3 +3804,7 @@ The planned Luna Max implementation and follow-up warning layout correction retu
 ## G19 retained Catalog refusal after manager rehost
 
 A fresh configured Luna Max implementer delivered the scoped Catalog fix. The worker reported gpt-6-luna as its exposed runtime model. Effective reasoning effort and subscription allowance were unverified. A fresh configured reviewer reported no blocking source findings and identified native delivery as the regression gate. Three scoped tests and the paired Windows interaction passed. Continue with the missing If marker context commands and remaining manager and dialog visual reconciliation. [Windows verification](VALIDATION_LOG.md#mkmacro-retained-catalog-after-manager-rehost) · [Execution strategy](EXECUTION_STRATEGY.md)
+
+## G19 If marker context-menu reconciliation
+
+A fresh configured Luna Max implementer restored the stock command order and guarded routes. Independent review caught the block-aware Paste anchor and the missing visible primary highlight after collapse. The implementer corrected both. Paired Windows replay accepted the menu entries, fold and selection, exact End If breakpoint, Else annotations Cancel, and complete Duplicate with byte-identical storage. Effective worker model and effort and measured subscription allowance were unverified. The stock Run/Debug preflight before the structured-plan refusal, popup placement and density, and broader G19 native gates stay open. [Verification](VALIDATION_LOG.md#mkmacro-if-marker-context-menu-actions) · [Execution strategy](EXECUTION_STRATEGY.md)

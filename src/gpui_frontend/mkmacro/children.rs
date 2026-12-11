@@ -1888,6 +1888,14 @@ impl Pane {
                 .when(compact, |form| form.pt(px(0.)))
                 .child(if delay.condition.is_some() {
                     self.condition_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::Legacy(_)) {
+                    div()
+                        .id("mkmacro-legacy-action-unavailable")
+                        .p_2()
+                        .child(Label::new(
+                            "This legacy action is unavailable for editing; its saved payload is preserved.",
+                        ))
+                        .into_any_element()
                 } else if delay.text.is_some() {
                     self.text_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseScroll { .. }) {

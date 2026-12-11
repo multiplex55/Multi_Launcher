@@ -150,9 +150,62 @@ fn row_key(key: &str, mods: Modifiers) -> Option<RowCommand> {
 
 #[derive(Clone, Copy)]
 enum BlockMarkerCommand {
-    Edit,
     Delete,
     Unwrap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkerMenuCommand {
+    EditBlock,
+    RunFrom,
+    DebugFrom,
+    ToggleBreakpoint,
+    InsertAbove,
+    InsertBelow,
+    Delete,
+    Unwrap,
+    Copy,
+    Cut,
+    Paste,
+    EditAnnotations,
+    Duplicate,
+    Fold,
+}
+
+#[derive(Clone, Copy)]
+struct MarkerMenuEntry {
+    label: &'static str,
+    command: MarkerMenuCommand,
+    enabled: bool,
+    separator_before: bool,
+}
+
+fn marker_menu_entries(
+    kind: MkBlockKind,
+    breakpoint_locked: bool,
+    selection_safe: bool,
+) -> Vec<MarkerMenuEntry> {
+    let edit = match kind {
+        MkBlockKind::If => "Edit Condition",
+        MkBlockKind::Repeat => "Edit Repeat",
+        MkBlockKind::While => "Edit While",
+    };
+    vec![
+        MarkerMenuEntry { label: edit, command: MarkerMenuCommand::EditBlock, enabled: true, separator_before: false },
+        MarkerMenuEntry { label: "Run From Here", command: MarkerMenuCommand::RunFrom, enabled: true, separator_before: false },
+        MarkerMenuEntry { label: "Debug From Here", command: MarkerMenuCommand::DebugFrom, enabled: true, separator_before: false },
+        MarkerMenuEntry { label: "Toggle Breakpoint", command: MarkerMenuCommand::ToggleBreakpoint, enabled: !breakpoint_locked, separator_before: true },
+        MarkerMenuEntry { label: "Insert Above", command: MarkerMenuCommand::InsertAbove, enabled: true, separator_before: false },
+        MarkerMenuEntry { label: "Insert Below", command: MarkerMenuCommand::InsertBelow, enabled: true, separator_before: false },
+        MarkerMenuEntry { label: "Delete Block", command: MarkerMenuCommand::Delete, enabled: true, separator_before: true },
+        MarkerMenuEntry { label: "Unwrap Block", command: MarkerMenuCommand::Unwrap, enabled: true, separator_before: false },
+        MarkerMenuEntry { label: "Copy", command: MarkerMenuCommand::Copy, enabled: selection_safe, separator_before: true },
+        MarkerMenuEntry { label: "Cut", command: MarkerMenuCommand::Cut, enabled: selection_safe, separator_before: false },
+        MarkerMenuEntry { label: "Paste", command: MarkerMenuCommand::Paste, enabled: true, separator_before: false },
+        MarkerMenuEntry { label: "Edit annotations", command: MarkerMenuCommand::EditAnnotations, enabled: true, separator_before: false },
+        MarkerMenuEntry { label: "Duplicate", command: MarkerMenuCommand::Duplicate, enabled: selection_safe, separator_before: false },
+        MarkerMenuEntry { label: "Expand / collapse block", command: MarkerMenuCommand::Fold, enabled: true, separator_before: false },
+    ]
 }
 
 fn block_for_exact_marker(steps: &[MkStep], marker: u64) -> Option<StructuralBlock> {
@@ -181,7 +234,6 @@ fn mutate_exact_marker_block(
     let result = match command {
         BlockMarkerCommand::Delete => delete_block(&mut candidate, marker)?,
         BlockMarkerCommand::Unwrap => unwrap_block(&mut candidate, marker)?,
-        BlockMarkerCommand::Edit => return Err(MutationError::InvalidStructure),
     };
     Ok((
         candidate,
@@ -252,6 +304,10 @@ pub(super) fn flat_step_rows(steps: &[MkStep]) -> bool {
 
 pub(super) fn breakpoint_edit_locked(state: Option<RuntimeState>) -> bool {
     matches!(state, Some(RuntimeState::Running | RuntimeState::Paused | RuntimeState::Stopping))
+}
+
+fn selected_step_row(selection: &Selection, step_id: u64) -> bool {
+    selection.ids.contains(&step_id) || selection.primary == Some(step_id)
 }
 
 fn toggle_breakpoint_by_id(steps: &mut [MkStep], step_id: u64) -> bool {
@@ -797,6 +853,78 @@ Normal Run and macro hotkeys ignore breakpoints."
         cx.notify();
     }
 
+    fn apply_marker_row_mutation(
+        &mut self,
+        key: RowId,
+        command: RowCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut selection = self.step_selection.clone();
+        match mutate_context_row(&mut self.draft, &mut selection, key, command) {
+            Ok(()) => {
+                self.step_selection = selection;
+                self.step_selection_epoch = Arc::new(());
+                self.step_table_epoch = Arc::new(());
+                self.step_folds.reconcile(&self.draft, &self.step_table_epoch);
+                self.step_reveal = if command == RowCommand::Duplicate {
+                    self.step_selection.primary.map(|step| RowReveal {
+                        row: self.step_row_receipt((key.0, step)),
+                        selection_epoch: self.step_selection_epoch.clone(),
+                        search: None,
+                    })
+                } else {
+                    None
+                };
+                self.status = None;
+                self.step_table_focus.focus(window, cx);
+                self.sync_step_rows(window, cx);
+            }
+            Err(error) => self.status = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn toggle_marker_fold(
+        &mut self,
+        block: &StructuralBlock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(macro_id) = self.selected else { return; };
+        let Some(steps) = self
+            .draft
+            .macros
+            .iter()
+            .find(|item| item.id == macro_id)
+            .map(|item| &item.steps)
+        else {
+            return;
+        };
+        let Some(disclosure) = self
+            .step_folds
+            .project(macro_id, steps, false)
+            .into_iter()
+            .filter_map(|row| row.block)
+            .find(|disclosure| disclosure.block.opener_id == block.opener_id)
+        else {
+            return;
+        };
+        if !self.step_folds.toggle(macro_id, steps, &disclosure) {
+            return;
+        }
+        if let Some(primary) = self.step_selection.primary {
+            let visible = self.step_folds.visible_primary(macro_id, primary, steps);
+            if visible != primary {
+                self.step_selection.primary = Some(visible);
+                self.step_selection_epoch = Arc::new(());
+            }
+        }
+        self.step_reveal = None;
+        self.step_table_focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn marker_context_menu(
         row: Stateful<Div>,
         receipt: RowReceipt,
@@ -805,29 +933,39 @@ Normal Run and macro hotkeys ignore breakpoints."
         let owner = cx.weak_entity();
         row.context_menu(move |mut menu, window, app| {
             let popup_focus = menu.focus_handle(app);
-            let Some((block, revision, selection)) = owner.update(app, |view, cx| {
+            let Some(admitted) = owner.update(app, |view, cx| {
                 let block = view.marker_block_current(&receipt, window, cx)?;
-                if block.kind == MkBlockKind::If && !view.step_selection.ids.contains(&receipt.key.1) {
+                if !view.step_selection.ids.contains(&receipt.key.1) {
                     view.step_selection.replace([receipt.key.1]);
                     view.step_selection_epoch = Arc::new(());
                     view.step_reveal = None;
                     cx.notify();
                 }
-                Some((block, view.draft.revision().clone(), view.step_selection_epoch.clone()))
+                let selection_safe = view.selected().is_some_and(|item| {
+                    multi_launcher::mkmacro::editor_mutation::normalize_selection(
+                        &item.steps,
+                        &view.step_selection.ids,
+                    ).is_ok()
+                });
+                Some((
+                    block,
+                    view.draft.revision().clone(),
+                    view.step_selection_epoch.clone(),
+                    view.step_clipboard.epoch.clone(),
+                    !view.breakpoints_runtime_locked(cx),
+                    selection_safe,
+                ))
             }).ok().flatten() else {
                 return menu;
             };
-            let (edit_caption, edit_kind) = match block.kind {
-                MkBlockKind::Repeat => ("Edit Repeat", action_draft::Kind::Repeat),
-                MkBlockKind::While => ("Edit While", action_draft::Kind::While),
-                MkBlockKind::If => ("Edit Condition", action_draft::Kind::If),
+            let (block, revision, selection, clipboard_epoch, breakpoint_enabled, selection_safe) = admitted;
+            let edit_kind = match block.kind {
+                MkBlockKind::Repeat => action_draft::Kind::Repeat,
+                MkBlockKind::While => action_draft::Kind::While,
+                MkBlockKind::If => action_draft::Kind::If,
             };
-            for (caption, command) in [
-                (edit_caption, BlockMarkerCommand::Edit),
-                ("Delete Block", BlockMarkerCommand::Delete),
-                ("Unwrap Block", BlockMarkerCommand::Unwrap),
-            ] {
-                if matches!(command, BlockMarkerCommand::Delete) {
+            for entry in marker_menu_entries(block.kind, !breakpoint_enabled, selection_safe) {
+                if entry.separator_before {
                     menu = menu.separator();
                 }
                 let receipt = receipt.clone();
@@ -835,30 +973,70 @@ Normal Run and macro hotkeys ignore breakpoints."
                 let popup_focus = popup_focus.clone();
                 let revision = revision.clone();
                 let selection = selection.clone();
+                let clipboard_epoch = clipboard_epoch.clone();
                 let block = block.clone();
-                menu = menu.item(PopupMenuItem::new(caption).on_click(move |_, window, app| {
+                menu = menu.item(PopupMenuItem::new(entry.label).disabled(!entry.enabled).on_click(move |_, window, app| {
                     let _ = owner.update(app, |view, cx| {
                         if !popup_focus.contains_focused(window, cx)
                             || !Arc::ptr_eq(&revision, view.draft.revision())
                             || !Arc::ptr_eq(&selection, &view.step_selection_epoch)
                             || view.marker_block_current(&receipt, window, cx).as_ref() != Some(&block)
+                            || (matches!(entry.command, MarkerMenuCommand::Copy | MarkerMenuCommand::Cut | MarkerMenuCommand::Paste)
+                                && !Arc::ptr_eq(&clipboard_epoch, &view.step_clipboard.epoch))
                         {
                             return;
                         }
-                        if matches!(command, BlockMarkerCommand::Edit) {
-                            view.prior_focus = Some(ManagerFocus::StepTable);
-                            view.begin_action(Some(block.opener_id), edit_kind, window, cx);
-                            return;
-                        }
-                        if matches!(command, BlockMarkerCommand::Unwrap) && block.else_marker.is_some() {
-                            view.request_if_unwrap(IfUnwrap {
-                                row: receipt.clone(),
-                                block: block.clone(),
-                                revision: revision.clone(),
-                                selection: selection.clone(),
-                            }, window, cx);
-                        } else {
-                            view.apply_marker_mutation(receipt.key, &block, command, window, cx);
+                        match entry.command {
+                            MarkerMenuCommand::EditBlock => {
+                                view.prior_focus = Some(ManagerFocus::StepTable);
+                                view.begin_action(Some(block.opener_id), edit_kind, window, cx);
+                            }
+                            MarkerMenuCommand::RunFrom | MarkerMenuCommand::DebugFrom => {
+                                view.status = Some("run-from cannot enter a structured control-flow plan".into());
+                                cx.notify();
+                            }
+                            MarkerMenuCommand::ToggleBreakpoint => {
+                                view.toggle_row_breakpoint(&receipt, window, cx);
+                            }
+                            MarkerMenuCommand::InsertAbove => view.apply_marker_row_mutation(
+                                receipt.key, RowCommand::InsertAbove, window, cx,
+                            ),
+                            MarkerMenuCommand::InsertBelow => view.apply_marker_row_mutation(
+                                receipt.key, RowCommand::InsertBelow, window, cx,
+                            ),
+                            MarkerMenuCommand::Delete => view.apply_marker_mutation(
+                                receipt.key, &block, BlockMarkerCommand::Delete, window, cx,
+                            ),
+                            MarkerMenuCommand::Unwrap if block.else_marker.is_some() => {
+                                view.request_if_unwrap(IfUnwrap {
+                                    row: receipt.clone(),
+                                    block: block.clone(),
+                                    revision: revision.clone(),
+                                    selection: selection.clone(),
+                                }, window, cx);
+                            }
+                            MarkerMenuCommand::Unwrap => view.apply_marker_mutation(
+                                receipt.key, &block, BlockMarkerCommand::Unwrap, window, cx,
+                            ),
+                            MarkerMenuCommand::Copy => {
+                                view.run_step_clipboard(step_clipboard::Command::Copy, receipt.key.0, window, cx);
+                            }
+                            MarkerMenuCommand::Cut => {
+                                view.run_step_clipboard(step_clipboard::Command::Cut, receipt.key.0, window, cx);
+                            }
+                            MarkerMenuCommand::Paste => {
+                                view.run_step_clipboard(step_clipboard::Command::Paste, receipt.key.0, window, cx);
+                            }
+                            MarkerMenuCommand::EditAnnotations => {
+                                view.prior_focus = Some(ManagerFocus::StepTable);
+                                view.begin_action_annotations(receipt.key.1, window, cx);
+                            }
+                            MarkerMenuCommand::Duplicate => view.apply_marker_row_mutation(
+                                receipt.key, RowCommand::Duplicate, window, cx,
+                            ),
+                            MarkerMenuCommand::Fold => view.toggle_marker_fold(
+                                &block, window, cx,
+                            ),
                         }
                     });
                 }));
@@ -1203,7 +1381,7 @@ pub(super) fn finish_step_clipboard_edit(
             cx,
         );
         let palette = appearance::current(cx).palette;
-        let selected = self.step_selection.ids.contains(&step.id);
+        let selected = selected_step_row(&self.step_selection, step.id);
         let base_fill = if striped {
             palette.panel_surface
         } else {
@@ -1707,6 +1885,105 @@ mod tests {
         assert!(plain.else_marker.is_none());
         assert!(mutate_exact_marker_block(&steps, 6, &intent.block, BlockMarkerCommand::Unwrap).is_err());
         assert!(mutate_exact_marker_block(&steps, 6, &plain, BlockMarkerCommand::Unwrap).is_ok());
+    }
+
+    #[test]
+    fn mkmacro_if_marker_menu_matches_stock_order_and_lock_states() {
+        use super::{MkBlockKind, marker_menu_entries};
+
+        let entries = marker_menu_entries(MkBlockKind::If, false, true);
+        let mut labels = Vec::new();
+        for entry in &entries {
+            if entry.separator_before {
+                labels.push("");
+            }
+            labels.push(entry.label);
+        }
+        assert_eq!(
+            labels,
+            [
+                "Edit Condition",
+                "Run From Here",
+                "Debug From Here",
+                "",
+                "Toggle Breakpoint",
+                "Insert Above",
+                "Insert Below",
+                "",
+                "Delete Block",
+                "Unwrap Block",
+                "",
+                "Copy",
+                "Cut",
+                "Paste",
+                "Edit annotations",
+                "Duplicate",
+                "Expand / collapse block",
+            ]
+        );
+        let locked = marker_menu_entries(MkBlockKind::If, true, false);
+        assert!(!locked[3].enabled, "breakpoints lock during active playback");
+        assert!(!locked[8].enabled && !locked[9].enabled && !locked[12].enabled);
+        assert!(locked[10].enabled, "Paste remains available and reports empty/stale input");
+    }
+
+    #[test]
+    fn mkmacro_folded_primary_renders_highlight_without_expanding_selection() {
+        use super::{Selection, selected_step_row};
+
+        let mut selection = Selection::default();
+        selection.replace([3]);
+        selection.primary = Some(1);
+
+        assert!(selected_step_row(&selection, 1));
+        assert!(selected_step_row(&selection, 3));
+        assert!(!selected_step_row(&selection, 2));
+        assert_eq!(selection.ids, [3].into());
+    }
+
+    #[test]
+    fn mkmacro_duplicate_from_else_clones_complete_if_and_selects_copies() {
+        use super::{RowCommand, Selection, mutate_rows};
+        use multi_launcher::mkmacro::MkCondition;
+
+        let marker = |id, action| MkStep { action, ..row(id) };
+        let steps_before = vec![
+            row(1),
+            marker(2, MkAction::If(MkCondition::All { conditions: vec![] })),
+            row(3),
+            marker(4, MkAction::Else),
+            row(5),
+            marker(6, MkAction::EndIf),
+            row(7),
+        ];
+        let mut steps = steps_before.clone();
+        let mut selection = Selection::default();
+        selection.replace([4]);
+
+        mutate_rows(&mut steps, &mut selection, RowCommand::Duplicate).unwrap();
+
+        // Duplicate inserts after the normalized block (through End If), before
+        // the following outside row.
+        assert_eq!(&steps[..6], &steps_before[..6]);
+        let copied = &steps[6..11];
+        assert_eq!(copied.len(), 5);
+        assert_eq!(copied.iter().map(|step| step.id).collect::<Vec<_>>(), [8, 9, 10, 11, 12]);
+        for (original, duplicate) in steps_before[1..6].iter().zip(copied) {
+            assert_ne!(duplicate.id, original.id);
+            let mut expected = original.clone();
+            expected.id = duplicate.id;
+            assert_eq!(duplicate, &expected);
+        }
+        assert_eq!(
+            copied.iter().map(|step| step.breakpoint).collect::<Vec<_>>(),
+            steps_before[1..6].iter().map(|step| step.breakpoint).collect::<Vec<_>>(),
+        );
+        assert_eq!(&steps[11..], &steps_before[6..]);
+        assert_eq!(
+            selection.ids,
+            copied.iter().map(|step| step.id).collect()
+        );
+        assert_eq!(selection.primary, copied.first().map(|step| step.id));
     }
 
     fn row(id: u64) -> MkStep {

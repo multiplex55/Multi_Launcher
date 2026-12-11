@@ -53,6 +53,17 @@ fn add_macro(document: &mut MkMacroDocument) -> Option<u64> {
     multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(document, None)
 }
 
+fn action_edit_matches(original: &MkAction, replacement: &MkAction) -> bool {
+    match (
+        action_draft::Kind::of(original),
+        action_draft::Kind::of(replacement),
+    ) {
+        (Some(original), Some(replacement)) => original == replacement,
+        (None, None) => original == replacement,
+        _ => false,
+    }
+}
+
 fn update_delay(
     mut payload: MkDelayPayload,
     mode: MkDelayMode,
@@ -940,7 +951,6 @@ impl Manager {
         let Some(item) = self.selected() else {
             return;
         };
-        let macro_id = item.id;
         let block_intent = if matches!(action, action_draft::Kind::Repeat | action_draft::Kind::If | action_draft::Kind::While) {
             match self.begin_block_intent(item, step, action) {
                 Ok(intent) => Some(intent),
@@ -972,6 +982,68 @@ impl Manager {
                 action_draft::StepSettings::default(),
             )
         };
+        let catalog_source = if step.is_none() {
+            let Some(source) = self.catalog_source(cx) else { return; };
+            Some(source)
+        } else {
+            None
+        };
+        self.begin_action_payload(
+            step,
+            payload,
+            common,
+            settings,
+            block_intent,
+            catalog_source,
+            window,
+            cx,
+        );
+    }
+
+    fn begin_action_annotations(
+        &mut self,
+        step_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preserves_numeric_text(cx) {
+            return;
+        }
+        let Some(step) = self
+            .selected()
+            .and_then(|item| item.steps.iter().find(|step| step.id == step_id))
+            .cloned()
+        else {
+            return;
+        };
+        let action = step.action.clone();
+        let common = step_fields::Common::read(&step);
+        let settings = action_draft::StepSettings::from_step(&step);
+        self.begin_action_payload(
+            Some(step_id),
+            action,
+            common,
+            settings,
+            None,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    fn begin_action_payload(
+        &mut self,
+        step: Option<u64>,
+        payload: MkAction,
+        common: step_fields::Common,
+        settings: action_draft::StepSettings,
+        block_intent: Option<repeat_authoring::Intent>,
+        catalog_source: Option<children::CatalogSource>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.selected() else { return; };
+        let macro_id = item.id;
         let Some(payload) = action_draft::Payload::from_action(payload) else {
             return;
         };
@@ -983,12 +1055,6 @@ impl Manager {
         let receipt = children::Receipt {
             macro_id,
             origin: phase,
-        };
-        let catalog_source = if step.is_none() {
-            let Some(source) = self.catalog_source(cx) else { return; };
-            Some(source)
-        } else {
-            None
         };
         let owner = cx.weak_entity();
         let root = self.root.clone();
@@ -1022,7 +1088,7 @@ impl Manager {
         if !preview.matches(self.selected, self.child) {
             return Ok(());
         }
-        if matches!(&payload, MkAction::RepeatStart { .. } | MkAction::If(_) | MkAction::WhileStart { .. }) || block_intent.is_some() {
+        if block_intent.is_some() {
             self.apply_block_intent(
                 step, block_intent, repeat_authoring::authored_step(payload, common, settings),
             )?;
@@ -1037,8 +1103,7 @@ impl Manager {
         };
         if let Some(id) = step {
             let Some(step) = item.steps.iter_mut().find(|step| {
-                step.id == id
-                    && action_draft::Kind::of(&step.action) == action_draft::Kind::of(&payload)
+                step.id == id && action_edit_matches(&step.action, &payload)
             }) else {
                 return Ok(());
             };
@@ -2483,7 +2548,7 @@ impl RootWindow {
 mod tests {
     use super::{
         Child, DescriptionReceipt, MkAction, MkDelayMode, MkDelayPayload, MkMacroDocument, MkStep,
-        RefreshReceipt, add_macro, assign_macro_description, assign_macro_folder, current_provider,
+        RefreshReceipt, action_edit_matches, add_macro, assign_macro_description, assign_macro_folder, current_provider,
         displayed_folder_name, folder_choices, folder_groups, macro_belongs_to_folder,
         macro_matches_query, opener, update_delay,
     };
@@ -2499,6 +2564,18 @@ mod tests {
         assert_eq!(direct.after_dismissal(true), Child::Catalog);
         assert_eq!(direct.after_dismissal(false), Child::None);
         assert_eq!(Child::Catalog.after_dismissal(false), Child::None);
+    }
+
+    #[test]
+    fn mkmacro_legacy_annotation_apply_requires_the_exact_saved_action() {
+        assert!(action_edit_matches(&MkAction::Else, &MkAction::Else));
+        assert!(action_edit_matches(&MkAction::EndIf, &MkAction::EndIf));
+        assert!(!action_edit_matches(&MkAction::Else, &MkAction::EndIf));
+        assert!(!action_edit_matches(&MkAction::Else, &MkAction::Break));
+        assert!(action_edit_matches(
+            &MkAction::Delay(MkDelayPayload { fixed_ms: 10, ..Default::default() }),
+            &MkAction::Delay(MkDelayPayload { fixed_ms: 20, ..Default::default() }),
+        ));
     }
 
     #[test]

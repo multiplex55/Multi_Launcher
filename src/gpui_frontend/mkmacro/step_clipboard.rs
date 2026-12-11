@@ -1,6 +1,6 @@
 use super::*;
 use multi_launcher::mkmacro::editor_mutation::{
-    InsertionAnchor, copy_fragment, delete_selection, insert_fragment,
+    InsertionAnchor, copy_fragment, delete_selection, insert_fragment, normalize_selection,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,9 +45,6 @@ impl Clipboard {
         steps: &[MkStep],
         selection: &step_fields::Selection,
     ) -> Result<Change, String> {
-        if !step_fields::flat_step_rows(steps) {
-            return Err("Select a flat macro step table.".into());
-        }
         match command {
             Command::Copy | Command::Cut => {
                 if selection.ids.is_empty() {
@@ -71,9 +68,16 @@ impl Clipboard {
                 if !self.has_steps() {
                     return Err("The MkMacro step clipboard is empty".into());
                 }
-                let anchor = selection
-                    .primary
-                    .map_or(InsertionAnchor::End, InsertionAnchor::After);
+                let anchor = if let Some(primary) = selection.primary {
+                    normalize_selection(steps, &std::collections::BTreeSet::from([primary]))
+                        .map_err(|error| error.to_string())?
+                        .ids
+                        .last()
+                        .copied()
+                        .map_or(InsertionAnchor::End, InsertionAnchor::After)
+                } else {
+                    InsertionAnchor::End
+                };
                 let mut candidate = steps.to_vec();
                 let inserted = insert_fragment(&mut candidate, &self.fragment, anchor)
                     .map_err(|error| error.to_string())?;
@@ -114,7 +118,7 @@ impl Manager {
         let Some((owner, item)) = candidates.next() else {
             return false;
         };
-        if candidates.next().is_some() || !step_fields::flat_step_rows(&item.steps) {
+        if candidates.next().is_some() {
             return false;
         }
         match self
@@ -246,5 +250,94 @@ mod tests {
                 .prepare(Command::Paste, &steps, &selection)
                 .is_err()
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_internal_clipboard_normalizes_if_marker_selection_to_complete_block() {
+        use multi_launcher::mkmacro::MkCondition;
+
+        let mut opener = row(10, "If");
+        opener.action = MkAction::If(MkCondition::All { conditions: vec![] });
+        let mut else_marker = row(30, "Else");
+        else_marker.action = MkAction::Else;
+        let mut closer = row(50, "End If");
+        closer.action = MkAction::EndIf;
+        let steps = vec![
+            row(1, "Before"),
+            opener,
+            row(20, "Then"),
+            else_marker,
+            row(40, "Else branch"),
+            closer,
+            row(60, "After"),
+        ];
+        let mut selection = Selection::default();
+        selection.replace([30]);
+        let clipboard = Clipboard::default();
+
+        let Change::Copy(copied) = clipboard
+            .prepare(Command::Copy, &steps, &selection)
+            .unwrap()
+        else {
+            panic!("expected the selected Else marker to copy its complete If block");
+        };
+        assert_eq!(copied, steps[1..6]);
+
+        let Change::Cut {
+            fragment,
+            steps: cut,
+            selected: fallback,
+        } = clipboard
+            .prepare(Command::Cut, &steps, &selection)
+            .unwrap()
+        else {
+            panic!("expected the selected Else marker to cut its complete If block");
+        };
+        assert_eq!(fragment, steps[1..6]);
+        assert_eq!(cut, [steps[0].clone(), steps[6].clone()]);
+        assert_eq!(fallback, [60]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_internal_paste_anchors_after_the_selected_if_block() {
+        use multi_launcher::mkmacro::MkCondition;
+
+        let mut opener = row(10, "If");
+        opener.action = MkAction::If(MkCondition::All { conditions: vec![] });
+        let mut else_marker = row(30, "Else");
+        else_marker.action = MkAction::Else;
+        let mut closer = row(50, "End If");
+        closer.action = MkAction::EndIf;
+        let steps = vec![
+            opener,
+            row(20, "Then"),
+            else_marker,
+            row(40, "Else branch"),
+            closer,
+            row(60, "After"),
+        ];
+
+        for marker in [10, 30] {
+            let mut selection = Selection::default();
+            selection.replace([marker]);
+            let mut clipboard = Clipboard::default();
+            clipboard.set(vec![row(80, "Pasted")]);
+            let Change::Paste {
+                steps: pasted,
+                selected,
+            } = clipboard
+                .prepare(Command::Paste, &steps, &selection)
+                .unwrap()
+            else {
+                panic!("expected a paste after the selected complete If block");
+            };
+            assert_eq!(pasted[..5], steps[..5]);
+            assert_eq!(pasted[6], steps[5]);
+            assert_eq!(pasted[5].action, MkAction::Text(MkTextPayload {
+                text: "Pasted".into(),
+                mode: MkTextMode::Type,
+            }));
+            assert_eq!(selected, [pasted[5].id]);
+        }
     }
 }
