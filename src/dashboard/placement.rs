@@ -53,6 +53,85 @@ pub enum PlacementOutcome {
     Snapped { changed: bool },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitDirection {
+    Horizontal,
+    Vertical,
+}
+
+/// Greedily compact slots in configured order, trying each cell in row-major order.
+pub(crate) fn compact_plan(
+    config: &DashboardConfig,
+    registry: &WidgetRegistry,
+) -> Result<Vec<SlotConfig>, &'static str> {
+    let rows = config.grid.rows.max(1);
+    let cols = config.grid.cols.max(1);
+    let mut planned = DashboardConfig {
+        version: config.version,
+        grid: config.grid.clone(),
+        slots: Vec::with_capacity(config.slots.len()),
+    };
+    for slot in &config.slots {
+        let mut candidate = slot.clone();
+        let row = candidate.row.clamp(0, i32::from(rows) - 1) as u8;
+        let col = candidate.col.clamp(0, i32::from(cols) - 1) as u8;
+        candidate.row_span = candidate.row_span.max(1).min(rows - row);
+        candidate.col_span = candidate.col_span.max(1).min(cols - col);
+        let mut found = false;
+        'cells: for row in 0..rows {
+            for col in 0..cols {
+                candidate.row = i32::from(row);
+                candidate.col = i32::from(col);
+                planned.slots.push(candidate.clone());
+                let (normalized, warnings) = super::layout::normalize_slots(&planned, registry);
+                if normalized.len() == planned.slots.len()
+                    && warnings.iter().all(|w| !w.contains("overlaps") && !w.contains("outside"))
+                {
+                    found = true;
+                    break 'cells;
+                }
+                planned.slots.pop();
+            }
+        }
+        if !found {
+            return Err("Failed to compact layout without collisions");
+        }
+    }
+    Ok(planned.slots)
+}
+
+/// Divide the slot's chosen axis, giving the appended Weather Site the odd remainder.
+pub(crate) fn split_plan(
+    slot: &SlotConfig,
+    direction: SplitDirection,
+) -> Result<(SlotConfig, SlotConfig), &'static str> {
+    let mut primary = slot.clone();
+    let mut appended = SlotConfig::with_widget("weather_site", slot.row, slot.col);
+    match direction {
+        SplitDirection::Horizontal => {
+            if slot.row_span <= 1 {
+                return Err("Selected slot cannot be split horizontally.");
+            }
+            primary.row_span = slot.row_span / 2;
+            appended.row = slot.row.checked_add(i32::from(primary.row_span))
+                .ok_or("Slot exceeds the configured grid bounds")?;
+            appended.row_span = slot.row_span - primary.row_span;
+            appended.col_span = slot.col_span;
+        }
+        SplitDirection::Vertical => {
+            if slot.col_span <= 1 {
+                return Err("Selected slot cannot be split vertically.");
+            }
+            primary.col_span = slot.col_span / 2;
+            appended.col = slot.col.checked_add(i32::from(primary.col_span))
+                .ok_or("Slot exceeds the configured grid bounds")?;
+            appended.col_span = slot.col_span - primary.col_span;
+            appended.row_span = slot.row_span;
+        }
+    }
+    Ok((primary, appended))
+}
+
 impl PlacementOutcome {
     pub fn changed(self) -> bool {
         match self {

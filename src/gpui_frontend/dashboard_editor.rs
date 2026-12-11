@@ -3,13 +3,14 @@ use super::*;
 use gpui_kit::base::Selectable;
 use multi_launcher::dashboard::checked_editor::{DashboardDraft, SaveError, SlotToken};
 use multi_launcher::dashboard::config::GridConfig;
-use multi_launcher::dashboard::placement::{Placement, PlacementOutcome};
+use multi_launcher::dashboard::placement::{Placement, PlacementOutcome, SplitDirection};
 use multi_launcher::dashboard::widgets::WidgetRegistry;
 use multi_launcher::plugin::Plugin;
 mod recent_notes_properties;
 mod recent_commands_properties;
 mod pinned_commands_properties;
 mod presentation;
+mod slot_fields;
 mod todo_properties;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
@@ -55,6 +56,14 @@ impl PaintedSlot {
             col: self.col,
             row_span: self.row_span,
             col_span: self.col_span,
+        }
+    }
+
+    fn preview_label(&self) -> String {
+        match self.label.as_deref().filter(|label| !label.trim().is_empty()) {
+            Some(label) if label != self.widget => format!("{label} ({})", self.widget),
+            Some(label) => label.to_owned(),
+            None => self.widget.clone(),
         }
     }
 }
@@ -149,6 +158,7 @@ struct PreviewPointer {
     snap_on_edit: bool,
     pressed_slot: Option<SlotToken>,
     bounds: Bounds<Pixels>,
+    visible_bounds: Bounds<Pixels>,
     pressed: Point<Pixels>,
     dragging: bool,
     preview: Option<(PreviewPlacement, bool)>,
@@ -265,12 +275,17 @@ pub(super) struct Editor {
     todo_fields: Option<todo_properties::Fields>,
     todo_focused_field: Option<usize>,
     todo_pointer_focus: Option<Option<usize>>,
+    slot_labels: HashMap<SlotToken, slot_fields::LabelField>,
+    slot_label_focused: Option<SlotToken>,
+    slot_label_pointer_focus: Option<Option<SlotToken>>,
     add_expanded: bool,
     show_preview: bool,
     snap_on_edit: bool,
     show_swap: bool,
     show_remove: bool,
     collapsed_slots: HashSet<SlotToken>,
+    preview_ordinals: HashMap<SlotToken, usize>,
+    next_preview_ordinal: usize,
     presentation: Arc<presentation::Lane>,
     presentation_base: Option<presentation::Snapshot>,
     presentation_revision: Option<u64>,
@@ -333,12 +348,17 @@ impl Editor {
             todo_fields: None,
             todo_focused_field: None,
             todo_pointer_focus: None,
+            slot_labels: HashMap::new(),
+            slot_label_focused: None,
+            slot_label_pointer_focus: None,
             add_expanded: false,
             show_preview: false,
             snap_on_edit: false,
             show_swap: true,
             show_remove: true,
             collapsed_slots: HashSet::new(),
+            preview_ordinals: HashMap::new(),
+            next_preview_ordinal: 1,
             presentation,
             presentation_base: None,
             presentation_revision: None,
@@ -401,13 +421,15 @@ impl Editor {
         }
     }
     fn effective_dirty(&self, cx: &App) -> bool {
-        self.dirty || self.todo_query_pending(cx) || self.recent_commands_count_pending(cx)
+        self.dirty || self.slot_label_pending(cx) || self.todo_query_pending(cx)
+            || self.recent_commands_count_pending(cx)
     }
 
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
         self.rehosting || self.busy
             || (self.open && (self.effective_dirty(cx) || self.unverified
-                || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx)))
+                || self.slot_label_composing(cx) || self.todo_query_is_composing(cx)
+                || self.recent_commands_count_composing(cx)))
     }
     pub(super) fn revoke(&mut self) {
         self.preview_pointer = None;
@@ -501,7 +523,9 @@ impl Editor {
         let Some(authority) = self.host_authority(cx) else {
             return false;
         };
-        if !self.settle_todo_query(window, cx) || !self.settle_recent_commands_count(window, cx) {
+        if !self.settle_slot_labels(window, cx)
+            || !self.settle_todo_query(window, cx) || !self.settle_recent_commands_count(window, cx)
+        {
             return false;
         }
         let gesture = hash_dock::Gesture {
@@ -515,6 +539,8 @@ impl Editor {
             previous_tag_focus.unwrap_or_else(|| self.recent_notes_tag_has_focus(window, cx));
         self.todo_focused_field = self.todo_pointer_focus.take()
             .unwrap_or_else(|| self.todo_focused_field(window, cx));
+        self.slot_label_focused = self.slot_label_pointer_focus.take()
+            .unwrap_or_else(|| self.focused_slot_label(window, cx));
         self.recent_commands_count_focused = self.recent_commands_pointer_focus.take()
             .unwrap_or_else(|| self.recent_commands_count_focus(window, cx));
         self.transfer_source = Some(authority);
@@ -643,6 +669,8 @@ impl Editor {
                         view.draft = Some(Arc::new(Mutex::new(draft)));
                         view.selected = None;
                         view.collapsed_slots.clear();
+                        view.preview_ordinals.clear();
+                        view.next_preview_ordinal = 1;
                         view.presentation_revision = None;
                         view.presentation_base = None;
                         view.presentation_warning = pending_failure.map(|error| format!("Could not save previous slot disclosure: {error:#}"));
@@ -663,6 +691,7 @@ impl Editor {
                         }
                         view.recent_notes_fields = None;
                         view.todo_fields = None;
+                        view.slot_labels.clear();
                         view.recent_commands_fields = None;
                         view.pinned_commands.reset_rows();
                         view.swap = None;
@@ -690,13 +719,13 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) {
+        if self.slot_label_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before reloading.".into());
             cx.notify();
             return;
         }
         if !self.effective_dirty(cx) || (self.unverified && !self.todo_query_pending(cx)
-            && !self.recent_commands_count_pending(cx)) {
+            && !self.recent_commands_count_pending(cx) && !self.slot_label_pending(cx)) {
             self.load(window, cx);
             return;
         }
@@ -704,6 +733,7 @@ impl Editor {
         let revision = self.revision;
         let query = self.todo_query_discard_receipt(cx);
         let count = self.recent_commands_count_receipt(cx);
+        let labels = self.slot_label_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
             return;
         };
@@ -712,6 +742,7 @@ impl Editor {
             let authority = authority.clone();
             let query = query.clone();
             let count = count.clone();
+            let labels = labels.clone();
             alert
                 .title(Label::new("Discard Dashboard draft and reload?"))
                 .description(Label::new(
@@ -727,6 +758,8 @@ impl Editor {
                             || view.todo_query_discard_receipt(cx) != query
                             || view.recent_commands_count_composing(cx)
                             || view.recent_commands_count_receipt(cx) != count
+                            || view.slot_label_composing(cx)
+                            || view.slot_label_receipt(cx) != labels
                         {
                             return false;
                         }
@@ -789,7 +822,8 @@ impl Editor {
         {
             return;
         }
-        if !self.settle_todo_query(window, cx) || !self.settle_recent_commands_count(window, cx) || !self.dirty {
+        if !self.settle_slot_labels(window, cx) || !self.settle_todo_query(window, cx)
+            || !self.settle_recent_commands_count(window, cx) || !self.dirty {
             return;
         }
         let Some(draft) = self.draft.clone() else {
@@ -924,7 +958,7 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) {
+        if self.slot_label_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before closing.".into());
             cx.notify();
             return;
@@ -937,6 +971,7 @@ impl Editor {
         let revision = self.revision;
         let query = self.todo_query_discard_receipt(cx);
         let count = self.recent_commands_count_receipt(cx);
+        let labels = self.slot_label_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
             return;
         };
@@ -945,6 +980,7 @@ impl Editor {
             let authority = authority.clone();
             let query = query.clone();
             let count = count.clone();
+            let labels = labels.clone();
             alert
                 .title(Label::new("Discard Dashboard draft?"))
                 .description(Label::new("Unsaved Dashboard changes will be discarded."))
@@ -958,6 +994,8 @@ impl Editor {
                             || view.todo_query_discard_receipt(cx) != query
                             || view.recent_commands_count_composing(cx)
                             || view.recent_commands_count_receipt(cx) != count
+                            || view.slot_label_composing(cx)
+                            || view.slot_label_receipt(cx) != labels
                         {
                             return false;
                         }
@@ -1035,6 +1073,17 @@ impl Editor {
         cx.notify();
     }
 
+    fn settle_layout_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.recent_notes_tag_is_composing(window, cx) || self.todo_has_composition(cx) {
+            self.status = Some("Finish composing the Properties field before changing the layout.".into());
+            cx.notify();
+            return false;
+        }
+        self.settle_slot_labels(window, cx)
+            && self.settle_todo_query(window, cx)
+            && self.settle_recent_commands_count(window, cx)
+    }
+
     fn commit_placement(
         &mut self,
         token: SlotToken,
@@ -1061,6 +1110,9 @@ impl Editor {
     fn remove_review(&mut self, token: SlotToken, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.unverified || !self.current(window, cx) || window.has_active_dialog(cx)
         {
+            return;
+        }
+        if !self.settle_slot_labels(window, cx) {
             return;
         }
         let weak = cx.entity().downgrade();
@@ -1190,6 +1242,7 @@ impl Editor {
         receipt: &utility_mount::MountReceipt,
         revision: u64,
         bounds: Bounds<Pixels>,
+        visible_bounds: Bounds<Pixels>,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1204,7 +1257,9 @@ impl Editor {
             || window.has_active_dialog(cx)
             || bounds.size.width <= px(0.0)
             || bounds.size.height <= px(0.0)
-            || !bounds.contains(&position)
+            || visible_bounds.size.width <= px(0.0)
+            || visible_bounds.size.height <= px(0.0)
+            || !visible_bounds.contains(&position)
         {
             return;
         }
@@ -1237,6 +1292,7 @@ impl Editor {
             snap_on_edit: self.snap_on_edit,
             pressed_slot,
             bounds,
+            visible_bounds,
             pressed: position,
             dragging: false,
             preview: None,
@@ -1255,6 +1311,7 @@ impl Editor {
     fn update_preview_pointer(
         &mut self,
         bounds: Bounds<Pixels>,
+        visible_bounds: Bounds<Pixels>,
         position: Point<Pixels>,
         release: bool,
         window: &mut Window,
@@ -1274,6 +1331,7 @@ impl Editor {
                 self.selected,
             )
             && pointer.bounds == bounds
+            && pointer.visible_bounds == visible_bounds
             && self.current(window, cx)
             && pointer.authority.owns(self, window)
             && self.focus.contains_focused(window, cx)
@@ -1282,6 +1340,10 @@ impl Editor {
             cx.notify();
             return;
         };
+        if release && visible_bounds != bounds && !visible_bounds.contains(&position) {
+            cx.notify();
+            return;
+        }
         let cell = preview_cell(bounds, position, draft.grid.rows, draft.grid.cols);
         pointer.dragging |= (position - pointer.pressed).magnitude() > 2.0;
         let selected = draft
@@ -1422,7 +1484,8 @@ impl Editor {
                     })))
                 .child(Label::new(format!("S{}", index + 1)).id("dashboard-slot-marker").text_sm())
                 .child(Label::new(label.to_owned()).id("dashboard-slot-title").text_sm()
-                    .w(px(120.0)).max_w_full().truncate());
+                    .w(px(120.0)).max_w_full().truncate())
+                .children(self.slot_label_control(token, disabled));
             if self.show_swap {
                 header = header
                     .child(self.swap_control(token, disabled, cx))
@@ -1542,6 +1605,9 @@ impl Editor {
             Some(selected) if selected == second => Some(first),
             _ => None,
         };
+        if !self.settle_slot_labels(window, cx) {
+            return;
+        }
         if selection_after_swap.is_some() {
             if self.recent_notes_tag_is_composing(window, cx) || self.todo_has_composition(cx) {
                 self.status = Some("Finish composing the Properties field before swapping.".into());
@@ -1636,7 +1702,7 @@ impl Editor {
                     })),
             );
         }
-        panel.child(Label::new(format!(
+        panel.children(self.slot_widget_control(token, disabled, cx)).child(Label::new(format!(
             "Row {}  Col {}  Row span {}  Col span {}", item.row, item.col, item.row_span, item.col_span
         )).id("dashboard-slot-placement").text_sm()).child(placement)
     }
@@ -1701,7 +1767,8 @@ impl Editor {
                 view.edit_checked(window, cx, |draft| {
                     draft.place_nearest(token, expected).map(|outcome| outcome.changed())
                 });
-            })));
+            })))
+            .child(self.compact_layout_control(cx));
         let mut preview = div()
             .id("dashboard-editor-preview")
             .role(Role::Group)
@@ -1722,10 +1789,12 @@ impl Editor {
                         .child(issue.clone()),
                 );
             }
-            preview = preview.child(PreviewGrid {
+            preview = preview.child(div().id("dashboard-preview-viewport")
+                .min_w_0().max_w_full().overflow_x_scroll().child(PreviewGrid {
                 rows: draft.grid.rows,
                 cols: draft.grid.cols,
                 slots: draft.slots.clone(),
+                ordinals: self.preview_ordinals.clone(),
                 selected: self.selected,
                 editor: cx.weak_entity(),
                 receipt: self.mount.clone(),
@@ -1735,7 +1804,7 @@ impl Editor {
                     .preview_pointer
                     .as_ref()
                     .and_then(|pointer| pointer.preview),
-            });
+            }));
         }
         preview
     }
@@ -1801,6 +1870,61 @@ impl Editor {
                 })));
         }
         toolbar
+            .child(self.split_control(SplitDirection::Horizontal, disabled, cx))
+            .child(self.split_control(SplitDirection::Vertical, disabled, cx))
+    }
+
+    fn compact_layout_control(&self, cx: &mut Context<Self>) -> Button {
+        let receipt = self.mount.clone();
+        let revision = self.revision;
+        Button::new("dashboard-editor-compact-layout").label("Compact layout").small().h(px(28.0))
+            .disabled(self.busy || self.rehosting || self.unverified)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.mount_is_current(&receipt) && view.revision == revision
+                    && !view.busy && !view.unverified && view.current(window, cx)
+                    && !window.has_active_dialog(cx) && view.settle_layout_fields(window, cx)
+                {
+                    view.edit_checked(window, cx, |draft| draft.compact_layout(&WidgetRegistry::with_defaults()));
+                }
+            }))
+    }
+
+    fn split_control(&self, direction: SplitDirection, disabled: bool, cx: &mut Context<Self>) -> Button {
+        let (id, label, accessible) = match direction {
+            SplitDirection::Horizontal => ("dashboard-editor-split-horizontal", "Split H", "Split slot horizontally"),
+            SplitDirection::Vertical => ("dashboard-editor-split-vertical", "Split V", "Split slot vertically"),
+        };
+        let selected = self.selected;
+        let metadata = selected.and_then(|token| self.slot_metadata(token));
+        let receipt = self.mount.clone();
+        let revision = self.revision;
+        Button::new(id).label(label).accessibility_label(accessible).small().h(px(28.0))
+            .disabled(disabled)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if !view.mount_is_current(&receipt) || view.revision != revision
+                    || view.selected != selected || view.busy || view.unverified
+                    || !view.current(window, cx) || window.has_active_dialog(cx)
+                {
+                    return;
+                }
+                let Some(token) = selected else {
+                    view.status = Some("Select a slot to split.".into());
+                    cx.notify();
+                    return;
+                };
+                if metadata.is_none() || view.slot_metadata(token) != metadata
+                    || !view.settle_layout_fields(window, cx)
+                {
+                    return;
+                }
+                // Settling the current fields can update label or settings
+                // leaves. Use the same token's resulting checked config.
+                let Some((expected, _)) = view.slot_metadata(token) else { return; };
+                view.edit_checked(window, cx, |draft| {
+                    draft.split_slot(token, &expected, direction, &WidgetRegistry::with_defaults())
+                        .map(|_| true)
+                });
+            }))
     }
 
     fn host_control(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1809,6 +1933,7 @@ impl Editor {
                 if event.button == MouseButton::Left {
                     view.recent_notes_pointer_focus = Some(view.recent_notes_tag_has_focus(window, cx));
                     view.todo_pointer_focus = Some(view.todo_focused_field(window, cx));
+                    view.slot_label_pointer_focus = Some(view.focused_slot_label(window, cx));
                     view.recent_commands_pointer_focus = Some(view.recent_commands_count_focus(window, cx));
                 }
             }))
@@ -1820,6 +1945,7 @@ impl Editor {
                         .filter(|_| matches!(event, ClickEvent::Mouse(_)));
                     if !matches!(event, ClickEvent::Mouse(_)) {
                         view.todo_pointer_focus = None;
+                        view.slot_label_pointer_focus = None;
                         view.recent_commands_pointer_focus = None;
                     }
                     view.request_rehost(previous_focus, window, cx);
@@ -1888,6 +2014,7 @@ struct PreviewGrid {
     rows: u8,
     cols: u8,
     slots: Vec<PaintedSlot>,
+    ordinals: HashMap<SlotToken, usize>,
     selected: Option<SlotToken>,
     editor: WeakEntity<Editor>,
     receipt: utility_mount::MountReceipt,
@@ -1901,7 +2028,7 @@ impl RenderOnce for PreviewGrid {
         let rows = f32::from(self.rows.max(1));
         let cols = f32::from(self.cols.max(1));
         let palette = appearance::current(cx).palette;
-        let border = appearance::to_hsla(palette.control_border);
+        let border = appearance::to_hsla(palette.primary_text).opacity(0.5);
         let bounds = Rc::new(RefCell::new(None));
         let measured = bounds.clone();
         let editor = self.editor.clone();
@@ -1911,15 +2038,18 @@ impl RenderOnce for PreviewGrid {
         let mut preview = div()
             .id("dashboard-preview-grid")
             .relative()
-            .h(px(128.0))
+            .w(px(cols * 60.0))
+            .h(px(rows * 60.0))
             .flex_shrink_0()
-            .border_1()
-            .border_color(border)
             .overflow_hidden()
+            .child(div().absolute().size_full().border_1().border_color(border))
             .child(
                 canvas(
-                    move |bounds, _, _| *measured.borrow_mut() = Some(bounds),
+                    move |bounds, window, _| {
+                        *measured.borrow_mut() = Some((bounds, bounds.intersect(&window.content_mask().bounds)));
+                    },
                     move |bounds, _, window, _| {
+                        let visible = bounds.intersect(&window.content_mask().bounds);
                         let movement_editor = capture_editor.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, app| {
                             if phase == DispatchPhase::Capture {
@@ -1927,6 +2057,7 @@ impl RenderOnce for PreviewGrid {
                                     if event.pressed_button == Some(MouseButton::Left) {
                                         view.update_preview_pointer(
                                             bounds,
+                                            visible,
                                             event.position,
                                             false,
                                             window,
@@ -1944,6 +2075,7 @@ impl RenderOnce for PreviewGrid {
                                 let _ = capture_editor.update(app, |view, cx| {
                                     view.update_preview_pointer(
                                         bounds,
+                                        visible,
                                         event.position,
                                         true,
                                         window,
@@ -1961,12 +2093,13 @@ impl RenderOnce for PreviewGrid {
                 if event.button != MouseButton::Left {
                     return;
                 }
-                if let Some(bounds) = *bounds.borrow() {
+                if let Some((bounds, visible)) = *bounds.borrow() {
                     let _ = editor.update(app, |view, cx| {
                         view.begin_preview_pointer(
                             &receipt,
                             revision,
                             bounds,
+                            visible,
                             event.position,
                             window,
                             cx,
@@ -1995,7 +2128,8 @@ impl RenderOnce for PreviewGrid {
             );
         }
         for slot in &self.slots {
-            preview = preview.child(self.tile(slot, rows, cols, palette));
+            let Some(&ordinal) = self.ordinals.get(&slot.token) else { continue; };
+            preview = preview.child(self.tile(slot, ordinal, rows, cols, palette));
         }
         if let Some((placement, conflict)) = self.placement {
             let color = appearance::to_hsla(if conflict {
@@ -2012,7 +2146,8 @@ impl RenderOnce for PreviewGrid {
                     .h(gpui::relative(f32::from(placement.row_span) / rows))
                     .bg(color.opacity(0.3))
                     .border_2()
-                    .border_color(color),
+                    .border_color(if conflict { color } else { appearance::to_hsla(palette.selection_border) })
+                    .rounded(px(2.0)),
             );
         }
         preview
@@ -2024,6 +2159,7 @@ impl PreviewGrid {
     fn tile(
         &self,
         slot: &PaintedSlot,
+        ordinal: usize,
         rows: f32,
         cols: f32,
         palette: multi_launcher::gui::theme::SemanticPalette,
@@ -2032,11 +2168,21 @@ impl PreviewGrid {
         let receipt = self.receipt.clone();
         let revision = self.revision;
         let token = slot.token;
-        let border = if self.selected == Some(token) {
-            palette.focus
+        let selected = self.selected == Some(token);
+        let placement = PreviewPlacement::from_slot(slot);
+        let conflict = self.slots.iter().any(|other| {
+            other.token != token && placement.overlaps(PreviewPlacement::from_slot(other))
+        });
+        let (border, fill) = if conflict {
+            let error = appearance::to_hsla(palette.error);
+            (error, error.opacity(0.27))
+        } else if selected {
+            (appearance::to_hsla(palette.selection_border), appearance::to_hsla(palette.selection_fill).opacity(0.35))
         } else {
-            palette.control_border
+            (appearance::to_hsla(palette.control_border), appearance::to_hsla(palette.primary_text).opacity(0.035))
         };
+        let marker = format!("{}S{ordinal}{}", if selected { "* " } else { "" }, if conflict { " !" } else { "" });
+        let caption = slot.preview_label();
         let tile = div()
             .id(SharedString::from(format!(
                 "dashboard-preview-tile-{token:?}"
@@ -2047,22 +2193,22 @@ impl PreviewGrid {
             .w(gpui::relative(f32::from(slot.col_span.max(1)) / cols))
             .h(gpui::relative(f32::from(slot.row_span.max(1)) / rows))
             .overflow_hidden()
-            .border_1()
-            .border_color(appearance::to_hsla(border))
-            .bg(appearance::to_hsla(palette.panel_surface))
-            .px_1()
-            .child(
-                Label::new(slot.widget.clone()).id(SharedString::from(format!(
-                    "dashboard-preview-slot-{token:?}"
-                ))),
-            );
+            .border_2()
+            .border_color(border)
+            .bg(fill)
+            .rounded(px(2.0))
+            .flex().flex_col()
+            .px(px(2.0)).pt(px(1.0))
+            .text_size(px(11.0)).line_height(px(13.0))
+            .child(Label::new(marker).id("dashboard-preview-slot-marker").whitespace_nowrap())
+            .child(Label::new(caption.clone()).id("dashboard-preview-slot-caption").whitespace_nowrap());
         if self.disabled {
             return tile;
         }
         tile.role(Role::Button)
             .aria_label(format!(
                 "Select {} at row {}, column {}",
-                slot.widget, slot.row, slot.col
+                caption, slot.row, slot.col
             ))
             .tab_index(0)
             .focus(|style| style.border_color(appearance::to_hsla(palette.focus)))
@@ -2078,7 +2224,8 @@ impl PreviewGrid {
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_slot_labels(window, cx);
         let mut panel = div()
             .id("dashboard-editor-controls")
             .track_scroll(&self.body_scroll)
@@ -2112,6 +2259,14 @@ impl Render for Editor {
                     .map(|error| error.to_string()),
             })
         }) {
+            self.preview_ordinals.retain(|token, _| snapshot.slots.iter().any(|slot| slot.token == *token));
+            for slot in &snapshot.slots {
+                self.preview_ordinals.entry(slot.token).or_insert_with(|| {
+                    let ordinal = self.next_preview_ordinal;
+                    self.next_preview_ordinal += 1;
+                    ordinal
+                });
+            }
             self.painted = Some(snapshot);
         }
         let snapshot = self.painted.clone();

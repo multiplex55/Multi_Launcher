@@ -1,0 +1,521 @@
+//! Retained Dashboard slot labels and checked widget-type selection.
+use super::*;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Icon, IconName};
+use multi_launcher::dashboard::config::SlotConfig;
+use std::cell::{Cell, RefCell};
+
+pub(super) struct LabelField {
+    pub(super) input: Entity<InputState>,
+    pub(super) mount: utility_mount::MountReceipt,
+    base: String,
+    widget_focus: FocusHandle,
+    widget_opening: Rc<RefCell<Option<MenuOpening>>>,
+    widget_epoch: Rc<Cell<u64>>,
+    _subscription: Subscription,
+}
+
+pub(super) type LabelReceipt = HashMap<SlotToken, (Entity<InputState>, SharedString)>;
+
+impl Editor {
+    pub(super) fn slot_metadata(&self, token: SlotToken) -> Option<(SlotConfig, String)> {
+        let draft = self.draft.as_ref()?.try_lock().ok()?;
+        let (index, slot) = draft
+            .slots()
+            .iter()
+            .enumerate()
+            .find(|(_, slot)| slot.token == token)?;
+        Some((slot.slot.clone(), slot.editor_label(index).into_owned()))
+    }
+
+    pub(super) fn sync_slot_labels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rehosting {
+            return;
+        }
+        let Some(labels) = self.draft.as_ref().and_then(|draft| {
+            draft.try_lock().ok().map(|draft| {
+                draft
+                    .slots()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, slot)| (slot.token, slot.editor_label(index).into_owned()))
+                    .collect::<HashMap<_, _>>()
+            })
+        }) else {
+            return;
+        };
+        let mount = self.mount.clone();
+        self.slot_labels
+            .retain(|token, field| labels.contains_key(token) && mount.matches(&field.mount));
+        for (token, label) in labels {
+            if let Some(field) = self.slot_labels.get_mut(&token) {
+                if field.base != label && field.input.read(cx).value().as_str() == field.base {
+                    field
+                        .input
+                        .update(cx, |input, cx| input.set_value(label.clone(), window, cx));
+                }
+                field.base = label;
+            } else {
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(label.clone()));
+                self.install_slot_label(token, label, input, window, cx);
+            }
+        }
+    }
+
+    pub(super) fn install_slot_label(
+        &mut self,
+        token: SlotToken,
+        base: String,
+        input: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mount = self.mount.clone();
+        let issued = mount.clone();
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            move |view, origin, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change)
+                    && view.mount_is_current(&issued)
+                    && view
+                        .slot_labels
+                        .get(&token)
+                        .is_some_and(|field| field.input == *origin)
+                {
+                    if origin.focus_handle(cx).is_focused(window)
+                        && !origin.read(cx).has_active_composition()
+                    {
+                        view.settle_slot_label_values(Some(token), window, cx);
+                    }
+                    // A mouse transition or composition event may leave text to
+                    // settle at the next checked command boundary.
+                    cx.notify();
+                }
+            },
+        );
+        self.slot_labels.insert(
+            token,
+            LabelField {
+                input,
+                mount,
+                base,
+                widget_focus: cx.focus_handle(),
+                widget_opening: Default::default(),
+                widget_epoch: Default::default(),
+                _subscription: subscription,
+            },
+        );
+    }
+
+    pub(super) fn slot_label_receipt(&self, cx: &App) -> LabelReceipt {
+        self.slot_labels
+            .iter()
+            .filter(|(_, field)| self.mount_is_current(&field.mount))
+            .map(|(token, field)| (*token, (field.input.clone(), field.input.read(cx).value())))
+            .collect()
+    }
+
+    pub(super) fn slot_label_pending(&self, cx: &App) -> bool {
+        self.slot_labels.values().any(|field| {
+            self.mount_is_current(&field.mount)
+                && field.input.read(cx).value().as_str() != field.base
+        })
+    }
+
+    pub(super) fn slot_label_composing(&self, cx: &App) -> bool {
+        self.slot_labels.values().any(|field| {
+            self.mount_is_current(&field.mount) && field.input.read(cx).has_active_composition()
+        })
+    }
+
+    pub(super) fn focused_slot_label(&self, window: &Window, cx: &App) -> Option<SlotToken> {
+        self.slot_labels.iter().find_map(|(token, field)| {
+            self.mount_is_current(&field.mount)
+                .then(|| field.input.focus_handle(cx).is_focused(window))
+                .filter(|focused| *focused)
+                .map(|_| *token)
+        })
+    }
+
+    pub(super) fn settle_slot_labels(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.slot_label_composing(cx) {
+            self.status = Some("Finish composing the slot label before continuing.".into());
+            cx.notify();
+            return false;
+        }
+        self.settle_slot_label_values(None, window, cx)
+    }
+
+    fn settle_slot_label_values(
+        &mut self,
+        only: Option<SlotToken>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut pending = self
+            .slot_labels
+            .iter()
+            .filter_map(|(token, field)| {
+                if only.is_some_and(|only| only != *token) || !self.mount_is_current(&field.mount) {
+                    return None;
+                }
+                let text = field.input.read(cx).value();
+                (text.as_str() != field.base).then(|| (*token, field.base.clone(), text))
+            })
+            .peekable();
+        if pending.peek().is_none() {
+            return true;
+        }
+        let pending = pending.collect::<Vec<_>>();
+        if self.busy || self.unverified || !self.current(window, cx) || window.has_active_dialog(cx)
+        {
+            return false;
+        }
+        let Some(draft) = self.draft.clone() else {
+            return false;
+        };
+        let outcome: anyhow::Result<bool> = (|| {
+            let mut draft = draft
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Dashboard draft unavailable"))?;
+            let checked = pending
+                .iter()
+                .map(|(token, expected, label)| {
+                    let (index, slot) = draft
+                        .slots()
+                        .iter()
+                        .enumerate()
+                        .find(|(_, slot)| slot.token == *token)
+                        .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+                    anyhow::ensure!(
+                        slot.editor_label(index).as_ref() == expected,
+                        "Dashboard slot label changed"
+                    );
+                    Ok((*token, slot.slot.clone(), expected, label))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut changed = false;
+            for (token, slot, expected, label) in checked {
+                changed |= draft.set_slot_label(token, &slot, expected, label.as_str())?;
+            }
+            Ok(changed)
+        })();
+        match outcome {
+            Ok(changed) => {
+                if changed {
+                    self.preview_pointer = None;
+                    self.dirty = true;
+                    self.revision = self.revision.wrapping_add(1);
+                    self.status = None;
+                    for (token, _, text) in pending {
+                        if let Some(field) = self.slot_labels.get_mut(&token) {
+                            field.base = text.to_string();
+                        }
+                    }
+                    cx.notify();
+                }
+                true
+            }
+            Err(error) => {
+                self.status = Some(error.to_string());
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub(super) fn slot_label_control(
+        &self,
+        token: SlotToken,
+        disabled: bool,
+    ) -> Option<impl IntoElement + use<>> {
+        let field = self
+            .slot_labels
+            .get(&token)
+            .filter(|field| self.mount_is_current(&field.mount))?;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    Label::new("Label")
+                        .id("dashboard-slot-label-caption")
+                        .text_sm(),
+                )
+                .child(
+                    div().w(px(140.)).min_w_0().child(
+                        Input::new(&field.input)
+                            .small()
+                            .h(px(24.))
+                            .aria_label("Slot identifier")
+                            .readonly(disabled),
+                    ),
+                ),
+        )
+    }
+
+    pub(super) fn slot_widget_control(
+        &self,
+        token: SlotToken,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let field = self
+            .slot_labels
+            .get(&token)
+            .filter(|field| self.mount_is_current(&field.mount))?;
+        let (expected, label) = self.slot_metadata(token)?;
+        let widget = expected.widget.clone();
+        let receipt = WidgetMenuReceipt {
+            editor: cx.weak_entity(),
+            token,
+            mount: self.mount.clone(),
+            revision: self.revision,
+            input: field.input.clone(),
+            trigger: field.widget_focus.clone(),
+            expected,
+            label,
+        };
+        let names = WidgetRegistry::with_defaults().names();
+        let opening_state = field.widget_opening.clone();
+        let menu_state = opening_state.clone();
+        let epoch = field.widget_epoch.clone();
+        let open_receipt = receipt.clone();
+        let pressed_receipt = receipt.clone();
+        Some(
+            div()
+                .capture_any_mouse_down(move |event, window, cx| {
+                    if !disabled
+                        && event.button == MouseButton::Left
+                        && pressed_receipt.editor.upgrade().is_some_and(|editor| {
+                            let view = editor.read(cx);
+                            pressed_receipt.current(view) && view.current(window, cx)
+                        })
+                    {
+                        pressed_receipt.trigger.focus(window, cx);
+                    }
+                })
+                .child(
+                    Button::new("dashboard-slot-widget-type")
+                        .small()
+                        .h(px(28.))
+                        .w(px(160.))
+                        .disabled(disabled)
+                        .track_focus(&field.widget_focus)
+                        .tab_stop(true)
+                        .accessibility_label("Widget type")
+                        .child(
+                            div()
+                                .flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(3.))
+                                .child(
+                                    Label::new(widget.clone())
+                                        .id("dashboard-slot-widget-caption")
+                                        .text_sm()
+                                        .truncate(),
+                                )
+                                .child(Icon::new(IconName::ChevronDown).size_3()),
+                        )
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let Some(opening) = menu_state.borrow().clone() else {
+                                return menu;
+                            };
+                            for name in &names {
+                                let choice = name.clone();
+                                let receipt = receipt.clone();
+                                let opening = opening.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(choice.clone())
+                                        .checked(*name == widget)
+                                        .on_click(move |_, window, cx| {
+                                            let menu_focus = window.focused(cx);
+                                            let receipt = receipt.clone();
+                                            let choice = choice.clone();
+                                            let opening = opening.clone();
+                                            window.on_next_frame(move |window, app| {
+                                                receipt.deliver(
+                                                    choice, opening, menu_focus, 2, window, app,
+                                                )
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                        .on_open_change(move |open, window, cx| {
+                            *opening_state.borrow_mut() = if *open {
+                                let generation = epoch.get().wrapping_add(1);
+                                epoch.set(generation);
+                                open_receipt.editor.upgrade().and_then(|editor| {
+                                    let view = editor.read(cx);
+                                    let host = view
+                                        .host_authority(cx)
+                                        .filter(|host| host.owns(view, window))?;
+                                    open_receipt
+                                        .current(view)
+                                        .then_some(MenuOpening { generation, host })
+                                })
+                            } else {
+                                None
+                            };
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+#[derive(Clone)]
+struct WidgetMenuReceipt {
+    editor: WeakEntity<Editor>,
+    token: SlotToken,
+    mount: utility_mount::MountReceipt,
+    revision: u64,
+    input: Entity<InputState>,
+    trigger: FocusHandle,
+    expected: SlotConfig,
+    label: String,
+}
+
+#[derive(Clone)]
+struct MenuOpening {
+    generation: u64,
+    host: HostAuthority,
+}
+
+impl WidgetMenuReceipt {
+    fn current(&self, view: &Editor) -> bool {
+        view.mount_is_current(&self.mount)
+            && view.revision == self.revision
+            && !view.busy
+            && !view.unverified
+            && !view.rehosting
+            && !view.collapsed_slots.contains(&self.token)
+            && view.slot_labels.get(&self.token).is_some_and(|field| {
+                field.input == self.input && field.widget_focus == self.trigger
+            })
+            && view
+                .slot_metadata(self.token)
+                .is_some_and(|(slot, label)| slot == self.expected && label == self.label)
+    }
+
+    fn deliver(
+        self,
+        choice: String,
+        opening: MenuOpening,
+        menu_focus: Option<FocusHandle>,
+        retries: u8,
+        window: &mut Window,
+        app: &mut App,
+    ) {
+        let waiting = self
+            .editor
+            .update(app, |view, cx| {
+                if !self.current(view)
+                    || !window.is_window_active()
+                    || window.has_active_dialog(cx)
+                    || !view
+                        .slot_labels
+                        .get(&self.token)
+                        .is_some_and(|field| field.widget_epoch.get() == opening.generation)
+                    || !opening.host.owns(view, window)
+                    || opening
+                        .host
+                        .visibility
+                        .request_revision
+                        .load(Ordering::Acquire)
+                        != opening.host.visibility_revision
+                {
+                    return false;
+                }
+                let contexts = window.context_stack();
+                if context_stack_has_primary(&contexts, "PopupMenu") {
+                    return menu_focus.is_some() && window.focused(cx) == menu_focus;
+                }
+                if !self.trigger.is_focused(window) {
+                    if window.focused(cx).is_some()
+                        || !view.focus.contains(&self.trigger, window)
+                        || context_stack_has_primary(&contexts, "Dialog")
+                        || context_stack_has_primary(&contexts, "AlertDialog")
+                        || !view.root.upgrade().is_some_and(|root| {
+                            let root = root.read(cx);
+                            !root.restart_admission.is_fenced()
+                                && !root.file_menu_open
+                                && !root.settings_menu_open
+                                && !root.help_menu_open
+                                && root.context_favorite_popup.is_none()
+                                && root.action_sheet.is_none()
+                        })
+                    {
+                        return false;
+                    }
+                    self.trigger.focus(window, cx);
+                }
+                if !self.trigger.is_focused(window)
+                    || !view.current(window, cx)
+                    || choice == self.expected.widget
+                {
+                    return false;
+                }
+                if !view.settle_slot_labels(window, cx) {
+                    return false;
+                }
+                let selected = view.selected == Some(self.token);
+                if selected
+                    && (view.recent_notes_tag_is_composing(window, cx)
+                        || view.todo_has_composition(cx))
+                {
+                    view.status = Some(
+                        "Finish composing the Properties field before changing widget type.".into(),
+                    );
+                    cx.notify();
+                    return false;
+                }
+                if selected
+                    && (!view.settle_todo_query(window, cx)
+                        || !view.settle_recent_commands_count(window, cx))
+                {
+                    return false;
+                }
+                let Some((expected, label)) = view.slot_metadata(self.token) else {
+                    return false;
+                };
+                let mut changed = false;
+                view.edit_checked(window, cx, |draft| {
+                    changed = draft.set_slot_widget(
+                        self.token,
+                        &expected,
+                        &label,
+                        &choice,
+                        &WidgetRegistry::with_defaults(),
+                    )?;
+                    Ok(changed)
+                });
+                if selected && changed {
+                    view.recent_notes_fields = None;
+                    view.todo_fields = None;
+                    view.recent_commands_fields = None;
+                    view.pinned_commands.selection_changed();
+                    view.schedule_recent_notes_fields(window, cx);
+                    view.schedule_pinned_commands_activation(window, cx);
+                }
+                false
+            })
+            .unwrap_or(false);
+        if waiting && retries > 0 {
+            window.on_next_frame(move |window, app| {
+                self.deliver(choice, opening, menu_focus, retries - 1, window, app)
+            });
+        }
+    }
+}

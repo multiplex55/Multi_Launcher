@@ -1,4 +1,5 @@
 use crate::dashboard::config::{DashboardConfig, OverflowMode, SlotConfig};
+use crate::dashboard::placement::{SplitDirection, compact_plan, split_plan};
 use crate::dashboard::widgets::{
     WidgetPropertyIdentityStore, WidgetRegistry, WidgetSettingsContext,
 };
@@ -84,11 +85,6 @@ impl DashboardPreview {
             );
         }
     }
-}
-
-enum SplitDirection {
-    Horizontal,
-    Vertical,
 }
 
 #[derive(Clone)]
@@ -3347,47 +3343,7 @@ impl DashboardEditorDialog {
 
 
     fn compact_layout(&mut self, registry: &WidgetRegistry) -> Result<(), String> {
-        let rows = self.config.grid.rows.max(1) as usize;
-        let cols = self.config.grid.cols.max(1) as usize;
-        let mut placed: Vec<SlotConfig> = Vec::new();
-
-        for slot in &self.config.slots {
-            let mut candidate = slot.clone();
-            Self::clamp_slot(&mut candidate, rows, cols);
-            let mut found = None;
-            for r in 0..rows {
-                for c in 0..cols {
-                    candidate.row = r as i32;
-                    candidate.col = c as i32;
-                    let mut temp_cfg = DashboardConfig {
-                        version: self.config.version,
-                        grid: self.config.grid.clone(),
-                        slots: placed.clone(),
-                    };
-                    temp_cfg.slots.push(candidate.clone());
-                    let (normalized, warnings) =
-                        crate::dashboard::layout::normalize_slots(&temp_cfg, registry);
-                    if normalized.len() == temp_cfg.slots.len()
-                        && warnings
-                            .iter()
-                            .all(|w| !w.contains("overlaps") && !w.contains("outside"))
-                    {
-                        found = Some(candidate.clone());
-                        let last = temp_cfg.slots.pop().unwrap();
-                        placed.push(last);
-                        break;
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-            if found.is_none() {
-                return Err("Failed to compact layout without collisions".into());
-            }
-        }
-
-        self.config.slots = placed;
+        self.config.slots = compact_plan(&self.config, registry)?;
         Ok(())
     }
 
@@ -3405,43 +3361,7 @@ impl DashboardEditorDialog {
 
         let rows = self.config.grid.rows.max(1) as usize;
         let cols = self.config.grid.cols.max(1) as usize;
-        let original_slot = self.config.slots[selected_idx].clone();
-        let (primary_span, secondary_span) = match direction {
-            SplitDirection::Horizontal => {
-                if original_slot.row_span <= 1 {
-                    return Err("Selected slot cannot be split horizontally.".into());
-                }
-                let primary = original_slot.row_span / 2;
-                (primary.max(1), original_slot.row_span - primary.max(1))
-            }
-            SplitDirection::Vertical => {
-                if original_slot.col_span <= 1 {
-                    return Err("Selected slot cannot be split vertically.".into());
-                }
-                let primary = original_slot.col_span / 2;
-                (primary.max(1), original_slot.col_span - primary.max(1))
-            }
-        };
-
-        let mut updated_slot = original_slot.clone();
-        let mut new_slot =
-            SlotConfig::with_widget("weather_site", original_slot.row, original_slot.col);
-        match direction {
-            SplitDirection::Horizontal => {
-                updated_slot.row_span = primary_span;
-                new_slot.row = original_slot.row + primary_span as i32;
-                new_slot.col = original_slot.col;
-                new_slot.row_span = secondary_span;
-                new_slot.col_span = original_slot.col_span;
-            }
-            SplitDirection::Vertical => {
-                updated_slot.col_span = primary_span;
-                new_slot.col = original_slot.col + primary_span as i32;
-                new_slot.row = original_slot.row;
-                new_slot.col_span = secondary_span;
-                new_slot.row_span = original_slot.row_span;
-            }
-        }
+        let (updated_slot, new_slot) = split_plan(&self.config.slots[selected_idx], direction)?;
 
         let original_slots = self.config.slots.clone();
         self.config.slots[selected_idx] = updated_slot.clone();

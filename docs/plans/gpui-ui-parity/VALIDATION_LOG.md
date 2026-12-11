@@ -8,6 +8,10 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### Dashboard Editor Label, Widget type, Compact and Split
+
+The locked Windows launcher `8682BC48711207CE3DB431DFE876213A980F25FBE6E824282ADAFEC8B517E57C` had paired native coverage for exact Unicode Label and Widget type saves, opaque settings preservation, Compact and horizontal and vertical Split. GPUI retained the Label caret through Pop Out and Dock. Both Preview bounds measured 180 × 180. The first grouped test build exited 101 on two missing shared test imports. After correcting the imports, focused Nextest `857ee9ec-4c5f-43f0-be3f-55d8944acd43` passed all six selected tests with exit 0. [Paired captures](evidence/visual/dashboard/README.md#paired-label-widget-type-compact-and-split)
+
 ### Dashboard Editor reopen, disclosure and Snap
 
 The locked Windows artifact `FCBF083E6382A9210B31D2892F83AF2F631719C8D7B12DB6DC0C0DBFDEA61FB3` passed native pointer reopen after title Close and collapsed Escape. Both frontends read disclosure from the same profile, including after GPUI Discard, immediate native Quit, and canonical Save. Snap matched the stock collision/tie outcome. Native GPUI preview click and drag, discarded layout bytes, and the saved exact placement with its opaque setting were checked. Focused Nextest `d8e1e514-b96c-4381-89bb-b47e5a5ad6ef` passed 14 of 14 with exit 0. [Matched screenshots and saved readback](evidence/visual/dashboard/README.md#paired-reopen-disclosure-and-snap)

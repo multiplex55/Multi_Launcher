@@ -1,12 +1,16 @@
 //! Checked, unsanitized Dashboard editor transactions.
 use super::config::{DashboardConfig, GridConfig, SlotConfig, dashboard_config_transaction_guard};
-use super::placement::{Placement, PlacementError, PlacementOutcome, check_exact, nearest_fit, normalization_rejection};
+use super::placement::{
+    Placement, PlacementError, PlacementOutcome, SplitDirection, check_exact, compact_plan,
+    nearest_fit, normalization_rejection, split_plan,
+};
 use super::widgets::{
     NoteOpenMode, PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig,
     TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetRegistry,
 };
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
 use serde_json::value::{RawValue, to_raw_value};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -149,6 +153,45 @@ pub struct DraftSlot {
     pub slot: SlotConfig,
     raw: RawRecord,
     placement_changed: bool,
+    compact_clip_grid: Option<(u8, u8)>,
+}
+
+impl DraftSlot {
+    pub fn editor_label(&self, index: usize) -> Cow<'_, str> {
+        match self.slot.id.as_deref() {
+            Some(id) => Cow::Borrowed(id),
+            None => Cow::Owned(format!("slot-{index}")),
+        }
+    }
+
+    fn set_placement(&mut self, placement: Placement) -> anyhow::Result<bool> {
+        let current = Placement::from(&self.slot);
+        anyhow::ensure!(
+            placement.row_span > 0 && placement.col_span > 0,
+            "Dashboard spans must be positive"
+        );
+        if current == placement {
+            return Ok(false);
+        }
+        let defaults = slot_defaults();
+        for (key, index, changed, value) in [
+            ("row", 2, current.row != placement.row, to_raw_value(&placement.row)?),
+            ("col", 3, current.col != placement.col, to_raw_value(&placement.col)?),
+            ("row_span", 4, current.row_span != placement.row_span, to_raw_value(&placement.row_span)?),
+            ("col_span", 5, current.col_span != placement.col_span, to_raw_value(&placement.col_span)?),
+        ] {
+            if changed {
+                self.raw.set(key, index, Some(value), &defaults);
+            }
+        }
+        self.slot.row = placement.row;
+        self.slot.col = placement.col;
+        self.slot.row_span = placement.row_span;
+        self.slot.col_span = placement.col_span;
+        self.placement_changed = true;
+        self.compact_clip_grid = None;
+        Ok(true)
+    }
 }
 
 /// Immutable receipt for the canonical file underlying a Dashboard draft.
@@ -273,6 +316,7 @@ impl DashboardDraft {
                 slot,
                 raw: RawRecord::parse(raw)?,
                 placement_changed: false,
+                compact_clip_grid: None,
             });
         }
         Ok(Self {
@@ -535,37 +579,7 @@ impl DashboardDraft {
             .iter_mut()
             .find(|slot| slot.token == token)
             .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
-        anyhow::ensure!(
-            row_span > 0 && col_span > 0,
-            "Dashboard spans must be positive"
-        );
-        let defaults = slot_defaults();
-        for (key, index, changed, value) in [
-            ("row", 2, slot.slot.row != row, to_raw_value(&row)?),
-            ("col", 3, slot.slot.col != col, to_raw_value(&col)?),
-            (
-                "row_span",
-                4,
-                slot.slot.row_span != row_span,
-                to_raw_value(&row_span)?,
-            ),
-            (
-                "col_span",
-                5,
-                slot.slot.col_span != col_span,
-                to_raw_value(&col_span)?,
-            ),
-        ] {
-            if changed {
-                slot.raw.set(key, index, Some(value), &defaults);
-                self.slots_changed = true;
-                slot.placement_changed = true;
-            }
-        }
-        slot.slot.row = row;
-        slot.slot.col = col;
-        slot.slot.row_span = row_span;
-        slot.slot.col_span = col_span;
+        self.slots_changed |= slot.set_placement(Placement { row, col, row_span, col_span })?;
         Ok(())
     }
 
@@ -654,6 +668,145 @@ impl DashboardDraft {
         Ok(true)
     }
 
+    pub fn compact_layout(&mut self, registry: &WidgetRegistry) -> anyhow::Result<bool> {
+        anyhow::ensure!(self.grid.rows > 0 && self.grid.cols > 0, PlacementError::EmptyGrid);
+        let planned = compact_plan(&self.placement_config(), registry).map_err(anyhow::Error::msg)?;
+        let mut updated = Vec::new();
+        for (index, (item, slot)) in self.slots.iter().zip(&planned).enumerate() {
+            let placement = Placement::from(slot);
+            if Placement::from(&item.slot) != placement {
+                let mut item = item.clone();
+                item.set_placement(placement)?;
+                // Stock Compact accepts terminal-cell clipping from normalization
+                // and persists the original planned span.
+                if placement.row + i32::from(placement.row_span) > i32::from(self.grid.rows)
+                    || placement.col + i32::from(placement.col_span) > i32::from(self.grid.cols)
+                {
+                    item.compact_clip_grid = Some((self.grid.rows, self.grid.cols));
+                }
+                updated.push((index, item));
+            }
+        }
+        let changed = !updated.is_empty();
+        for (index, item) in updated {
+            self.slots[index] = item;
+        }
+        self.slots_changed |= changed;
+        Ok(changed)
+    }
+
+    pub fn split_slot(
+        &mut self,
+        token: SlotToken,
+        expected: &SlotConfig,
+        direction: SplitDirection,
+        registry: &WidgetRegistry,
+    ) -> anyhow::Result<SlotToken> {
+        let index = self.slots.iter().position(|item| item.token == token && &item.slot == expected)
+            .ok_or(PlacementError::SlotChanged)?;
+        let (primary, appended) = split_plan(expected, direction).map_err(anyhow::Error::msg)?;
+        let mut config = self.placement_config();
+        config.slots[index] = primary;
+        config.slots.push(appended.clone());
+        for index in [index, config.slots.len() - 1] {
+            let neighbors = config.slots.iter().enumerate().filter(|(i, _)| *i != index)
+                .map(|(_, slot)| Placement::from(slot));
+            check_exact(&config.grid, Placement::from(&config.slots[index]), neighbors)?;
+        }
+        if let Some(warning) = normalization_rejection(&config, registry) {
+            anyhow::bail!(warning);
+        }
+        let mut primary = self.slots[index].clone();
+        primary.set_placement(Placement::from(&config.slots[index]))?;
+        let raw = RawRecord::parse(to_raw_value(&appended)?)?;
+        let token = SlotToken(self.next_token);
+        let next_token = self.next_token.checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot limit reached"))?;
+        self.slots[index] = primary;
+        self.slots.push(DraftSlot {
+            token,
+            slot: appended,
+            raw,
+            placement_changed: true,
+            compact_clip_grid: None,
+        });
+        self.next_token = next_token;
+        self.slots_changed = true;
+        Ok(token)
+    }
+
+    fn placement_config(&self) -> DashboardConfig {
+        DashboardConfig {
+            version: 1,
+            grid: self.grid.clone(),
+            slots: self.slots.iter().map(|item| item.slot.clone()).collect(),
+        }
+    }
+
+    pub fn set_slot_label(
+        &mut self,
+        token: SlotToken,
+        expected: &SlotConfig,
+        expected_label: &str,
+        label: &str,
+    ) -> anyhow::Result<bool> {
+        let index = self.check_metadata_target(token, expected, expected_label)?;
+        if label == expected_label {
+            return Ok(false);
+        }
+        let raw_label = to_raw_value(label)?;
+        let item = &mut self.slots[index];
+        item.raw.set("id", 0, Some(raw_label), &slot_defaults());
+        item.slot.id = Some(label.to_owned());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_slot_widget(
+        &mut self,
+        token: SlotToken,
+        expected: &SlotConfig,
+        expected_label: &str,
+        widget: &str,
+        registry: &WidgetRegistry,
+    ) -> anyhow::Result<bool> {
+        let index = self.check_metadata_target(token, expected, expected_label)?;
+        anyhow::ensure!(registry.contains(widget), "Unknown dashboard widget: {widget}");
+        if widget == expected.widget {
+            return Ok(false);
+        }
+        let raw_widget = to_raw_value(widget)?;
+        let fallback = expected.id.is_none().then(|| to_raw_value(expected_label)).transpose()?;
+        let defaults = slot_defaults();
+        let item = &mut self.slots[index];
+        if let Some(raw_label) = fallback {
+            item.raw.set("id", 0, Some(raw_label), &defaults);
+            item.slot.id = Some(expected_label.to_owned());
+        }
+        item.raw.set("widget", 1, Some(raw_widget), &defaults);
+        item.slot.widget = widget.to_owned();
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    fn check_metadata_target(
+        &self,
+        token: SlotToken,
+        expected: &SlotConfig,
+        expected_label: &str,
+    ) -> anyhow::Result<usize> {
+        self.slots
+            .iter()
+            .enumerate()
+            .find(|(index, item)| {
+                item.token == token
+                    && &item.slot == expected
+                    && item.editor_label(*index) == expected_label
+            })
+            .map(|(index, _)| index)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))
+    }
+
     pub fn add(
         &mut self,
         widget: &str,
@@ -677,6 +830,7 @@ impl DashboardDraft {
             slot,
             raw,
             placement_changed: true,
+            compact_clip_grid: None,
         });
         self.slots_changed = true;
         Ok(token)
@@ -752,14 +906,16 @@ impl DashboardDraft {
             anyhow::ensure!(row < rows && col < cols, "Dashboard slot exceeds the grid");
             let row_span = usize::from(slot.row_span.max(1));
             let col_span = usize::from(slot.col_span.max(1));
+            let strict = item.placement_changed
+                && item.compact_clip_grid != Some((self.grid.rows, self.grid.cols));
             let end_row = row
-                + if item.placement_changed {
+                + if strict {
                     row_span
                 } else {
                     row_span.min(rows - row)
                 };
             let end_col = col
-                + if item.placement_changed {
+                + if strict {
                     col_span
                 } else {
                     col_span.min(cols - col)
@@ -929,6 +1085,7 @@ impl DashboardDraft {
                 RawRecord::parse(slot.raw.raw().map_err(|_| SaveError::CommittedUnverified)?)
                     .map_err(|_| SaveError::CommittedUnverified)?;
             slot.placement_changed = false;
+            slot.compact_clip_grid = None;
         }
         self.committed_unverified = false;
         Ok(())
@@ -939,7 +1096,8 @@ impl DashboardDraft {
 mod tests {
     use super::{DashboardDraft, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
     use crate::dashboard::widgets::{NoteOpenMode, PinnedLayout, TodoSort, TodoStatusFilter, WidgetRegistry};
-    use crate::dashboard::placement::{Placement, PlacementError, PlacementOutcome};
+    use crate::dashboard::config::GridConfig;
+    use crate::dashboard::placement::{Placement, PlacementError, PlacementOutcome, SplitDirection};
 
     #[test]
     fn dashboard_durable_baseline_receipt_ignores_unsaved_draft_but_refuses_old_bytes() {
@@ -1274,6 +1432,166 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(draft.slots()[0].slot.settings["open_mode"], "panel");
+    }
+
+    #[test]
+    fn dashboard_checked_compact_keeps_stock_order_and_clipped_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, r#"{"grid":{"rows":2,"cols":3},"slots":[["first","timers",0,1,1,2,{"opaque": [1, 2]}],{"id":"second","widget":"quick_tools","row":1,"col":0,"col_span":2,"extra":true}]}"#).unwrap();
+        let registry = WidgetRegistry::with_defaults();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let first = draft.slots()[0].token;
+        let second = draft.slots()[1].token;
+        assert!(draft.compact_layout(&registry).unwrap());
+        assert_eq!(draft.slots()[0].token, first);
+        assert_eq!(draft.slots()[1].token, second);
+        assert_eq!(Placement::from(&draft.slots()[0].slot), Placement { row: 0, col: 0, row_span: 1, col_span: 2 });
+        assert_eq!(Placement::from(&draft.slots()[1].slot), Placement { row: 0, col: 2, row_span: 1, col_span: 2 });
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r#"{"opaque": [1, 2]}"#));
+        assert!(saved.contains(r#""extra":true"#));
+
+        // The next Compact starts with a clipped original span, so it first
+        // applies the stock initial clamp, then settles to a false no-op.
+        assert!(draft.compact_layout(&registry).unwrap());
+        assert!(!draft.compact_layout(&registry).unwrap());
+    }
+
+    #[test]
+    fn dashboard_checked_compact_and_split_fail_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let original = r#"{"grid":{"rows":1,"cols":1},"slots":[[null,"timers",0,0,1,3],[null,"quick_tools",0,0]]}"#;
+        std::fs::write(&path, original).unwrap();
+        let registry = WidgetRegistry::with_defaults();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let expected = draft.slots()[0].slot.clone();
+        let next_token = draft.next_token;
+        assert!(draft.compact_layout(&registry).is_err());
+        assert!(draft.split_slot(token, &expected, SplitDirection::Vertical, &registry).is_err());
+        assert!(!draft.slots_changed);
+        assert_eq!(draft.next_token, next_token);
+        assert_eq!(draft.slots()[0].slot, expected);
+        assert_eq!(draft.slots().len(), 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn dashboard_checked_compact_clipping_requires_the_planned_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let original = r#"{"grid":{"rows":2,"cols":3},"slots":[[null,"timers",0,0],[null,"quick_tools",1,0,1,3]]}"#;
+        std::fs::write(&path, original).unwrap();
+        let registry = WidgetRegistry::with_defaults();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        assert!(draft.compact_layout(&registry).unwrap());
+        assert_eq!(draft.slots()[1].slot.col, 1);
+        assert_eq!(draft.slots()[1].slot.col_span, 3);
+        draft.set_grid(GridConfig { rows: 2, cols: 2 });
+        assert!(matches!(draft.save(|| true), Err(SaveError::Invalid(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        draft.set_grid(GridConfig { rows: 2, cols: 3 });
+        draft.save(|| true).unwrap();
+        let committed = DashboardDraft::load(&path).unwrap();
+        assert_eq!(committed.slots()[1].slot.col, 1);
+        assert_eq!(committed.slots()[1].slot.col_span, 3);
+    }
+
+    #[test]
+    fn dashboard_checked_split_odd_spans_keep_original_identity_and_append_weather() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let sibling = r#"[null,"quick_tools",0,3,1,1,{"other":17}]"#;
+        let original = format!(r#"{{"grid":{{"rows":4,"cols":4}},"slots":[{{"id":"kept","widget":"timers","row":0,"col":0,"row_span":3,"col_span":3,"settings":{{"opaque": [1, 2]}},"overflow":"clip","extra":true}},{sibling}]}}"#);
+        let registry = WidgetRegistry::with_defaults();
+        for (direction, primary, appended) in [
+            (SplitDirection::Horizontal, Placement { row: 0, col: 0, row_span: 1, col_span: 3 }, Placement { row: 1, col: 0, row_span: 2, col_span: 3 }),
+            (SplitDirection::Vertical, Placement { row: 0, col: 0, row_span: 3, col_span: 1 }, Placement { row: 0, col: 1, row_span: 3, col_span: 2 }),
+        ] {
+            std::fs::write(&path, &original).unwrap();
+            let mut draft = DashboardDraft::load(&path).unwrap();
+            let token = draft.slots()[0].token;
+            let sibling_token = draft.slots()[1].token;
+            let expected = draft.slots()[0].slot.clone();
+            let new_token = draft.split_slot(token, &expected, direction, &registry).unwrap();
+            assert_ne!(new_token, token);
+            assert_eq!(draft.slots()[0].token, token);
+            assert_eq!(draft.slots()[1].token, sibling_token);
+            assert_eq!(draft.slots()[2].token, new_token);
+            assert_eq!(Placement::from(&draft.slots()[0].slot), primary);
+            let weather = &draft.slots()[2].slot;
+            assert_eq!(Placement::from(weather), appended);
+            assert_eq!(weather.widget, "weather_site");
+            assert_eq!(weather.id, None);
+            assert_eq!(weather.settings, serde_json::json!({}));
+            assert_eq!(weather.overflow, crate::dashboard::config::OverflowMode::Scroll);
+            assert!(draft.split_slot(token, &expected, direction, &registry).is_err());
+            draft.save(|| true).unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains(sibling));
+            assert!(saved.contains(r#"{"opaque": [1, 2]}"#));
+            assert!(saved.contains(r#""extra":true"#));
+        }
+    }
+
+    #[test]
+    fn checked_slot_metadata_preserves_projected_fallback_until_widget_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let sibling = r#"[null,"timers",1,0,1,1,{"other": [3, 4]}]"#;
+        let original = format!(r#"{{"slots":[{{"widget":"quick_tools","row":0,"col":0,"settings":{{"opaque": [1, 2]}},"extra":true}},{sibling}]}}"#);
+        std::fs::write(&path, &original).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let baseline = draft.durable_baseline();
+        let token = draft.slots()[0].token;
+        let expected = draft.slots()[0].slot.clone();
+        let registry = WidgetRegistry::with_defaults();
+        assert_eq!(draft.slots()[0].editor_label(0), "slot-0");
+        assert!(!draft.set_slot_label(token, &expected, "slot-0", "slot-0").unwrap());
+        assert!(!draft.set_slot_widget(token, &expected, "slot-0", "quick_tools", &registry).unwrap());
+        draft.save(|| true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(draft.set_slot_widget(token, &expected, "slot-0", "recent_commands", &registry).unwrap());
+        assert_eq!(draft.slots()[0].token, token);
+        assert!(baseline.is_current().unwrap());
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(sibling));
+        assert!(saved.contains(r#"{"opaque": [1, 2]}"#));
+        let decoded: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(decoded["slots"][0]["id"], "slot-0");
+        assert_eq!(decoded["slots"][0]["widget"], "recent_commands");
+        assert_eq!(decoded["slots"][0]["extra"], true);
+        assert!(!baseline.is_current().unwrap());
+    }
+
+    #[test]
+    fn checked_slot_metadata_rejects_stale_target_and_keeps_exact_label_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, r#"{"slots":[[null,"timers",0,0],[null,"quick_tools",1,0,1,1,{"keep": 7}]]}"#).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let removed = draft.slots()[0].token;
+        let token = draft.slots()[1].token;
+        let expected = draft.slots()[1].slot.clone();
+        let registry = WidgetRegistry::with_defaults();
+        draft.remove(removed).unwrap();
+        assert!(draft.set_slot_label(removed, &expected, "slot-0", "stale").is_err());
+        assert!(draft.set_slot_label(token, &expected, "slot-1", "stale").is_err());
+        assert!(draft.set_slot_widget(token, &expected, "slot-0", "unknown_widget", &registry).is_err());
+        assert_eq!(draft.slots()[0].slot, expected);
+        assert!(draft.set_slot_label(token, &expected, "slot-0", " Café metadata ").unwrap());
+        assert!(draft.set_slot_widget(token, &expected, " Café metadata ", "timers", &registry).is_err());
+        draft.save(|| true).unwrap();
+        assert_eq!(DashboardDraft::load(&path).unwrap().slots()[0].slot.id.as_deref(), Some(" Café metadata "));
+        let current = draft.slots()[0].slot.clone();
+        assert!(draft.set_slot_label(token, &current, " Café metadata ", "").unwrap());
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r#"["","quick_tools",1,0,1,1,{"keep": 7}]"#));
     }
 
     #[test]
