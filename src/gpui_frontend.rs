@@ -11086,8 +11086,13 @@ impl RootWindow {
     }
 
     fn publish_saved_search_actions(&mut self, rows: Vec<Action>, verified_folders: Vec<Action>, cx: &mut Context<Self>) -> bool {
+        let previous_catalog = self.search_catalog.canonical_revision;
         let omni = &mut self.omni_search;
-        if self.search_catalog.replace_saved_actions_with(rows, verified_folders, || omni.retire()) {
+        let result_changed = self.search_catalog.replace_saved_actions_with(rows, verified_folders, || omni.retire());
+        if self.search_catalog.canonical_revision != previous_catalog {
+            self.dashboard_source.wake_pinned_choices();
+        }
+        if result_changed {
             self.rebuild_omni_catalog(cx);
             let query = self.query.read(cx).value().to_string();
             self.search_completion.reset_for_query(&self.search_catalog, &query);

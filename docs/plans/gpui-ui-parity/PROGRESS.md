@@ -555,3 +555,7 @@ Verified exact saved document replay, original query and Dashboard History from 
 ### Command card alignment, Pinned documents and Count
 
 Paired Windows verification covered exact second saved document, row 40 in a fixed-heading viewport, Clip, and checked Count Save, discard, Reset, Pop Out and Dock. Continue with Pinned Commands Properties using the stock Action rows, Favorite and saved Action choices, and List/Grid configuration. Other command families, horizontal scrollbars and shared Dashboard Editor layout remain open. [Paired Windows evidence](evidence/visual/dashboard/README.md#command-card-alignment-saved-pins-and-count)
+
+### Pinned Commands Properties
+
+Paired Windows replay verified ordered choices, exact duplicate removal, Add, List/Grid, Save, discard and native rehosting. The editor rejected an open menu after a Favorite refresh and the reopened menu accepted the current Favorite by keyboard. Carry the measured Reset reseed and selected-caption correction in the next grouped build with Frequent Commands. [Windows evidence](evidence/visual/dashboard/README.md#pinned-commands-properties)

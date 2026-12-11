@@ -353,17 +353,18 @@ fn next_action_occurrence(occurrences: &mut HashMap<egui::Id, usize>, base_id: e
 }
 
 fn available_choices(ctx: &WidgetSettingsContext<'_>) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if let Some(actions) = ctx.actions {
-        for a in actions {
-            out.push((a.action.clone(), format!("{} ({})", a.label, a.action)));
-        }
-    }
-    if let Some(favorites) = ctx.favorites {
-        for f in favorites {
-            out.push((format!("fav:{}", f.label), format!("Favorite: {}", f.label)));
-        }
-    }
+    pinned_settings_choices(ctx.actions.unwrap_or_default(), ctx.favorites.unwrap_or_default())
+}
+
+/// The stock ordered list of configured keys and their display labels.
+pub fn pinned_settings_choices(actions: &[Action], favorites: &[FavEntry]) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(actions.len() + favorites.len());
+    out.extend(actions.iter().map(|action| {
+        (action.action.clone(), format!("{} ({})", action.label, action.action))
+    }));
+    out.extend(favorites.iter().map(|favorite| {
+        (format!("fav:{}", favorite.label), format!("Favorite: {}", favorite.label))
+    }));
     out.sort_by(|a, b| a.1.cmp(&b.1));
     out.dedup_by(|a, b| a.0 == b.0);
     out

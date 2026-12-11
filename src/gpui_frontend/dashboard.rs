@@ -73,6 +73,7 @@ pub(super) struct Snapshot {
     pub layout: DashboardLayout,
     pub slots: Vec<Slot>,
     pinned_favorites: Option<Arc<Vec<multi_launcher::plugins::fav::FavEntry>>>,
+    pinned_favorites_stamp: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -297,6 +298,8 @@ pub(super) struct Source {
     path: std::path::PathBuf,
     state: Arc<Mutex<Option<Arc<Snapshot>>>>,
     active: Arc<AtomicBool>,
+    pinned_choices_subscribers: Arc<AtomicU64>,
+    pinned_favorites_epoch: Arc<AtomicU64>,
     wake: Arc<HashWakeSignal>,
     sender: SyncSender<()>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -307,6 +310,19 @@ pub(super) struct TempfilesMutationOrigin {
     pub card: TempfilesOrigin,
     state: Arc<Mutex<Option<Arc<Snapshot>>>>,
     active: Arc<AtomicBool>,
+}
+
+pub(super) struct PinnedChoicesSubscription {
+    count: Arc<AtomicU64>,
+    sender: SyncSender<()>,
+}
+
+impl Drop for PinnedChoicesSubscription {
+    fn drop(&mut self) {
+        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _ = self.sender.try_send(());
+        }
+    }
 }
 
 impl TempfilesMutationOrigin {
@@ -332,11 +348,15 @@ impl Source {
             DashboardConfig::path_for(settings.config_path.as_deref().unwrap_or("dashboard.json"));
         let state = Arc::new(Mutex::new(None::<Arc<Snapshot>>));
         let active = Arc::new(AtomicBool::new(true));
+        let pinned_choices_subscribers = Arc::new(AtomicU64::new(0));
+        let pinned_favorites_epoch = Arc::new(AtomicU64::new(1));
         let (sender, receiver) = sync_channel::<()>(1);
         let worker = {
             let path = path.clone();
             let state = state.clone();
             let active = active.clone();
+            let pinned_choices_subscribers = pinned_choices_subscribers.clone();
+            let pinned_favorites_epoch = pinned_favorites_epoch.clone();
             let wake = wake.clone();
             let sender = sender.clone();
             std::thread::spawn(move || {
@@ -351,6 +371,8 @@ impl Source {
                 };
                 let mut watcher = install();
                 let mut favorite_watcher = None;
+                let mut favorite_revision = 0u64;
+                let mut last_favorites = None;
                 let registry = WidgetRegistry::with_defaults();
                 let mut layout = DashboardLayout::initial(&path, &registry);
                 if let Err(error) = &watcher {
@@ -367,29 +389,45 @@ impl Source {
                     let has_pins = slots.iter().any(|slot| {
                         matches!(&slot.widget, Widget::PinnedCommands(config) if !config.action_ids.is_empty())
                     });
-                    if has_pins && favorite_watcher.is_none() {
+                    let needs_favorites = has_pins || pinned_choices_subscribers.load(Ordering::Acquire) > 0;
+                    if needs_favorites && favorite_watcher.is_none() {
                         let callback_active = active.clone();
                         let callback_sender = sender.clone();
+                        let callback_epoch = pinned_favorites_epoch.clone();
                         favorite_watcher = multi_launcher::common::json_watch::watch_json(
                             multi_launcher::plugins::fav::FAV_FILE,
                             move || {
                                 if callback_active.load(Ordering::Acquire) {
+                                    callback_epoch.fetch_add(1, Ordering::AcqRel);
                                     let _ = callback_sender.try_send(());
                                 }
                             },
                         ).ok();
-                    } else if !has_pins {
+                    } else if !needs_favorites && favorite_watcher.is_some() {
+                        pinned_favorites_epoch.fetch_add(1, Ordering::AcqRel);
                         favorite_watcher = None;
                     }
-                    let pinned_favorites = has_pins.then(|| {
+                    let observed_epoch = pinned_favorites_epoch.load(Ordering::Acquire);
+                    let mut pinned_favorites = needs_favorites.then(|| {
                         multi_launcher::plugins::fav::load_favs(multi_launcher::plugins::fav::FAV_FILE)
                             .ok().map(Arc::new)
                     }).flatten();
+                    if pinned_favorites_epoch.load(Ordering::Acquire) != observed_epoch {
+                        pinned_favorites = None;
+                    }
+                    let current_favorites = (observed_epoch, pinned_favorites.clone());
+                    if last_favorites.as_ref() != Some(&current_favorites) {
+                        favorite_revision = favorite_revision.wrapping_add(1);
+                        last_favorites = Some(current_favorites);
+                    }
+                    let pinned_favorites_stamp = (favorite_watcher.is_some() && pinned_favorites.is_some())
+                        .then_some((favorite_revision, observed_epoch));
                     let snapshot = Snapshot {
                         generation,
                         slots,
                         layout: layout.clone(),
                         pinned_favorites,
+                        pinned_favorites_stamp,
                     };
                     let mut published = state
                         .lock()
@@ -432,6 +470,8 @@ impl Source {
             path,
             state,
             active,
+            pinned_choices_subscribers,
+            pinned_favorites_epoch,
             wake,
             sender,
             worker: Mutex::new(Some(worker)),
@@ -457,6 +497,35 @@ impl Source {
         if self.active.load(Ordering::Acquire) {
             let _ = self.sender.try_send(());
         }
+    }
+
+    pub(super) fn subscribe_pinned_choices(&self) -> PinnedChoicesSubscription {
+        if self.pinned_choices_subscribers.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.request_reload();
+        }
+        PinnedChoicesSubscription {
+            count: self.pinned_choices_subscribers.clone(),
+            sender: self.sender.clone(),
+        }
+    }
+
+    pub(super) fn wake_pinned_choices(&self) {
+        if self.pinned_choices_subscribers.load(Ordering::Acquire) > 0 {
+            self.wake.notify();
+        }
+    }
+
+    pub(super) fn pinned_choice_revision(&self) -> Option<u64> {
+        let snapshot = self.snapshot()?;
+        let (revision, observed) = snapshot.pinned_favorites_stamp?;
+        (observed == self.pinned_favorites_epoch.load(Ordering::Acquire)).then_some(revision)
+    }
+
+    pub(super) fn pinned_choice_favorites(&self) -> Option<(u64, Arc<Vec<multi_launcher::plugins::fav::FavEntry>>)> {
+        let snapshot = self.snapshot()?;
+        let (revision, observed) = snapshot.pinned_favorites_stamp?;
+        let favorites = snapshot.pinned_favorites.clone()?;
+        (observed == self.pinned_favorites_epoch.load(Ordering::Acquire)).then_some((revision, favorites))
     }
 
     fn claim(&self, predicate: impl FnOnce(&Snapshot) -> bool) -> bool {
@@ -1141,11 +1210,20 @@ impl RootWindow {
     ) {
         cx.spawn(async move |root, cx| {
             while wake.wait().await {
-                if root.update(cx, |root, cx| {
+                let Ok(editor) = root.update(cx, |root, cx| {
                     root.refresh_dashboard_recent_notes(false, cx);
                     cx.notify();
-                }).is_err() {
+                    root.dashboard_editor.as_ref().and_then(|editor| {
+                        let view = editor.read(cx);
+                        view.open.then(|| (editor.clone(), view.host))
+                    })
+                }) else {
                     break;
+                };
+                if let Some((editor, host)) = editor {
+                    let _ = host.update(cx, |_, window, app| {
+                        editor.update(app, |view, cx| view.activate_pinned_commands_properties(window, cx));
+                    });
                 }
             }
         })
@@ -1174,7 +1252,7 @@ mod tests {
         let layout = DashboardLayout::load(&path, &WidgetRegistry::with_defaults()).unwrap();
         let slots = project(&layout);
         let card = TempfilesOrigin { slot: slots[0].identity.clone(), generation: 5, epoch: 1, revision: 1, listing: 1 };
-        let snapshot = Snapshot { generation: 5, layout, slots, pinned_favorites: None };
+        let snapshot = Snapshot { generation: 5, layout, slots, pinned_favorites: None, pinned_favorites_stamp: None };
         let state = Arc::new(Mutex::new(Some(Arc::new(snapshot.clone()))));
         let origin = TempfilesMutationOrigin { card, state: state.clone(), active: Arc::new(AtomicBool::new(true)) };
         let clear_origin = super::super::tempfile_clear::Origin::Dashboard {
@@ -1273,6 +1351,7 @@ mod tests {
             layout,
             slots,
             pinned_favorites: None,
+            pinned_favorites_stamp: None,
         };
         assert!(current_slot(&snapshot, 4, &identity));
         assert!(!current_slot(&snapshot, 3, &identity));

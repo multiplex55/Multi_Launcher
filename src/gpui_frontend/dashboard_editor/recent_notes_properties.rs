@@ -525,6 +525,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.schedule_recent_notes_fields(window, cx);
+        self.schedule_pinned_commands_activation(window, cx);
         if std::mem::take(&mut self.recent_commands_count_focused)
             && let Some(fields) = self.recent_commands_fields.as_ref()
             && self.mount_is_current(&fields.mount)

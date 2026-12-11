@@ -6,6 +6,7 @@ use multi_launcher::dashboard::widgets::WidgetRegistry;
 use multi_launcher::plugin::Plugin;
 mod recent_notes_properties;
 mod recent_commands_properties;
+mod pinned_commands_properties;
 mod todo_properties;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
@@ -229,6 +230,7 @@ pub(super) struct Editor {
     selected: Option<SlotToken>,
     recent_notes_fields: Option<recent_notes_properties::Fields>,
     recent_commands_fields: Option<recent_commands_properties::Fields>,
+    pinned_commands: pinned_commands_properties::State,
     recent_commands_count_focused: bool,
     recent_commands_pointer_focus: Option<bool>,
     recent_notes_transfer: Option<recent_notes_properties::Transfer>,
@@ -286,6 +288,7 @@ impl Editor {
             selected: None,
             recent_notes_fields: None,
             recent_commands_fields: None,
+            pinned_commands: pinned_commands_properties::State::default(),
             recent_commands_count_focused: false,
             recent_commands_pointer_focus: None,
             recent_notes_transfer: None,
@@ -504,6 +507,7 @@ impl Editor {
     pub(super) fn retire_host(&mut self) {
         self.revoke();
         self.open = false;
+        self.pinned_commands.reset_rows();
         self.owner.retire();
         self.draft = None;
     }
@@ -590,6 +594,7 @@ impl Editor {
                         view.recent_notes_fields = None;
                         view.todo_fields = None;
                         view.recent_commands_fields = None;
+                        view.pinned_commands.reset_rows();
                         view.swap = None;
                         view.dirty = false;
                         view.unverified = false;
@@ -960,6 +965,7 @@ impl Editor {
                                 view.recent_notes_fields = None;
                                 view.todo_fields = None;
                                 view.recent_commands_fields = None;
+                                view.pinned_commands.selection_changed();
                                 view.swap = None;
                                 view.dirty = true;
                                 view.revision = view.revision.wrapping_add(1);
@@ -1216,8 +1222,12 @@ impl Editor {
             }
             self.preview_pointer = None;
             self.preview_error = None;
+            if self.selected != Some(token) {
+                self.pinned_commands.selection_changed();
+            }
             self.selected = Some(token);
             self.schedule_recent_notes_fields(window, cx);
+            self.schedule_pinned_commands_activation(window, cx);
             cx.notify();
         }
     }
@@ -1781,6 +1791,10 @@ impl Render for Editor {
                     });
                 } else if item.widget == "recent_commands" {
                     panel = panel.child(recent_commands_properties::Properties {
+                        editor: cx.weak_entity(), disabled,
+                    });
+                } else if item.widget == "pinned_commands" {
+                    panel = panel.child(pinned_commands_properties::Properties {
                         editor: cx.weak_entity(), disabled,
                     });
                 }

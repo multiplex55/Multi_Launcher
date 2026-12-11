@@ -1,7 +1,8 @@
 //! Checked, unsanitized Dashboard editor transactions.
 use super::config::{DashboardConfig, GridConfig, SlotConfig, dashboard_config_transaction_guard};
 use super::widgets::{
-    NoteOpenMode, RecentCommandsConfig, RecentNotesConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetRegistry,
+    NoteOpenMode, PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig,
+    TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetRegistry,
 };
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
 use serde_json::value::{RawValue, to_raw_value};
@@ -174,6 +175,15 @@ pub enum RecentNotesProperty {
 
 pub enum RecentCommandsProperty {
     Count(usize),
+    Reset,
+}
+
+pub enum PinnedCommandsProperty {
+    Replace { index: usize, expected: String, key: String },
+    Remove { index: usize, expected: String },
+    Add(String),
+    Seed(String),
+    Layout(PinnedLayout),
     Reset,
 }
 
@@ -369,6 +379,64 @@ impl DashboardDraft {
         if slot.slot.settings == settings {
             return Ok(false);
         }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_pinned_commands_property(
+        &mut self, token: SlotToken, property: PinnedCommandsProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "pinned_commands", "Pinned Commands slot changed");
+        let updated = if matches!(property, PinnedCommandsProperty::Reset) {
+            to_raw_value(&PinnedCommandsConfig::default())?
+        } else {
+            let raw = slot.raw.get("settings", 6);
+            let mut settings = match raw {
+                None => RawObject::new(),
+                Some(value) if value.get().trim() == "null" => RawObject::new(),
+                Some(value) => unique_object(value.get().as_bytes())?,
+            };
+            let mut config = if slot.slot.settings.is_null() {
+                PinnedCommandsConfig::default()
+            } else {
+                serde_json::from_value(slot.slot.settings.clone())?
+            };
+            let (field, value) = match property {
+                PinnedCommandsProperty::Layout(layout) => {
+                    if config.layout == layout { return Ok(false); }
+                    ("layout", to_raw_value(&layout)?)
+                }
+                operation => {
+                    match operation {
+                        PinnedCommandsProperty::Replace { index, expected, key } => {
+                            let current = config.action_ids.get_mut(index).filter(|current| **current == expected)
+                                .ok_or_else(|| anyhow::anyhow!("Pinned action row changed"))?;
+                            if *current == key { return Ok(false); }
+                            *current = key;
+                        }
+                        PinnedCommandsProperty::Remove { index, expected } => {
+                            anyhow::ensure!(config.action_ids.get(index) == Some(&expected), "Pinned action row changed");
+                            config.action_ids.remove(index);
+                        }
+                        PinnedCommandsProperty::Add(key) => config.action_ids.push(key),
+                        PinnedCommandsProperty::Seed(key) => {
+                            if !config.action_ids.is_empty() { return Ok(false); }
+                            config.action_ids.push(key);
+                        }
+                        PinnedCommandsProperty::Layout(_) | PinnedCommandsProperty::Reset => unreachable!(),
+                    }
+                    ("action_ids", to_raw_value(&config.action_ids)?)
+                }
+            };
+            settings.insert(field.into(), value);
+            to_raw_value(&settings)?
+        };
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings { return Ok(false); }
         slot.slot.settings = settings;
         slot.raw.set("settings", 6, Some(updated), &slot_defaults());
         self.slots_changed = true;
@@ -758,8 +826,38 @@ impl DashboardDraft {
 
 #[cfg(test)]
 mod tests {
-    use super::{DashboardDraft, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
-    use crate::dashboard::widgets::{NoteOpenMode, TodoSort, TodoStatusFilter, WidgetRegistry};
+    use super::{DashboardDraft, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
+    use crate::dashboard::widgets::{NoteOpenMode, PinnedLayout, TodoSort, TodoStatusFilter, WidgetRegistry};
+
+    #[test]
+    fn pinned_commands_properties_scope_duplicates_add_layout_and_seed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let initial = r#"{"slots":[["pin","pinned_commands",0,0,1,1,{"action_ids":["query:one","FAV:Legacy","query:one"],"layout":"list","opaque":{"keep": [1, 2]}}],{"widget":"pinned_commands","row":1,"col":0,"settings":{"opaque":true}},{"widget":"timers","row":2,"col":0}]}"#;
+        std::fs::write(&path, initial).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let selected = draft.slots()[0].token;
+        let empty = draft.slots()[1].token;
+        let unrelated = draft.slots()[2].token;
+        assert!(draft.set_pinned_commands_property(unrelated, PinnedCommandsProperty::Add("fav:First".into())).is_err());
+        assert!(draft.set_pinned_commands_property(selected, PinnedCommandsProperty::Remove { index: 2, expected: "FAV:Legacy".into() }).is_err());
+        assert!(draft.set_pinned_commands_property(selected, PinnedCommandsProperty::Replace {
+            index: 1, expected: "FAV:Legacy".into(), key: "fav:First".into(),
+        }).unwrap());
+        assert!(draft.set_pinned_commands_property(selected, PinnedCommandsProperty::Remove { index: 2, expected: "query:one".into() }).unwrap());
+        assert!(draft.set_pinned_commands_property(selected, PinnedCommandsProperty::Add("fav:First".into())).unwrap());
+        assert!(draft.set_pinned_commands_property(selected, PinnedCommandsProperty::Layout(PinnedLayout::Grid)).unwrap());
+        assert!(draft.set_pinned_commands_property(empty, PinnedCommandsProperty::Seed("fav:First".into())).unwrap());
+        assert!(!draft.set_pinned_commands_property(empty, PinnedCommandsProperty::Seed("fav:Changed".into())).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r#"{"keep": [1, 2]}"#));
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["slots"][0][6]["action_ids"], serde_json::json!(["query:one", "fav:First", "fav:First"]));
+        assert_eq!(saved["slots"][0][6]["layout"], "grid");
+        assert_eq!(saved["slots"][1]["settings"], serde_json::json!({"action_ids":["fav:First"], "opaque":true}));
+    }
 
     #[test]
     fn recent_commands_properties_preserve_raw_counts_opaque_fields_and_exact_slot() {
