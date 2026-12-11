@@ -84,7 +84,7 @@ fn field_value(input: &Entity<InputState>, cx: &App) -> FieldValue {
     (input.clone(), input.read(cx).value())
 }
 
-fn parse_dimension(text: &str) -> Option<i64> {
+pub(super) fn parse_dimension(text: &str) -> Option<i64> {
     let normalized: String = text.chars().filter(|ch| !ch.is_whitespace())
         .map(|ch| if ch == '−' { '-' } else { ch }).collect();
     let value = normalized.parse::<f64>().ok()?;
@@ -663,7 +663,21 @@ impl Editor {
     ) -> Placement {
         let proposed = propose_numeric_placement(grid, expected, FIELDS[index], value);
         let previous_revision = self.revision;
-        self.commit_placement(token, expected, proposed, self.snap_on_edit, window, cx);
+        if let Some((slot, label)) = self.slot_metadata(token)
+            && Placement::from(&slot) == expected
+        {
+            let snap = self.snap_on_edit;
+            let mut snapped = false;
+            self.edit_checked(window, cx, |draft| {
+                let outcome = draft.place_inline_numeric(token, &slot, &label, proposed, snap, &WidgetRegistry::with_defaults())?;
+                snapped = matches!(outcome, PlacementOutcome::Snapped { .. });
+                Ok(outcome.changed())
+            });
+            if snapped {
+                self.status = Some("Slot snapped to the nearest free space after a conflict.".into());
+                cx.notify();
+            }
+        }
         self.rebase_unchanged_numeric_edits(previous_revision);
         let current = self
             .geometry(token)

@@ -1,11 +1,10 @@
-//! Retained Search capability editor for installed providers.
+//! Retained capability editor for installed providers.
 use super::*;
 use std::borrow::Cow;
 use gpui_kit::KeyUpEvent;
 use multi_launcher::settings::{
     PluginMembershipError, PluginMembershipRequest, PluginMembershipSnapshot,
-    SearchCapabilitySaveRequest, StatelessPlugin, provider_capability_enabled,
-    provider_search_capability_enabled,
+    PluginCapabilityLeaf, PluginCapabilitySaveRequest, StatelessPlugin, provider_capability_enabled,
 };
 use multi_launcher::settings_editor::catalog::{BuiltinPluginEditorControl, PluginEditorControlKind};
 pub(super) mod host;
@@ -117,10 +116,19 @@ pub(super) fn exact_target_installed(root: &RootWindow, target: &BuiltinPluginEd
     }
     let mut providers = root.search_catalog.providers.plugins()
         .filter(|provider| provider.name() == target.name && provider.capabilities().contains(&"search"));
-    if providers.next().is_none() || providers.next().is_some() {
+    let Some(provider) = providers.next() else { return false; };
+    if providers.next().is_some() {
         return false;
     }
-    target.kind != PluginEditorControlKind::Enabled || editable_membership(&target.name).is_some()
+    match target.kind {
+        PluginEditorControlKind::Enabled => editable_membership(&target.name).is_some(),
+        PluginEditorControlKind::Capability(leaf) => provider_exposes_capability(provider, leaf),
+    }
+}
+
+fn provider_exposes_capability(provider: &dyn multi_launcher::plugin::Plugin, leaf: PluginCapabilityLeaf) -> bool {
+    (leaf != PluginCapabilityLeaf::TimerCompletionDialog || provider.name() == "timer")
+        && provider.capabilities().contains(&leaf.id())
 }
 
 pub(super) fn exact_target_available(root: &RootWindow, target: &BuiltinPluginEditorControl) -> bool {
@@ -155,14 +163,15 @@ pub(super) fn effective_membership(
 }
 
 #[derive(Clone, Copy)]
-enum PendingKind { MembershipRead, MembershipSave, SearchSave }
+enum PendingKind { MembershipRead, MembershipSave, CapabilitySave(PluginCapabilityLeaf) }
 
 impl PendingKind {
     fn message(self) -> &'static str {
         match self {
             Self::MembershipRead => "Wait for the plugin membership read.",
             Self::MembershipSave => "Wait for the plugin membership save.",
-            Self::SearchSave => "Wait for the plugin Search capability save.",
+            Self::CapabilitySave(PluginCapabilityLeaf::Search) => "Wait for the plugin Search capability save.",
+            Self::CapabilitySave(PluginCapabilityLeaf::TimerCompletionDialog) => "Wait for the Timer completion dialog capability save.",
         }
     }
 }
@@ -919,9 +928,11 @@ impl PluginEditorView {
     fn save(
         &mut self,
         name: String,
+        leaf: PluginCapabilityLeaf,
         baseline: bool,
         desired: bool,
         rendered_session: u64,
+        rendered_request: u64,
         rendered_filter: &str,
         rendered_member: bool,
         window: &mut Window,
@@ -930,7 +941,9 @@ impl PluginEditorView {
         if !self.open
             || self.pending
             || baseline == desired
+            || (leaf == PluginCapabilityLeaf::TimerCompletionDialog && !rendered_member)
             || self.session != rendered_session
+            || self.request != rendered_request
             || self.filter.read(cx).value().to_lowercase() != rendered_filter
         {
             return;
@@ -950,7 +963,7 @@ impl PluginEditorView {
                 return Err("Plugin catalog changed. Try again.".to_owned());
             };
             if providers.next().is_some()
-                || !provider.capabilities().contains(&"search")
+                || !provider_exposes_capability(provider, leaf)
                 || !(provider.name().to_lowercase().contains(rendered_filter.trim())
                     || provider
                         .description()
@@ -961,7 +974,7 @@ impl PluginEditorView {
                     .as_ref()
                     .is_none_or(|plugins| plugins.contains(&name))
                     != rendered_member
-                || provider_search_capability_enabled(root.enabled_capabilities.as_ref(), &name)
+                || provider_capability_enabled(root.enabled_capabilities.as_ref(), &name, leaf.id())
                     != baseline
             {
                 return Err("Plugin selection changed. Try again.".to_owned());
@@ -970,14 +983,15 @@ impl PluginEditorView {
                 .restart_admission
                 .admit()
                 .ok_or_else(|| "Application is closing.".to_owned())?;
-            let request = SearchCapabilitySaveRequest {
+            let request = PluginCapabilitySaveRequest {
                 provider: name.clone(),
+                leaf,
                 inherited_enabled_siblings: provider
                     .capabilities()
                     .iter()
                     .copied()
                     .filter(|capability| {
-                        *capability != "search"
+                        *capability != leaf.id()
                             && provider_capability_enabled(None, &name, capability)
                     })
                     .map(str::to_owned)
@@ -987,7 +1001,7 @@ impl PluginEditorView {
             };
             let receiver = root
                 .settings_save_workers
-                .begin_search_capability_save(root.settings_path.clone(), request)?;
+                .begin_plugin_capability_save(root.settings_path.clone(), request)?;
             Ok::<_, String>((
                 receiver,
                 permit,
@@ -1005,8 +1019,9 @@ impl PluginEditorView {
             Err(_) => return,
         };
         self.pending = true;
-        self.pending_kind = Some(PendingKind::SearchSave);
-        self.status = Some(format!("Saving {name} Search…"));
+        let pending = PendingKind::CapabilitySave(leaf);
+        self.pending_kind = Some(pending);
+        self.status = Some(format!("Saving {name} {}…", leaf.label()));
         self.request = self.request.wrapping_add(1).max(1);
         let (session, request) = (self.session, self.request);
         let owner = cx.entity().downgrade();
@@ -1016,7 +1031,7 @@ impl PluginEditorView {
                 match receiver.try_recv() {
                     Ok(result) => break result,
                     Err(TryRecvError::Disconnected) => {
-                        break Err(multi_launcher::settings::SearchCapabilityError::Store(
+                        break Err(multi_launcher::settings::PluginCapabilityError::Store(
                             "Settings writer ended without an acknowledgement.".to_owned(),
                         ));
                     }
@@ -1029,9 +1044,9 @@ impl PluginEditorView {
             };
             let refresh = if matches!(
                 &result,
-                Err(multi_launcher::settings::SearchCapabilityError::Conflict { .. })
+                Err(multi_launcher::settings::PluginCapabilityError::Conflict { .. })
             ) {
-                match workers.begin_search_capability_read(settings_path, name.clone()) {
+                match workers.begin_plugin_capability_read(settings_path, name.clone(), leaf) {
                     Ok(receiver) => loop {
                         match receiver.try_recv() {
                             Ok(result) => break result.ok(),
@@ -1074,13 +1089,14 @@ impl PluginEditorView {
                     view.pending_kind = None;
                     match result {
                         Ok(ack)
-                            if ack.snapshot.search_enabled == desired
-                                && provider_search_capability_enabled(
+                            if ack.snapshot.capability_enabled == desired
+                                && provider_capability_enabled(
                                     ack.snapshot.capabilities.as_ref(),
                                     &name,
+                                    leaf.id(),
                                 ) == desired =>
                         {
-                            view.status = Some(format!("Saved {name} Search."));
+                            view.status = Some(format!("Saved {name} {}.", leaf.label()));
                             cx.notify();
                             Some(ack.snapshot.capabilities)
                         }
@@ -1093,14 +1109,14 @@ impl PluginEditorView {
                             None
                         }
                         Err(error) => {
-                            view.status = Some(format!("Could not save {name} Search: {error}"));
+                            view.status = Some(format!("Could not save {name} {}: {error}", leaf.label()));
                             cx.notify();
                             refresh.map(|snapshot| snapshot.capabilities)
                         }
                     }
                 });
                 if root.restart_status.as_deref()
-                    == Some("Wait for the plugin Search capability save.")
+                    == Some(pending.message())
                     || root.restart_status.as_deref()
                         == Some("A plugin Search capability save is still pending.")
                 {
@@ -1153,15 +1169,17 @@ impl Render for PluginEditorView {
                     })
                     .map(|provider| {
                         let name = provider.name();
-                        let enabled = provider_search_capability_enabled(
-                            root.enabled_capabilities.as_ref(),
-                            name,
-                        );
+                        let capabilities = [PluginCapabilityLeaf::Search, PluginCapabilityLeaf::TimerCompletionDialog]
+                            .into_iter().filter(|&leaf| provider_exposes_capability(provider, leaf))
+                            .map(|leaf| (leaf, provider_capability_enabled(
+                                root.enabled_capabilities.as_ref(), name, leaf.id(),
+                            )))
+                            .collect::<Vec<_>>();
                         let member = root
                             .enabled_plugins
                             .as_ref()
                             .is_none_or(|plugins| plugins.contains(name));
-                        (name.to_owned(), provider.description().to_owned(), enabled, member)
+                        (name.to_owned(), provider.description().to_owned(), capabilities, member)
                     })
                     .collect::<Vec<_>>()
             })
@@ -1181,50 +1199,55 @@ impl Render for PluginEditorView {
         let palette = appearance::current(cx).palette;
         let items = rows
             .into_iter()
-            .map(|(name, description, enabled, member)| {
-                let target = name.clone();
-                let rendered_filter = query.clone();
-                let owner = cx.entity().downgrade();
-                let id = SharedString::from(format!("plugin-editor-search-{name}"));
-                let search = Checkbox::new(id)
-                    .checked(enabled)
-                    .disabled(self.pending)
-                    .accessibility_label(format!("{name} Search"))
-                    .self_start()
-                    .when_some(self.exact_reveal.as_ref().filter(|request| {
-                        request.target.name == name && request.target.kind == PluginEditorControlKind::Search
-                    }), |control, request| control.track_focus(&request.focus))
-                    .rounded(px(4.0)).border_1().border_color(gpui::transparent_black())
-                    .focus(|style| style.border_color(appearance::to_hsla(palette.focus)))
-                    .on_change(move |state, _, window, app| {
-                        let _ = owner.update(app, |view, cx| {
-                            view.save(
-                                target.clone(),
-                                enabled,
-                                state == CheckboxState::Checked,
-                                session,
-                                &rendered_filter,
-                                member,
-                                window,
-                                cx,
-                            )
-                        });
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center().gap_1()
-                            .child(
-                                CheckboxIndicator::new()
-                                    .checked(enabled)
-                                    .size(px(16.0)).rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(appearance::to_hsla(palette.control_border))
-                                    .items_center().justify_center()
-                                    .child(if enabled { "✓" } else { "" }),
-                            )
-                            .child(Label::new("search").text_size(px(14.0))),
-                    );
+            .map(|(name, description, capabilities, member)| {
+                let controls = capabilities.into_iter().map(|(leaf, enabled)| {
+                    let target = name.clone();
+                    let rendered_filter = query.clone();
+                    let owner = cx.entity().downgrade();
+                    let id = SharedString::from(format!("plugin-editor-{}-{name}", leaf.id()));
+                    Checkbox::new(id)
+                        .checked(enabled)
+                        .disabled(self.pending || (leaf == PluginCapabilityLeaf::TimerCompletionDialog && !member))
+                        .accessibility_label(format!("{name} {}", leaf.label()))
+                        .self_start()
+                        .when_some(self.exact_reveal.as_ref().filter(|request| {
+                            request.target.name == name && request.target.kind == PluginEditorControlKind::Capability(leaf)
+                        }), |control, request| control.track_focus(&request.focus))
+                        .rounded(px(4.0)).border_1().border_color(gpui::transparent_black())
+                        .focus(|style| style.border_color(appearance::to_hsla(palette.focus)))
+                        .on_change(move |state, _, window, app| {
+                            let _ = owner.update(app, |view, cx| {
+                                view.save(
+                                    target.clone(),
+                                    leaf,
+                                    enabled,
+                                    state == CheckboxState::Checked,
+                                    session,
+                                    rendered_request,
+                                    &rendered_filter,
+                                    member,
+                                    window,
+                                    cx,
+                                )
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center().gap_1()
+                                .child(
+                                    CheckboxIndicator::new()
+                                        .checked(enabled)
+                                        .size(px(16.0)).rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(appearance::to_hsla(palette.control_border))
+                                        .items_center().justify_center()
+                                        .child(if enabled { "✓" } else { "" }),
+                                )
+                                .child(Label::new(leaf.id()).text_size(px(14.0))),
+                        )
+                }).map(|control| div().min_h(px(32.0)).flex().items_center().child(control))
+                    .collect::<Vec<_>>();
                 let plugin = editable_membership(&name);
                 let membership = self.membership.clone();
                 let membership_control = plugin.map(|plugin| {
@@ -1300,7 +1323,7 @@ impl Render for PluginEditorView {
                         .child(Label::new(description).text_size(px(14.0)).min_w_0().max_w_full().whitespace_normal()))
                     .child(div().ml(px(9.0)).pl(px(8.0)).border_l_1()
                         .border_color(appearance::to_hsla(palette.control_border))
-                        .min_h(px(32.0)).flex().items_center().child(search))
+                        .min_h(px(32.0)).flex().flex_col().children(controls))
                     .when(name == "web_search", |row| row.child(
                         Label::new("Explicit g searches remain available when Enabled is off; Search controls them separately.")
                             .w_full()
@@ -1597,13 +1620,13 @@ impl AttachedFrame {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseDecision, EditorHost, ForegroundIdentity, InitialEntry, NativeWindow, PendingKind, RootVisibility, StatelessPlugin, WindowId, close_decision, editable_membership, effective_membership, plugin_mount_identity, receipt_is_current, utility_mount};
+    use super::{CloseDecision, EditorHost, ForegroundIdentity, InitialEntry, NativeWindow, PendingKind, PluginCapabilityLeaf, RootVisibility, StatelessPlugin, WindowId, close_decision, editable_membership, effective_membership, plugin_mount_identity, receipt_is_current, utility_mount};
     use std::{borrow::Cow, collections::HashSet};
     #[test]
     fn pending_messages_follow_the_actual_operation() {
         assert_eq!(PendingKind::MembershipRead.message(), "Wait for the plugin membership read.");
         assert_eq!(PendingKind::MembershipSave.message(), "Wait for the plugin membership save.");
-        assert_eq!(PendingKind::SearchSave.message(), "Wait for the plugin Search capability save.");
+        assert_eq!(PendingKind::CapabilitySave(PluginCapabilityLeaf::Search).message(), "Wait for the plugin Search capability save.");
     }
     #[test]
     fn attached_close_requires_exact_live_mount_and_waits_for_pending_work() {

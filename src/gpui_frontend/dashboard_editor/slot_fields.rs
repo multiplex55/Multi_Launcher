@@ -536,7 +536,7 @@ impl WidgetMenuReceipt {
                 }
                 if selected
                     && (!view.settle_todo_query(window, cx)
-                        || !view.settle_recent_commands_count(window, cx))
+                        || !view.settle_property_counts(window, cx))
                 {
                     return false;
                 }
@@ -558,6 +558,7 @@ impl WidgetMenuReceipt {
                     view.recent_notes_fields = None;
                     view.todo_fields = None;
                     view.recent_commands_fields = None;
+                    view.timers_fields = None;
                     view.pinned_commands.selection_changed();
                     view.schedule_recent_notes_fields(window, cx);
                     view.schedule_pinned_commands_activation(window, cx);

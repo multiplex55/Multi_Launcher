@@ -267,7 +267,14 @@ impl MainSection {
     }
 }
 
-type RenderedDisclosure = std::rc::Rc<std::cell::Cell<Option<(WindowId, u64)>>>;
+#[derive(Clone, Copy)]
+struct RenderedSettingsBody {
+    window: WindowId,
+    revision: u64,
+    dashboard_item: usize,
+}
+
+type RenderedDisclosure = std::rc::Rc<std::cell::Cell<Option<RenderedSettingsBody>>>;
 
 #[derive(Clone)]
 struct SettingsDisclosure {
@@ -395,7 +402,13 @@ impl SettingsEditorState {
     }
 
     pub(super) fn disclosure_rendered(&self, window: WindowId, revision: u64) -> bool {
-        self.disclosure.rendered.get() == Some((window, revision))
+        self.dashboard_scroll_item(window, revision).is_some()
+    }
+
+    pub(super) fn dashboard_scroll_item(&self, window: WindowId, revision: u64) -> Option<usize> {
+        self.disclosure.rendered.get()
+            .filter(|rendered| rendered.window == window && rendered.revision == revision)
+            .map(|rendered| rendered.dashboard_item)
     }
 
     pub(super) fn mount_identity(&self) -> Option<floating_workspace::MountIdentity> {
@@ -829,8 +842,6 @@ impl RenderOnce for SettingsEditorPanel {
         let commands = self.navigation.as_ref().map(|navigation| {
             let root = self.root.clone();
             let navigation = navigation.clone();
-            let rendered = self.disclosure.rendered.clone();
-            let revision = self.disclosure.revision;
             div().id("settings-disclosure-commands").relative().flex().items_center().gap_2()
                 .children([true, false].into_iter().map(move |expanded| {
                     let root = root.clone();
@@ -850,9 +861,6 @@ impl RenderOnce for SettingsEditorPanel {
                             });
                         })
                 }))
-                .child(canvas(|_, _, _| (), move |_, _, window, _| {
-                    rendered.set(Some((window.window_handle().window_id(), revision)));
-                }).absolute().size(px(0.0)))
         });
         let projection = |projection| self.search.as_ref().map(|owner| {
             settings_search::SettingsProjection { owner: owner.clone(), projection }.into_any_element()
@@ -879,7 +887,7 @@ impl RenderOnce for SettingsEditorPanel {
             self.calculator.map(IntoElement::into_any_element),
             notes,
         ];
-        let sections = MainSection::ORDER.into_iter().zip(bodies).filter_map(|(section, body)| {
+        let sections: Vec<_> = MainSection::ORDER.into_iter().zip(bodies).filter_map(|(section, body)| {
             let body = body?;
             let expanded = self.disclosure.expanded[section.index()];
             let root = self.root.clone();
@@ -907,12 +915,23 @@ impl RenderOnce for SettingsEditorPanel {
                 ))
                 .when(expanded, |section| section.child(body))
             )
-        });
-        let content = div();
-        let content = if let Some(reveal) = self.playback_reveal {
-            let reveal_root = self.root.clone();
-            let reveal_scroll = self.scroll.clone();
-            content.on_children_prepainted(move |_, window, _| {
+        }).collect();
+        // The real Dashboard button follows the optional search and disclosure
+        // rows and the exact set of rendered section children.
+        let dashboard_item = self.navigation.is_some()
+            .then_some(1 + usize::from(commands.is_some()) + sections.len());
+        let rendered = self.disclosure.rendered.clone();
+        let revision = self.disclosure.revision;
+        let reveal = self.playback_reveal;
+        let reveal_root = self.root.clone();
+        let reveal_scroll = self.scroll.clone();
+        let content = div().on_children_prepainted(move |_, window, _| {
+                let issued_host = window.window_handle().window_id();
+                // Tracked scroll containers store child bounds on the handle.
+                if let Some(dashboard_item) = dashboard_item.filter(|item| reveal_scroll.bounds_for_item(*item).is_some()) {
+                    rendered.set(Some(RenderedSettingsBody { window: issued_host, revision, dashboard_item }));
+                }
+                let Some(reveal) = reveal.as_ref() else { return; };
                 if !reveal.entry.is_current() {
                     return;
                 }
@@ -921,7 +940,6 @@ impl RenderOnce for SettingsEditorPanel {
                 // ScrollHandle's indexed prepaint runs before it refreshes the
                 // viewport bounds. Measure after this host has laid out its body.
                 let offset = playback_scroll_offset(reveal_scroll.bounds(), item, reveal_scroll.max_offset().y);
-                let issued_host = window.window_handle().window_id();
                 let root = reveal_root.clone();
                 let scroll = reveal_scroll.clone();
                 window.on_next_frame(move |window, app| {
@@ -947,10 +965,7 @@ impl RenderOnce for SettingsEditorPanel {
                         cx.notify();
                     });
                 });
-            })
-        } else {
-            content
-        };
+            });
         let scroll_body = content.id("settings-editor-content")
             .flex()
             .flex_col()
@@ -1674,12 +1689,17 @@ mod tests {
         assert!(!state.reveal_section(MainSection::SearchResults));
         assert_eq!(state.disclosure.expanded, search_only);
         let revision = state.disclosure_revision();
-        state.disclosure.rendered.set(Some((attached, revision)));
+        state.disclosure.rendered.set(Some(super::RenderedSettingsBody {
+            window: attached, revision, dashboard_item: 9,
+        }));
+        assert_eq!(state.dashboard_scroll_item(attached, revision), Some(9));
+        assert_eq!(state.dashboard_scroll_item(attached, revision - 1), None);
         let popup = WindowId::from(32);
         state.replace_host(popup, native, SettingsPresentation::Popout).unwrap();
         assert!(state.is_current(mount));
         assert_eq!(state.disclosure.expanded, search_only);
         assert!(!state.disclosure_rendered(popup, revision));
+        assert_eq!(state.dashboard_scroll_item(popup, revision), None);
         state.retire();
         state.attach(attached, native);
         assert_eq!(state.disclosure.expanded, default_disclosure);

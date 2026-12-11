@@ -4,6 +4,10 @@ Use the [current resume point](PROGRESS.md#current-resume-point) and [Execution 
 
 Read and follow [EXECUTION_STRATEGY.md](EXECUTION_STRATEGY.md) before continuing, planning, implementing, reviewing, or verifying migration work. Include its link and relevant requirements in every agent handoff and continuation record.
 
+## P1 Dashboard editor and Timer behavior
+
+The matched Windows `F4608C` checkpoint verified checked Weather Site placement identity, Timers Properties edit and Reset, exact Settings Search reveal, and live delivery and acknowledgement through the Timer capability. The Editor source review and native evidence review are complete. The next batch applies the measured Editor geometry and routes native title close through the retained draft review. The independent Timer card package follows the captured stock running rows, exact scoped controls and timestamp. [Paired evidence](evidence/visual/dashboard/README.md#timers-properties-placement-identity-and-live-completion) · [Test receipt](VALIDATION_LOG.md#dashboard-timers-properties-and-live-capability)
+
 ## P1 Dashboard command cards and editor reconciliation
 
 The December 10 matched Windows replay verified Frequent Commands usage order and exact query activation by click and keyboard. Pinned Properties Reset returned to List and restored the first Favorite in both frontends. Neither replay changed the fixture data. The attached Editor shell is the next source package, with stock sibling placement and collapsed geometry captured. [Paired evidence](evidence/visual/dashboard/README.md#frequent-commands-and-pinned-reset) · [Editor reference](evidence/visual/dashboard/README.md#attached-dashboard-editor-reference) · [Windowing](DAILY_DRIVER_WINDOWING.md)

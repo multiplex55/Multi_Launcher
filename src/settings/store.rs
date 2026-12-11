@@ -292,54 +292,90 @@ impl std::fmt::Display for SettingsBooleanSaveError {
 
 impl std::error::Error for SettingsBooleanSaveError {}
 
-/// Canonical runtime capability map and the effective Search state for one provider.
+/// The capability leaves supported by the checked Plugin Settings editor.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PluginCapabilityLeaf {
+    Search,
+    TimerCompletionDialog,
+}
+
+impl PluginCapabilityLeaf {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::TimerCompletionDialog => "completion_dialog",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Search => "Search",
+            Self::TimerCompletionDialog => "Completion dialog",
+        }
+    }
+
+    fn validate_provider(self, provider: &str) -> Result<(), PluginCapabilityError> {
+        match self {
+            Self::Search if !provider.is_empty() && provider.trim() == provider => Ok(()),
+            Self::TimerCompletionDialog if provider == "timer" => Ok(()),
+            _ => Err(PluginCapabilityError::Store(format!(
+                "{} capability is unavailable for provider {provider:?}", self.label(),
+            ))),
+        }
+    }
+}
+
+/// Canonical runtime capability map and effective state for one checked leaf.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchCapabilitySnapshot {
+pub struct PluginCapabilitySnapshot {
     pub capabilities: Option<HashMap<String, Vec<String>>>,
-    pub search_enabled: bool,
+    pub capability_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchCapabilitySaveRequest {
+pub struct PluginCapabilitySaveRequest {
     pub provider: String,
-    /// Effective enabled non-Search capabilities used only when no row exists.
+    pub leaf: PluginCapabilityLeaf,
+    /// Effective enabled sibling capabilities used only when no provider row exists.
     pub inherited_enabled_siblings: Vec<String>,
     pub expected_baseline: bool,
     pub desired: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchCapabilitySaveAcknowledgement {
-    pub snapshot: SearchCapabilitySnapshot,
+pub struct PluginCapabilitySaveAcknowledgement {
+    pub snapshot: PluginCapabilitySnapshot,
     pub changed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SearchCapabilityError {
+pub enum PluginCapabilityError {
     Conflict {
         provider: String,
+        leaf: PluginCapabilityLeaf,
         expected: bool,
         actual: bool,
     },
     Store(String),
 }
 
-impl std::fmt::Display for SearchCapabilityError {
+impl std::fmt::Display for PluginCapabilityError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Conflict {
                 provider,
+                leaf,
                 expected,
                 actual,
             } => write!(
                 formatter,
-                "Search capability for {provider} changed from {expected} to {actual}. Reload Settings and retry."
+                "{} capability for {provider} changed from {expected} to {actual}. Reload Settings and retry.", leaf.label(),
             ),
             Self::Store(message) => formatter.write_str(message),
         }
     }
 }
-impl std::error::Error for SearchCapabilityError {}
+impl std::error::Error for PluginCapabilityError {}
 
 /// Missing capability maps and missing provider entries both enable Search.
 pub fn provider_search_capability_enabled(
@@ -363,22 +399,13 @@ pub fn provider_capability_enabled(
         )
 }
 
-fn search_capability_snapshot(settings: &Settings, provider: &str) -> SearchCapabilitySnapshot {
+fn plugin_capability_snapshot(settings: &Settings, provider: &str, leaf: PluginCapabilityLeaf) -> PluginCapabilitySnapshot {
     let capabilities = settings.enabled_capabilities.clone();
-    let search_enabled = provider_search_capability_enabled(capabilities.as_ref(), provider);
-    SearchCapabilitySnapshot {
+    let capability_enabled = provider_capability_enabled(capabilities.as_ref(), provider, leaf.id());
+    PluginCapabilitySnapshot {
         capabilities,
-        search_enabled,
+        capability_enabled,
     }
-}
-
-fn validate_search_provider(provider: &str) -> Result<(), SearchCapabilityError> {
-    if provider.is_empty() || provider.trim() != provider {
-        return Err(SearchCapabilityError::Store(
-            "Search capability requires a valid provider name".into(),
-        ));
-    }
-    Ok(())
 }
 
 static SETTINGS_TRANSACTION: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
@@ -592,50 +619,53 @@ impl Settings {
         save_json_atomic(path, &raw_settings).context("failed to atomically persist unpin")
     }
 
-    /// Read the current effective Search preference and canonical map under the Settings lock.
-    pub fn read_search_capability(
+    /// Read the current effective capability and canonical map under the Settings lock.
+    pub fn read_plugin_capability(
         path: impl AsRef<Path>,
         provider: &str,
-    ) -> Result<SearchCapabilitySnapshot, SearchCapabilityError> {
-        validate_search_provider(provider)?;
+        leaf: PluginCapabilityLeaf,
+    ) -> Result<PluginCapabilitySnapshot, PluginCapabilityError> {
+        leaf.validate_provider(provider)?;
         let _transaction = transaction_guard();
         let path = path.as_ref();
         let bytes = read_exact_bytes(path)
-            .map_err(|error| SearchCapabilityError::Store(error.to_string()))?;
+            .map_err(|error| PluginCapabilityError::Store(error.to_string()))?;
         let settings = parse_effective_settings(path, &bytes)
-            .map_err(|error| SearchCapabilityError::Store(error.to_string()))?;
-        Ok(search_capability_snapshot(&settings, provider))
+            .map_err(|error| PluginCapabilityError::Store(error.to_string()))?;
+        Ok(plugin_capability_snapshot(&settings, provider, leaf))
     }
 
-    /// Compare only this provider's effective Search state, preserving raw siblings.
-    pub fn save_search_capability_checked(
+    /// Compare only the chosen provider capability, preserving raw siblings.
+    pub fn save_plugin_capability_checked(
         path: impl AsRef<Path>,
-        request: SearchCapabilitySaveRequest,
-    ) -> Result<SearchCapabilitySaveAcknowledgement, SearchCapabilityError> {
-        validate_search_provider(&request.provider)?;
+        request: PluginCapabilitySaveRequest,
+    ) -> Result<PluginCapabilitySaveAcknowledgement, PluginCapabilityError> {
+        request.leaf.validate_provider(&request.provider)?;
+        let capability_id = request.leaf.id();
         let _transaction = transaction_guard();
         let path = path.as_ref();
         let bytes = read_exact_bytes(path)
-            .map_err(|error| SearchCapabilityError::Store(error.to_string()))?;
+            .map_err(|error| PluginCapabilityError::Store(error.to_string()))?;
         let settings = parse_effective_settings(path, &bytes)
-            .map_err(|error| SearchCapabilityError::Store(error.to_string()))?;
-        let snapshot = search_capability_snapshot(&settings, &request.provider);
-        if snapshot.search_enabled != request.expected_baseline {
-            return Err(SearchCapabilityError::Conflict {
+            .map_err(|error| PluginCapabilityError::Store(error.to_string()))?;
+        let snapshot = plugin_capability_snapshot(&settings, &request.provider, request.leaf);
+        if snapshot.capability_enabled != request.expected_baseline {
+            return Err(PluginCapabilityError::Conflict {
                 provider: request.provider,
+                leaf: request.leaf,
                 expected: request.expected_baseline,
-                actual: snapshot.search_enabled,
+                actual: snapshot.capability_enabled,
             });
         }
-        if snapshot.search_enabled == request.desired {
-            return Ok(SearchCapabilitySaveAcknowledgement {
+        if snapshot.capability_enabled == request.desired {
+            return Ok(PluginCapabilitySaveAcknowledgement {
                 snapshot,
                 changed: false,
             });
         }
         let raw_source = if bytes.iter().all(u8::is_ascii_whitespace) {
             serde_json::to_vec(&settings).map_err(|error| {
-                SearchCapabilityError::Store(format!(
+                PluginCapabilityError::Store(format!(
                     "failed to serialize default Settings: {error}"
                 ))
             })?
@@ -643,7 +673,7 @@ impl Settings {
             bytes
         };
         let mut root: RawSettingsObject = serde_json::from_slice(&raw_source).map_err(|error| {
-            SearchCapabilityError::Store(format!(
+            PluginCapabilityError::Store(format!(
                 "failed to preserve Settings at {}: {error}",
                 path.display()
             ))
@@ -652,7 +682,7 @@ impl Settings {
             None => RawSettingsObject::new(),
             Some(raw) if raw.get() == "null" => RawSettingsObject::new(),
             Some(raw) => raw_object(raw).map_err(|error| {
-                SearchCapabilityError::Store(format!(
+                PluginCapabilityError::Store(format!(
                     "invalid enabled_capabilities at {}: {error}",
                     path.display()
                 ))
@@ -664,35 +694,35 @@ impl Settings {
             .and_then(|map| map.get(&request.provider))
             .cloned()
             .unwrap_or_else(|| request.inherited_enabled_siblings.clone());
-        provider_caps.retain(|cap| cap != "search");
+        provider_caps.retain(|cap| cap != capability_id);
         if request.desired {
-            provider_caps.push("search".to_owned());
+            provider_caps.push(capability_id.to_owned());
         }
         raw_caps.insert(
             request.provider.clone(),
             raw_value(&provider_caps)
-                .map_err(|error| SearchCapabilityError::Store(error.to_string()))?,
+                .map_err(|error| PluginCapabilityError::Store(error.to_string()))?,
         );
         root.insert(
             "enabled_capabilities".into(),
             raw_value(&raw_caps)
-                .map_err(|error| SearchCapabilityError::Store(error.to_string()))?,
+                .map_err(|error| PluginCapabilityError::Store(error.to_string()))?,
         );
         let candidate = serde_json::to_vec(&root).map_err(|error| {
-            SearchCapabilityError::Store(format!("failed to serialize Search capability: {error}"))
+            PluginCapabilityError::Store(format!("failed to serialize {capability_id} capability: {error}"))
         })?;
         let candidate_settings = parse_effective_settings(path, &candidate)
-            .map_err(|error| SearchCapabilityError::Store(error.to_string()))?;
-        let snapshot = search_capability_snapshot(&candidate_settings, &request.provider);
-        if snapshot.search_enabled != request.desired {
-            return Err(SearchCapabilityError::Store(
-                "Search capability did not match the requested value before saving".into(),
+            .map_err(|error| PluginCapabilityError::Store(error.to_string()))?;
+        let snapshot = plugin_capability_snapshot(&candidate_settings, &request.provider, request.leaf);
+        if snapshot.capability_enabled != request.desired {
+            return Err(PluginCapabilityError::Store(
+                format!("{capability_id} capability did not match the requested value before saving"),
             ));
         }
         save_json_atomic(path, &root).map_err(|error| {
-            SearchCapabilityError::Store(format!("failed to save Search capability: {error}"))
+            PluginCapabilityError::Store(format!("failed to save {capability_id} capability: {error}"))
         })?;
-        Ok(SearchCapabilitySaveAcknowledgement {
+        Ok(PluginCapabilitySaveAcknowledgement {
             snapshot,
             changed: true,
         })
@@ -1637,18 +1667,19 @@ mod tests {
 
     #[test]
     fn search_capability_sparse_defaults_and_noop_preserve_bytes() {
-        use super::SearchCapabilitySaveRequest;
+        use super::{PluginCapabilityLeaf, PluginCapabilitySaveRequest};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        let initial = Settings::read_search_capability(&path, "folders").unwrap();
-        assert!(initial.search_enabled);
+        let initial = Settings::read_plugin_capability(&path, "folders", PluginCapabilityLeaf::Search).unwrap();
+        assert!(initial.capability_enabled);
         assert!(initial.capabilities.is_none());
         let source = br#"{ "enabled_plugins": [], "opaque": 1234567890123456789012345 }"#;
         std::fs::write(&path, source).unwrap();
-        let no_op = Settings::save_search_capability_checked(
+        let no_op = Settings::save_plugin_capability_checked(
             &path,
-            SearchCapabilitySaveRequest {
+            PluginCapabilitySaveRequest {
                 provider: "folders".into(),
+                leaf: PluginCapabilityLeaf::Search,
                 inherited_enabled_siblings: Vec::new(),
                 expected_baseline: true,
                 desired: true,
@@ -1657,10 +1688,11 @@ mod tests {
         .unwrap();
         assert!(!no_op.changed);
         assert_eq!(std::fs::read(&path).unwrap(), source);
-        let saved = Settings::save_search_capability_checked(
+        let saved = Settings::save_plugin_capability_checked(
             &path,
-            SearchCapabilitySaveRequest {
+            PluginCapabilitySaveRequest {
                 provider: "folders".into(),
+                leaf: PluginCapabilityLeaf::Search,
                 inherited_enabled_siblings: Vec::new(),
                 expected_baseline: true,
                 desired: false,
@@ -1672,7 +1704,7 @@ mod tests {
             saved.snapshot.capabilities.unwrap()["folders"],
             Vec::<String>::new()
         );
-        assert!(!saved.snapshot.search_enabled);
+        assert!(!saved.snapshot.capability_enabled);
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["enabled_plugins"], serde_json::json!([]));
@@ -1680,15 +1712,16 @@ mod tests {
 
     #[test]
     fn search_capability_preserves_latest_siblings_and_other_raw_values() {
-        use super::{RawSettingsObject, SearchCapabilitySaveRequest};
+        use super::{PluginCapabilityLeaf, PluginCapabilitySaveRequest, RawSettingsObject};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let source = r#"{"enabled_plugins":["other"],"enabled_capabilities":{"folders":["show_full_path","search","future","search"],"other" : [ "opaque", "search" ]},"opaque":{"huge":1234567890123456789012345}}"#;
         std::fs::write(&path, source).unwrap();
-        let saved = Settings::save_search_capability_checked(
+        let saved = Settings::save_plugin_capability_checked(
             &path,
-            SearchCapabilitySaveRequest {
+            PluginCapabilitySaveRequest {
                 provider: "folders".into(),
+                leaf: PluginCapabilityLeaf::Search,
                 inherited_enabled_siblings: Vec::new(),
                 expected_baseline: true,
                 desired: false,
@@ -1709,10 +1742,11 @@ mod tests {
         let caps: RawSettingsObject =
             serde_json::from_str(root["enabled_capabilities"].get()).unwrap();
         assert_eq!(caps["other"].get(), r#"[ "opaque", "search" ]"#);
-        let saved = Settings::save_search_capability_checked(
+        let saved = Settings::save_plugin_capability_checked(
             &path,
-            SearchCapabilitySaveRequest {
+            PluginCapabilitySaveRequest {
                 provider: "folders".into(),
+                leaf: PluginCapabilityLeaf::Search,
                 inherited_enabled_siblings: Vec::new(),
                 expected_baseline: false,
                 desired: true,
@@ -1727,24 +1761,26 @@ mod tests {
 
     #[test]
     fn search_capability_materializes_only_inherited_enabled_siblings() {
-        use super::SearchCapabilitySaveRequest;
+        use super::{PluginCapabilityLeaf, PluginCapabilitySaveRequest};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         std::fs::write(&path, br#"{"enabled_capabilities":{}}"#).unwrap();
-        let saved = Settings::save_search_capability_checked(
+        let saved = Settings::save_plugin_capability_checked(
             &path,
-            SearchCapabilitySaveRequest {
+            PluginCapabilitySaveRequest {
                 provider: "timer".into(),
+                leaf: PluginCapabilityLeaf::Search,
                 inherited_enabled_siblings: vec!["completion_dialog".into(), "search".into()],
                 expected_baseline: true,
                 desired: false,
             },
         ).unwrap();
         assert_eq!(saved.snapshot.capabilities.unwrap()["timer"], ["completion_dialog"]);
-        let saved = Settings::save_search_capability_checked(
+        let saved = Settings::save_plugin_capability_checked(
             &path,
-            SearchCapabilitySaveRequest {
+            PluginCapabilitySaveRequest {
                 provider: "timer".into(),
+                leaf: PluginCapabilityLeaf::Search,
                 inherited_enabled_siblings: vec!["unrelated".into()],
                 expected_baseline: false,
                 desired: true,
@@ -1755,15 +1791,16 @@ mod tests {
 
     #[test]
     fn search_capability_rejects_stale_and_malformed_store_without_writes() {
-        use super::{SearchCapabilityError, SearchCapabilitySaveRequest};
+        use super::{PluginCapabilityError, PluginCapabilityLeaf, PluginCapabilitySaveRequest};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let source = br#"{"enabled_capabilities":{"web_search":[]}}"#;
         std::fs::write(&path, source).unwrap();
-        let result = Settings::save_search_capability_checked(
+        let result = Settings::save_plugin_capability_checked(
             &path,
-            SearchCapabilitySaveRequest {
+            PluginCapabilitySaveRequest {
                 provider: "web_search".into(),
+                leaf: PluginCapabilityLeaf::Search,
                 inherited_enabled_siblings: Vec::new(),
                 expected_baseline: true,
                 desired: false,
@@ -1771,17 +1808,18 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(SearchCapabilityError::Conflict { actual: false, .. })
+            Err(PluginCapabilityError::Conflict { actual: false, .. })
         ));
         assert_eq!(std::fs::read(&path).unwrap(), source);
         for malformed in [r#"{"enabled_capabilities":{"web_search":[4]}}"#, "{broken"] {
             std::fs::write(&path, malformed).unwrap();
-            assert!(Settings::read_search_capability(&path, "web_search").is_err());
+            assert!(Settings::read_plugin_capability(&path, "web_search", PluginCapabilityLeaf::Search).is_err());
             assert!(
-                Settings::save_search_capability_checked(
+                Settings::save_plugin_capability_checked(
                     &path,
-                    SearchCapabilitySaveRequest {
+                    PluginCapabilitySaveRequest {
                         provider: "web_search".into(),
+                        leaf: PluginCapabilityLeaf::Search,
                         inherited_enabled_siblings: Vec::new(),
                         expected_baseline: true,
                         desired: false,
@@ -1791,6 +1829,42 @@ mod tests {
             );
             assert_eq!(std::fs::read(&path).unwrap(), malformed.as_bytes());
         }
+    }
+
+    #[test]
+    fn timer_completion_capability_updates_only_the_exact_timer_leaf() {
+        use super::{PluginCapabilityError, PluginCapabilityLeaf, PluginCapabilitySaveRequest, RawSettingsObject};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let leaf = PluginCapabilityLeaf::TimerCompletionDialog;
+        let update = |provider: &str, expected_baseline, desired| Settings::save_plugin_capability_checked(
+            &path,
+            PluginCapabilitySaveRequest {
+                provider: provider.into(),
+                leaf,
+                inherited_enabled_siblings: vec!["search".into()],
+                expected_baseline,
+                desired,
+            },
+        );
+        assert!(Settings::read_plugin_capability(&path, "timer", leaf).unwrap().capability_enabled);
+        let disabled = update("timer", true, false).unwrap();
+        assert_eq!(disabled.snapshot.capabilities.unwrap()["timer"], ["search"]);
+
+        let source = br#"{"enabled_capabilities":{"timer":["opaque_timer","search"],"other":[ "opaque_other" ]},"unknown":{"raw": 1}}"#;
+        std::fs::write(&path, source).unwrap();
+        assert!(matches!(update("timer", true, false), Err(PluginCapabilityError::Conflict { leaf: PluginCapabilityLeaf::TimerCompletionDialog, actual: false, .. })));
+        assert!(update("other", true, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), source);
+        let enabled = update("timer", false, true).unwrap();
+        assert_eq!(enabled.snapshot.capabilities.unwrap()["timer"], ["opaque_timer", "search", "completion_dialog"]);
+        let bytes = std::fs::read(&path).unwrap();
+        let raw: RawSettingsObject = serde_json::from_slice(&bytes).unwrap();
+        let capabilities: RawSettingsObject = serde_json::from_str(raw["enabled_capabilities"].get()).unwrap();
+        assert_eq!(capabilities["other"].get(), r#"[ "opaque_other" ]"#);
+        assert_eq!(raw["unknown"].get(), r#"{"raw": 1}"#);
+        assert!(!update("timer", true, true).unwrap().changed);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

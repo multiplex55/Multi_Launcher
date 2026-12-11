@@ -981,31 +981,32 @@ impl SettingsSaveWorkerRegistry {
         }
         Ok(LauncherHotkeySaveTicket { receiver, token })
     }
-    /// Read a provider Search capability on the registered Settings worker.
-    pub fn begin_search_capability_read(
+    /// Read a provider capability on the registered Settings worker.
+    pub fn begin_plugin_capability_read(
         &self,
         settings_path: String,
         provider: String,
-    ) -> Result<Receiver<Result<crate::settings::SearchCapabilitySnapshot, crate::settings::SearchCapabilityError>>, String> {
+        leaf: crate::settings::PluginCapabilityLeaf,
+    ) -> Result<Receiver<Result<crate::settings::PluginCapabilitySnapshot, crate::settings::PluginCapabilityError>>, String> {
         let (sender, receiver) = mpsc::channel();
         self.spawn(move || {
-            let result = Settings::read_search_capability(settings_path, &provider);
+            let result = Settings::read_plugin_capability(settings_path, &provider, leaf);
             let _ = sender.send(result);
-        }).map_err(|error| format!("could not start the Search capability reader: {error}"))?;
+        }).map_err(|error| format!("could not start the plugin capability reader: {error}"))?;
         Ok(receiver)
     }
 
-    /// Save one provider Search capability on the registered Settings worker.
-    pub fn begin_search_capability_save(
+    /// Save one provider capability on the registered Settings worker.
+    pub fn begin_plugin_capability_save(
         &self,
         settings_path: String,
-        request: crate::settings::SearchCapabilitySaveRequest,
-    ) -> Result<Receiver<Result<crate::settings::SearchCapabilitySaveAcknowledgement, crate::settings::SearchCapabilityError>>, String> {
+        request: crate::settings::PluginCapabilitySaveRequest,
+    ) -> Result<Receiver<Result<crate::settings::PluginCapabilitySaveAcknowledgement, crate::settings::PluginCapabilityError>>, String> {
         let (sender, receiver) = mpsc::channel();
         self.spawn(move || {
-            let result = Settings::save_search_capability_checked(settings_path, request);
+            let result = Settings::save_plugin_capability_checked(settings_path, request);
             let _ = sender.send(result);
-        }).map_err(|error| format!("could not start the Search capability writer: {error}"))?;
+        }).map_err(|error| format!("could not start the plugin capability writer: {error}"))?;
         Ok(receiver)
     }
 

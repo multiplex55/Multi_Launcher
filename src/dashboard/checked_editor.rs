@@ -246,6 +246,14 @@ pub enum RecentCommandsProperty {
     Reset,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum TimersProperty {
+    Materialize,
+    Count(usize),
+    ShowRecentCompletions(bool),
+    Reset,
+}
+
 pub enum PinnedCommandsProperty {
     Replace { index: usize, expected: String, key: String },
     Remove { index: usize, expected: String },
@@ -478,6 +486,44 @@ impl DashboardDraft {
         Ok(true)
     }
 
+    pub fn set_timers_property(
+        &mut self, token: SlotToken, expected: &SlotConfig, property: TimersProperty,
+    ) -> anyhow::Result<bool> {
+        use crate::dashboard::widgets::ActiveTimersConfig;
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "timers", "Timers slot changed");
+        let updated = if matches!(property, TimersProperty::Reset) {
+            to_raw_value(&ActiveTimersConfig::default())?
+        } else {
+            let (mut config, mut raw) = match slot.raw.get("settings", 6) {
+                None => (ActiveTimersConfig::default(), RawObject::new()),
+                Some(value) if value.get().trim() == "null" => (ActiveTimersConfig::default(), RawObject::new()),
+                Some(value) => (serde_json::from_value(slot.slot.settings.clone())?, unique_object(value.get().as_bytes())?),
+            };
+            match property {
+                TimersProperty::Materialize => {}
+                TimersProperty::Count(count) => {
+                    anyhow::ensure!((1..=20).contains(&count), "Show between 1 and 20 timers.");
+                    config.count = count;
+                }
+                TimersProperty::ShowRecentCompletions(show) => config.show_completed_recently = show,
+                TimersProperty::Reset => unreachable!(),
+            }
+            raw.insert("count".into(), to_raw_value(&config.count)?);
+            raw.insert("show_completed_recently".into(), to_raw_value(&config.show_completed_recently)?);
+            to_raw_value(&raw)?
+        };
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings {
+            return Ok(false);
+        }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
     pub fn set_pinned_commands_property(
         &mut self, token: SlotToken, property: PinnedCommandsProperty,
     ) -> anyhow::Result<bool> {
@@ -634,16 +680,44 @@ impl DashboardDraft {
         registry: &WidgetRegistry,
     ) -> anyhow::Result<PlacementOutcome> {
         self.check_placement_target(token, expected)?;
+        let (placement, snapped) = self.placement_candidate(token, proposed, snap_on_rejection, registry)?;
+        let changed = self.apply_placement(token, expected, placement)?;
+        Ok(if snapped { PlacementOutcome::Snapped { changed } } else { PlacementOutcome::Placed { changed } })
+    }
+
+    /// Stock's inline row edits carry the projected label with the edited slot.
+    /// The label write belongs to the same draft transaction as placement.
+    pub fn place_inline_numeric(
+        &mut self, token: SlotToken, expected: &SlotConfig, expected_label: &str, proposed: Placement,
+        snap_on_rejection: bool, registry: &WidgetRegistry,
+    ) -> anyhow::Result<PlacementOutcome> {
+        let index = self.check_metadata_target(token, expected, expected_label)?;
+        let original = Placement::from(expected);
+        self.check_placement_target(token, original)?;
+        if original == proposed {
+            return Ok(PlacementOutcome::Placed { changed: false });
+        }
+        let (placement, snapped) = self.placement_candidate(token, proposed, snap_on_rejection, registry)?;
+        let mut slot = self.slots[index].clone();
+        let mut changed = slot.set_placement(placement)?;
+        if slot.slot.id.is_none() {
+            slot.raw.set("id", 0, Some(to_raw_value(expected_label)?), &slot_defaults());
+            slot.slot.id = Some(expected_label.to_owned());
+            changed = true;
+        }
+        if changed {
+            self.slots[index] = slot;
+            self.slots_changed = true;
+        }
+        Ok(if snapped { PlacementOutcome::Snapped { changed } } else { PlacementOutcome::Placed { changed } })
+    }
+
+    fn placement_candidate(
+        &self, token: SlotToken, proposed: Placement, snap_on_rejection: bool, registry: &WidgetRegistry,
+    ) -> anyhow::Result<(Placement, bool)> {
         match self.check_exact_placement(token, proposed, registry) {
-            Ok(()) => {
-                let changed = self.apply_placement(token, expected, proposed)?;
-                Ok(PlacementOutcome::Placed { changed })
-            }
-            Err(_) if snap_on_rejection => {
-                let placement = self.nearest_placement(token, proposed)?;
-                let changed = self.apply_placement(token, expected, placement)?;
-                Ok(PlacementOutcome::Snapped { changed })
-            }
+            Ok(()) => Ok((proposed, false)),
+            Err(_) if snap_on_rejection => Ok((self.nearest_placement(token, proposed)?, true)),
             Err(error) => Err(error),
         }
     }
@@ -1185,9 +1259,57 @@ impl DashboardDraft {
 mod tests {
     use super::{DashboardDraft, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
     use super::DashboardPlacementProblem;
+    use super::TimersProperty;
     use crate::dashboard::widgets::{NoteOpenMode, PinnedLayout, TodoSort, TodoStatusFilter, WidgetRegistry};
     use crate::dashboard::config::GridConfig;
     use crate::dashboard::placement::{Placement, PlacementError, PlacementOutcome, SplitDirection};
+
+    #[test]
+    fn dashboard_inline_placement_materializes_only_its_checked_fallback_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let source = br#"{"slots":[{"widget":"timers","row":0,"col":0},{"widget":"weather_site","row":0,"col":0,"settings":{"keep":7}}]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let registry = WidgetRegistry::with_defaults();
+        let (token, expected) = (draft.slots()[1].token, draft.slots()[1].slot.clone());
+        let original = Placement::from(&expected);
+        assert!(!draft.place_inline_numeric(token, &expected, "slot-1", original, false, &registry).unwrap().changed());
+        assert!(draft.slots()[1].slot.id.is_none());
+        let proposed = Placement { row: 2, ..original };
+        assert!(draft.place_inline_numeric(token, &expected, "slot-0", proposed, false, &registry).is_err());
+        assert!(draft.place_inline_numeric(token, &expected, "slot-1", proposed, false, &registry).unwrap().changed());
+        assert_eq!(draft.slots()[1].slot.id.as_deref(), Some("slot-1"));
+        assert_eq!(draft.slots()[1].slot.settings, serde_json::json!({"keep": 7}));
+        assert!(draft.slots()[0].slot.id.is_none());
+        draft.save(|| true).unwrap();
+    }
+
+    #[test]
+    fn dashboard_timers_properties_materialize_edit_and_reset_exact_slot() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let source = br#"{"slots":[{"widget":"timers","row":0,"col":0},{"widget":"timers","row":0,"col":1,"settings":null},{"widget":"timers","row":2,"col":0,"settings":{"opaque":[1,2]}}]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        for (index, show) in [(0, true), (1, true), (2, false)] {
+            let (token, expected) = (draft.slots()[index].token, draft.slots()[index].slot.clone());
+            assert!(draft.set_timers_property(token, &expected, TimersProperty::Materialize).unwrap());
+            assert_eq!(draft.slots()[index].slot.settings["count"], 5);
+            assert_eq!(draft.slots()[index].slot.settings["show_completed_recently"], show);
+        }
+        let (token, expected) = (draft.slots()[2].token, draft.slots()[2].slot.clone());
+        assert!(draft.set_timers_property(token, &expected, TimersProperty::Count(21)).is_err());
+        assert!(draft.set_timers_property(token, &expected, TimersProperty::Count(12)).unwrap());
+        assert!(draft.set_timers_property(token, &expected, TimersProperty::Reset).is_err());
+        let expected = draft.slots()[2].slot.clone();
+        assert_eq!(expected.settings["opaque"], serde_json::json!([1,2]));
+        let sibling = draft.slots()[0].slot.clone();
+        assert!(draft.set_timers_property(token, &expected, TimersProperty::Reset).unwrap());
+        assert_eq!(draft.slots()[2].slot.settings, serde_json::json!({"count":5,"show_completed_recently":true}));
+        assert_eq!(draft.slots()[0].slot, sibling);
+        draft.save(|| true).unwrap();
+    }
 
     #[test]
     fn dashboard_stock_add_preserves_raw_clean_save_and_requires_overlap_repair() {

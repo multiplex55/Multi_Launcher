@@ -12,6 +12,7 @@ mod pinned_commands_properties;
 mod placement_fields;
 mod presentation;
 mod slot_fields;
+mod timers_properties;
 mod todo_properties;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
@@ -302,6 +303,9 @@ pub(super) struct Editor {
     pinned_commands: pinned_commands_properties::State,
     recent_commands_count_focused: bool,
     recent_commands_pointer_focus: Option<bool>,
+    timers_fields: Option<timers_properties::Fields>,
+    timers_count_focused: bool,
+    timers_pointer_focus: Option<bool>,
     recent_notes_transfer: Option<recent_notes_properties::Transfer>,
     recent_notes_transfer_id: u64,
     recent_notes_tag_focused: bool,
@@ -379,6 +383,9 @@ impl Editor {
             pinned_commands: pinned_commands_properties::State::default(),
             recent_commands_count_focused: false,
             recent_commands_pointer_focus: None,
+            timers_fields: None,
+            timers_count_focused: false,
+            timers_pointer_focus: None,
             recent_notes_transfer: None,
             recent_notes_transfer_id: 0,
             recent_notes_tag_focused: false,
@@ -465,14 +472,14 @@ impl Editor {
     }
     fn effective_dirty(&self, cx: &App) -> bool {
         self.dirty || self.slot_label_pending(cx) || self.placement_fields_pending(cx) || self.todo_query_pending(cx)
-            || self.recent_commands_count_pending(cx)
+            || self.recent_commands_count_pending(cx) || self.timers_count_pending(cx)
     }
 
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
         self.rehosting || self.busy
             || (self.open && (self.effective_dirty(cx) || self.unverified
                 || self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx)
-                || self.recent_commands_count_composing(cx)))
+                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx)))
     }
     pub(super) fn revoke(&mut self) {
         self.preview_pointer = None;
@@ -568,7 +575,7 @@ impl Editor {
         };
         if !self.settle_slot_labels(window, cx)
             || !self.settle_placement_fields(window, cx)
-            || !self.settle_todo_query(window, cx) || !self.settle_recent_commands_count(window, cx)
+            || !self.settle_todo_query(window, cx) || !self.settle_property_counts(window, cx)
         {
             return false;
         }
@@ -591,6 +598,8 @@ impl Editor {
             .unwrap_or_else(|| self.focused_grid_field(window, cx));
         self.recent_commands_count_focused = self.recent_commands_pointer_focus.take()
             .unwrap_or_else(|| self.recent_commands_count_focus(window, cx));
+        self.timers_count_focused = self.timers_pointer_focus.take()
+            .unwrap_or_else(|| self.timers_count_focus(window, cx));
         self.transfer_source = Some(authority);
         self.preview_pointer = None;
         self.rehosting = true;
@@ -743,6 +752,7 @@ impl Editor {
                         view.placement_fields.clear();
                         view.grid_fields = None;
                         view.recent_commands_fields = None;
+                        view.timers_fields = None;
                         view.pinned_commands.reset_rows();
                         view.swap = None;
                         view.dirty = false;
@@ -769,14 +779,14 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) {
+        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before reloading.".into());
             cx.notify();
             return;
         }
         if !self.effective_dirty(cx) || (self.unverified && !self.todo_query_pending(cx)
             && !self.recent_commands_count_pending(cx) && !self.slot_label_pending(cx)
-            && !self.placement_fields_pending(cx)) {
+            && !self.placement_fields_pending(cx) && !self.timers_count_pending(cx)) {
             self.load(window, cx);
             return;
         }
@@ -784,6 +794,7 @@ impl Editor {
         let revision = self.revision;
         let query = self.todo_query_discard_receipt(cx);
         let count = self.recent_commands_count_receipt(cx);
+        let timers = self.timers_count_receipt(cx);
         let labels = self.slot_label_receipt(cx);
         let placement = self.placement_fields_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
@@ -794,6 +805,7 @@ impl Editor {
             let authority = authority.clone();
             let query = query.clone();
             let count = count.clone();
+            let timers = timers.clone();
             let labels = labels.clone();
             let placement = placement.clone();
             alert
@@ -811,6 +823,8 @@ impl Editor {
                             || view.todo_query_discard_receipt(cx) != query
                             || view.recent_commands_count_composing(cx)
                             || view.recent_commands_count_receipt(cx) != count
+                            || view.timers_count_composing(cx)
+                            || view.timers_count_receipt(cx) != timers
                             || view.slot_label_composing(cx)
                             || view.slot_label_receipt(cx) != labels
                             || view.placement_fields_composing(cx)
@@ -881,7 +895,7 @@ impl Editor {
             return;
         }
         if !self.settle_slot_labels(window, cx) || !self.settle_placement_fields(window, cx) || !self.settle_todo_query(window, cx)
-            || !self.settle_recent_commands_count(window, cx) {
+            || !self.settle_property_counts(window, cx) {
             return;
         }
         let Some(draft) = self.draft.clone() else {
@@ -1017,7 +1031,7 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) {
+        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before closing.".into());
             cx.notify();
             return;
@@ -1030,6 +1044,7 @@ impl Editor {
         let revision = self.revision;
         let query = self.todo_query_discard_receipt(cx);
         let count = self.recent_commands_count_receipt(cx);
+        let timers = self.timers_count_receipt(cx);
         let labels = self.slot_label_receipt(cx);
         let placement = self.placement_fields_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
@@ -1040,6 +1055,7 @@ impl Editor {
             let authority = authority.clone();
             let query = query.clone();
             let count = count.clone();
+            let timers = timers.clone();
             let labels = labels.clone();
             let placement = placement.clone();
             alert
@@ -1055,6 +1071,8 @@ impl Editor {
                             || view.todo_query_discard_receipt(cx) != query
                             || view.recent_commands_count_composing(cx)
                             || view.recent_commands_count_receipt(cx) != count
+                            || view.timers_count_composing(cx)
+                            || view.timers_count_receipt(cx) != timers
                             || view.slot_label_composing(cx)
                             || view.slot_label_receipt(cx) != labels
                             || view.placement_fields_composing(cx)
@@ -1145,7 +1163,11 @@ impl Editor {
         self.settle_slot_labels(window, cx)
             && self.settle_placement_fields(window, cx)
             && self.settle_todo_query(window, cx)
-            && self.settle_recent_commands_count(window, cx)
+            && self.settle_property_counts(window, cx)
+    }
+
+    fn settle_property_counts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.settle_recent_commands_count(window, cx) && self.settle_timers_count(window, cx)
     }
 
     fn commit_placement(
@@ -1229,6 +1251,7 @@ impl Editor {
                                     view.recent_notes_fields = None;
                                     view.todo_fields = None;
                                     view.recent_commands_fields = None;
+                                    view.timers_fields = None;
                                     view.pinned_commands.selection_changed();
                                 }
                                 if view.swap == Some(token) { view.swap = None; }
@@ -1444,7 +1467,7 @@ impl Editor {
                 return;
             }
             if self.selected != Some(token)
-                && (!self.settle_todo_query(window, cx) || !self.settle_recent_commands_count(window, cx)) {
+                && (!self.settle_todo_query(window, cx) || !self.settle_property_counts(window, cx)) {
                 return;
             }
             self.preview_pointer = None;
@@ -1637,7 +1660,7 @@ impl Editor {
                 cx.notify();
                 return;
             }
-            if !self.settle_todo_query(window, cx) || !self.settle_recent_commands_count(window, cx)
+            if !self.settle_todo_query(window, cx) || !self.settle_property_counts(window, cx)
             {
                 return;
             }
@@ -1658,6 +1681,7 @@ impl Editor {
             self.recent_notes_fields = None;
             self.todo_fields = None;
             self.recent_commands_fields = None;
+            self.timers_fields = None;
             self.pinned_commands.selection_changed();
             self.schedule_recent_notes_fields(window, cx);
             self.schedule_pinned_commands_activation(window, cx);
@@ -1670,6 +1694,7 @@ impl Editor {
             "recent_notes" => recent_notes_properties::Properties { editor, disabled }.into_any_element(),
             "todo" => todo_properties::Properties { editor, disabled }.into_any_element(),
             "recent_commands" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
+            "timers" => timers_properties::Properties { editor, disabled }.into_any_element(),
             "pinned_commands" => pinned_commands_properties::Properties { editor, disabled }.into_any_element(),
             _ => return None,
         })
@@ -1924,6 +1949,7 @@ impl Editor {
                     view.placement_field_pointer_focus = Some(view.focused_placement_field(window, cx));
                     view.grid_field_pointer_focus = Some(view.focused_grid_field(window, cx));
                     view.recent_commands_pointer_focus = Some(view.recent_commands_count_focus(window, cx));
+                    view.timers_pointer_focus = Some(view.timers_count_focus(window, cx));
                 }
             }))
             .child(Button::new("dashboard-editor-host").small().h(px(28.0))
@@ -1938,6 +1964,7 @@ impl Editor {
                         view.placement_field_pointer_focus = None;
                         view.grid_field_pointer_focus = None;
                         view.recent_commands_pointer_focus = None;
+                        view.timers_pointer_focus = None;
                     }
                     view.request_rehost(previous_focus, window, cx);
                 })))
@@ -2222,6 +2249,10 @@ impl Render for Editor {
                 panel = panel.child(div().w_full().h(px(1.0)).bg(rule))
                     .child(Label::new("Settings").id("dashboard-editor-settings-empty-heading"))
                     .child(Label::new("Add a slot to edit its settings.").id("dashboard-editor-settings-empty"));
+            } else if self.selected.is_none() {
+                panel = panel.child(div().w_full().h(px(1.0)).bg(rule))
+                    .child(Label::new("Settings").id("dashboard-editor-settings-unselected-heading"))
+                    .child(Label::new("Select a slot to edit settings.").id("dashboard-editor-settings-unselected"));
             }
         }
         if let Some(status) = &self.status {

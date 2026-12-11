@@ -628,7 +628,16 @@ impl NavigationDelivery {
                 return false;
             }
             let Some(section) = self.section else {
+                if root.settings_editor.disclosure_revision() != self.revision {
+                    return false;
+                }
+                let Some(item) = root.settings_editor.dashboard_scroll_item(window_id, self.revision) else {
+                    return true;
+                };
+                root.settings_panel_scroll.scroll_to_item(item);
                 root.settings_dashboard_focus_handle.focus(window, cx);
+                window.refresh();
+                cx.notify();
                 return false;
             };
             if root.settings_editor.disclosure_revision() != self.revision || !root.settings_editor.section_expanded(section) {
@@ -841,6 +850,7 @@ mod tests {
         navigation_receipt_current, search_result_availability};
     use super::{InstalledLauncherProviders, SettingsCatalog};
     use multi_launcher::settings_editor::catalog::PluginEditorControlKind;
+    use multi_launcher::settings::PluginCapabilityLeaf;
 
     #[test]
     fn plugin_editor_search_resolves_distinct_stock_hash_controls() {
@@ -855,7 +865,7 @@ mod tests {
         let enabled = target_for("hash enabled");
         let search = target_for("hash search");
         assert_eq!(enabled.kind, PluginEditorControlKind::Enabled);
-        assert_eq!(search.kind, PluginEditorControlKind::Search);
+        assert_eq!(search.kind, PluginEditorControlKind::Capability(PluginCapabilityLeaf::Search));
         assert_ne!(enabled.id, search.id);
         assert!(enabled.id.as_str().ends_with(".enabled"));
         assert!(search.id.as_str().ends_with(".capability.search"));
@@ -863,6 +873,18 @@ mod tests {
             .search("hash enabled").into_iter().all(|entry| {
                 SettingsCatalog::plugin_editor_control(entry).is_none()
             }));
+    }
+
+    #[test]
+    fn settings_search_resolves_exact_timer_completion_dialog_control() {
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let catalog = SettingsCatalog::for_installed_builtins(providers.plugins());
+        let capability = catalog.search("timer completion dialog").into_iter()
+            .filter_map(SettingsCatalog::plugin_editor_control)
+            .find(|target| target.name == "timer")
+            .expect("Timer completion dialog control");
+        assert_eq!(capability.kind, PluginEditorControlKind::Capability(PluginCapabilityLeaf::TimerCompletionDialog));
+        assert!(capability.id.as_str().ends_with(".capability.completion_dialog"));
     }
 
     #[test]

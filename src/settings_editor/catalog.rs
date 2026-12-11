@@ -299,7 +299,7 @@ impl SettingsCatalog {
         Self::from_plugin_snapshot(&PluginCatalogSnapshot { revision: 1, plugins })
     }
 
-    /// Recover exactly the stock plugin membership or Search control identity.
+    /// Recover an exact stock plugin control supported by the retained editor.
     pub fn plugin_editor_control(entry: &SettingsCatalogEntry) -> Option<BuiltinPluginEditorControl> {
         let SettingsOwner::Plugin { name, origin: PluginCatalogOrigin::Builtin, epoch: Some(epoch) } = &entry.owner else {
             return None;
@@ -310,7 +310,10 @@ impl SettingsCatalog {
         let stem = format!("plugin_editor.builtin.{name}.{epoch}");
         let kind = match entry.id.as_str().strip_prefix(&stem)? {
             ".enabled" => PluginEditorControlKind::Enabled,
-            ".capability.search" => PluginEditorControlKind::Search,
+            ".capability.search" => PluginEditorControlKind::Capability(crate::settings::PluginCapabilityLeaf::Search),
+            ".capability.completion_dialog" if name == "timer" => {
+                PluginEditorControlKind::Capability(crate::settings::PluginCapabilityLeaf::TimerCompletionDialog)
+            }
             _ => return None,
         };
         Some(BuiltinPluginEditorControl { id: entry.id.clone(), name: name.clone(), kind })
@@ -534,7 +537,7 @@ pub struct BuiltinPluginEditorControl {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PluginEditorControlKind {
     Enabled,
-    Search,
+    Capability(crate::settings::PluginCapabilityLeaf),
 }
 
 impl Default for SettingsCatalog {
