@@ -1,12 +1,18 @@
 use super::*;
 use multi_launcher::mkmacro::editor_mutation::{delete_macro, duplicate_macro};
 
-pub(super) struct DeleteConfirmation {
+enum PendingAction {
+    DeleteMacro,
+    UnwrapIf(step_fields::IfUnwrap),
+}
+
+pub(super) struct AuthoringConfirmation {
+    action: PendingAction,
     selected: u64,
     mount: utility_mount::MountReceipt,
 }
 
-impl DeleteConfirmation {
+impl AuthoringConfirmation {
     fn current(
         shown: &Arc<Self>,
         pending: Option<&Arc<Self>>,
@@ -21,7 +27,7 @@ impl DeleteConfirmation {
 }
 
 impl Manager {
-    pub(super) fn cycle_delete_focus(
+    pub(super) fn cycle_confirmation_focus(
         &self,
         backwards: bool,
         window: &mut Window,
@@ -47,7 +53,7 @@ impl Manager {
             && !self.fenced()
             && !self.child_blocks_manager(cx)
             && !self.close_prompt
-            && self.delete_confirmation.is_none()
+            && self.authoring_confirmation.is_none()
             && self.folder_operation.is_none()
     }
 
@@ -87,7 +93,8 @@ impl Manager {
             .upgrade()
             .is_none_or(|root| root.read(cx).require_confirm_destructive);
         if require_confirmation {
-            self.delete_confirmation = Some(Arc::new(DeleteConfirmation {
+            self.authoring_confirmation = Some(Arc::new(AuthoringConfirmation {
+                action: PendingAction::DeleteMacro,
                 selected: id,
                 mount: self.mount.clone(),
             }));
@@ -96,6 +103,32 @@ impl Manager {
         } else {
             self.delete_draft(id, window, cx);
         }
+    }
+
+    pub(super) fn request_if_unwrap(
+        &mut self,
+        intent: step_fields::IfUnwrap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.selected else {
+            return;
+        };
+        self.authoring_confirmation = Some(Arc::new(AuthoringConfirmation {
+            action: PendingAction::UnwrapIf(intent),
+            selected: id,
+            mount: self.mount.clone(),
+        }));
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn unwrap_if_confirm_neutral(&self, window: &Window) -> bool {
+        self.authoring_confirmation.as_ref().is_some_and(|pending| {
+            matches!(&pending.action, PendingAction::UnwrapIf(_))
+                && !self.delete_confirm_focus.is_focused(window)
+                && !self.delete_cancel_focus.is_focused(window)
+        })
     }
 
     fn delete_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -112,123 +145,250 @@ impl Manager {
         }
     }
 
-    pub(super) fn cancel_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.delete_confirmation = None;
-        self.delete_trigger_focus.focus(window, cx);
+    pub(super) fn cancel_authoring_confirmation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.authoring_confirmation.take();
+        if previous
+            .as_ref()
+            .is_some_and(|pending| matches!(&pending.action, PendingAction::UnwrapIf(_)))
+        {
+            self.step_table_focus.focus(window, cx);
+        } else {
+            self.delete_trigger_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
     #[inline(never)]
-    pub(super) fn delete_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let receipt = self.delete_confirmation.clone()?;
+    pub(super) fn authoring_confirmation_panel(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let receipt = self.authoring_confirmation.clone()?;
         let dismiss = receipt.clone();
-        Some(
-            div()
-                .id("mkmacro-delete-confirmation")
-                .role(Role::Group)
-                .aria_label("Confirm destructive action")
-                .absolute()
-                .right_2()
-                .bottom(px(94.))
-                .w(px(330.))
-                .max_w_full()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().background)
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(Label::new("Confirm destructive action").id("mkmacro-delete-title"))
-                .child(Label::new("Delete macro").id("mkmacro-delete-description"))
-                .child(Label::new("This action cannot be undone.").id("mkmacro-delete-warning"))
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            Button::new("mkmacro-delete-confirm")
-                                .label("Confirm")
-                                .track_focus(&self.delete_confirm_focus)
-                                .tab_stop(true)
+        let unwrap_if = matches!(&receipt.action, PendingAction::UnwrapIf(_));
+        let (description, warning) = if unwrap_if {
+            (
+                "Unwrap If block",
+                "Unwrapping this If will preserve both branches and make them execute sequentially.",
+            )
+        } else {
+            ("Delete macro", "This action cannot be undone.")
+        };
+        let warning_color = appearance::to_hsla(appearance::current(cx).palette.warning);
+        let dismiss_title = dismiss.clone();
+        let panel = div()
+            .id(if unwrap_if {
+                "mkmacro-unwrap-if-panel"
+            } else {
+                "mkmacro-delete-confirmation"
+            })
+            .role(Role::Group)
+            .aria_label("Confirm destructive action")
+            .occlude()
+            .when(!unwrap_if, |panel| {
+                panel.absolute().right_2().bottom(px(94.))
+            })
+            .w(px(if unwrap_if { 340. } else { 330. }))
+            .when(unwrap_if, |panel| panel.h(px(166.)).max_h_full())
+            .max_w_full()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .when(unwrap_if, |row| {
+                        row.border_b_1().border_color(cx.theme().border)
+                    })
+                    .child(Label::new("Confirm destructive action").id("mkmacro-delete-title"))
+                    .when(unwrap_if, |row| {
+                        row.child(
+                            Button::new("mkmacro-unwrap-if-title-close")
+                                .small()
+                                .label("×")
+                                .accessibility_label("Close")
+                                .tab_stop(false)
                                 .on_click(cx.listener(move |view, _, window, cx| {
-                                    if !view.live(&receipt.mount, window)
-                                        || !DeleteConfirmation::current(
-                                            &receipt,
-                                            view.delete_confirmation.as_ref(),
+                                    if view.live(&dismiss_title.mount, window)
+                                        && AuthoringConfirmation::current(
+                                            &dismiss_title,
+                                            view.authoring_confirmation.as_ref(),
                                             &view.mount,
                                             view.selected,
                                         )
                                     {
-                                        return;
+                                        view.cancel_authoring_confirmation(window, cx);
                                     }
-                                    view.delete_confirmation = None;
-                                    view.delete_draft(receipt.selected, window, cx);
                                 })),
                         )
-                        .child(
-                            Button::new("mkmacro-delete-cancel")
-                                .label("Cancel")
-                                .track_focus(&self.delete_cancel_focus)
-                                .tab_stop(true)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if view.live(&dismiss.mount, window)
-                                        && DeleteConfirmation::current(
-                                            &dismiss,
-                                            view.delete_confirmation.as_ref(),
-                                            &view.mount,
-                                            view.selected,
-                                        )
-                                    {
-                                        view.cancel_delete(window, cx);
-                                    }
-                                })),
-                        ),
-                )
-                .into_any_element(),
-        )
+                    }),
+            )
+            .child(Label::new(description).id("mkmacro-delete-description"))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .when(unwrap_if, |line| {
+                        line.child(
+                            div()
+                                .mt(px(6.))
+                                .size(px(7.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(appearance::to_hsla(appearance::current(cx).palette.warning)),
+                        )
+                    })
+                    .child(
+                        Label::new(warning)
+                            .id("mkmacro-delete-warning")
+                            .when(unwrap_if, |label| {
+                                label
+                                    .text_size(px(13.))
+                                    .line_height(px(18.))
+                                    .text_color(warning_color)
+                                    .flex_1()
+                                    .min_w_0()
+                            })
+                            .whitespace_normal(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new(if unwrap_if {
+                            "mkmacro-unwrap-if-confirm"
+                        } else {
+                            "mkmacro-delete-confirm"
+                        })
+                        .label("Confirm")
+                        .track_focus(&self.delete_confirm_focus)
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if !view.live(&receipt.mount, window)
+                                || !AuthoringConfirmation::current(
+                                    &receipt,
+                                    view.authoring_confirmation.as_ref(),
+                                    &view.mount,
+                                    view.selected,
+                                )
+                            {
+                                return;
+                            }
+                            view.authoring_confirmation = None;
+                            match &receipt.action {
+                                PendingAction::DeleteMacro => {
+                                    view.delete_draft(receipt.selected, window, cx)
+                                }
+                                PendingAction::UnwrapIf(intent) => {
+                                    view.step_table_focus.focus(window, cx);
+                                    view.confirm_if_unwrap(intent, window, cx);
+                                    cx.notify();
+                                }
+                            }
+                        })),
+                    )
+                    .child(
+                        Button::new(if unwrap_if {
+                            "mkmacro-unwrap-if-cancel"
+                        } else {
+                            "mkmacro-delete-cancel"
+                        })
+                        .label("Cancel")
+                        .track_focus(&self.delete_cancel_focus)
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.live(&dismiss.mount, window)
+                                && AuthoringConfirmation::current(
+                                    &dismiss,
+                                    view.authoring_confirmation.as_ref(),
+                                    &view.mount,
+                                    view.selected,
+                                )
+                            {
+                                view.cancel_authoring_confirmation(window, cx);
+                            }
+                        })),
+                    ),
+            )
+            .into_any_element();
+        if unwrap_if {
+            Some(
+                div()
+                    .id("mkmacro-unwrap-if-overlay")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .occlude()
+                    .child(panel)
+                    .into_any_element(),
+            )
+        } else {
+            Some(panel)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DeleteConfirmation, utility_mount::MountOwner};
+    use super::{AuthoringConfirmation, PendingAction, utility_mount::MountOwner};
     use std::sync::Arc;
 
     #[test]
     fn mkmacro_delete_confirmation_rejects_cancelled_reopened_moved_or_reselected_drafts() {
         let owner = MountOwner::default();
         let mount = owner.attach();
-        let first = Arc::new(DeleteConfirmation {
+        let first = Arc::new(AuthoringConfirmation {
+            action: PendingAction::DeleteMacro,
             selected: 41,
             mount: mount.clone(),
         });
-        let reopened = Arc::new(DeleteConfirmation {
+        let reopened = Arc::new(AuthoringConfirmation {
+            action: PendingAction::DeleteMacro,
             selected: 41,
             mount: mount.clone(),
         });
-        assert!(DeleteConfirmation::current(
+        assert!(AuthoringConfirmation::current(
             &first,
             Some(&first),
             &mount,
             Some(41)
         ));
-        assert!(!DeleteConfirmation::current(&first, None, &mount, Some(41)));
-        assert!(!DeleteConfirmation::current(
+        assert!(!AuthoringConfirmation::current(
+            &first,
+            None,
+            &mount,
+            Some(41)
+        ));
+        assert!(!AuthoringConfirmation::current(
             &first,
             Some(&reopened),
             &mount,
             Some(41)
         ));
-        assert!(!DeleteConfirmation::current(
+        assert!(!AuthoringConfirmation::current(
             &first,
             Some(&first),
             &mount,
             Some(42)
         ));
         let destination = owner.attach();
-        assert!(!DeleteConfirmation::current(
+        assert!(!AuthoringConfirmation::current(
             &first,
             Some(&first),
             &destination,

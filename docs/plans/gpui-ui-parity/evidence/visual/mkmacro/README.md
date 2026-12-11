@@ -407,3 +407,14 @@ Stock opens with [compact properties](egui/dec11-mkmacro-egui-playback-compact.j
 - After correction, [GPUI Save and Refresh](gpui/dec11-mkmacro-gpui-manager-native-catalog-refresh-final.jpg) leave the live catalog current. The duplicate Else control is disabled in [stock](egui/dec11-mkmacro-egui-else-catalog-refusal-paired.jpg) and [corrected GPUI](gpui/dec11-mkmacro-gpui-else-catalog-refusal-final.jpg). Searching Delay immediately afterward gives a [valid GPUI offer](gpui/dec11-mkmacro-gpui-manager-native-catalog-after-own-save-final.jpg). Selecting a different macro still shows the checked stale notice in [stock](egui/dec11-mkmacro-egui-manager-native-catalog-stale-reference.jpg) and [GPUI](gpui/dec11-mkmacro-gpui-manager-native-catalog-stale-final.jpg).
 - The final artifact retains the same native catalog window through both Manager transfers in [stock](egui/dec11-mkmacro-egui-manager-native-catalog-clean-transfer-final.jpg) and [GPUI](gpui/dec11-mkmacro-gpui-manager-native-catalog-clean-transfer-final.jpg). Clicking Delay afterward opens the [GPUI editor](gpui/dec11-mkmacro-gpui-manager-native-catalog-fresh-editor-final.jpg). [Stock refuses that retained offer](egui/dec11-mkmacro-egui-manager-native-catalog-transfer-refusal-final.jpg) until the catalog is reopened. That click result remains a parity difference.
 - The cold GPUI table shows the complete [While caption and compact warning](gpui/dec11-mkmacro-gpui-while-caption-final.jpg) at the matched 922 by 652 size. Clicking the warning [selects its exact opener](gpui/dec11-mkmacro-gpui-while-warning-reveal-final.jpg).
+
+## If marker Unwrap
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Else context menu | [Capture](egui/if-marker-else-menu.jpg) | [Capture](gpui/if-marker-else-menu.jpg) |
+| Two-branch confirmation | [Capture](egui/if-marker-confirm.jpg) | [Corrected capture](gpui/if-marker-confirm.jpg) |
+| Two branches preserved | [Capture](egui/if-marker-applied.jpg) | [Capture](gpui/if-marker-applied.jpg) |
+| Immediate single-branch Unwrap | [Capture](egui/if-marker-no-else.jpg) | [Capture](gpui/if-marker-no-else.jpg) |
+
+Both confirmations occupy the same centered 340 × 166 area, and the corrected GPUI warning fits on two amber lines. The title strip, footer, remaining context-menu rows, and surrounding manager density still differ. [Test and replay receipt](../../../VALIDATION_LOG.md#mkmacro-if-marker-unwrap)

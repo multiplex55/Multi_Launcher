@@ -782,7 +782,7 @@ impl Pane {
                 };
                 if !manager.open
                     || !Arc::ptr_eq(&dispatch_epoch, &manager.child_dispatch_epoch)
-                    || manager.delete_confirmation.is_some()
+                    || manager.authoring_confirmation.is_some()
                     || manager.folder_operation.is_some()
                     || manager.busy()
                     || manager.fenced()
@@ -885,7 +885,7 @@ impl Pane {
                     && !owner.fenced()
                     && !owner.close_prompt
                     && !owner.rehosting
-                    && owner.delete_confirmation.is_none()
+                    && owner.authoring_confirmation.is_none()
                     && owner.folder_operation.is_none()
                     && self.action_scope(owner)
             })

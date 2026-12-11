@@ -185,7 +185,7 @@ impl Manager {
             && !self.busy()
             && !self.close_prompt
             && !self.child_blocks_manager(cx)
-            && self.delete_confirmation.is_none()
+            && self.authoring_confirmation.is_none()
             && !window.has_active_dialog(cx)
             && self
                 .folder_operation

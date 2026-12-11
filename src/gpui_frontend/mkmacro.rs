@@ -253,7 +253,7 @@ pub(super) struct Manager {
     playback_properties: playback_properties::Properties,
     child: Child,
     close_prompt: bool,
-    delete_confirmation: Option<Arc<authoring::DeleteConfirmation>>,
+    authoring_confirmation: Option<Arc<authoring::AuthoringConfirmation>>,
     delete_trigger_focus: FocusHandle,
     delete_confirm_focus: FocusHandle,
     delete_cancel_focus: FocusHandle,
@@ -330,7 +330,7 @@ impl Manager {
             playback_properties: Default::default(),
             child: Child::None,
             close_prompt: false,
-            delete_confirmation: None,
+            authoring_confirmation: None,
             delete_trigger_focus: cx.focus_handle(),
             delete_confirm_focus: cx.focus_handle(),
             delete_cancel_focus: cx.focus_handle(),
@@ -467,7 +467,7 @@ impl Manager {
             && (self.busy()
                 || self.dirty(cx)
                 || self.preserves_numeric_text(cx)
-                || self.delete_confirmation.is_some()
+                || self.authoring_confirmation.is_some()
                 || self.folder_operation.is_some()
                 || matches!(self.child, Child::Editor { .. }))
     }
@@ -585,7 +585,7 @@ impl Manager {
 
     pub(super) fn retire(&mut self) {
         self.open = false;
-        self.delete_confirmation = None;
+        self.authoring_confirmation = None;
         self.folder_operation = None;
         self.owner.retire();
     }
@@ -594,7 +594,7 @@ impl Manager {
         if self.busy()
             || self.fenced()
             || self.children_moving(cx)
-            || self.delete_confirmation.is_some()
+            || self.authoring_confirmation.is_some()
             || self.folder_operation.is_some()
         {
             return false;
@@ -779,7 +779,7 @@ impl Manager {
                             if !view.dirty(cx)
                                 && !view.preserves_numeric_text(cx)
                                 && view.child == Child::None
-                                && view.delete_confirmation.is_none()
+                                && view.authoring_confirmation.is_none()
                                 && view.baseline.as_ref().is_some_and(|baseline| {
                                     baseline.document().as_ref() == fresh.document().as_ref()
                                 }) =>
@@ -790,7 +790,7 @@ impl Manager {
                             if view.dirty(cx)
                                 || view.preserves_numeric_text(cx)
                                 || view.child != Child::None
-                                || view.delete_confirmation.is_some()
+                                || view.authoring_confirmation.is_some()
                                 || view.folder_operation.is_some() =>
                         {
                             view.status = Some(
@@ -1075,7 +1075,7 @@ impl Manager {
 
     pub(super) fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy()
-            || self.delete_confirmation.is_some()
+            || self.authoring_confirmation.is_some()
             || self.folder_delete_pending()
             || self.close_prompt
             || self.child_blocks_manager(cx)
@@ -1141,8 +1141,8 @@ impl Manager {
         }
         if self.folder_operation.is_some() {
             self.cancel_folder_operation(window, cx);
-        } else if self.delete_confirmation.is_some() {
-            self.cancel_delete(window, cx);
+        } else if self.authoring_confirmation.is_some() {
+            self.cancel_authoring_confirmation(window, cx);
         } else if self.close_prompt {
             self.close_prompt = false;
         } else if self.child_blocks_manager(cx) {
@@ -1209,7 +1209,7 @@ impl Manager {
             || self.pending.is_some()
             || self.transfer.is_some()
             || self.close_prompt
-            || self.delete_confirmation.is_some()
+            || self.authoring_confirmation.is_some()
             || self.folder_delete_pending()
         {
             return Err("The macro editor changed before it could move.".into());
@@ -1376,7 +1376,7 @@ impl Manager {
                 disabled
                     || self.busy()
                     || self.fenced()
-                    || self.delete_confirmation.is_some()
+                    || self.authoring_confirmation.is_some()
                     || self.folder_operation.is_some(),
             )
             .on_click(cx.listener(move |view, _, window, cx| {
@@ -1386,7 +1386,7 @@ impl Manager {
                     && view.child == child
                     && view.child_blocks_manager(cx) == child_blocked
                     && view.close_prompt == prompt
-                    && view.delete_confirmation.is_none()
+                    && view.authoring_confirmation.is_none()
                     && view.folder_operation.is_none()
                 {
                     run(view, window, cx);
@@ -2128,7 +2128,7 @@ impl Manager {
                     || self.close_prompt
                     || self.busy()
                     || self.fenced()
-                    || self.delete_confirmation.is_some()
+                    || self.authoring_confirmation.is_some()
                     || self.folder_delete_pending(),
             )
             .on_click(cx.listener(move |view, _, window, cx| {
@@ -2276,7 +2276,7 @@ impl Render for Manager {
                 if view.find_contains_focus(window, cx)
                     && !view.child_blocks_manager(cx)
                     && !view.close_prompt
-                    && view.delete_confirmation.is_none()
+                    && view.authoring_confirmation.is_none()
                     && view.folder_operation.is_none()
                 {
                     return;
@@ -2286,11 +2286,19 @@ impl Render for Manager {
                     cx.stop_propagation();
                     return;
                 }
-                if view.delete_confirmation.is_some()
+                if event.keystroke.key == "enter"
+                    && view.live(&mount, window)
+                    && view.unwrap_if_confirm_neutral(window)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                if view.authoring_confirmation.is_some()
                     && event.keystroke.key == "tab"
                     && view.live(&mount, window)
                 {
-                    view.cycle_delete_focus(event.keystroke.modifiers.shift, window, cx);
+                    view.cycle_confirmation_focus(event.keystroke.modifiers.shift, window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
                     return;
@@ -2321,7 +2329,7 @@ impl Render for Manager {
             .child(self.editor_body(cx))
             .children(self.native_manager_children(window, cx))
             .children(self.child_panel(cx))
-            .children(self.delete_panel(cx))
+            .children(self.authoring_confirmation_panel(cx))
             .children(self.folder_delete_panel(cx))
             .into_any_element()
     }

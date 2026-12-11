@@ -149,39 +149,39 @@ fn row_key(key: &str, mods: Modifiers) -> Option<RowCommand> {
 }
 
 #[derive(Clone, Copy)]
-enum LoopMarkerCommand {
+enum BlockMarkerCommand {
     Edit,
     Delete,
     Unwrap,
 }
 
-fn loop_marker_block(steps: &[MkStep], marker: u64) -> Option<StructuralBlock> {
+fn block_for_exact_marker(steps: &[MkStep], marker: u64) -> Option<StructuralBlock> {
     let mut ids = BTreeSet::new();
     if !steps.iter().all(|step| step.id != 0 && ids.insert(step.id)) {
         return None;
     }
     let analysis = analyze_structure(steps);
     let block = analysis.block_for_marker(marker)?;
-    (matches!(block.kind, MkBlockKind::Repeat | MkBlockKind::While)
-        && (block.opener_id == marker || block.closer_id == marker)
+    ((block.opener_id == marker || block.closer_id == marker
+        || block.else_marker.is_some_and(|(id, _)| id == marker))
         && !analysis.diagnostics.iter().any(|issue| block.range.contains(&issue.index)))
         .then(|| block.clone())
 }
 
-fn mutate_loop_marker(
+fn mutate_exact_marker_block(
     steps: &[MkStep],
     marker: u64,
     expected: &StructuralBlock,
-    command: LoopMarkerCommand,
+    command: BlockMarkerCommand,
 ) -> Result<(Vec<MkStep>, Option<u64>), MutationError> {
-    if loop_marker_block(steps, marker).as_ref() != Some(expected) {
+    if block_for_exact_marker(steps, marker).as_ref() != Some(expected) {
         return Err(MutationError::MalformedMarker(marker));
     }
     let mut candidate = steps.to_vec();
     let result = match command {
-        LoopMarkerCommand::Delete => delete_block(&mut candidate, marker)?,
-        LoopMarkerCommand::Unwrap => unwrap_block(&mut candidate, marker)?,
-        LoopMarkerCommand::Edit => return Err(MutationError::InvalidStructure),
+        BlockMarkerCommand::Delete => delete_block(&mut candidate, marker)?,
+        BlockMarkerCommand::Unwrap => unwrap_block(&mut candidate, marker)?,
+        BlockMarkerCommand::Edit => return Err(MutationError::InvalidStructure),
     };
     Ok((
         candidate,
@@ -207,6 +207,19 @@ impl RowReceipt {
             && Arc::ptr_eq(&self.epoch, epoch)
             && self.mount.matches(mount)
             && self.mount.is_current()
+    }
+}
+
+pub(super) struct IfUnwrap {
+    row: RowReceipt,
+    block: StructuralBlock,
+    revision: Arc<()>,
+    selection: Arc<()>,
+}
+
+impl IfUnwrap {
+    fn current(&self, revision: &Arc<()>, selection: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.revision, revision) && Arc::ptr_eq(&self.selection, selection)
     }
 }
 
@@ -717,7 +730,7 @@ Normal Run and macro hotkeys ignore breakpoints."
         self.run_row_command(&receipt, command, window, cx)
     }
 
-    fn loop_marker_current(
+    fn marker_block_current(
         &self,
         receipt: &RowReceipt,
         window: &mut Window,
@@ -735,14 +748,56 @@ Normal Run and macro hotkeys ignore breakpoints."
         if self.draft.macros.iter().filter(|candidate| candidate.id == item.id).take(2).count() != 1 {
             return None;
         }
-        let block = loop_marker_block(&item.steps, receipt.key.1)?;
+        let block = block_for_exact_marker(&item.steps, receipt.key.1)?;
         self.step_folds.project(item.id, &item.steps, false)
             .iter()
             .any(|row| item.steps[row.source_index].id == receipt.key.1)
             .then_some(block)
     }
 
-    fn loop_marker_context_menu(
+    pub(super) fn confirm_if_unwrap(
+        &mut self, intent: &IfUnwrap, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if intent.current(self.draft.revision(), &self.step_selection_epoch)
+            && self.marker_block_current(&intent.row, window, cx).as_ref() == Some(&intent.block)
+        {
+            self.apply_marker_mutation(intent.row.key, &intent.block, BlockMarkerCommand::Unwrap, window, cx);
+        }
+    }
+
+    fn apply_marker_mutation(
+        &mut self, key: RowId, block: &StructuralBlock, command: BlockMarkerCommand,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self.draft.macros.iter().position(|item| item.id == key.0) else {
+            return;
+        };
+        let item = &self.draft.macros[owner];
+        match mutate_exact_marker_block(&item.steps, key.1, block, command) {
+            Ok((steps, selected)) => {
+                if let Some(index) = steps.iter().position(|step| Some(step.id) == selected) {
+                    self.step_folds.expand_ancestors(item.id, &steps, index);
+                }
+                self.draft.macros[owner].steps = steps;
+                self.step_table_epoch = Arc::new(());
+                self.step_folds.reconcile(&self.draft, &self.step_table_epoch);
+                if let Some(step) = selected {
+                    self.reveal_diagnostic_row((key.0, step), window, cx);
+                } else {
+                    self.step_selection.clear();
+                    self.step_selection_epoch = Arc::new(());
+                    self.step_reveal = None;
+                    self.step_table_focus.focus(window, cx);
+                }
+                self.status = None;
+                self.sync_step_rows(window, cx);
+            }
+            Err(error) => self.status = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn marker_context_menu(
         row: Stateful<Div>,
         receipt: RowReceipt,
         cx: &mut Context<Self>,
@@ -751,7 +806,13 @@ Normal Run and macro hotkeys ignore breakpoints."
         row.context_menu(move |mut menu, window, app| {
             let popup_focus = menu.focus_handle(app);
             let Some((block, revision, selection)) = owner.update(app, |view, cx| {
-                let block = view.loop_marker_current(&receipt, window, cx)?;
+                let block = view.marker_block_current(&receipt, window, cx)?;
+                if block.kind == MkBlockKind::If && !view.step_selection.ids.contains(&receipt.key.1) {
+                    view.step_selection.replace([receipt.key.1]);
+                    view.step_selection_epoch = Arc::new(());
+                    view.step_reveal = None;
+                    cx.notify();
+                }
                 Some((block, view.draft.revision().clone(), view.step_selection_epoch.clone()))
             }).ok().flatten() else {
                 return menu;
@@ -759,14 +820,14 @@ Normal Run and macro hotkeys ignore breakpoints."
             let (edit_caption, edit_kind) = match block.kind {
                 MkBlockKind::Repeat => ("Edit Repeat", action_draft::Kind::Repeat),
                 MkBlockKind::While => ("Edit While", action_draft::Kind::While),
-                _ => return menu,
+                MkBlockKind::If => ("Edit Condition", action_draft::Kind::If),
             };
             for (caption, command) in [
-                (edit_caption, LoopMarkerCommand::Edit),
-                ("Delete Block", LoopMarkerCommand::Delete),
-                ("Unwrap Block", LoopMarkerCommand::Unwrap),
+                (edit_caption, BlockMarkerCommand::Edit),
+                ("Delete Block", BlockMarkerCommand::Delete),
+                ("Unwrap Block", BlockMarkerCommand::Unwrap),
             ] {
-                if matches!(command, LoopMarkerCommand::Delete) {
+                if matches!(command, BlockMarkerCommand::Delete) {
                     menu = menu.separator();
                 }
                 let receipt = receipt.clone();
@@ -780,41 +841,25 @@ Normal Run and macro hotkeys ignore breakpoints."
                         if !popup_focus.contains_focused(window, cx)
                             || !Arc::ptr_eq(&revision, view.draft.revision())
                             || !Arc::ptr_eq(&selection, &view.step_selection_epoch)
-                            || view.loop_marker_current(&receipt, window, cx).as_ref() != Some(&block)
+                            || view.marker_block_current(&receipt, window, cx).as_ref() != Some(&block)
                         {
                             return;
                         }
-                        if matches!(command, LoopMarkerCommand::Edit) {
+                        if matches!(command, BlockMarkerCommand::Edit) {
                             view.prior_focus = Some(ManagerFocus::StepTable);
                             view.begin_action(Some(block.opener_id), edit_kind, window, cx);
                             return;
                         }
-                        let Some(owner) = view.draft.macros.iter().position(|item| item.id == receipt.key.0) else {
-                            return;
-                        };
-                        let item = &view.draft.macros[owner];
-                        match mutate_loop_marker(&item.steps, receipt.key.1, &block, command) {
-                            Ok((steps, selected)) => {
-                                if let Some(index) = steps.iter().position(|step| Some(step.id) == selected) {
-                                    view.step_folds.expand_ancestors(item.id, &steps, index);
-                                }
-                                view.draft.macros[owner].steps = steps;
-                                view.step_table_epoch = Arc::new(());
-                                view.step_folds.reconcile(&view.draft, &view.step_table_epoch);
-                                if let Some(step) = selected {
-                                    view.reveal_diagnostic_row((receipt.key.0, step), window, cx);
-                                } else {
-                                    view.step_selection.clear();
-                                    view.step_selection_epoch = Arc::new(());
-                                    view.step_reveal = None;
-                                    view.step_table_focus.focus(window, cx);
-                                }
-                                view.status = None;
-                                view.sync_step_rows(window, cx);
-                            }
-                            Err(error) => view.status = Some(error.to_string()),
+                        if matches!(command, BlockMarkerCommand::Unwrap) && block.else_marker.is_some() {
+                            view.request_if_unwrap(IfUnwrap {
+                                row: receipt.clone(),
+                                block: block.clone(),
+                                revision: revision.clone(),
+                                selection: selection.clone(),
+                            }, window, cx);
+                        } else {
+                            view.apply_marker_mutation(receipt.key, &block, command, window, cx);
                         }
-                        cx.notify();
                     });
                 }));
             }
@@ -1288,9 +1333,10 @@ pub(super) fn finish_step_clipboard_edit(
             Self::step_row_context_menu(row, receipt, cx)
         } else if !locked && matches!(
             step.action,
-            MkAction::RepeatStart { .. } | MkAction::RepeatEnd | MkAction::WhileStart { .. } | MkAction::WhileEnd
+            MkAction::If(_) | MkAction::Else | MkAction::EndIf
+                | MkAction::RepeatStart { .. } | MkAction::RepeatEnd | MkAction::WhileStart { .. } | MkAction::WhileEnd
         ) {
-            Self::loop_marker_context_menu(row, receipt, cx)
+            Self::marker_context_menu(row, receipt, cx)
         } else {
             row.into_any_element()
         }
@@ -1543,7 +1589,7 @@ mod tests {
 
     #[test]
     fn mkmacro_while_marker_lifecycle_is_exact_with_nested_repeat_witness() {
-        use super::{LoopMarkerCommand, loop_marker_block, mutate_loop_marker};
+        use super::{BlockMarkerCommand, block_for_exact_marker, mutate_exact_marker_block};
         use multi_launcher::mkmacro::MkCondition;
         let marker = |id, action| {
             let mut step = row(id);
@@ -1559,21 +1605,21 @@ mod tests {
             marker(5, MkAction::WhileEnd),
             row(91),
         ];
-        let issued = loop_marker_block(&steps, 5).unwrap();
-        assert_eq!(loop_marker_block(&steps, 4), Some(issued.clone()));
-        let (unwrapped, selected) = mutate_loop_marker(&steps, 5, &issued, LoopMarkerCommand::Unwrap).unwrap();
+        let issued = block_for_exact_marker(&steps, 5).unwrap();
+        assert_eq!(block_for_exact_marker(&steps, 4), Some(issued.clone()));
+        let (unwrapped, selected) = mutate_exact_marker_block(&steps, 5, &issued, BlockMarkerCommand::Unwrap).unwrap();
         assert_eq!(selected, Some(22));
         assert_eq!(unwrapped, [&steps[..1], &steps[2..5], &steps[6..]].concat());
-        let (deleted, selected) = mutate_loop_marker(&steps, 4, &issued, LoopMarkerCommand::Delete).unwrap();
+        let (deleted, selected) = mutate_exact_marker_block(&steps, 4, &issued, BlockMarkerCommand::Delete).unwrap();
         assert_eq!(selected, Some(91));
         assert_eq!(deleted, [steps[0].clone(), steps[6].clone()]);
-        assert!(mutate_loop_marker(&steps, 23, &issued, LoopMarkerCommand::Delete).is_err());
-        assert!(loop_marker_block(&steps[..5], 4).is_none());
+        assert!(mutate_exact_marker_block(&steps, 23, &issued, BlockMarkerCommand::Delete).is_err());
+        assert!(block_for_exact_marker(&steps[..5], 4).is_none());
     }
 
     #[test]
     fn mkmacro_repeat_marker_lifecycle_checked_nested_selection() {
-        use super::{LoopMarkerCommand, mutate_loop_marker, loop_marker_block};
+        use super::{BlockMarkerCommand, mutate_exact_marker_block, block_for_exact_marker};
 
         let marker = |id, action| MkStep { action, ..row(id) };
         let steps = [
@@ -1585,35 +1631,82 @@ mod tests {
             marker(16, MkAction::RepeatEnd),
             row(17),
         ];
-        let inner = loop_marker_block(&steps, 15).unwrap();
-        assert_eq!(loop_marker_block(&steps, 13), Some(inner.clone()));
+        let inner = block_for_exact_marker(&steps, 15).unwrap();
+        assert_eq!(block_for_exact_marker(&steps, 13), Some(inner.clone()));
         assert_eq!((inner.opener_id, inner.closer_id), (13, 15));
 
         let (unwrapped, primary) =
-            mutate_loop_marker(&steps, 15, &inner, LoopMarkerCommand::Unwrap).unwrap();
+            mutate_exact_marker_block(&steps, 15, &inner, BlockMarkerCommand::Unwrap).unwrap();
         assert_eq!(unwrapped, [&steps[..2], &steps[3..4], &steps[5..]].concat());
         assert_eq!(primary, Some(14));
-        assert!(loop_marker_block(&unwrapped, 12).is_some());
+        assert!(block_for_exact_marker(&unwrapped, 12).is_some());
 
         let (deleted, primary) =
-            mutate_loop_marker(&steps, 13, &inner, LoopMarkerCommand::Delete).unwrap();
+            mutate_exact_marker_block(&steps, 13, &inner, BlockMarkerCommand::Delete).unwrap();
         assert_eq!(deleted, [&steps[..2], &steps[5..]].concat());
         assert_eq!(primary, Some(16));
 
-        let (deleted_outer, primary) = mutate_loop_marker(
+        let (deleted_outer, primary) = mutate_exact_marker_block(
             &steps,
             16,
-            &loop_marker_block(&steps, 12).unwrap(),
-            LoopMarkerCommand::Delete,
+            &block_for_exact_marker(&steps, 12).unwrap(),
+            BlockMarkerCommand::Delete,
         ).unwrap();
         assert_eq!(deleted_outer, [steps[0].clone(), steps[6].clone()]);
         assert_eq!(primary, Some(17));
 
-        assert!(mutate_loop_marker(&steps, 16, &inner, LoopMarkerCommand::Delete).is_err());
-        assert!(loop_marker_block(&steps[..4], 13).is_none());
+        assert!(mutate_exact_marker_block(&steps, 16, &inner, BlockMarkerCommand::Delete).is_err());
+        assert!(block_for_exact_marker(&steps[..4], 13).is_none());
         let mut duplicate = steps.to_vec();
         duplicate[6].id = 15;
-        assert!(loop_marker_block(&duplicate, 15).is_none());
+        assert!(block_for_exact_marker(&duplicate, 15).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_if_markers_share_exact_opener_and_unwrap_preserves_branch_order() {
+        use super::{
+            Arc, BlockMarkerCommand, IfUnwrap, MkAction, RowReceipt, block_for_exact_marker,
+            mutate_exact_marker_block, utility_mount::MountOwner,
+        };
+        use multi_launcher::mkmacro::MkCondition;
+
+        let mut steps = (1..=7).map(row).collect::<Vec<_>>();
+        steps[1].action = MkAction::If(MkCondition::All { conditions: Vec::new() });
+        steps[3].action = MkAction::Else;
+        steps[5].action = MkAction::EndIf;
+        let block = block_for_exact_marker(&steps, 4).unwrap();
+        assert_eq!(block.opener_id, 2);
+        assert_eq!(block_for_exact_marker(&steps, 2), Some(block.clone()));
+        assert_eq!(block_for_exact_marker(&steps, 6), Some(block.clone()));
+        assert!(block_for_exact_marker(&steps, 3).is_none());
+
+        let (unwrapped, selected) =
+            mutate_exact_marker_block(&steps, 6, &block, BlockMarkerCommand::Unwrap).unwrap();
+        assert_eq!(unwrapped, [steps[0].clone(), steps[2].clone(), steps[4].clone(), steps[6].clone()]);
+        assert_eq!(selected, Some(3));
+        let (deleted, selected) =
+            mutate_exact_marker_block(&steps, 4, &block, BlockMarkerCommand::Delete).unwrap();
+        assert_eq!(deleted, [steps[0].clone(), steps[6].clone()]);
+        assert_eq!(selected, Some(7));
+
+        let mount = MountOwner::default().attach();
+        let revision = Arc::new(());
+        let selection = Arc::new(());
+        let intent = IfUnwrap {
+            row: RowReceipt { key: (1, 4), epoch: Arc::new(()), mount },
+            block,
+            revision: revision.clone(),
+            selection: selection.clone(),
+        };
+        assert!(intent.current(&revision, &selection));
+        assert!(!intent.current(&revision, &Arc::new(())));
+        assert!(!intent.current(&Arc::new(()), &selection));
+
+        steps.remove(3);
+        let plain = block_for_exact_marker(&steps, 6).unwrap();
+        assert!(plain.else_marker.is_none());
+        assert!(mutate_exact_marker_block(&steps, 6, &intent.block, BlockMarkerCommand::Unwrap).is_err());
+        assert!(mutate_exact_marker_block(&steps, 6, &plain, BlockMarkerCommand::Unwrap).is_ok());
     }
 
     fn row(id: u64) -> MkStep {
