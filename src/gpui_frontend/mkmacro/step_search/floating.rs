@@ -252,6 +252,8 @@ impl RootWindow {
                 title,
                 body,
             )
+            .key_context("MkMacroStepSearch")
+            .capture_action(cx.listener(|_, _: &MkMacroJump, _, cx| cx.stop_propagation()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |root, _, window, cx| {

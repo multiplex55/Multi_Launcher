@@ -2164,6 +2164,7 @@ enum GpuiBoundAction {
     ToggleCoordinateHudProbe,
     OpenHashGenerator,
     CalculationPadGoToLine,
+    MkMacroJump,
     FocusDockedHashResize,
     RestartWithEgui,
     SearchHistoryOlder,
@@ -2190,6 +2191,12 @@ const GPUI_BOUND_KEYS: &[GpuiBoundKey] = &[
         context: "CalculationPad",
         label: "Go to line",
         action: GpuiBoundAction::CalculationPadGoToLine,
+    },
+    GpuiBoundKey {
+        chord: "ctrl-g",
+        context: "MkMacroPane || MkMacroStepSearch",
+        label: "Jump to macro step",
+        action: GpuiBoundAction::MkMacroJump,
     },
     GpuiBoundKey {
         chord: "ctrl-enter",
@@ -2277,6 +2284,9 @@ fn gpui_key_bindings() -> Vec<KeyBinding> {
             GpuiBoundAction::CalculationPadGoToLine => {
                 KeyBinding::new(binding.chord, CalculationPadGoToLine, Some(binding.context))
             }
+            GpuiBoundAction::MkMacroJump => {
+                KeyBinding::new(binding.chord, MkMacroJump, Some(binding.context))
+            }
             GpuiBoundAction::FocusDockedHashResize => KeyBinding::new(
                 binding.chord,
                 FocusDockedHashResize,
@@ -2312,7 +2322,8 @@ mod calculation_pad_shortcut_tests {
     use super::{GPUI_BOUND_KEYS, GpuiBoundAction};
 
     #[test]
-    fn calculation_pad_and_root_ctrl_g_have_distinct_contexts() {
+    fn calculation_pad_mkmacro_and_root_ctrl_g_have_distinct_contexts() {
+        assert!(GPUI_BOUND_KEYS.iter().any(|key| key.chord == "ctrl-g" && key.context == "MkMacroPane || MkMacroStepSearch" && matches!(key.action, GpuiBoundAction::MkMacroJump)));
         assert!(GPUI_BOUND_KEYS.iter().any(|key| key.chord == "ctrl-g" && key.context == "CalculationPad" && matches!(key.action, GpuiBoundAction::CalculationPadGoToLine)));
         assert!(GPUI_BOUND_KEYS.iter().any(|key| key.chord == "ctrl-g" && key.context == "RootWindow" && matches!(key.action, GpuiBoundAction::OpenHashGenerator)));
     }
@@ -2455,6 +2466,7 @@ gpui_kit::actions!([
     ViewToastLog,
     OpenHashGenerator,
     CalculationPadGoToLine,
+    MkMacroJump,
     SearchHistoryOlder,
     SearchHistoryNewer,
     FocusDockedHashResize,

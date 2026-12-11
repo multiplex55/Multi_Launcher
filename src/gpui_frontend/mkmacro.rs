@@ -2184,6 +2184,10 @@ impl Render for Manager {
             .role(Role::Group)
             .aria_label(TITLE)
             .key_context("MkMacroPane")
+            .capture_action(cx.listener(|view, _: &MkMacroJump, window, cx| {
+                view.open_jump_shortcut(window, cx);
+                cx.stop_propagation();
+            }))
             .track_focus(&self.focus)
             .relative()
             .flex()
