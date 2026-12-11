@@ -547,3 +547,7 @@ On December 5, 2026, Computer Use reported `process:G:\Repos\rust\Multi_Launcher
 ### Dashboard Todo host and compact controls
 
 The repaired Quick Notes receipt fixture and current Todo and Temporary Files changes passed all 38 selected Windows tests. Native replay confirmed saved Todo Pop Out, exact Edit focus, Dock draft retention and persisted attached reopen. The compact linked Todo row exposes its rightmost controls by wheel, and the Dashboard confirmation now matches stock bounds. Continue P1.03 with Recent Commands and retain the shared Dashboard and native windowing differences for reconciliation. [Native evidence](evidence/visual/dashboard/README.md#remembered-todo-host-and-compact-control-follow-up)
+
+### Recent Commands and query-only Pinned Commands
+
+Verified exact saved document replay, original query and Dashboard History from Recent Commands. Pinned Commands preserves order, duplicates and checked query-only activation in List and Grid. The toolbar removal aligns the Dashboard horizontally and the existing Settings route opens its editor. Continue with the measured command-card geometry, checked saved Pinned documents and Recent Commands Count properties. Stock's cold Favorite omission recovered on a live Favorite update. [Paired Windows evidence](evidence/visual/dashboard/README.md#recent-commands-and-query-only-pinned-commands)

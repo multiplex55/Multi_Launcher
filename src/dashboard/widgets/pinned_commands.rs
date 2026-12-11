@@ -23,7 +23,7 @@ pub enum PinnedLayout {
     List,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct PinnedCommandsConfig {
     #[serde(default)]
     pub action_ids: Vec<String>,
@@ -177,35 +177,6 @@ impl PinnedCommandsWidget {
         })
     }
 
-    fn resolve_action<'a>(
-        &self,
-        actions_by_id: &'a ActionIdLookup,
-        favorites: &'a [FavEntry],
-        id: &str,
-    ) -> Option<Action> {
-        if let Some(label) = id.strip_prefix("fav:")
-            && let Some(f) = favorites
-                .iter()
-                .find(|f| f.label.eq_ignore_ascii_case(label))
-        {
-            return Some(Action {
-                label: f.label.clone(),
-                desc: "Fav".into(),
-                action: f.action.clone(),
-                args: f.args.clone(),
-            });
-        }
-
-        actions_by_id.get(id).cloned().or_else(|| {
-            favorites.iter().find(|f| f.action == id).map(|fav| Action {
-                label: fav.label.clone(),
-                desc: "Fav".into(),
-                action: fav.action.clone(),
-                args: fav.args.clone(),
-            })
-        })
-    }
-
     fn refresh_cache(&mut self, ctx: &DashboardContext<'_>) {
         let action_ids_hash = action_ids_hash(&self.cfg.action_ids);
         if self.last_actions_version == ctx.actions_version
@@ -219,7 +190,7 @@ impl PinnedCommandsWidget {
         self.cached_favorites = snapshot.favorites.as_ref().clone();
         self.cached_resolved.clear();
         for id in &self.cfg.action_ids {
-            if let Some(action) = self.resolve_action(ctx.actions_by_id, &self.cached_favorites, id)
+            if let Some(action) = resolve_pinned_action(ctx.actions_by_id, &self.cached_favorites, id)
             {
                 self.cached_resolved.push(action);
             }
@@ -228,6 +199,29 @@ impl PinnedCommandsWidget {
         self.last_fav_version = ctx.fav_version;
         self.last_action_ids_hash = action_ids_hash;
     }
+}
+
+/// Resolve a configured key in the stock order: favorite label, current
+/// action catalog, then legacy exact favorite wire.
+pub fn resolve_pinned_action(
+    actions_by_id: &ActionIdLookup,
+    favorites: &[FavEntry],
+    id: &str,
+) -> Option<Action> {
+    let favorite_action = |fav: &FavEntry| Action {
+        label: fav.label.clone(),
+        desc: "Fav".into(),
+        action: fav.action.clone(),
+        args: fav.args.clone(),
+    };
+    if let Some(label) = id.strip_prefix("fav:")
+        && let Some(favorite) = favorites.iter().find(|fav| fav.label.eq_ignore_ascii_case(label))
+    {
+        return Some(favorite_action(favorite));
+    }
+    actions_by_id.get(id).cloned().or_else(|| {
+        favorites.iter().find(|fav| fav.action == id).map(favorite_action)
+    })
 }
 
 impl Default for PinnedCommandsWidget {
@@ -405,6 +399,29 @@ mod tests {
             action: id.into(),
             args: None,
         }
+    }
+
+    #[test]
+    fn pinned_resolver_preserves_favorite_precedence_and_current_catalog_args() {
+        let labeled_key = make_action("fav:WITNESS", "Catalog alias");
+        let first = make_action("query:shared", "First catalog row");
+        let last = Action {
+            args: Some(r#"{"query":"last"}"#.into()),
+            ..make_action("query:shared", "Last catalog row")
+        };
+        let lookup = ActionIdLookup::new(Arc::new(vec![labeled_key, first, last.clone()]));
+        let favorite = FavEntry {
+            label: "Witness".into(),
+            action: "query:shared".into(),
+            args: Some(r#"{"query":"favorite"}"#.into()),
+        };
+        let legacy = FavEntry { label: "Legacy".into(), action: "query:legacy".into(), args: Some("".into()) };
+        let favorites = [favorite.clone(), legacy.clone()];
+        let preferred = resolve_pinned_action(&lookup, &favorites, "fav:WITNESS").unwrap();
+        assert_eq!((preferred.label, preferred.args), (favorite.label, favorite.args));
+        assert_eq!(resolve_pinned_action(&lookup, &favorites, "query:shared"), Some(last));
+        assert_eq!(resolve_pinned_action(&lookup, &favorites, "query:legacy").unwrap().args, legacy.args);
+        assert!(resolve_pinned_action(&lookup, &favorites, "QUERY:LEGACY").is_none());
     }
 
     fn make_context<'a>(

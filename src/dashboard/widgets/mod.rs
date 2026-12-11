@@ -68,13 +68,13 @@ pub use notes_graph::NotesGraphWidget;
 pub use notes_recent::NotesRecentWidget;
 pub use notes_tags::NotesTagsWidget;
 pub use now_playing::NowPlayingWidget;
-pub use pinned_commands::PinnedCommandsWidget;
+pub use pinned_commands::{PinnedCommandsConfig, PinnedCommandsWidget, PinnedLayout, resolve_pinned_action};
 pub use pinned_query_results::{ClickBehavior, PinnedQueryResultsConfig, PinnedQueryResultsWidget};
 pub use plugin_home::PluginHomeWidget;
 pub use process_list::ProcessesWidget;
 pub use query_list::QueryListWidget;
 pub use quick_tools::{QuickToolEntry, QuickToolsConfig, QuickToolsWidget, effective_columns};
-pub use recent_commands::RecentCommandsWidget;
+pub use recent_commands::{RecentCommandsConfig, RecentCommandsWidget};
 pub use recent_notes::{
     NoteOpenMode, RecentNoteRow, RecentNotesConfig, RecentNotesWidget, project_recent_notes,
     recent_note_modified_ts,

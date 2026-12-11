@@ -146,14 +146,28 @@ impl Projection {
         verified_folders: &[Action],
     ) -> Option<Receipt> {
         let index = self.rows.iter().find(|(action, _)| action == outer)?.1;
-        let entry = self.snapshot.get(index)?;
-        let (inner, kind) = unique_saved(entry, &canonical)?;
-        if kind == SavedKind::Folder && !verified_folders.contains(inner) { return None; }
+        Receipt::from_snapshot(self.snapshot.clone(), index, canonical, revision, verified_folders)
+    }
+}
+
+impl Receipt {
+    pub(super) fn from_snapshot(
+        snapshot: Arc<VecDeque<HistoryEntry>>,
+        index: usize,
+        canonical: Arc<[Action]>,
+        revision: u64,
+        verified_folders: &[Action],
+    ) -> Option<Self> {
+        let entry = snapshot.get(index)?.clone();
+        let (inner, kind) = unique_saved(&entry, &canonical)?;
+        if kind == SavedKind::Folder && !verified_folders.contains(inner) {
+            return None;
+        }
         let inner = inner.clone();
-        Some(Receipt {
-            snapshot: self.snapshot.clone(),
+        Some(Self {
+            snapshot,
             index,
-            entry: entry.clone(),
+            entry,
             inner,
             kind,
             canonical,
@@ -267,6 +281,24 @@ mod tests {
         let mut relative = app;
         relative.action = "editor.exe".into();
         assert!(unique_saved(&entry(relative.clone()), &[relative]).is_none());
+    }
+
+    #[test]
+    fn dashboard_recent_commands_receipt_preserves_exact_equal_label_entry() {
+        let app = saved();
+        let mut other = app.clone();
+        other.args = Some("--other".into());
+        let first = HistoryEntry { query: "Café original one".into(), ..entry(app.clone()) };
+        let second = HistoryEntry { query: "Café original two".into(), ..entry(other.clone()) };
+        let snapshot = Arc::new(VecDeque::from([first, second.clone()]));
+        let canonical: Arc<[Action]> = vec![app.clone(), other.clone()].into();
+        let receipt = Receipt::from_snapshot(snapshot.clone(), 1, canonical, 7, &[]).unwrap();
+        assert_eq!(receipt.index, 1);
+        assert_eq!(receipt.entry, second);
+        assert_eq!(receipt.entry.action.label, app.label);
+        assert_eq!(receipt.entry.action.args, Some("--other".into()));
+        assert_eq!(receipt.inner, other);
+        assert!(Receipt::from_snapshot(snapshot, 1, vec![app].into(), 8, &[]).is_none());
     }
 
     #[cfg(windows)]

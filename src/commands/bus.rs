@@ -247,6 +247,29 @@ impl CommandBus {
         handle_checked_headless_effect(preferences, &invocation, effect)
     }
 
+    /// Finish a checked Dashboard replay against the exact original History entry.
+    pub fn complete_checked_dashboard_history_replay(
+        &self,
+        entry: &crate::history::HistoryEntry,
+        effect: anyhow::Result<()>,
+        preferences: LauncherRunPreferences,
+    ) -> Result<CommandOutcome, CommandError> {
+        let action = &entry.action;
+        let command = super::parse_action(action)?;
+        if !matches!(&command, Command::External(external)
+            if external.namespace.is_none() && external.target == action.action && external.args == action.args)
+        {
+            return Err(CommandError::new("history", "Invalid checked recent command").with_gui_failure_policy());
+        }
+        let invocation = CommandInvocation {
+            command,
+            original_action: action.clone(),
+            query_override: Some(entry.query.clone()),
+            source: ActivationSource::Dashboard,
+        };
+        handle_checked_headless_effect(preferences, &invocation, effect)
+    }
+
     /// Apply the normal Calculator outcome to a completed checked effect.
     pub fn complete_checked_calculator_result(
         &self,
@@ -419,6 +442,30 @@ impl CommandBus {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dashboard_recent_commands_completion_requires_original_external_action() {
+        use super::{CommandBus, LauncherRunPreferences};
+        use crate::actions::Action;
+        use crate::commands::{HistoryPolicy, QueryPolicy};
+        use crate::history::HistoryEntry;
+
+        let mut entry = HistoryEntry {
+            query: "Café prior command".into(),
+            query_lc: String::new(),
+            action: Action { label: "Report".into(), desc: "Project report".into(),
+                action: if cfg!(windows) { r"C:\Reports\café.txt" } else { "/reports/café.txt" }.into(), args: None },
+            source: None,
+            timestamp: 7,
+        };
+        let preferences = LauncherRunPreferences { clear_query_after_run: false, hide_after_run: false, refocus: true };
+        let outcome = CommandBus.complete_checked_dashboard_history_replay(&entry, Ok(()), preferences).unwrap();
+        assert_eq!(outcome.history, HistoryPolicy::Record);
+        assert_eq!(outcome.query, QueryPolicy::Keep);
+        assert!(CommandBus.complete_checked_dashboard_history_replay(&entry, Err(anyhow::anyhow!("stale history")), preferences).is_err());
+        entry.action.action = "history:1".into();
+        assert!(CommandBus.complete_checked_dashboard_history_replay(&entry, Ok(()), preferences).is_err());
+    }
+
     #[test]
     fn checked_history_clear_requires_exact_row_and_committed_success() {
         use super::{CommandBus, LauncherRunPreferences};

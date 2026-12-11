@@ -635,7 +635,12 @@ pub(super) enum RunCommand {
     GestureSaved { command: ExternalCommand, guard: OmniGuard, receipt: GestureSavedReceipt },
     TimerCreate { session: Arc<multi_launcher::plugins::timer_session::TimerSession>, command: multi_launcher::commands::TimerCommand, guard: OmniGuard, lane: Arc<super::timer_view::TypedTimerLane> },
     HistoryClear { snapshot: Arc<std::collections::VecDeque<HistoryEntry>>, guard: OmniGuard },
-    HistoryReplay { receipt: Arc<super::history_search::Receipt>, epoch: Arc<AtomicU64>, guard: OmniGuard },
+    HistoryReplay {
+        receipt: Arc<super::history_search::Receipt>,
+        epoch: Arc<AtomicU64>,
+        guard: OmniGuard,
+        dashboard: Option<super::dashboard::RecentCommandOrigin>,
+    },
     External { command: ExternalCommand, association: Option<AssociationKind> },
     Omni { command: ExternalCommand, target: OmniTarget, guard: OmniGuard },
     Indexed { command: ExternalCommand, authority: super::indexed_applications::LaunchAuthority },
@@ -825,8 +830,9 @@ pub(super) struct Request {
 }
 
 impl Request {
-    fn dashboard_tempfile_query(&self) -> Option<&str> {
+    fn dashboard_query_override(&self) -> Option<&str> {
         let from_dashboard_card = match &self.command {
+            RunCommand::HistoryReplay { receipt, dashboard: Some(_), .. } => return Some(&receipt.entry.query),
             RunCommand::TempfileOpen { dashboard, .. } => dashboard.is_some(),
             RunCommand::TempfileClear { origin, .. } => matches!(origin, super::tempfile_clear::Origin::Dashboard { .. }),
             RunCommand::TempfileMutation { dashboard, .. } => dashboard.is_some(),
@@ -1324,11 +1330,16 @@ fn execute_request(
             CommandBus.complete_checked_history_clear(&request.action, request.source,
                 multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: request.settings.clear_query_after_run, hide_after_run: request.settings.hide_after_run, refocus: true }, effect)
         }
-        RunCommand::HistoryReplay { receipt, epoch, guard } => {
+        RunCommand::HistoryReplay { receipt, epoch, guard, dashboard } => {
             let current = || guard.current()
-                && epoch.load(Ordering::Acquire) == receipt.canonical_revision;
+                && epoch.load(Ordering::Acquire) == receipt.canonical_revision
+                && dashboard.as_ref().is_none_or(|origin| origin.layout_current());
             let effect = (|| -> anyhow::Result<()> {
                 anyhow::ensure!(current(), "History result changed; search History again");
+                if dashboard.is_some() {
+                    anyhow::ensure!(request.action == receipt.entry.action && request.source == ActivationSource::Dashboard,
+                        "Recent command changed");
+                }
                 use super::history_search::SavedKind;
                 let action = &receipt.inner;
                 let (command, association) = match receipt.kind {
@@ -1378,14 +1389,18 @@ fn execute_request(
                     },
                 )
             })();
-            CommandBus.complete_checked_history_replay(
-                receipt.index, &request.action, request.source, effect,
-                multi_launcher::commands::LauncherRunPreferences {
-                    clear_query_after_run: request.settings.clear_query_after_run,
-                    hide_after_run: request.settings.hide_after_run,
-                    refocus: true,
-                },
-            )
+            let preferences = multi_launcher::commands::LauncherRunPreferences {
+                clear_query_after_run: request.settings.clear_query_after_run,
+                hide_after_run: request.settings.hide_after_run,
+                refocus: true,
+            };
+            if dashboard.is_some() {
+                CommandBus.complete_checked_dashboard_history_replay(&receipt.entry, effect, preferences)
+            } else {
+                CommandBus.complete_checked_history_replay(
+                    receipt.index, &request.action, request.source, effect, preferences,
+                )
+            }
         }
         RunCommand::External { command, .. } => CommandBus.dispatch_external(
             command, &request.action, request.source, None, host,
@@ -2122,7 +2137,25 @@ impl RootWindow {
         epoch: Arc<AtomicU64>, guard: OmniGuard, query: String, source: ActivationSource,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
-        self.start_run(action, RunCommand::HistoryReplay { receipt, epoch, guard }, query, source, None, window, cx);
+        self.start_run(action, RunCommand::HistoryReplay { receipt, epoch, guard, dashboard: None },
+            query, source, None, window, cx);
+    }
+
+    pub(super) fn start_dashboard_history_replay(
+        &mut self,
+        receipt: Arc<super::history_search::Receipt>,
+        origin: super::dashboard::RecentCommandOrigin,
+        guard: OmniGuard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.query.read(cx).value().to_string();
+        let epoch = self.search_catalog.canonical_epoch.clone();
+        self.start_run(
+            receipt.entry.action.clone(),
+            RunCommand::HistoryReplay { receipt, epoch, guard, dashboard: Some(origin) },
+            query, ActivationSource::Dashboard, None, window, cx,
+        );
     }
 
     pub(super) fn start_window_switch(
@@ -2432,8 +2465,9 @@ impl RootWindow {
                             let guard_current = match &request.command {
                                 RunCommand::HistoryClear { guard, .. } => guard.current()
                                     && super::history_clear::current_provider(&request.query, &request.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
-                                RunCommand::HistoryReplay { receipt, epoch, guard } => guard.current()
-                                    && epoch.load(Ordering::Acquire) == receipt.canonical_revision,
+                                RunCommand::HistoryReplay { receipt, epoch, guard, dashboard } => guard.current()
+                                    && epoch.load(Ordering::Acquire) == receipt.canonical_revision
+                                    && dashboard.as_ref().is_none_or(|origin| root.dashboard_recent_command_origin_current(origin, window, cx)),
                                 RunCommand::TempfileOpen { guard, dashboard } => guard.current()
                                     && if let Some((_, origin)) = dashboard {
                                         root.dashboard_tempfile_origin_current(origin, window, cx)
@@ -2681,8 +2715,9 @@ impl RootWindow {
                     && origin.current(self, &receipt.request.query, &receipt.request.action, window, cx)
                     && window.is_window_active()
             },
-            RunCommand::HistoryReplay { receipt, epoch, guard } => guard.receipt_current()
-                && epoch.load(Ordering::Acquire) == receipt.canonical_revision,
+            RunCommand::HistoryReplay { receipt, epoch, guard, dashboard } => guard.receipt_current()
+                && epoch.load(Ordering::Acquire) == receipt.canonical_revision
+                && dashboard.as_ref().is_none_or(|origin| origin.layout_current()),
             RunCommand::TempfileMutation { guard, dashboard: Some(origin), .. } => {
                 guard.receipt_current() && origin.current()
                     && self.dashboard_tempfile_origin_current(&origin.card, window, cx)
@@ -2755,7 +2790,7 @@ impl RootWindow {
         let mut deferred_inline = None;
         let query_to_apply = match receipt.result.outcome.as_ref().ok().map(|outcome| &outcome.query) {
             Some(multi_launcher::commands::QueryPolicy::Set(query)) => Some(query.as_str()),
-            _ => receipt.request.dashboard_tempfile_query(),
+            _ => receipt.request.dashboard_query_override(),
         };
         if let Some(query) = query_to_apply {
             changed_query = Some(query.to_owned());
@@ -3148,7 +3183,7 @@ fn bookkeep(
     let query = match &request.command {
         RunCommand::ClipboardExecute { canonical, .. } => canonical.clone(),
         RunCommand::SnippetRun { history_query, .. } => history_query.clone(),
-        _ => request.dashboard_tempfile_query().unwrap_or(&request.query).to_owned(),
+        _ => request.dashboard_query_override().unwrap_or(&request.query).to_owned(),
     };
     let mut action = request.action.clone();
     if let Some(label) = &request.history_label { action.label = label.clone(); }

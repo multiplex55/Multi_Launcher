@@ -2,7 +2,8 @@
 use super::*;
 use multi_launcher::dashboard::config::DashboardConfig;
 use multi_launcher::dashboard::widgets::{
-    NoteOpenMode, QuickToolsWidget, RecentNoteRow, RecentNotesConfig, TempfilesConfig, project_recent_notes,
+    NoteOpenMode, PinnedCommandsConfig, QuickToolsWidget, RecentCommandsConfig, RecentNoteRow, RecentNotesConfig,
+    TempfilesConfig, project_recent_notes,
     recent_note_modified_ts,
 };
 use multi_launcher::plugins::note::{self, Note};
@@ -13,6 +14,9 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 mod todo;
 mod tempfiles;
+mod recent_commands;
+mod pinned_commands;
+pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
 pub(super) use tempfiles::Origin as TempfilesOrigin;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -34,6 +38,8 @@ pub(super) enum SlotIdentity {
 pub(super) enum Widget {
     Timers(ActiveTimersConfig),
     RecentNotes(RecentNotesConfig),
+    RecentCommands(RecentCommandsConfig),
+    PinnedCommands(PinnedCommandsConfig),
     Todo(multi_launcher::dashboard::widgets::TodoWidgetConfig),
     Tempfiles(TempfilesConfig),
     QuickTools {
@@ -64,6 +70,7 @@ pub(super) struct Snapshot {
     pub generation: u64,
     pub layout: DashboardLayout,
     pub slots: Vec<Slot>,
+    pinned_favorites: Option<Arc<Vec<multi_launcher::plugins::fav::FavEntry>>>,
 }
 
 #[derive(Default)]
@@ -75,6 +82,7 @@ pub(super) struct UiState {
     recent_notes: Option<RecentNotesSnapshot>,
     todo: todo::UiState,
     tempfiles: tempfiles::UiState,
+    pinned_commands: pinned_commands::UiState,
 }
 
 struct RecentNotesSnapshot {
@@ -187,6 +195,10 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                 "recent_notes" => Widget::RecentNotes(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
+                "recent_commands" => Widget::RecentCommands(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "pinned_commands" => Widget::PinnedCommands(pinned_commands::configured(&slot.settings)),
                 "todo" => Widget::Todo(todo::configured_card(&slot.settings)),
                 "tempfiles" => Widget::Tempfiles(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
@@ -314,6 +326,7 @@ impl Source {
                     })
                 };
                 let mut watcher = install();
+                let mut favorite_watcher = None;
                 let registry = WidgetRegistry::with_defaults();
                 let mut layout = DashboardLayout::initial(&path, &registry);
                 if let Err(error) = &watcher {
@@ -326,10 +339,33 @@ impl Source {
                     if !active.load(Ordering::Acquire) {
                         break;
                     }
+                    let slots = project(&layout);
+                    let has_pins = slots.iter().any(|slot| {
+                        matches!(&slot.widget, Widget::PinnedCommands(config) if !config.action_ids.is_empty())
+                    });
+                    if has_pins && favorite_watcher.is_none() {
+                        let callback_active = active.clone();
+                        let callback_sender = sender.clone();
+                        favorite_watcher = multi_launcher::common::json_watch::watch_json(
+                            multi_launcher::plugins::fav::FAV_FILE,
+                            move || {
+                                if callback_active.load(Ordering::Acquire) {
+                                    let _ = callback_sender.try_send(());
+                                }
+                            },
+                        ).ok();
+                    } else if !has_pins {
+                        favorite_watcher = None;
+                    }
+                    let pinned_favorites = has_pins.then(|| {
+                        multi_launcher::plugins::fav::load_favs(multi_launcher::plugins::fav::FAV_FILE)
+                            .ok().map(Arc::new)
+                    }).flatten();
                     let snapshot = Snapshot {
                         generation,
-                        slots: project(&layout),
+                        slots,
                         layout: layout.clone(),
+                        pinned_favorites,
                     };
                     let mut published = state
                         .lock()
@@ -797,45 +833,8 @@ impl RootWindow {
             .flex_1()
             .min_h(px(0.0));
         let generation = snapshot.generation;
-        if !snapshot.slots.is_empty() {
-            body = body.child(
-                div().flex().justify_end().child(
-                    Button::new("dashboard-customize")
-                        .label("Customize Dashboard")
-                        .small()
-                        .on_click(cx.listener(move |root, _, window, cx| {
-                            if window.has_active_dialog(cx)
-                                || !root.dashboard_body_owned(cx)
-                                || root.dashboard_epoch != epoch
-                                || !window.is_window_active()
-                                || !root.external_owner_is_current(
-                                    window.focused(cx).as_ref(),
-                                    window,
-                                    cx,
-                                )
-                                || !root.native_window.is_some_and(|native| {
-                                    current_foreground_identity() == Some(native.identity)
-                                        && json_utility::native_host_current(
-                                            &root.root_visibility,
-                                            revision,
-                                            Some(native),
-                                            false,
-                                        )
-                                })
-                            {
-                                return;
-                            }
-                            if let Some(_permit) = root.restart_admission.admit()
-                                && root.dashboard_source.claim(|snapshot| {
-                                    snapshot.generation == generation && !snapshot.slots.is_empty()
-                                })
-                            {
-                                root.open_dashboard_editor(window, cx);
-                            }
-                        })),
-                ),
-            );
-        }
+        let history = snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentCommands(_)))
+            .then(recent_commands::history_snapshot).flatten();
         for (index, warning) in snapshot.layout.warnings.iter().enumerate() {
             body = body.child(
                 Label::new(warning.clone())
@@ -885,6 +884,18 @@ impl RootWindow {
                 Widget::RecentNotes(config) => {
                     live_slots.insert(slot.identity.clone());
                     card = card.child(self.dashboard_recent_notes_tile(slot, config, snapshot.generation, epoch, revision, cx));
+                }
+                Widget::RecentCommands(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.track_scroll(&scroll).child(self.dashboard_recent_commands_tile(
+                        slot, config, generation, epoch, revision, history.as_ref(), cx,
+                    ));
+                }
+                Widget::PinnedCommands(config) => {
+                    card = card.child(self.dashboard_pinned_commands_tile(
+                        slot, config, generation, epoch, revision, snapshot.pinned_favorites.as_ref(), cx,
+                    ));
                 }
                 Widget::Timers(config) => {
                     let identity = slot.identity.clone();
@@ -1110,7 +1121,7 @@ mod tests {
         let layout = DashboardLayout::load(&path, &WidgetRegistry::with_defaults()).unwrap();
         let slots = project(&layout);
         let card = TempfilesOrigin { slot: slots[0].identity.clone(), generation: 5, epoch: 1, revision: 1, listing: 1 };
-        let snapshot = Snapshot { generation: 5, layout, slots };
+        let snapshot = Snapshot { generation: 5, layout, slots, pinned_favorites: None };
         let state = Arc::new(Mutex::new(Some(Arc::new(snapshot.clone()))));
         let origin = TempfilesMutationOrigin { card, state: state.clone(), active: Arc::new(AtomicBool::new(true)) };
         let clear_origin = super::super::tempfile_clear::Origin::Dashboard {
@@ -1208,6 +1219,7 @@ mod tests {
             generation: 4,
             layout,
             slots,
+            pinned_favorites: None,
         };
         assert!(current_slot(&snapshot, 4, &identity));
         assert!(!current_slot(&snapshot, 3, &identity));

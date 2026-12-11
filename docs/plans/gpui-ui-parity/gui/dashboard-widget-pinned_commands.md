@@ -6,4 +6,4 @@ G23 owns `dashboard-widget-pinned_commands`. The `PinnedCommandsWidget::settings
 | --- | --- |
 | DASH-PINNED-01 | Resolve the ordered selected keys against current Action, Favorite and legacy entries. Keep independent List/Grid, add/remove choices, duplicate row identity and cache invalidation. Activation sends the current complete Action and label query override. |
 
-Select `refreshes_when_action_ids_change`, `settings_choices_use_supplied_favorites_snapshot` and `jump_mode_dashboard_commands_pinned_rows_are_opaque_stable_and_focus_only`. Use an inert query-only action.
+Paired Windows List and Grid replay used inert query-only actions. It confirmed the exact catalog occurrence by pointer and keyboard and verified that no History entry was written. Keep `refreshes_when_action_ids_change`, `settings_choices_use_supplied_favorites_snapshot` and `jump_mode_dashboard_commands_pinned_rows_are_opaque_stable_and_focus_only` for stock behavior. Other action families, Properties, cold Favorite resolution and card geometry remain open. [Paired replay](../evidence/visual/dashboard/README.md#recent-commands-and-query-only-pinned-commands)

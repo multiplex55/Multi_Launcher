@@ -16473,6 +16473,19 @@ impl Render for RootWindow {
                 .children((if self.hash_pin.pending.is_some() { Some("Unpinning Hash Generator…".to_owned()) } else { self.hash_pin.error.clone() }).map(|status| {
                     Label::new(status).id("pinned-hash-toolbar-status").w_full().min_w(px(0.0))
                 })));
+        let dashboard_body_active = dashboard_body.is_some();
+        let dashboard_status_inset = metrics.panel_padding;
+        let inset_dashboard_search_status = |element: AnyElement| {
+            if dashboard_body_active {
+                div()
+                    .w_full()
+                    .px(px(dashboard_status_inset))
+                    .child(element)
+                    .into_any_element()
+            } else {
+                element
+            }
+        };
         let search_body = div()
             .flex()
             .flex_col()
@@ -16482,53 +16495,64 @@ impl Render for RootWindow {
             .gap_y(px(metrics.item_spacing_y))
             .w(px(search_width))
             .max_w_full()
-            .px(px(metrics.panel_padding))
+            .when(dashboard_body.is_none(), |body| {
+                body.px(px(metrics.panel_padding))
+            })
             .text_color(appearance::to_hsla(palette.primary_text))
             .text_size(px(metrics.body_text_size))
             .line_height(px(metrics.line_height))
             .children(self.launcher_search_error.as_ref().map(|error| {
-                Label::new(error.clone())
-                    .w_full()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .id("launcher-search-error")
-                    .text_color(appearance::to_hsla(palette.error))
-                    .text_size(px(metrics.small_text_size))
-                    .line_height(px(metrics.line_height))
+                inset_dashboard_search_status(
+                    Label::new(error.clone())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .id("launcher-search-error")
+                        .text_color(appearance::to_hsla(palette.error))
+                        .text_size(px(metrics.small_text_size))
+                        .line_height(px(metrics.line_height))
+                        .into_any_element(),
+                )
             }))
             .children(self.legacy_macro_run.status_element(
                 self.search_command_epoch, self.launcher_results.query.as_str(), metrics.small_text_size,
-            ))
+            ).map(|status| inset_dashboard_search_status(status)))
             .children(self.tempfile_search.diagnostic().map(|error| {
-                Label::new(error.clone())
-                    .w_full()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .id("launcher-tempfile-search-error")
-                    .text_color(appearance::to_hsla(palette.error))
-                    .text_size(px(metrics.small_text_size))
-                    .line_height(px(metrics.line_height))
+                inset_dashboard_search_status(
+                    Label::new(error.clone())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .id("launcher-tempfile-search-error")
+                        .text_color(appearance::to_hsla(palette.error))
+                        .text_size(px(metrics.small_text_size))
+                        .line_height(px(metrics.line_height))
+                        .into_any_element(),
+                )
             }))
             .children((!completion_preview.is_empty()).then(|| {
-                div()
-                    .id("launcher-search-completion")
-                    .role(Role::Group)
-                    .flex()
-                    .flex_col()
-                    .gap_y(px(metrics.item_spacing_y))
-                    .w_full()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .opacity(0.7)
-                    .children(completion_preview.into_iter().enumerate().map(|(index, preview)| {
-                        Label::new(preview)
-                            .id(format!("launcher-search-completion-{index}"))
-                            .w_full()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .text_size(px(metrics.small_text_size))
-                            .line_height(px(metrics.small_text_size * 1.2))
-                    }))
+                inset_dashboard_search_status(
+                    div()
+                        .id("launcher-search-completion")
+                        .role(Role::Group)
+                        .flex()
+                        .flex_col()
+                        .gap_y(px(metrics.item_spacing_y))
+                        .w_full()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .opacity(0.7)
+                        .children(completion_preview.into_iter().enumerate().map(|(index, preview)| {
+                            Label::new(preview)
+                                .id(format!("launcher-search-completion-{index}"))
+                                .w_full()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .text_size(px(metrics.small_text_size))
+                                .line_height(px(metrics.small_text_size * 1.2))
+                        }))
+                        .into_any_element(),
+                )
             }))
             .children(dashboard_body)
             .children((result_count > 0).then(|| {
@@ -16562,7 +16586,10 @@ impl Render for RootWindow {
                     .children(result_rows)
             }))
             .children(launcher_controls::LauncherUtilityControls::visible(self).then(|| {
-                launcher_controls::LauncherUtilityControls::new(self, metrics, palette)
+                inset_dashboard_search_status(
+                    launcher_controls::LauncherUtilityControls::new(self, metrics, palette)
+                        .into_any_element(),
+                )
             }));
         let mut root_shell = div()
             .id("multi-launcher-root")
