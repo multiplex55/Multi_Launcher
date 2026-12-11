@@ -7,6 +7,7 @@ mod replacement;
 const WIDTH: f32 = 820.;
 const HEIGHT: f32 = 540.;
 const TITLE_HEIGHT: f32 = 43.;
+const COMPACT_REPLACE_HEIGHT: f32 = 390.;
 const KEY: FloatingWindowKey = FloatingWindowKey::MkMacroStepSearch;
 const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize { width: WIDTH, height: HEIGHT };
 const MIN_SIZE: PreferredWindowSize = PreferredWindowSize { width: 320., height: 220. };
@@ -130,11 +131,19 @@ struct FindMenuTrigger {
     focus: Option<FocusHandle>,
 }
 
+#[derive(Clone, Copy)]
+enum EditStepsCommand {
+    Search(Mode),
+    Clipboard(step_clipboard::Command),
+    Duplicate,
+}
+
 struct FindMenuCommand {
     owner: WeakEntity<Manager>,
     mount: utility_mount::MountReceipt,
     selected: Option<u64>,
-    mode: Mode,
+    command: EditStepsCommand,
+    edit_basis: Option<(Arc<()>, Arc<()>, Arc<()>)>,
     opening: u64,
     popup_focus: Option<FocusHandle>,
     return_focus: Option<FocusHandle>,
@@ -158,7 +167,30 @@ impl FindMenuCommand {
                 return self.popup_focus.is_some() && self.popup_focus == focus;
             }
             if focus == self.return_focus {
-                view.open_step_search(self.mode, window, cx);
+                match self.command {
+                    EditStepsCommand::Search(mode) => view.open_step_search(mode, window, cx),
+                    command => {
+                        let Some((revision, selection, clipboard)) = self.edit_basis.as_ref() else {
+                            return false;
+                        };
+                        if Arc::ptr_eq(revision, view.draft.revision())
+                            && Arc::ptr_eq(selection, &view.step_selection_epoch)
+                            && Arc::ptr_eq(clipboard, &view.step_clipboard.epoch)
+                        {
+                            match command {
+                                EditStepsCommand::Clipboard(command) => {
+                                    if let Some(macro_id) = self.selected {
+                                        view.run_step_clipboard(command, macro_id, window, cx);
+                                    }
+                                }
+                                EditStepsCommand::Duplicate => {
+                                    view.duplicate_step_menu_selection(window, cx);
+                                }
+                                EditStepsCommand::Search(_) => unreachable!(),
+                            }
+                        }
+                    }
+                }
             }
             false
         }).unwrap_or(false);
@@ -190,6 +222,8 @@ pub(super) struct Pane {
     query: Entity<InputState>,
     replacement: replacement::Replace,
     results_scroll: gpui_kit::UniformListScrollHandle,
+    compact_replace: bool,
+    compact_replace_scroll: ScrollHandle,
     subscriptions: Vec<Subscription>,
     _owner_subscription: Option<Subscription>,
 }
@@ -232,6 +266,8 @@ impl Pane {
             query,
             replacement: replacement::Replace::new(replacement, window, cx),
             results_scroll: Default::default(),
+            compact_replace: false,
+            compact_replace_scroll: ScrollHandle::new(),
             subscriptions: Vec::new(),
             _owner_subscription: owner_subscription,
         };
@@ -943,8 +979,74 @@ impl Render for Pane {
         let muted = cx.theme().muted_foreground;
         let replacing = self.mode == Mode::Replace;
         let query_label = if replacing { "Find text" } else { "Search" };
-        let replace_body = replacing.then(|| self.replacement_body(replacement_stale, disabled, window, cx));
+        let (replace_body, replace_actions) = if replacing {
+            let (body, actions) = self.replacement_body(replacement_stale, disabled, window, cx);
+            (Some(body), actions)
+        } else {
+            (None, None)
+        };
         let native_replace_height = (window.viewport_size().height - px(8.)).max(px(0.));
+        let compact = replacing && if self.native {
+            native_replace_height < px(COMPACT_REPLACE_HEIGHT)
+        } else {
+            self.compact_replace
+        };
+        let measure = replacing && !self.native;
+        let measured_pane = cx.weak_entity();
+        let measured_mount = self.window_mount.clone();
+        let measured_host = self.host.window_id();
+        let measured_compact = self.compact_replace;
+        let fields = div().flex().flex_col().gap(px(3.)).w_full()
+            .child(Button::new("mkmacro-find-rehost").small().h(px(28.)).self_start()
+                .label(if self.native { "Dock" } else { "Pop Out" }).disabled(disabled || self.replacement.is_pending())
+                .on_click(cx.listener(|pane, _, window, cx| pane.rehost(window, cx))))
+            .child(Label::new(format!("Current macro: {macro_name}")).id("mkmacro-find-current")
+                .text_size(px(13.)).line_height(px(16.)))
+            .child(Label::new(query_label).id("mkmacro-find-search-label")
+                .text_size(px(13.)).line_height(px(16.)))
+            .child(search_input(&self.query, query_label, disabled, window, cx));
+        let error = host_error.map(|error| Label::new(error).id("mkmacro-find-host-error")
+            .text_color(appearance::to_hsla(palette.error)));
+        let close_button = close("mkmacro-find-close", if replacing { "Cancel" } else { "Close" }, cx).self_start();
+        let content = div().flex().flex_col().min_h(px(0.)).max_h_full().p_2().gap(px(3.))
+            .when(!self.native || compact, |content| content.flex_1())
+            .when(self.native && replacing, |content| content.max_h(native_replace_height))
+            .when(self.native, |content| content
+                .bg(appearance::to_hsla(palette.window_surface))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(appearance::to_hsla(palette.control_border)));
+        let content = if compact {
+            content
+                .child(
+                    div().id("mkmacro-compact-replace-scroll")
+                        .flex().flex_col().flex_1().min_h(px(0.)).overflow_y_scroll()
+                        .track_scroll(&self.compact_replace_scroll)
+                        .child(div().flex().flex_col().flex_shrink_0().gap(px(3.)).w_full()
+                            .child(fields).children(replace_body).children(error))
+                        .vertical_scrollbar(&self.compact_replace_scroll)
+                )
+                .child(div().id("mkmacro-compact-replace-footer").flex().flex_wrap().flex_shrink_0()
+                    .items_center().gap_1().children(replace_actions).child(close_button))
+        } else {
+            content
+                .child(fields)
+                .children(replace_body)
+                .when(!replacing, |content| content
+                    .child(Label::new("Search types, details, annotations, variables, text, and Call targets.").id("mkmacro-find-help").text_sm().text_color(muted))
+                    .child(div().flex().items_center().gap_1()
+                        .child(Label::new(count).id("mkmacro-find-count").text_size(px(13.)))
+                        .child(button("mkmacro-find-previous", "Previous", false, cx))
+                        .child(button("mkmacro-find-next", "Next", true, cx)))
+                    .when(query_empty && self.mode == Mode::Find, |p| p.child(Label::new("Enter text to find matching steps.").id("mkmacro-find-empty").text_sm().text_color(muted)))
+                    .child(div().id("mkmacro-find-results-scroll").relative().flex().flex_col()
+                        .h(results_height).min_h(px(0.))
+                        .child(rows.track_scroll(&self.results_scroll).min_h(px(0.)).flex_1())
+                        .vertical_scrollbar(&self.results_scroll)))
+                .children(replace_actions)
+                .children(error)
+                .child(close_button)
+        };
         div().id("mkmacro-step-search").role(Role::Group).aria_label("Step Search")
             .track_focus(&self.focus)
             .relative().size_full().min_h(px(0.)).flex().flex_col()
@@ -976,37 +1078,30 @@ impl Render for Pane {
             .capture_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
                 if pane.key(event, window, cx) { window.prevent_default(); cx.stop_propagation(); }
             }))
-            .child(div().flex().flex_col().min_h(px(0.)).max_h_full().p_2().gap(px(3.))
-                .when(!self.native, |content| content.flex_1())
-                .when(self.native && replacing, |content| content.max_h(native_replace_height))
-                .when(self.native, |content| content
-                    .bg(appearance::to_hsla(palette.window_surface))
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(appearance::to_hsla(palette.control_border)))
-                .child(Button::new("mkmacro-find-rehost").small().h(px(28.)).self_start()
-                    .label(if self.native { "Dock" } else { "Pop Out" }).disabled(disabled || self.replacement.is_pending())
-                    .on_click(cx.listener(|pane, _, window, cx| pane.rehost(window, cx))))
-                .child(Label::new(format!("Current macro: {macro_name}")).id("mkmacro-find-current")
-                    .text_size(px(13.)).line_height(px(16.)))
-                .child(Label::new(query_label).id("mkmacro-find-search-label")
-                    .text_size(px(13.)).line_height(px(16.)))
-                .child(search_input(&self.query, query_label, disabled, window, cx))
-                .children(replace_body)
-                .when(!replacing, |content| content
-                .child(Label::new("Search types, details, annotations, variables, text, and Call targets.").id("mkmacro-find-help").text_sm().text_color(muted))
-                .child(div().flex().items_center().gap_1()
-                    .child(Label::new(count).id("mkmacro-find-count").text_size(px(13.)))
-                    .child(button("mkmacro-find-previous", "Previous", false, cx))
-                    .child(button("mkmacro-find-next", "Next", true, cx)))
-                .when(query_empty && self.mode == Mode::Find, |p| p.child(Label::new("Enter text to find matching steps.").id("mkmacro-find-empty").text_sm().text_color(muted)))
-                .child(div().id("mkmacro-find-results-scroll").relative().flex().flex_col()
-                    .h(results_height).min_h(px(0.))
-                    .child(rows.track_scroll(&self.results_scroll).min_h(px(0.)).flex_1())
-                    .vertical_scrollbar(&self.results_scroll)))
-                .children(host_error.map(|error| Label::new(error).id("mkmacro-find-host-error")
-                    .text_color(appearance::to_hsla(palette.error))))
-                .child(close("mkmacro-find-close", if replacing { "Cancel" } else { "Close" }, cx).self_start()))
+            .child(content)
+            .when(measure, |pane| pane.child(
+                gpui::canvas(|_, _, _| (), move |bounds, _, window, app| {
+                    let compact = bounds.size.height < px(COMPACT_REPLACE_HEIGHT);
+                    if compact == measured_compact {
+                        return;
+                    }
+                    window.defer(app, move |window, app| {
+                        let _ = measured_pane.update(app, |pane, cx| {
+                            if pane.mode == Mode::Replace
+                                && !pane.native
+                                && !pane.transitioning
+                                && pane.window_mount.matches(&measured_mount)
+                                && pane.host.window_id() == measured_host
+                                && window.window_handle().window_id() == measured_host
+                                && pane.compact_replace != compact
+                            {
+                                pane.compact_replace = compact;
+                                cx.notify();
+                            }
+                        });
+                    });
+                }).absolute().inset_0()
+            ))
             .into_any_element()
     }
 }
@@ -1061,7 +1156,7 @@ impl Manager {
             .small()
             .label("Edit steps")
             .disabled(!enabled)
-            .dropdown_menu(move |menu, window, _| {
+            .dropdown_menu(move |menu, window, app| {
                 let previous_opening = menu_epoch.get();
                 let opening = previous_opening.wrapping_add(1);
                 menu_epoch.set(opening);
@@ -1070,19 +1165,46 @@ impl Manager {
                         && trigger.mount.matches(&mount)
                         && trigger.host == window.window_handle().window_id()
                 });
+                let edit_state = owner.upgrade().and_then(|owner| {
+                    let view = owner.read(app);
+                    let item = view.selected()?;
+                    (view.live(&mount, window) && view.selected == selected
+                        && step_fields::flat_step_rows(&item.steps))
+                        .then(|| (
+                            (view.draft.revision().clone(), view.step_selection_epoch.clone(), view.step_clipboard.epoch.clone()),
+                            !view.step_selection.ids.is_empty(),
+                            view.step_clipboard.has_steps(),
+                        ))
+                });
+                let rows_selected = edit_state.as_ref().is_some_and(|(_, selected, _)| *selected);
+                let can_paste = edit_state.as_ref().is_some_and(|(_, _, filled)| *filled);
+                let edit_basis = edit_state.map(|(basis, _, _)| basis);
                 let mut menu = menu;
-                for (label, mode) in [("Find  Ctrl+F", Mode::Find), ("Replace  Ctrl+H", Mode::Replace), ("Jump to Step  Ctrl+G", Mode::Jump)] {
+                for (label, command, enabled, separator) in [
+                    ("Copy  Ctrl+C", EditStepsCommand::Clipboard(step_clipboard::Command::Copy), rows_selected, false),
+                    ("Cut  Ctrl+X", EditStepsCommand::Clipboard(step_clipboard::Command::Cut), rows_selected, false),
+                    ("Paste  Ctrl+V", EditStepsCommand::Clipboard(step_clipboard::Command::Paste), can_paste, false),
+                    ("Duplicate  Ctrl+D", EditStepsCommand::Duplicate, rows_selected, false),
+                    ("Find  Ctrl+F", EditStepsCommand::Search(Mode::Find), true, true),
+                    ("Replace  Ctrl+H", EditStepsCommand::Search(Mode::Replace), true, false),
+                    ("Jump to Step  Ctrl+G", EditStepsCommand::Search(Mode::Jump), true, false),
+                ] {
+                    if separator {
+                        menu = menu.separator();
+                    }
+                    let edit_basis = edit_basis.clone();
                     let owner = owner.clone();
                     let mount = mount.clone();
                     let return_focus = trigger.as_ref().map(|trigger| trigger.focus.clone());
                     menu = menu.item(
-                        PopupMenuItem::new(label).on_click(move |_, window, app| {
+                        PopupMenuItem::new(label).disabled(!enabled).on_click(move |_, window, app| {
                             let Some(return_focus) = return_focus.clone() else { return; };
                             let command = FindMenuCommand {
                                 owner: owner.clone(),
                                 mount: mount.clone(),
                                 selected,
-                                mode,
+                                command,
+                                edit_basis: edit_basis.clone(),
                                 opening,
                                 popup_focus: window.focused(app),
                                 return_focus,

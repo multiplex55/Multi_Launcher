@@ -3780,3 +3780,7 @@ The paired Windows pass compared Quick Notes Browse and Meta, Note Details, Link
 ## G19 retained Step Search Replace and Repeat authoring
 
 Step Search Replace previews exact affected fields in the current draft and applies one field or the candidate through checked ownership. Repeat authors a complete block through the canonical mutation layer and edits the exact opener in the retained Action Editor. Paired Windows replay verified both save paths and cold GPUI readback. The compact Replace footer, stock Repeat catalog and marker commands, and wider G19 acceptance remain open. [Replace](VALIDATION_LOG.md#mkmacro-step-search-replace-and-exact-draft-application) · [Repeat](VALIDATION_LOG.md#mkmacro-repeat-authoring)
+
+## G19 flat Step Clipboard and Repeat marker reconciliation
+
+The retained manager uses canonical flat step fragments for Copy, Cut and Paste. Repeat opener and closer menus address the exact complete block for Edit, Unwrap and Delete. The grouped build also restores disabled End Repeat and keeps Replace actions visible in compact windows. Both frontends saved byte-identical results for the Clipboard and Repeat marker replays. [Grouped Windows verification](VALIDATION_LOG.md#mkmacro-flat-step-clipboard-and-repeat-marker-reconciliation)

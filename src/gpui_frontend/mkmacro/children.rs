@@ -4,6 +4,7 @@ use floating_workspace::{
 };
 
 mod native;
+mod repeat_form;
 mod position_picker;
 mod region;
 mod window_picker;
@@ -91,6 +92,7 @@ pub(in crate::gpui_frontend) struct Pane {
     resize: FocusHandle,
     key_picker_focus: FocusHandle,
     mouse_button_menu_epoch: Rc<std::cell::Cell<u64>>,
+    repeat_form_menu_epoch: Rc<std::cell::Cell<u64>>,
     triggers: [FocusHandle; action_draft::Kind::ALL.len()],
     catalog_trigger: action_draft::Kind,
     filter: Option<Entity<InputState>>,
@@ -206,6 +208,7 @@ impl Pane {
             resize: cx.focus_handle(),
             key_picker_focus: cx.focus_handle(),
             mouse_button_menu_epoch: Default::default(),
+            repeat_form_menu_epoch: Default::default(),
             triggers: std::array::from_fn(|_| cx.focus_handle()),
             catalog_trigger: action_draft::Kind::Delay,
             filter: None,
@@ -414,6 +417,8 @@ impl Pane {
             return Empty.into_any_element();
         };
         let enabled = self.interactive(cx);
+        let compact = self.compact_repeat_form();
+        let separator = appearance::to_hsla(appearance::current(cx).palette.control_border);
         let label_index = editor.payload_field_count;
         let bookmarked = editor.settings.metadata.bookmarked;
         let owner = cx.weak_entity();
@@ -435,18 +440,25 @@ impl Pane {
             .flex()
             .flex_col()
             .gap_2()
+            .when(compact, |section| section.gap_1().border_t_1().border_b_1()
+                .border_color(separator).pt(px(6.)).pb(px(6.)))
             .child(Label::new("Annotations").id("mkmacro-annotations-heading"))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(Label::new("Label").id("mkmacro-step-label-label"))
+                    .child(Label::new("Label").id("mkmacro-step-label-label")
+                        .when(compact, |label| label.text_size(px(13.))))
                     .child(
-                        div().flex_1().min_w(px(100.)).child(
+                        div().min_w(px(100.))
+                            .when(compact, |field| field.w(px(280.)).min_w(px(56.)))
+                            .when(!compact, |field| field.flex_1())
+                            .child(
                             Input::new(&editor.fields[label_index])
                                 .aria_label("Label")
-                                .disabled(!enabled),
+                                .disabled(!enabled)
+                                .when(compact, |input| Styled::h(input.small().text_size(px(13.)), px(24.))),
                         ),
                     )
                     .child(
@@ -472,23 +484,30 @@ impl Pane {
                                     .items_center()
                                     .gap_1()
                                     .child(bookmark_indicator)
-                                    .child("Bookmark"),
+                                    .when(compact, |label| label.child(Label::new("Bookmark")
+                                        .id("mkmacro-step-bookmark-label").text_size(px(13.))))
+                                    .when(!compact, |label| label.child("Bookmark")),
                             ),
                     ),
             )
-            .child(Label::new("Comment").id("mkmacro-step-comment-label"))
+            .child(Label::new("Comment").id("mkmacro-step-comment-label")
+                .when(compact, |label| label.text_size(px(13.))))
             .child(
                 div()
                     .id("mkmacro-step-comment-field")
                     .w_full()
-                    .min_h(px(72.))
+                    .min_h(px(if compact { 64. } else { 72. }))
                     .child(
                         Textarea::new(&editor.comment)
                             .aria_label("Comment")
-                            .disabled(!enabled),
+                            .disabled(!enabled)
+                            .when(compact, |textarea| Styled::h(textarea.small().text_size(px(13.)), px(64.))),
                     ),
-            )
-            .child(Label::new("Accent").id("mkmacro-step-accent-label"));
+            );
+        if compact {
+            return section.child(self.compact_repeat_accent(cx)).into_any_element();
+        }
+        section = section.child(Label::new("Accent").id("mkmacro-step-accent-label"));
         let accents = [
             ("Default", MkStepAccent::Default),
             ("Red", MkStepAccent::Red),
@@ -543,6 +562,14 @@ impl Pane {
             MkErrorPolicy::Retry(retry) => Some(retry.clone()),
             MkErrorPolicy::Stop | MkErrorPolicy::Continue => None,
         };
+        if self.compact_repeat_form() {
+            return div().flex().flex_col().gap_1()
+                .child(self.compact_repeat_error_policy(cx))
+                .children(current_retry.map(|retry| Label::new(format!(
+                    "{} attempts · {} ms delay", retry.attempts, retry.delay_ms,
+                )).id("mkmacro-on-error-retry-details")))
+                .into_any_element();
+        }
         let choices = [
             ("Stop", ErrorChoice::Stop),
             ("Continue", ErrorChoice::Continue),
@@ -776,11 +803,18 @@ impl Pane {
                 [(0u64, "Keyboard & Text"), (2, "Mouse"), (1, "Timing"), (3, "Logic")]
                     .into_iter()
                     .filter_map(|(index, heading)| {
+                        let logic = heading == "Logic";
+                        let end_repeat = logic && repeat_form::repeat_catalog_matches(&query, true);
                         let actions = action_draft::Kind::ALL
                             .into_iter()
-                            .filter(|kind| kind.category() == heading && kind.matches_query(&query))
+                            .filter(|kind| kind.category() == heading
+                                && if *kind == action_draft::Kind::Repeat {
+                                    repeat_form::repeat_catalog_matches(&query, false)
+                                } else {
+                                    kind.matches_query(&query)
+                                })
                             .collect::<Vec<_>>();
-                        if actions.is_empty() {
+                        if actions.is_empty() && !end_repeat {
                             return None;
                         }
                         Some(
@@ -794,6 +828,7 @@ impl Pane {
                                 .children(actions.into_iter().map(|kind| {
                                     Button::new(("mkmacro-catalog-action", kind.index() as u64))
                                         .label(kind.name())
+                                        .when(logic, |button| button.small().h(px(28.)))
                                         .track_focus(&self.triggers[kind.index()])
                                         .disabled(disabled)
                                         .tab_stop(!disabled)
@@ -801,7 +836,12 @@ impl Pane {
                                             pane.catalog_trigger = kind;
                                             pane.deliver(Action::Open(kind), window, cx);
                                         }))
-                                })),
+                                }))
+                                .when(end_repeat, |group| group.child(
+                                    Button::new("mkmacro-catalog-end-repeat")
+                                        .label("End Repeat").small().h(px(28.))
+                                        .disabled(true).tab_stop(false),
+                                )),
                         )
                     }),
             )
@@ -1544,18 +1584,22 @@ impl Pane {
             return Empty.into_any_element();
         };
         let disabled = !self.interactive(cx);
-        let field = |index: usize, label: &'static str| {
+        let compact = self.compact_repeat_form();
+        let field = |index: usize, label: &'static str, cx: &App| {
+            let digits = delay.fields[index].read(cx).value().as_str().chars().take(11).count();
             div()
                 .id(("mkmacro-delay-field", index as u64))
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(Label::new(label).id("mkmacro-delay-label"))
+                .child(Label::new(label).id("mkmacro-delay-label")
+                    .when(compact, |label| label.text_size(px(13.))))
                 .child(
-                    div().w(px(100.)).child(
+                    div().w(px(if compact { 40. + 8. * digits.saturating_sub(3) as f32 } else { 100. })).child(
                         Input::new(&delay.fields[index])
                             .aria_label(label)
-                            .disabled(disabled),
+                            .disabled(disabled)
+                            .when(compact, |input| Styled::h(input.small().text_size(px(13.)), px(28.))),
                     ),
                 )
         };
@@ -1597,10 +1641,10 @@ impl Pane {
                 );
             let mut fields = div().flex().flex_1().flex_col().gap_2().p_2().child(mode);
             fields = match current_mode {
-                MkDelayMode::Fixed => fields.child(field(0, "Duration (ms)")),
+                MkDelayMode::Fixed => fields.child(field(0, "Duration (ms)", cx)),
                 MkDelayMode::RandomRange => fields
-                    .child(field(1, "Minimum (ms)"))
-                    .child(field(2, "Maximum (ms)")),
+                    .child(field(1, "Minimum (ms)", cx))
+                    .child(field(2, "Maximum (ms)", cx)),
             };
             fields
         } else {
@@ -1627,8 +1671,8 @@ impl Pane {
                     div().id("mkmacro-repeat-count").flex().items_center().gap_1()
                         .child(Label::new("Repeat count").id("mkmacro-repeat-count-label").text_size(px(13.)))
                         .child(div().w(px(40. + 8. * digits.saturating_sub(3) as f32))
-                            .child(Input::new(&delay.fields[0]).small().h(px(28.)).text_size(px(13.))
-                                .aria_label("Repeat count").disabled(disabled)))
+                            .child(Styled::h(Input::new(&delay.fields[0]).small().text_size(px(13.))
+                                .aria_label("Repeat count").disabled(disabled), px(28.))))
                         .into_any_element()
                 } else if matches!(delay.payload, action_draft::Payload::MouseButton { .. }) {
                     self.mouse_button_fields(cx)
@@ -1668,10 +1712,13 @@ impl Pane {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(field(common, "Repeat"))
-                    .child(field(common + 1, "Delay after (ms)")),
+                    .child(field(common, "Repeat", cx))
+                    .child(field(common + 1, "Delay after (ms)", cx)),
             )
             .child(self.on_error_fields(cx))
+            .when(compact, |form| form.child(div().h(px(1.)).w_full().bg(
+                appearance::to_hsla(appearance::current(cx).palette.control_border),
+            )))
             .children(
                 delay
                     .error
@@ -1684,11 +1731,15 @@ impl Pane {
     #[inline(never)]
     fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
         let disabled = !self.interactive(cx);
-        let mut footer = div().flex().gap_2().p_2();
+        let compact = self.compact_repeat_form();
+        let mut footer = div().flex().gap_2().p_2()
+            .when(compact, |footer| footer.gap_1().border_t_1()
+                .border_color(appearance::to_hsla(appearance::current(cx).palette.control_border)));
         if self.editor.is_some() {
             footer = footer.child(
                 Button::new("mkmacro-delay-apply")
                     .label("Apply")
+                    .when(compact, |button| button.small().h(px(28.)))
                     .disabled(disabled)
                     .tab_stop(true)
                     .on_click(cx.listener(|pane, _, window, cx| pane.apply(window, cx))),
@@ -1702,6 +1753,7 @@ impl Pane {
                     } else {
                         "Close"
                     })
+                    .when(compact, |button| button.small().h(px(28.)))
                     .tab_stop(true)
                     .disabled(disabled)
                     .on_click(
@@ -2151,6 +2203,7 @@ impl Pane {
                     .child(
                         Button::new("mkmacro-child-rehost")
                             .label(if self.popout { "Dock" } else { "Pop Out" })
+                            .when(self.compact_repeat_form(), |button| button.small().h(px(28.)))
                             .tab_stop(enabled)
                             .disabled(!enabled)
                             .on_click(cx.listener(|pane, _, window, cx| {

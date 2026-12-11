@@ -19,6 +19,7 @@ mod playback_properties;
 mod properties_presentation;
 mod runtime_inspector;
 mod repeat_authoring;
+mod step_clipboard;
 mod step_fields;
 mod step_folding;
 mod step_search;
@@ -271,6 +272,7 @@ pub(super) struct Manager {
     folder_cancel_focus: FocusHandle,
     step_rows: std::collections::BTreeMap<(u64, u64), step_fields::Row>,
     step_selection: step_fields::Selection,
+    step_clipboard: step_clipboard::Clipboard,
     step_selection_epoch: Arc<()>,
     step_reveal: Option<step_fields::RowReveal>,
     step_table_epoch: Arc<()>,
@@ -349,6 +351,7 @@ impl Manager {
             folder_cancel_focus: cx.focus_handle(),
             step_rows: Default::default(),
             step_selection: Default::default(),
+            step_clipboard: Default::default(),
             step_selection_epoch: Arc::new(()),
             step_reveal: None,
             step_table_epoch: Arc::new(()),
@@ -1558,11 +1561,29 @@ impl Manager {
             });
         let inline_diagnostics = self.inline_diagnostics(item.id);
         let flat = step_fields::flat_step_rows(&item.steps);
+        let empty_table = item.steps.is_empty() && !locked;
+        let empty_mount = self.mount.clone();
+        let empty_macro = item.id;
         let table = div()
             .id("mkmacro-steps-table")
             .role(Role::Group)
             .aria_label("Macro steps")
             .track_focus(&self.step_table_focus)
+            .when(empty_table, |table| {
+                table.tab_index(0).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, _, window, cx| {
+                        if view.live(&empty_mount, window)
+                            && view.authoring_unblocked()
+                            && view.selected().is_some_and(|item| item.id == empty_macro && item.steps.is_empty())
+                            && !window.has_active_dialog(cx)
+                            && !window.has_active_prompt()
+                        {
+                            view.step_table_focus.focus(window, cx);
+                        }
+                    }),
+                )
+            })
             .flex()
             .flex_col()
             .flex_1()

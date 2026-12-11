@@ -5,6 +5,8 @@ use multi_launcher::mkmacro::editor_mutation::{
     MutationError, delete_selection, duplicate_selection, move_selection,
 };
 use multi_launcher::mkmacro::runtime::RuntimeState;
+use multi_launcher::mkmacro::editor_mutation::{delete_block, unwrap_block};
+use multi_launcher::mkmacro::{MkBlockKind, StructuralBlock, analyze_structure};
 use std::collections::BTreeSet;
 
 pub(super) const STEP_EDIT_WIDTH: f32 = 48.;
@@ -117,6 +119,7 @@ enum RowCommand {
     MoveUp,
     MoveDown,
     Delete,
+    Clipboard(step_clipboard::Command),
     Edit,
 }
 
@@ -134,12 +137,56 @@ fn row_key(key: &str, mods: Modifiers) -> Option<RowCommand> {
         };
     match key {
         "d" if control => Some(RowCommand::Duplicate),
+        "c" if control => Some(RowCommand::Clipboard(step_clipboard::Command::Copy)),
+        "x" if control => Some(RowCommand::Clipboard(step_clipboard::Command::Cut)),
+        "v" if control => Some(RowCommand::Clipboard(step_clipboard::Command::Paste)),
         "up" if plain || alt => Some(RowCommand::MoveUp),
         "down" if plain || alt => Some(RowCommand::MoveDown),
         "delete" if plain => Some(RowCommand::Delete),
         "enter" if plain => Some(RowCommand::Edit),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy)]
+enum RepeatMarkerCommand {
+    Edit,
+    Delete,
+    Unwrap,
+}
+
+fn repeat_marker_block(steps: &[MkStep], marker: u64) -> Option<StructuralBlock> {
+    let mut ids = BTreeSet::new();
+    if !steps.iter().all(|step| step.id != 0 && ids.insert(step.id)) {
+        return None;
+    }
+    let analysis = analyze_structure(steps);
+    let block = analysis.block_for_marker(marker)?;
+    (block.kind == MkBlockKind::Repeat
+        && (block.opener_id == marker || block.closer_id == marker)
+        && !analysis.diagnostics.iter().any(|issue| block.range.contains(&issue.index)))
+        .then(|| block.clone())
+}
+
+fn mutate_repeat_marker(
+    steps: &[MkStep],
+    marker: u64,
+    expected: &StructuralBlock,
+    command: RepeatMarkerCommand,
+) -> Result<(Vec<MkStep>, Option<u64>), MutationError> {
+    if repeat_marker_block(steps, marker).as_ref() != Some(expected) {
+        return Err(MutationError::MalformedMarker(marker));
+    }
+    let mut candidate = steps.to_vec();
+    let result = match command {
+        RepeatMarkerCommand::Delete => delete_block(&mut candidate, marker)?,
+        RepeatMarkerCommand::Unwrap => unwrap_block(&mut candidate, marker)?,
+        RepeatMarkerCommand::Edit => return Err(MutationError::InvalidStructure),
+    };
+    Ok((
+        candidate,
+        result.first_preserved_body_id.or(result.following_id).or(result.preceding_id),
+    ))
 }
 
 #[derive(Clone)]
@@ -224,6 +271,7 @@ fn command_availability(
         RowCommand::ToggleEnabled => steps[index].action.can_be_disabled(),
         RowCommand::InsertAbove | RowCommand::InsertBelow | RowCommand::ToggleBreakpoint => true,
         RowCommand::Duplicate | RowCommand::Delete => !selected.is_empty(),
+        RowCommand::Clipboard(_) => true,
     }
 }
 
@@ -329,7 +377,8 @@ fn mutate_rows(
         | RowCommand::InsertAbove
         | RowCommand::InsertBelow
         | RowCommand::ToggleEnabled
-        | RowCommand::ToggleBreakpoint => {}
+        | RowCommand::ToggleBreakpoint
+        | RowCommand::Clipboard(_) => {}
     }
     Ok(())
 }
@@ -565,6 +614,9 @@ Normal Run and macro hotkeys ignore breakpoints."
         if !command_availability(command, &item.steps, index, &self.step_selection.ids) {
             return matches!(command, RowCommand::MoveUp | RowCommand::MoveDown);
         }
+        if let RowCommand::Clipboard(command) = command {
+            return self.run_step_clipboard(command, receipt.key.0, window, cx);
+        }
         if command == RowCommand::Edit {
             let Some(kind) = action_draft::Kind::of(&item.steps[index].action) else {
                 return false;
@@ -616,11 +668,151 @@ Normal Run and macro hotkeys ignore breakpoints."
         let Some(command) = row_key(&event.keystroke.key, event.keystroke.modifiers) else {
             return false;
         };
+        if let RowCommand::Clipboard(command) = command {
+            return self.selected.is_some_and(|macro_id| {
+                self.run_step_clipboard(command, macro_id, window, cx)
+            });
+        }
         let (Some(macro_id), Some(step_id)) = (self.selected, self.step_selection.primary) else {
             return false;
         };
         let receipt = self.step_row_receipt((macro_id, step_id));
         self.run_row_command(&receipt, command, window, cx)
+    }
+
+    fn repeat_marker_current(
+        &self,
+        receipt: &RowReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<StructuralBlock> {
+        if !self.row_host_current(receipt, window, cx)
+            || !window.is_window_active()
+            || self.preserves_numeric_text(cx)
+            || self.pending_playback_value(cx)
+            || window.has_active_prompt()
+        {
+            return None;
+        }
+        let item = self.selected()?;
+        if self.draft.macros.iter().filter(|candidate| candidate.id == item.id).take(2).count() != 1 {
+            return None;
+        }
+        let block = repeat_marker_block(&item.steps, receipt.key.1)?;
+        self.step_folds.project(item.id, &item.steps, false)
+            .iter()
+            .any(|row| item.steps[row.source_index].id == receipt.key.1)
+            .then_some(block)
+    }
+
+    fn repeat_marker_context_menu(
+        row: Stateful<Div>,
+        receipt: RowReceipt,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let owner = cx.weak_entity();
+        row.context_menu(move |mut menu, window, app| {
+            let popup_focus = menu.focus_handle(app);
+            let Some((block, revision, selection)) = owner.update(app, |view, cx| {
+                let block = view.repeat_marker_current(&receipt, window, cx)?;
+                Some((block, view.draft.revision().clone(), view.step_selection_epoch.clone()))
+            }).ok().flatten() else {
+                return menu;
+            };
+            for (caption, command) in [
+                ("Edit Repeat", RepeatMarkerCommand::Edit),
+                ("Delete Block", RepeatMarkerCommand::Delete),
+                ("Unwrap Block", RepeatMarkerCommand::Unwrap),
+            ] {
+                if matches!(command, RepeatMarkerCommand::Delete) {
+                    menu = menu.separator();
+                }
+                let receipt = receipt.clone();
+                let owner = owner.clone();
+                let popup_focus = popup_focus.clone();
+                let revision = revision.clone();
+                let selection = selection.clone();
+                let block = block.clone();
+                menu = menu.item(PopupMenuItem::new(caption).on_click(move |_, window, app| {
+                    let _ = owner.update(app, |view, cx| {
+                        if !popup_focus.contains_focused(window, cx)
+                            || !Arc::ptr_eq(&revision, view.draft.revision())
+                            || !Arc::ptr_eq(&selection, &view.step_selection_epoch)
+                            || view.repeat_marker_current(&receipt, window, cx).as_ref() != Some(&block)
+                        {
+                            return;
+                        }
+                        if matches!(command, RepeatMarkerCommand::Edit) {
+                            view.prior_focus = Some(ManagerFocus::StepTable);
+                            view.begin_action(Some(block.opener_id), action_draft::Kind::Repeat, window, cx);
+                            return;
+                        }
+                        let Some(owner) = view.draft.macros.iter().position(|item| item.id == receipt.key.0) else {
+                            return;
+                        };
+                        let item = &view.draft.macros[owner];
+                        match mutate_repeat_marker(&item.steps, receipt.key.1, &block, command) {
+                            Ok((steps, selected)) => {
+                                if let Some(index) = steps.iter().position(|step| Some(step.id) == selected) {
+                                    view.step_folds.expand_ancestors(item.id, &steps, index);
+                                }
+                                view.draft.macros[owner].steps = steps;
+                                view.step_table_epoch = Arc::new(());
+                                view.step_folds.reconcile(&view.draft, &view.step_table_epoch);
+                                if let Some(step) = selected {
+                                    view.reveal_diagnostic_row((receipt.key.0, step), window, cx);
+                                } else {
+                                    view.step_selection.clear();
+                                    view.step_selection_epoch = Arc::new(());
+                                    view.step_reveal = None;
+                                    view.step_table_focus.focus(window, cx);
+                                }
+                                view.status = None;
+                                view.sync_step_rows(window, cx);
+                            }
+                            Err(error) => view.status = Some(error.to_string()),
+                        }
+                        cx.notify();
+                    });
+                }));
+            }
+            menu
+        }).into_any_element()
+    }
+
+    pub(super) fn duplicate_step_menu_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(macro_id), Some(step)) = (self.selected, self.step_selection.primary) {
+            let receipt = self.step_row_receipt((macro_id, step));
+            self.run_row_command(&receipt, RowCommand::Duplicate, window, cx);
+        }
+    }
+
+pub(super) fn finish_step_clipboard_edit(
+        &mut self,
+        macro_id: u64,
+        selected: Vec<u64>,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_selection.replace(selected);
+        self.step_selection_epoch = Arc::new(());
+        self.step_table_epoch = Arc::new(());
+        self.step_reveal = if reveal {
+            self.step_selection.primary.map(|step| RowReveal {
+                row: self.step_row_receipt((macro_id, step)),
+                selection_epoch: self.step_selection_epoch.clone(),
+                search: None,
+            })
+        } else {
+            None
+        };
+        self.step_table_focus.focus(window, cx);
+        self.sync_step_rows(window, cx);
     }
 
     #[inline(never)]
@@ -631,6 +823,7 @@ Normal Run and macro hotkeys ignore breakpoints."
     ) -> AnyElement {
         let owner = cx.weak_entity();
         row.context_menu(move |mut menu, window, app| {
+            let popup_focus = menu.focus_handle(app);
             let admitted = owner
                 .update(app, |view, cx| {
                     if view.preserves_numeric_text(cx)
@@ -654,11 +847,13 @@ Normal Run and macro hotkeys ignore breakpoints."
                         command_availability(RowCommand::ToggleEnabled, steps, index, selected),
                         command_availability(RowCommand::MoveUp, steps, index, selected),
                         command_availability(RowCommand::MoveDown, steps, index, selected),
+                        view.draft.revision().clone(),
+                        view.step_clipboard.epoch.clone(),
                     ))
                 })
                 .ok()
                 .flatten();
-            let Some((epoch, edit, breakpoint, toggle_label, toggle, move_up, move_down)) = admitted else {
+            let Some((epoch, edit, breakpoint, toggle_label, toggle, move_up, move_down, revision, clipboard_epoch)) = admitted else {
                 return menu;
             };
             for (label, command, enabled, separator_before) in [
@@ -676,7 +871,10 @@ Normal Run and macro hotkeys ignore breakpoints."
                 ("Move Up", RowCommand::MoveUp, move_up, false),
                 ("Move Down", RowCommand::MoveDown, move_down, false),
                 ("Delete", RowCommand::Delete, true, false),
-                ("Edit annotations", RowCommand::Edit, edit, true),
+                ("Copy", RowCommand::Clipboard(step_clipboard::Command::Copy), true, true),
+                ("Cut", RowCommand::Clipboard(step_clipboard::Command::Cut), true, false),
+                ("Paste", RowCommand::Clipboard(step_clipboard::Command::Paste), true, false),
+                ("Edit annotations", RowCommand::Edit, edit, false),
             ] {
                 if separator_before {
                     menu = menu.separator();
@@ -684,11 +882,19 @@ Normal Run and macro hotkeys ignore breakpoints."
                 let epoch = epoch.clone();
                 let owner = owner.clone();
                 let receipt = receipt.clone();
+                let revision = revision.clone();
+                let clipboard_epoch = clipboard_epoch.clone();
+                let popup_focus = popup_focus.clone();
                 menu = menu.item(PopupMenuItem::new(label).disabled(!enabled).on_click(
                     move |_, window, app| {
                         let _ = owner.update(app, |view, cx| {
                             window.is_window_active()
                                 && Arc::ptr_eq(&epoch, &view.step_selection_epoch)
+                                && (!matches!(command, RowCommand::Clipboard(_))
+                                    || (Arc::ptr_eq(&revision, view.draft.revision())
+                                        && Arc::ptr_eq(&clipboard_epoch, &view.step_clipboard.epoch)
+                                        && (view.step_table_focus.is_focused(window)
+                                            || popup_focus.contains_focused(window, cx))))
                                 && view.run_row_command(&receipt, command, window, cx)
                         });
                     },
@@ -1017,6 +1223,8 @@ Normal Run and macro hotkeys ignore breakpoints."
         }
         if commands {
             Self::step_row_context_menu(row, receipt, cx)
+        } else if !locked && matches!(step.action, MkAction::RepeatStart { .. } | MkAction::RepeatEnd) {
+            Self::repeat_marker_context_menu(row, receipt, cx)
         } else {
             row.into_any_element()
         }
@@ -1260,6 +1468,51 @@ Normal Run and macro hotkeys ignore breakpoints."
 #[cfg(test)]
 mod tests {
     use super::{Common, MkAction, MkDelayPayload, MkMacroDocument, MkStep, add_macro, exact_step};
+
+    #[test]
+    fn mkmacro_repeat_marker_lifecycle_checked_nested_selection() {
+        use super::{RepeatMarkerCommand, mutate_repeat_marker, repeat_marker_block};
+
+        let marker = |id, action| MkStep { action, ..row(id) };
+        let steps = [
+            row(11),
+            marker(12, MkAction::RepeatStart { count: 2 }),
+            marker(13, MkAction::RepeatStart { count: 3 }),
+            row(14),
+            marker(15, MkAction::RepeatEnd),
+            marker(16, MkAction::RepeatEnd),
+            row(17),
+        ];
+        let inner = repeat_marker_block(&steps, 15).unwrap();
+        assert_eq!(repeat_marker_block(&steps, 13), Some(inner.clone()));
+        assert_eq!((inner.opener_id, inner.closer_id), (13, 15));
+
+        let (unwrapped, primary) =
+            mutate_repeat_marker(&steps, 15, &inner, RepeatMarkerCommand::Unwrap).unwrap();
+        assert_eq!(unwrapped, [&steps[..2], &steps[3..4], &steps[5..]].concat());
+        assert_eq!(primary, Some(14));
+        assert!(repeat_marker_block(&unwrapped, 12).is_some());
+
+        let (deleted, primary) =
+            mutate_repeat_marker(&steps, 13, &inner, RepeatMarkerCommand::Delete).unwrap();
+        assert_eq!(deleted, [&steps[..2], &steps[5..]].concat());
+        assert_eq!(primary, Some(16));
+
+        let (deleted_outer, primary) = mutate_repeat_marker(
+            &steps,
+            16,
+            &repeat_marker_block(&steps, 12).unwrap(),
+            RepeatMarkerCommand::Delete,
+        ).unwrap();
+        assert_eq!(deleted_outer, [steps[0].clone(), steps[6].clone()]);
+        assert_eq!(primary, Some(17));
+
+        assert!(mutate_repeat_marker(&steps, 16, &inner, RepeatMarkerCommand::Delete).is_err());
+        assert!(repeat_marker_block(&steps[..4], 13).is_none());
+        let mut duplicate = steps.to_vec();
+        duplicate[6].id = 15;
+        assert!(repeat_marker_block(&duplicate, 15).is_none());
+    }
 
     fn row(id: u64) -> MkStep {
         MkStep {
@@ -1592,6 +1845,10 @@ mod tests {
         assert_eq!(row_key("delete", plain), Some(Command::Delete));
         assert_eq!(row_key("enter", plain), Some(Command::Edit));
         assert_eq!(row_key("d", control), Some(Command::Duplicate));
+        assert_eq!(row_key("c", control), Some(Command::Clipboard(super::step_clipboard::Command::Copy)));
+        assert_eq!(row_key("x", control), Some(Command::Clipboard(super::step_clipboard::Command::Cut)));
+        assert_eq!(row_key("v", control), Some(Command::Clipboard(super::step_clipboard::Command::Paste)));
+        assert_eq!(row_key("v", plain), None);
         assert_eq!(row_key("up", control), None);
         assert_eq!(row_key("delete", alt), None);
         assert_eq!(row_key("d", plain), None);

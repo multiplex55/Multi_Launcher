@@ -396,7 +396,7 @@ impl Pane {
         disabled: bool,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, Option<AnyElement>) {
         let muted = cx.theme().muted_foreground;
         let palette = appearance::current(cx).palette;
         let selected_fill = appearance::to_hsla(palette.selection_fill);
@@ -442,7 +442,7 @@ impl Pane {
                     .text_color(error_color)
             }));
         let Some(preview) = self.replacement.preview.clone() else {
-            return body.into_any_element();
+            return (body.into_any_element(), None);
         };
         let count = preview.plan.edits.len();
         body = body
@@ -551,15 +551,15 @@ impl Pane {
         .h_full();
         let selected = preview.clone();
         let all_error = preview.all_error.is_some();
-        body.child(
+        let form = body.child(
             div()
                 .id("mkmacro-replacement-preview-scroll")
                 .h(px((110. * count as f32).min(320.)))
                 .min_h(px(0.))
                 .child(rows)
                 .vertical_scrollbar(&self.replacement.scroll),
-        )
-        .child(
+        ).into_any_element();
+        let actions =
             div()
                 .flex()
                 .items_center()
@@ -598,9 +598,9 @@ impl Pane {
                                 cx,
                             );
                         })),
-                ),
-        )
-        .into_any_element()
+                )
+                .into_any_element();
+        (form, Some(actions))
     }
 
     fn select_replacement(
