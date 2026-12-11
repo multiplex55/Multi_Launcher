@@ -1,7 +1,7 @@
 //! Retained timer form and exact session completion presentation.
 use super::*;
 use multi_launcher::plugin::Plugin;
-use multi_launcher::plugins::timer_session::{TimerKind, TimerRow, TimerSession};
+use multi_launcher::plugins::timer_session::{CompletionRead, TimerKind, TimerRow, TimerSession};
 mod picker;
 mod floating;
 pub(super) const WAIT: &str = "Wait for the Timer or Alarm operation to finish.";
@@ -1783,42 +1783,54 @@ impl RootWindow {
         let busy = self.timer_busy.clone();
         cx.spawn(async move |root, cx| {
             while wake.wait().await {
-                let (messages, alarm_error) = if busy.load(Ordering::Acquire) {
-                    (Vec::new(), None)
+                let alarm_error = if busy.load(Ordering::Acquire) {
+                    None
                 } else {
                     let session = session.clone();
                     cx.background_executor()
-                        .spawn(async move { (session.take_finished(), session.take_alarm_error()) })
+                        .spawn(async move { session.settle_wake() })
                         .await
                 };
                 let result = restore.lock().ok().and_then(|mut value| value.take());
-                if root
-                    .update(cx, |root, cx| {
-                        if let Some(Err(error)) = result {
-                            root.restart_status =
-                                Some(format!("Could not restore alarms: {error}"));
+                let retry = root.update(cx, |root, cx| {
+                    if let Some(Err(error)) = result {
+                        root.restart_status = Some(format!("Could not restore alarms: {error}"));
+                    }
+                    if let Some(error) = alarm_error {
+                        root.restart_status = Some(error);
+                    } else if !busy.load(Ordering::Acquire)
+                        && root.restart_status.as_deref() == Some(WAIT)
+                    {
+                        root.restart_status = None;
+                    }
+                    // Check and consume in the same UI turn so a Settings
+                    // capability change cannot invalidate a worker's decision.
+                    let enabled = root.timer_completion_dialog_enabled();
+                    root.timer_finished.capability_reenabled(enabled);
+                    let retry = if enabled && !busy.load(Ordering::Acquire) {
+                        match session.try_completion_messages(CompletionRead::Drain) {
+                            Some(messages) => {
+                                root.timer_finished.receive_batch(messages);
+                                false
+                            }
+                            None => true,
                         }
-                        if let Some(error) = alarm_error {
-                            root.restart_status = Some(error);
-                        } else if !busy.load(Ordering::Acquire)
-                            && root.restart_status.as_deref() == Some(WAIT)
-                        {
-                            root.restart_status = None;
-                        }
-                        let completion_enabled = multi_launcher::settings::provider_capability_enabled(
-                            root.enabled_capabilities.as_ref(),
-                            "timer",
-                            "completion_dialog",
-                        );
-                        root.timer_finished.receive_batch(messages, completion_enabled);
-                        if let Some(view) = &root.timer_view {
-                            view.update(cx, |_, cx| cx.notify());
-                        }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
+                    } else {
+                        false
+                    };
+                    if let Some(view) = &root.timer_view {
+                        view.update(cx, |_, cx| cx.notify());
+                    }
+                    cx.notify();
+                    retry
+                });
+                match retry {
+                    Err(_) => break,
+                    Ok(false) => {}
+                    Ok(true) => {
+                        cx.background_executor().timer(Duration::from_millis(16)).await;
+                        wake.notify();
+                    }
                 }
             }
         })

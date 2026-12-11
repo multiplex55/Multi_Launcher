@@ -1,7 +1,7 @@
 //! Attached editor for the canonical checked Dashboard draft.
 use super::*;
 use gpui_kit::base::Selectable;
-use multi_launcher::dashboard::checked_editor::{DashboardDraft, SaveError, SlotToken};
+use multi_launcher::dashboard::checked_editor::{DashboardDraft, DashboardPlacementProblem, SaveError, SlotToken};
 use multi_launcher::dashboard::config::GridConfig;
 use multi_launcher::dashboard::placement::{Placement, PlacementOutcome, SplitDirection};
 use multi_launcher::dashboard::widgets::WidgetRegistry;
@@ -30,6 +30,8 @@ pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 360.0,
     height: 260.0,
 };
+pub(super) const NATIVE_INITIAL_SIZE: (f32, f32) = (980.0, 720.0);
+pub(super) const NATIVE_MIN_SIZE: (f32, f32) = (640.0, 420.0);
 pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 1200.0,
     height: 1000.0,
@@ -73,7 +75,43 @@ impl PaintedSlot {
 struct PaintedDraft {
     grid: multi_launcher::dashboard::config::GridConfig,
     slots: Vec<PaintedSlot>,
-    preview_issue: Option<String>,
+    problems: Vec<DashboardPlacementProblem>,
+}
+
+impl PaintedDraft {
+    fn problem_tokens(&self) -> HashSet<SlotToken> {
+        let mut tokens = HashSet::new();
+        for problem in &self.problems {
+            match *problem {
+                DashboardPlacementProblem::EmptyGrid => {}
+                DashboardPlacementProblem::OutsideGrid { token } => { tokens.insert(token); }
+                DashboardPlacementProblem::Overlap { first, second, .. } => {
+                    tokens.extend([first, second]);
+                }
+            }
+        }
+        tokens
+    }
+
+    fn problem_text(&self, problem: DashboardPlacementProblem) -> String {
+        let slot = |token| self.slots.iter().find(|slot| slot.token == token);
+        let label = |token| slot(token).map(|slot| slot.label.as_deref().unwrap_or(&slot.widget))
+            .unwrap_or("another slot");
+        match problem {
+            DashboardPlacementProblem::EmptyGrid => "Dashboard grid must have rows and columns".into(),
+            DashboardPlacementProblem::OutsideGrid { token } => {
+                if let Some(slot) = slot(token) {
+                    format!("Slot '{}' at row {}, col {} exceeds the {}x{} grid.",
+                        label(token), slot.row, slot.col, self.grid.rows, self.grid.cols)
+                } else {
+                    "Dashboard slot exceeds the grid".into()
+                }
+            }
+            DashboardPlacementProblem::Overlap { first, second, row, col } => {
+                format!("Slot '{}' overlaps '{}' at row {row}, col {col}", label(first), label(second))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,7 +294,6 @@ pub(super) struct Editor {
     collapsed: bool,
     resize_focus: FocusHandle,
     body_scroll: ScrollHandle,
-    catalog_scroll: ScrollHandle,
     draft: Option<Arc<Mutex<DashboardDraft>>>,
     painted: Option<PaintedDraft>,
     selected: Option<SlotToken>,
@@ -281,7 +318,6 @@ pub(super) struct Editor {
     grid_field_pointer_focus: Option<Option<usize>>,
     placement_field_focused: Option<(SlotToken, usize)>,
     placement_field_pointer_focus: Option<Option<(SlotToken, usize)>>,
-    add_expanded: bool,
     show_preview: bool,
     snap_on_edit: bool,
     show_swap: bool,
@@ -335,7 +371,6 @@ impl Editor {
             collapsed: false,
             resize_focus: cx.focus_handle(),
             body_scroll: ScrollHandle::new(),
-            catalog_scroll: ScrollHandle::new(),
             draft: None,
             painted: None,
             selected: None,
@@ -360,7 +395,6 @@ impl Editor {
             grid_field_pointer_focus: None,
             placement_field_focused: None,
             placement_field_pointer_focus: None,
-            add_expanded: false,
             show_preview: false,
             snap_on_edit: false,
             show_swap: true,
@@ -810,6 +844,7 @@ impl Editor {
             let Some(result) = task.await else { return; };
             let _ = weak.update(cx, |view, cx| {
                 if view.open && view.presentation_revision == Some(revision) {
+                    view.presentation_revision = None;
                     view.presentation_warning = result.err().map(|error| {
                         format!("Could not save slot disclosure: {error:#}")
                     });
@@ -819,7 +854,7 @@ impl Editor {
         }).detach();
     }
 
-    fn rebase_presentation(&mut self, cx: &mut Context<Self>) {
+    fn rebase_presentation(&mut self, persist: bool, cx: &mut Context<Self>) {
         if self.presentation_base.is_none() {
             return;
         }
@@ -831,7 +866,9 @@ impl Editor {
         };
         self.collapsed_slots.retain(|token| base.slots.iter().any(|(live, _)| token == live));
         self.presentation_base = Some(base);
-        self.persist_presentation(cx);
+        if persist {
+            self.persist_presentation(cx);
+        }
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -844,7 +881,7 @@ impl Editor {
             return;
         }
         if !self.settle_slot_labels(window, cx) || !self.settle_placement_fields(window, cx) || !self.settle_todo_query(window, cx)
-            || !self.settle_recent_commands_count(window, cx) || !self.dirty {
+            || !self.settle_recent_commands_count(window, cx) {
             return;
         }
         let Some(draft) = self.draft.clone() else {
@@ -942,9 +979,10 @@ impl Editor {
                         view.activation = None;
                         match result {
                             Ok(Ok(())) => {
+                                let persist_disclosure = view.dirty || view.presentation_revision.is_some();
                                 view.dirty = false;
                                 view.status = Some("Dashboard saved.".into());
-                                view.rebase_presentation(cx);
+                                view.rebase_presentation(persist_disclosure, cx);
                                 let _ = view.root.update(cx, |root, _| {
                                     root.dashboard_source.request_reload();
                                     if root.restart_status.as_deref() == Some(WAIT) {
@@ -1424,6 +1462,7 @@ impl Editor {
     fn slot_list(
         &self,
         slots: &[PaintedSlot],
+        conflicting: &HashSet<SlotToken>,
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1438,6 +1477,7 @@ impl Editor {
             let epoch = self.revision;
             let selected = self.selected == Some(token);
             let expanded = !self.collapsed_slots.contains(&token);
+            let conflict = conflicting.contains(&token);
             let disclosure = receipt.clone();
             let label = slot.label.as_deref().filter(|label| !label.is_empty()).unwrap_or(&slot.widget);
             let identity = div().flex().items_center().flex_1().min_w(px(142.0)).gap(px(4.0))
@@ -1459,7 +1499,9 @@ impl Editor {
                         view.persist_presentation(cx);
                         cx.notify();
                     })))
-                .child(Label::new(format!("S{}", index + 1)).id("dashboard-slot-marker").text_sm().flex_shrink_0())
+                .child(Label::new(format!("S{}{}", index + 1, if conflict { " !" } else { "" }))
+                    .id("dashboard-slot-marker").text_sm().flex_shrink_0()
+                    .when(conflict, |label| label.text_color(appearance::to_hsla(appearance::current(cx).palette.error))))
                 .child(Label::new(label.to_owned()).id("dashboard-slot-title").text_sm()
                     .flex_1().min_w_0().max_w(px(120.0)).truncate())
                 .children(self.slot_label_control(token, disabled));
@@ -1638,6 +1680,7 @@ impl Editor {
         div().flex().flex_col().gap_1()
             .children(self.slot_widget_control(item.token, disabled, cx))
             .children(self.slot_placement_controls(item, disabled, cx))
+            .children(self.slot_overflow_control(item.token, disabled, cx))
     }
     #[inline(never)]
     fn preview(&self, draft: &PaintedDraft, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1717,14 +1760,14 @@ impl Editor {
             .gap_1()
             .child(Label::new("Preview").id("dashboard-editor-preview-heading"))
             .child(toggles);
-        if let Some(issue) = &draft.preview_issue {
+        for (index, issue) in draft.problems.iter().enumerate() {
             let color = appearance::to_hsla(palette.error);
             preview = preview.child(
                 div()
-                    .id("dashboard-editor-preview-issue")
+                    .id(("dashboard-editor-preview-issue", index))
                     .role(Role::Status)
                     .text_color(color)
-                    .child(issue.clone()),
+                    .child(draft.problem_text(*issue)),
             );
         }
         if self.show_preview {
@@ -1733,6 +1776,7 @@ impl Editor {
                 rows: draft.grid.rows,
                 cols: draft.grid.cols,
                 slots: draft.slots.clone(),
+                conflicting: draft.problem_tokens(),
                 ordinals: self.preview_ordinals.clone(),
                 selected: self.selected,
                 editor: cx.weak_entity(),
@@ -1748,41 +1792,43 @@ impl Editor {
         preview
     }
 
-    fn add_toggle(&self, disabled: bool, cx: &mut Context<Self>) -> Button {
+    fn add_slot_control(&self, disabled: bool, cx: &mut Context<Self>) -> Button {
         let receipt = self.mount.clone();
-        Button::new("dashboard-editor-add-toggle")
-            .label(if self.add_expanded {
-                "Hide widgets"
-            } else {
-                "Add slot"
-            })
+        let revision = self.revision;
+        Button::new("dashboard-editor-add-slot")
+            .label("Add slot")
             .small()
-            .selected(self.add_expanded)
+            .h(px(28.0))
             .disabled(disabled)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.mount_is_current(&receipt)
+                    && view.revision == revision
                     && !view.busy
                     && !view.unverified
                     && view.current(window, cx)
                     && !window.has_active_dialog(cx)
+                    && view.settle_layout_fields(window, cx)
                 {
-                    view.add_expanded = !view.add_expanded;
-                    cx.notify();
+                    view.edit_checked(window, cx, |draft| draft.add_default_slot().map(|_| true));
                 }
             }))
     }
 
     fn draft_toolbar(&self, disabled: bool, placement_conflict: bool, cx: &mut Context<Self>) -> Div {
-        let save_disabled = disabled || !self.effective_dirty(cx)
-            || (placement_conflict && !self.placement_fields_pending(cx));
+        let save_disabled = disabled || (placement_conflict && !self.placement_fields_pending(cx));
         let mut toolbar = div().flex().flex_wrap().items_center().gap(px(6.0))
-            .child(self.add_toggle(disabled, cx))
+            .child(self.add_slot_control(disabled, cx))
             .child(Button::new("dashboard-editor-reload").small().h(px(28.0))
                 .label("Reload from disk").disabled(self.busy)
                 .on_click(cx.listener(|view, _, window, cx| view.request_reload(window, cx))))
             .child(Button::new("dashboard-editor-save").small().h(px(28.0))
                 .label("Save").disabled(save_disabled)
-                .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))));
+                .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))))
+            .when(placement_conflict, |bar| {
+                bar.child(Label::new("Resolve slot conflicts before saving.")
+                    .id("dashboard-editor-save-conflict").text_sm()
+                    .text_color(appearance::to_hsla(appearance::current(cx).palette.error)))
+            });
         for (id, label, expand) in [
             ("dashboard-editor-expand-all", "Expand all", true),
             ("dashboard-editor-collapse-all", "Collapse all", false),
@@ -1897,61 +1943,6 @@ impl Editor {
                 })))
     }
 
-    #[inline(never)]
-    fn add_list(&self, disabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let mut add = div()
-            .id("dashboard-editor-add")
-            .flex()
-            .flex_col()
-            .gap_2()
-            .max_h(px(150.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.catalog_scroll)
-            .role(Role::Group)
-            .aria_label("Available Dashboard widgets");
-        for name in WidgetRegistry::with_defaults().names() {
-            let label = name.clone();
-            let receipt = self.mount.clone();
-            let epoch = self.revision;
-            add = add.child(
-                Button::new(SharedString::from(format!("dashboard-add-{name}")))
-                    .label(label)
-                    .small()
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if !receipt.is_current()
-                            || !receipt.matches(&view.mount)
-                            || view.revision != epoch
-                        {
-                            return;
-                        }
-                        view.edit(window, cx, |draft| {
-                            let grid = draft.grid();
-                            let pos = (0..i32::from(grid.rows))
-                                .flat_map(|row| {
-                                    (0..i32::from(grid.cols)).map(move |col| (row, col))
-                                })
-                                .find(|(row, col)| {
-                                    !draft.slots().iter().any(|item| {
-                                        i64::from(*row) >= i64::from(item.slot.row)
-                                            && i64::from(*col) >= i64::from(item.slot.col)
-                                            && i64::from(*row)
-                                                < i64::from(item.slot.row)
-                                                    + i64::from(item.slot.row_span.max(1))
-                                            && i64::from(*col)
-                                                < i64::from(item.slot.col)
-                                                    + i64::from(item.slot.col_span.max(1))
-                                    })
-                                })
-                                .ok_or_else(|| anyhow::anyhow!("No free Dashboard cell"))?;
-                            draft.add(&name, pos.0, pos.1, &WidgetRegistry::with_defaults())?;
-                            Ok(())
-                        });
-                    })),
-            );
-        }
-        add
-    }
 }
 
 #[derive(IntoElement)]
@@ -1959,6 +1950,7 @@ struct PreviewGrid {
     rows: u8,
     cols: u8,
     slots: Vec<PaintedSlot>,
+    conflicting: HashSet<SlotToken>,
     ordinals: HashMap<SlotToken, usize>,
     selected: Option<SlotToken>,
     editor: WeakEntity<Editor>,
@@ -2114,10 +2106,7 @@ impl PreviewGrid {
         let revision = self.revision;
         let token = slot.token;
         let selected = self.selected == Some(token);
-        let placement = PreviewPlacement::from_slot(slot);
-        let conflict = self.slots.iter().any(|other| {
-            other.token != token && placement.overlaps(PreviewPlacement::from_slot(other))
-        });
+        let conflict = self.conflicting.contains(&token);
         let (border, fill) = if conflict {
             let error = appearance::to_hsla(palette.error);
             (error, error.opacity(0.27))
@@ -2197,7 +2186,7 @@ impl Render for Editor {
                         col_span: item.slot.col_span,
                     })
                     .collect(),
-                preview_issue: draft.validate().err().map(|error| error.to_string()),
+                problems: draft.placement_problems(32),
             })
         }) {
             self.preview_ordinals.retain(|token, _| snapshot.slots.iter().any(|slot| slot.token == *token));
@@ -2222,16 +2211,17 @@ impl Render for Editor {
                 .child(div().w_full().h(px(1.0)).bg(rule))
                 .child(self.preview(&draft, cx))
                 .child(div().w_full().h(px(1.0)).bg(rule))
-                .child(self.draft_toolbar(disabled, draft.preview_issue.is_some(), cx));
-            if self.add_expanded {
-                panel = panel.child(self.add_list(disabled, cx));
-            }
+                .child(self.draft_toolbar(disabled, !draft.problems.is_empty(), cx));
             panel = panel.child(div().w_full().h(px(1.0)).bg(rule))
-                .child(self.slot_list(slots, disabled, cx));
+                .child(self.slot_list(slots, &draft.problem_tokens(), disabled, cx));
             if let Some(slot) = slots.iter().find(|slot| Some(slot.token) == self.selected)
                 && let Some(properties) = self.selected_properties(slot, disabled, cx)
             {
                 panel = panel.child(div().w_full().h(px(1.0)).bg(rule)).child(properties);
+            } else if slots.is_empty() {
+                panel = panel.child(div().w_full().h(px(1.0)).bg(rule))
+                    .child(Label::new("Settings").id("dashboard-editor-settings-empty-heading"))
+                    .child(Label::new("Add a slot to edit its settings.").id("dashboard-editor-settings-empty"));
             }
         }
         if let Some(status) = &self.status {
@@ -2250,7 +2240,7 @@ impl Render for Editor {
             .size_full()
             .min_h(px(0.0))
             .child(self.host_control(cx).flex_shrink_0().px_2().pt_2())
-            .child(panel)
+            .child(panel.vertical_scrollbar(&self.body_scroll))
             .children(self.popout.then(|| {
                 div().flex().flex_shrink_0().p_2()
                     .child(Button::new("dashboard-editor-close").small().label("Cancel / Close")
@@ -2820,7 +2810,7 @@ mod tests {
                     col_span: item.slot.col_span,
                 })
                 .collect(),
-            preview_issue: None,
+            problems: Vec::new(),
         };
         let selected = preview.slots[0].token;
         let other = preview.slots[1].token;

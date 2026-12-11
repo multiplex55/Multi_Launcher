@@ -2002,8 +2002,8 @@ impl HostedUtility for dashboard_editor::Editor {
     const PANEL: Option<Panel> = None;
     const KEY: &'static str = dashboard_editor::HOST_KEY;
     const TITLE: &'static str = "Dashboard Editor";
-    const INITIAL: (f32, f32) = (dashboard_editor::DEFAULT_SIZE.width, dashboard_editor::DEFAULT_SIZE.height);
-    const MINIMUM: (f32, f32) = (dashboard_editor::MIN_SIZE.width, dashboard_editor::MIN_SIZE.height);
+    const INITIAL: (f32, f32) = dashboard_editor::NATIVE_INITIAL_SIZE;
+    const MINIMUM: (f32, f32) = dashboard_editor::NATIVE_MIN_SIZE;
 
     fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.dashboard_editor.clone() }
     fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.dashboard_editor_popup.as_ref() }

@@ -14,6 +14,14 @@ pub enum TimerKind {
     Alarm,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionRead {
+    /// A bounded, newest-first view of the pending queue.
+    Recent(usize),
+    /// Consume the pending batch in completion order.
+    Drain,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimerRow {
     pub id: u64,
@@ -209,21 +217,20 @@ impl TimerSession {
         timer::set_session_countdown_paused_if(id, generation, expected_paused, current).map_err(|error| error.to_string())
     }
 
-    pub fn take_finished(&self) -> Vec<String> {
-        let Ok(mut owned) = self.owned.lock() else {
-            return Vec::new();
-        };
-        let Some(owned) = owned.as_mut() else {
-            return Vec::new();
-        };
-        let messages = timer::take_gpui_timer_messages(self.session);
-        if let Ok(active) = ACTIVE_TIMERS.lock() {
-            owned.retain(|id| active.contains_key(id));
-        }
-        messages
+    /// None means the exact session queue is temporarily locked. The UI uses
+    /// this nonblocking boundary to check capability at the point of consumption.
+    pub fn try_completion_messages(&self, read: CompletionRead) -> Option<Vec<String>> {
+        timer::try_gpui_timer_messages(self.session, read)
     }
 
-    pub fn take_alarm_error(&self) -> Option<String> {
+    /// Keep blocking session maintenance on the timer wake worker.
+    pub fn settle_wake(&self) -> Option<String> {
+        if let Ok(mut owned) = self.owned.lock()
+            && let Some(owned) = owned.as_mut()
+            && let Ok(active) = ACTIVE_TIMERS.lock()
+        {
+            owned.retain(|id| active.contains_key(id));
+        }
         timer::take_gpui_alarm_error(self.session)
     }
 
@@ -256,7 +263,7 @@ impl Drop for TimerSession {
 
 #[cfg(test)]
 mod tests {
-    use super::TimerSession;
+    use super::{CompletionRead, TimerSession};
     use crate::platform::app_data::AppDataRoot;
     use crate::plugins::timer;
     use std::sync::Arc;
@@ -355,7 +362,7 @@ mod tests {
         assert_eq!(paused.generation, original.generation.wrapping_add(1));
         assert_eq!(session.rows().into_iter().find(|row| row.id == id).unwrap().remaining, paused.remaining);
         crate::plugins::timer::fire_session_timer_for_test(id, original.generation);
-        assert!(session.take_finished().is_empty());
+        assert!(session.try_completion_messages(CompletionRead::Drain).unwrap().is_empty());
         assert!(!session.set_countdown_paused_if(id, original.generation, false, || true).unwrap());
         assert!(session.set_countdown_paused_if(id, paused.generation, true, || true).unwrap());
         assert_eq!(timer::session_heap_generation_for_test(id), Some(paused.generation.wrapping_add(1)));
@@ -363,7 +370,7 @@ mod tests {
         assert!(!resumed.paused);
         assert_eq!(resumed.generation, paused.generation.wrapping_add(1));
         crate::plugins::timer::fire_session_timer_for_test(id, paused.generation);
-        assert!(session.take_finished().is_empty());
+        assert!(session.try_completion_messages(CompletionRead::Drain).unwrap().is_empty());
         let alarm_row = session.rows().into_iter().find(|row| row.id == alarm).unwrap();
         assert_eq!(alarm_row.kind, TimerKind::Alarm);
         assert!(session.set_countdown_paused_if(alarm, alarm_row.generation, false, || true).is_err());

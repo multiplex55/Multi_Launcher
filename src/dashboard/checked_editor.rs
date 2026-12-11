@@ -147,6 +147,13 @@ fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SlotToken(u64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DashboardPlacementProblem {
+    EmptyGrid,
+    OutsideGrid { token: SlotToken },
+    Overlap { first: SlotToken, second: SlotToken, row: usize, col: usize },
+}
+
 #[derive(Clone, Debug)]
 pub struct DraftSlot {
     pub token: SlotToken,
@@ -644,7 +651,8 @@ impl DashboardDraft {
     fn check_exact_placement(
         &self, token: SlotToken, proposed: Placement, registry: &WidgetRegistry,
     ) -> anyhow::Result<()> {
-        let neighbors = self.slots.iter().filter(|item| item.token != token).map(|item| Placement::from(&item.slot));
+        let neighbors = self.slots.iter().filter(|item| item.token != token)
+            .map(|item| Placement::from(&item.slot));
         check_exact(&self.grid, proposed, neighbors)?;
         let slots = self.slots.iter().map(|item| {
             let mut slot = item.slot.clone();
@@ -853,6 +861,15 @@ impl DashboardDraft {
             .ok_or_else(|| anyhow::anyhow!("Unknown dashboard widget"))?;
         let mut slot = SlotConfig::with_widget(widget, row, col);
         slot.settings = settings;
+        self.append_slot(slot)
+    }
+
+    /// Stock Add creates an ordinary Weather Site slot, even at an occupied origin.
+    pub fn add_default_slot(&mut self) -> anyhow::Result<SlotToken> {
+        self.append_slot(SlotConfig::with_widget("weather_site", 0, 0))
+    }
+
+    fn append_slot(&mut self, slot: SlotConfig) -> anyhow::Result<SlotToken> {
         let raw = RawRecord::parse(to_raw_value(&slot)?)?;
         let token = SlotToken(self.next_token);
         self.next_token = self
@@ -921,23 +938,24 @@ impl DashboardDraft {
         Ok(())
     }
 
-    pub fn validate(&self) -> anyhow::Result<()> {
+    fn visit_placement_problems(&self, mut visit: impl FnMut(DashboardPlacementProblem) -> bool) {
         let rows = usize::from(self.grid.rows);
         let cols = usize::from(self.grid.cols);
-        anyhow::ensure!(
-            rows > 0 && cols > 0,
-            "Dashboard grid must have rows and columns"
-        );
-        let mut occupied = vec![vec![false; cols]; rows];
+        if rows == 0 || cols == 0 {
+            visit(DashboardPlacementProblem::EmptyGrid);
+            return;
+        }
+        let mut occupied = vec![Vec::<SlotToken>::new(); rows * cols];
         for item in &self.slots {
             let slot = &item.slot;
-            anyhow::ensure!(
-                slot.row >= 0 && slot.col >= 0,
-                "Invalid dashboard slot placement"
-            );
-            let row = slot.row as usize;
-            let col = slot.col as usize;
-            anyhow::ensure!(row < rows && col < cols, "Dashboard slot exceeds the grid");
+            let origin = usize::try_from(slot.row).ok().zip(usize::try_from(slot.col).ok())
+                .filter(|(row, col)| *row < rows && *col < cols);
+            let Some((row, col)) = origin else {
+                if !visit(DashboardPlacementProblem::OutsideGrid { token: item.token }) {
+                    return;
+                }
+                continue;
+            };
             let row_span = usize::from(slot.row_span.max(1));
             let col_span = usize::from(slot.col_span.max(1));
             let strict = item.placement_changed
@@ -954,18 +972,55 @@ impl DashboardDraft {
                 } else {
                     col_span.min(cols - col)
                 };
-            anyhow::ensure!(
-                end_row <= rows && end_col <= cols,
-                "Dashboard slot exceeds the grid"
-            );
-            for row in &mut occupied[row..end_row] {
-                for cell in &mut row[col..end_col] {
-                    anyhow::ensure!(!*cell, "Dashboard slots overlap");
-                    *cell = true;
+            if (end_row > rows || end_col > cols)
+                && !visit(DashboardPlacementProblem::OutsideGrid { token: item.token })
+            {
+                return;
+            }
+            for row in row..end_row.min(rows) {
+                for col in col..end_col.min(cols) {
+                    let cell = &mut occupied[row * cols + col];
+                    for &first in cell.iter() {
+                        if !visit(DashboardPlacementProblem::Overlap {
+                            first, second: item.token, row, col,
+                        }) {
+                            return;
+                        }
+                    }
+                    cell.push(item.token);
                 }
             }
         }
-        Ok(())
+    }
+
+    pub fn placement_problems(&self, limit: usize) -> Vec<DashboardPlacementProblem> {
+        let mut problems = Vec::new();
+        if limit != 0 {
+            self.visit_placement_problems(|problem| {
+                problems.push(problem);
+                problems.len() < limit
+            });
+        }
+        problems
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let mut failure = None;
+        self.visit_placement_problems(|problem| {
+            failure = Some(problem);
+            false
+        });
+        match failure {
+            None => Ok(()),
+            Some(DashboardPlacementProblem::EmptyGrid) => anyhow::bail!("Dashboard grid must have rows and columns"),
+            Some(DashboardPlacementProblem::OutsideGrid { token }) => {
+                if self.slots.iter().any(|item| item.token == token && (item.slot.row < 0 || item.slot.col < 0)) {
+                    anyhow::bail!("Invalid dashboard slot placement");
+                }
+                anyhow::bail!("Dashboard slot exceeds the grid");
+            }
+            Some(DashboardPlacementProblem::Overlap { .. }) => anyhow::bail!("Dashboard slots overlap"),
+        }
     }
 
     pub fn save(&mut self, current: impl Fn() -> bool) -> Result<(), SaveError> {
@@ -1129,9 +1184,86 @@ impl DashboardDraft {
 #[cfg(test)]
 mod tests {
     use super::{DashboardDraft, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
+    use super::DashboardPlacementProblem;
     use crate::dashboard::widgets::{NoteOpenMode, PinnedLayout, TodoSort, TodoStatusFilter, WidgetRegistry};
     use crate::dashboard::config::GridConfig;
     use crate::dashboard::placement::{Placement, PlacementError, PlacementOutcome, SplitDirection};
+
+    #[test]
+    fn dashboard_stock_add_preserves_raw_clean_save_and_requires_overlap_repair() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let source = br#"{"grid":{"rows":3,"cols":3},"opaque":{"keep":true},"slots":[{"id":"Origin","widget":"timers","row":0,"col":0,"extra":[9]}]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let origin = draft.slots()[0].token;
+        draft.save(|| true).unwrap();
+        let clean = std::fs::read(&path).unwrap();
+        let data = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+        assert_eq!(data(&clean), data(source));
+        let added = draft.add_default_slot().unwrap();
+        assert_ne!(origin, added);
+        assert_eq!(draft.slots()[0].token, origin);
+        assert_eq!(draft.placement_problems(32), [DashboardPlacementProblem::Overlap {
+            first: origin, second: added, row: 0, col: 0,
+        }]);
+        assert!(matches!(draft.save(|| true), Err(SaveError::Invalid(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), clean);
+        let expected = Placement::from(&draft.slots()[1].slot);
+        assert_eq!(expected, Placement { row: 0, col: 0, row_span: 1, col_span: 1 });
+        assert!(draft.place_nearest(added, expected).unwrap().changed());
+        draft.save(|| true).unwrap();
+        let saved = data(&std::fs::read(&path).unwrap());
+        let stock = &saved["slots"][1];
+        assert_eq!(stock["widget"], "weather_site");
+        assert!(stock.get("id").is_some_and(serde_json::Value::is_null));
+        assert_eq!(stock["settings"], serde_json::json!({}));
+        assert_eq!(stock["overflow"], "scroll");
+        assert_eq!(saved["slots"][0], data(source)["slots"][0]);
+        assert_eq!(saved["opaque"], data(source)["opaque"]);
+    }
+
+    #[test]
+    fn dashboard_repeated_add_requires_removing_excess_before_strict_repair() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let source = br#"{"grid":{"rows":3,"cols":3},"slots":[{"widget":"timers","row":0,"col":0}]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let origin = draft.slots()[0].token;
+        let first = draft.add_default_slot().unwrap();
+        let second = draft.add_default_slot().unwrap();
+        let original = Placement::from(&draft.slots()[1].slot);
+        let registry = WidgetRegistry::with_defaults();
+        assert_eq!(draft.placement_problems(32).len(), 3);
+        assert_eq!(
+            draft.place_nearest(second, original).unwrap_err().downcast_ref::<PlacementError>(),
+            Some(&PlacementError::InvalidNeighbors),
+        );
+        assert_eq!(
+            draft.place_checked(second, original, original, true, &registry).unwrap_err().downcast_ref::<PlacementError>(),
+            Some(&PlacementError::InvalidNeighbors),
+        );
+
+        let proposed = Placement { col: 2, ..original };
+        assert!(draft.place_checked(second, original, proposed, false, &registry)
+            .unwrap_err().to_string().contains("overlaps"));
+        assert_eq!(Placement::from(&draft.slots()[2].slot), original);
+        draft.remove(second).unwrap();
+        assert_eq!(draft.placement_problems(32), [DashboardPlacementProblem::Overlap {
+            first: origin, second: first, row: 0, col: 0,
+        }]);
+        assert!(matches!(draft.save(|| true), Err(SaveError::Invalid(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), source);
+        assert!(draft.place_checked(first, original, Placement { row: 1, ..original }, false, &registry)
+            .unwrap().changed());
+        assert!(draft.placement_problems(32).is_empty());
+        let third = draft.add_default_slot().unwrap();
+        assert_eq!(draft.place_checked(third, original, original, true, &registry).unwrap(),
+            PlacementOutcome::Snapped { changed: true });
+        assert!(draft.placement_problems(32).is_empty());
+        draft.save(|| true).unwrap();
+    }
 
     #[test]
     fn dashboard_durable_baseline_receipt_ignores_unsaved_draft_but_refuses_old_bytes() {

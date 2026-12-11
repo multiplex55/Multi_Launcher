@@ -8,6 +8,12 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### Dashboard Editor Add, Overflow and native body with Timer completions
+
+The locked launcher `26CD598A3A5C598C8F6DCCC2BD6A3DF714470B1F7A9B7229AEF5379772570CBA` linked in 9m 03s. The earlier grouped build was stopped before link when stock interaction clarified repeated Add scroll and placement admission. Corrected Windows Nextest `e949ddd0-5f6a-425e-ba1e-9000a20a982a` passed 12 of 12 with exit 0 after the 26m 16s grouped test build. It covered exact Add and conflict repair, numeric controls and disclosure, Timer queue and stale pause/resume, and the Timer Finished capability transition. That suite also covered the developing Settings Search anchor bookkeeping. The paired native Settings Search replay found a real scroll-anchor failure, and its source remains for the next checkpoint.
+
+Actual paired Windows replay verified clean Save, direct Add on empty and occupied layouts, named conflict feedback, pointer Overflow reversion, thumb drag, 982 × 752 native window bounds and Dock. Both Timer modes matched the stock completion routing from saved startup settings. Stock inline placement created a fallback ID that GPUI omitted. The exact ID, Settings Search reveal, live `completion_dialog` control, Timers Properties and visual residuals remain open. [Paired captures and readback](evidence/visual/dashboard/README.md#paired-add-slot-overflow-native-body-and-timer-completions)
+
 ### Dashboard Editor numeric placement and Widget menu
 
 The locked Windows launcher `3A5A04822AB50537726B9294A1ADBBF22621B42C434A6938E06CE13D1FE79CCC` built in 10m 56s. Corrected Windows Nextest `1d953fdd-dd75-4559-acad-3e2052592edb` passed 14 of 14 with exit 0 after the grouped 25m 50s test build. It included checked grid repair, numeric syntax and bounds, disclosure, metadata, Compact, Split and Preview regressions. Paired Windows replay verified edge clamping, blocked Save after shrink, direct GPUI Save of a pending repair, matched canonical layout and opaque readback, focused numeric rehosting and the bounded Widget menu. Stock pointer scrubbing and exact conflict presentation remain open. [Paired captures](evidence/visual/dashboard/README.md#paired-numeric-placement-and-bounded-widget-menu)

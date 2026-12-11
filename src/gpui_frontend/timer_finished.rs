@@ -32,32 +32,23 @@ struct FocusOrigin {
 #[derive(Default)]
 pub(super) struct State {
     current: Option<Alert>,
-    pending: Option<String>,
+    capability_enabled: bool,
     revision: u64,
     focus: Option<FocusHandle>,
     focus_origin: Option<FocusOrigin>,
 }
 
 impl State {
-    /// Store only the newest finished item from the drained batch. Disabled
-    /// capability keeps it pending without replacing a currently visible
-    /// alert, matching the stock dialog's dismiss-and-reenable behavior.
-    pub(super) fn receive_batch(&mut self, messages: Vec<String>, enabled: bool) {
-        let Some(message) = messages.into_iter().last() else {
-            return;
-        };
-        if enabled {
-            self.pending = None;
+    /// Store only the newest finished item from the drained batch.
+    pub(super) fn receive_batch(&mut self, mut messages: Vec<String>) {
+        if let Some(message) = messages.pop() {
             self.present(message);
-        } else {
-            self.pending = Some(message);
         }
     }
 
-    pub(super) fn sync_capability(&mut self, enabled: bool) {
-        if enabled && let Some(message) = self.pending.take() {
-            self.present(message);
-        }
+    pub(super) fn capability_reenabled(&mut self, enabled: bool) -> bool {
+        let previous = std::mem::replace(&mut self.capability_enabled, enabled);
+        enabled && !previous
     }
 
     fn present(&mut self, message: String) {
@@ -205,17 +196,23 @@ fn restore_focus_after_dismiss(
     }
 }
 
+impl RootWindow {
+    pub(super) fn timer_completion_dialog_enabled(&self) -> bool {
+        multi_launcher::settings::provider_capability_enabled(
+            self.enabled_capabilities.as_ref(), "timer", "completion_dialog",
+        )
+    }
+}
+
 pub(super) fn sync_floating_mount(
     root: &mut RootWindow,
     window: &Window,
     cx: &mut Context<RootWindow>,
 ) {
-    let enabled = multi_launcher::settings::provider_capability_enabled(
-        root.enabled_capabilities.as_ref(),
-        "timer",
-        "completion_dialog",
-    );
-    root.timer_finished.sync_capability(enabled);
+    let enabled = root.timer_completion_dialog_enabled();
+    if root.timer_finished.capability_reenabled(enabled) {
+        root.timer_wake.notify();
+    }
     if !root.timer_finished.owns_focus(window, cx) {
         let focus_origin = capture_focus_origin(root, window, cx);
         root.timer_finished.update_focus_origin(focus_origin);
@@ -501,11 +498,11 @@ mod tests {
     #[test]
     fn timer_finished_coalesces_batch_and_rejects_stale_dismiss() {
         let mut state = State::default();
-        state.receive_batch(vec!["one".into(), "latest in batch".into()], true);
+        state.receive_batch(vec!["one".into(), "latest in batch".into()]);
         let (first_revision, first_message, _) = state.current().unwrap();
         assert_eq!(first_message, "latest in batch");
 
-        state.receive_batch(vec!["replacement".into()], true);
+        state.receive_batch(vec!["replacement".into()]);
         let (replacement_revision, replacement_message, _) = state.current().unwrap();
         assert!(replacement_revision > first_revision);
         assert_eq!(replacement_message, "replacement");
@@ -516,21 +513,26 @@ mod tests {
     }
 
     #[test]
-    fn disabled_capability_retains_latest_pending_and_keeps_current_alert_dismissible() {
+    fn timer_finished_capability_reenable_requests_a_drain_without_replacing_current_alert() {
         let mut state = State::default();
-        state.receive_batch(vec!["currently displayed".into()], true);
+        assert!(state.capability_reenabled(true));
+        assert!(!state.capability_reenabled(true));
+        state.receive_batch(vec!["currently displayed".into()]);
         let (displayed_revision, _, _) = state.current().unwrap();
 
-        state.receive_batch(vec!["pending old".into(), "pending latest".into()], false);
+        assert!(!state.capability_reenabled(false));
         let (current_revision, current_message, _) = state.current().unwrap();
         assert_eq!(current_revision, displayed_revision);
         assert_eq!(current_message, "currently displayed");
         assert!(state.dismiss(displayed_revision));
         assert!(state.current().is_none());
 
-        state.sync_capability(false);
+        assert!(!state.capability_reenabled(false));
         assert!(state.current().is_none());
-        state.sync_capability(true);
+        assert!(state.capability_reenabled(true));
+        assert!(!state.capability_reenabled(true));
+        assert!(state.current().is_none());
+        state.receive_batch(vec!["pending old".into(), "pending latest".into()]);
         let (reenabled_revision, message, _) = state.current().unwrap();
         assert!(reenabled_revision > displayed_revision);
         assert_eq!(message, "pending latest");

@@ -9,10 +9,33 @@ pub(super) struct LabelField {
     pub(super) input: Entity<InputState>,
     pub(super) mount: utility_mount::MountReceipt,
     base: String,
-    widget_focus: FocusHandle,
-    widget_opening: Rc<RefCell<Option<MenuOpening>>>,
-    widget_epoch: Rc<Cell<u64>>,
+    widget_menu: MenuState,
+    overflow_menu: MenuState,
     _subscription: Subscription,
+}
+
+struct MenuState {
+    focus: FocusHandle,
+    opening: Rc<RefCell<Option<MenuOpening>>>,
+    epoch: Rc<Cell<u64>>,
+}
+
+impl MenuState {
+    fn new(focus: FocusHandle) -> Self {
+        Self { focus, opening: Default::default(), epoch: Default::default() }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuKind { Widget, Overflow }
+
+impl LabelField {
+    fn menu(&self, kind: MenuKind) -> &MenuState {
+        match kind {
+            MenuKind::Widget => &self.widget_menu,
+            MenuKind::Overflow => &self.overflow_menu,
+        }
+    }
 }
 
 pub(super) type LabelReceipt = HashMap<SlotToken, (Entity<InputState>, SharedString)>;
@@ -100,9 +123,8 @@ impl Editor {
                 input,
                 mount,
                 base,
-                widget_focus: cx.focus_handle(),
-                widget_opening: Default::default(),
-                widget_epoch: Default::default(),
+                widget_menu: MenuState::new(cx.focus_handle()),
+                overflow_menu: MenuState::new(cx.focus_handle()),
                 _subscription: subscription,
             },
         );
@@ -272,26 +294,44 @@ impl Editor {
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.slot_choice_control(token, MenuKind::Widget, disabled, cx)
+    }
+
+    pub(super) fn slot_overflow_control(
+        &self, token: SlotToken, disabled: bool, cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.slot_choice_control(token, MenuKind::Overflow, disabled, cx)
+    }
+
+    fn slot_choice_control(
+        &self, token: SlotToken, kind: MenuKind, disabled: bool, cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let field = self
             .slot_labels
             .get(&token)
             .filter(|field| self.mount_is_current(&field.mount))?;
         let (expected, label) = self.slot_metadata(token)?;
-        let widget = expected.widget.clone();
+        let (id, accessible, caption, names, width) = match kind {
+            MenuKind::Widget => ("dashboard-slot-widget-type", "Widget type", expected.widget.clone(),
+                WidgetRegistry::with_defaults().names(), 160.),
+            MenuKind::Overflow => ("dashboard-slot-overflow", "Overflow policy", expected.overflow.as_str().to_owned(),
+                ["scroll", "clip", "auto"].map(str::to_owned).to_vec(), 100.),
+        };
+        let state = field.menu(kind);
         let receipt = WidgetMenuReceipt {
             editor: cx.weak_entity(),
             token,
             mount: self.mount.clone(),
             revision: self.revision,
             input: field.input.clone(),
-            trigger: field.widget_focus.clone(),
+            trigger: state.focus.clone(),
+            kind,
             expected,
             label,
         };
-        let names = WidgetRegistry::with_defaults().names();
-        let opening_state = field.widget_opening.clone();
+        let opening_state = state.opening.clone();
         let menu_state = opening_state.clone();
-        let epoch = field.widget_epoch.clone();
+        let epoch = state.epoch.clone();
         let open_receipt = receipt.clone();
         let pressed_receipt = receipt.clone();
         Some(
@@ -308,14 +348,14 @@ impl Editor {
                     }
                 })
                 .child(
-                    Button::new("dashboard-slot-widget-type")
+                    Button::new(id)
                         .small()
                         .h(px(28.))
-                        .w(px(160.))
+                        .w(px(width))
                         .disabled(disabled)
-                        .track_focus(&field.widget_focus)
+                        .track_focus(&state.focus)
                         .tab_stop(true)
-                        .accessibility_label("Widget type")
+                        .accessibility_label(accessible)
                         .child(
                             div()
                                 .flex()
@@ -325,15 +365,18 @@ impl Editor {
                                 .justify_between()
                                 .gap(px(3.))
                                 .child(
-                                    Label::new(widget.clone())
-                                        .id("dashboard-slot-widget-caption")
+                                    Label::new(caption.clone())
+                                        .id(format!("{id}-caption"))
                                         .text_sm()
                                         .truncate(),
                                 )
                                 .child(Icon::new(IconName::ChevronDown).size_3()),
                         )
                         .dropdown_menu(move |mut menu, _, _| {
-                    menu = menu.min_w(px(164.)).max_w(px(164.)).max_h(px(214.)).scrollable(true);
+                            menu = match kind {
+                                MenuKind::Widget => menu.min_w(px(164.)).max_w(px(164.)).max_h(px(214.)).scrollable(true),
+                                MenuKind::Overflow => menu.min_w(px(100.)).max_w(px(100.)),
+                            };
                             let Some(opening) = menu_state.borrow().clone() else {
                                 return menu;
                             };
@@ -343,7 +386,7 @@ impl Editor {
                                 let opening = opening.clone();
                                 menu = menu.item(
                                     PopupMenuItem::new(choice.clone())
-                                        .checked(*name == widget)
+                                        .checked(*name == caption)
                                         .on_click(move |_, window, cx| {
                                             let menu_focus = window.focused(cx);
                                             let receipt = receipt.clone();
@@ -360,7 +403,7 @@ impl Editor {
                             menu
                         })
                         .on_open_change(move |open, window, cx| {
-                            *opening_state.borrow_mut() = if *open {
+                            *opening_state.borrow_mut() = if *open && !window.has_active_dialog(cx) {
                                 let generation = epoch.get().wrapping_add(1);
                                 epoch.set(generation);
                                 open_receipt.editor.upgrade().and_then(|editor| {
@@ -390,6 +433,7 @@ struct WidgetMenuReceipt {
     revision: u64,
     input: Entity<InputState>,
     trigger: FocusHandle,
+    kind: MenuKind,
     expected: SlotConfig,
     label: String,
 }
@@ -409,7 +453,7 @@ impl WidgetMenuReceipt {
             && !view.rehosting
             && !view.collapsed_slots.contains(&self.token)
             && view.slot_labels.get(&self.token).is_some_and(|field| {
-                field.input == self.input && field.widget_focus == self.trigger
+                field.input == self.input && field.menu(self.kind).focus == self.trigger
             })
             && view
                 .slot_metadata(self.token)
@@ -434,7 +478,7 @@ impl WidgetMenuReceipt {
                     || !view
                         .slot_labels
                         .get(&self.token)
-                        .is_some_and(|field| field.widget_epoch.get() == opening.generation)
+                        .is_some_and(|field| field.menu(self.kind).epoch.get() == opening.generation)
                     || !opening.host.owns(view, window)
                     || opening
                         .host
@@ -470,6 +514,8 @@ impl WidgetMenuReceipt {
                 }
                 if !self.trigger.is_focused(window)
                     || !view.current(window, cx)
+                    // Stock's Overflow popup dismisses without editing the slot.
+                    || self.kind == MenuKind::Overflow
                     || choice == self.expected.widget
                 {
                     return false;

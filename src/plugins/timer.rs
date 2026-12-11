@@ -5,7 +5,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, TryLockError,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread;
@@ -96,10 +96,28 @@ pub(crate) fn detach_gpui_timer_inbox(session: [u8; 16], owned: &[u64]) {
     }
 }
 
-pub(crate) fn take_gpui_timer_messages(session: [u8; 16]) -> Vec<String> {
-    let Ok(owner) = TIMER_INBOX.lock() else { return Vec::new(); };
-    if !owner.as_ref().is_some_and(|owner| owner.session == session) { return Vec::new(); }
-    take_finished_messages()
+pub(crate) fn try_gpui_timer_messages(
+    session: [u8; 16],
+    read: super::timer_session::CompletionRead,
+) -> Option<Vec<String>> {
+    use super::timer_session::CompletionRead;
+    let owner = match TIMER_INBOX.try_lock() {
+        Ok(owner) => owner,
+        Err(TryLockError::WouldBlock) => return None,
+        Err(TryLockError::Poisoned(_)) => return Some(Vec::new()),
+    };
+    if !owner.as_ref().is_some_and(|owner| owner.session == session) {
+        return Some(Vec::new());
+    }
+    let mut messages = match FINISHED_MESSAGES.try_lock() {
+        Ok(messages) => messages,
+        Err(TryLockError::WouldBlock) => return None,
+        Err(TryLockError::Poisoned(_)) => return Some(Vec::new()),
+    };
+    Some(match read {
+        CompletionRead::Recent(limit) => messages.iter().rev().take(limit).cloned().collect(),
+        CompletionRead::Drain => std::mem::take(&mut *messages),
+    })
 }
 
 pub(crate) fn take_gpui_alarm_error(session: [u8; 16]) -> Option<String> {
@@ -1838,6 +1856,7 @@ mod tests {
 
     #[test]
     fn gpui_timer_completion_wakes_after_queue_and_drains_once() {
+        use crate::plugins::timer_session::CompletionRead;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let _owner = TEST_TIMER_INBOX_LOCK.lock().unwrap();
         let temp = tempfile::tempdir().unwrap();
@@ -1852,10 +1871,18 @@ mod tests {
             callback_wakes.fetch_add(1, Ordering::SeqCst);
         }), temp.path().join("alarms.json").to_string_lossy().into_owned()));
         queue_timer_completion("Timer finished: tea".into());
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
-        assert!(take_gpui_timer_messages([8; 16]).is_empty());
-        assert_eq!(take_gpui_timer_messages(session), ["Timer finished: tea"]);
-        assert!(take_gpui_timer_messages(session).is_empty());
+        queue_timer_completion("Timer finished: coffee".into());
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert!(try_gpui_timer_messages([8; 16], CompletionRead::Drain).unwrap().is_empty());
+        assert!(try_gpui_timer_messages([8; 16], CompletionRead::Recent(2)).unwrap().is_empty());
+        assert_eq!(try_gpui_timer_messages(session, CompletionRead::Recent(1)).unwrap(), ["Timer finished: coffee"]);
+        assert_eq!(try_gpui_timer_messages(session, CompletionRead::Recent(2)).unwrap(), ["Timer finished: coffee", "Timer finished: tea"]);
+        let locked = FINISHED_MESSAGES.lock().unwrap();
+        assert!(try_gpui_timer_messages(session, CompletionRead::Drain).is_none());
+        drop(locked);
+        assert_eq!(try_gpui_timer_messages(session, CompletionRead::Drain).unwrap(), ["Timer finished: tea", "Timer finished: coffee"]);
+        assert!(try_gpui_timer_messages(session, CompletionRead::Recent(2)).unwrap().is_empty());
+        assert!(try_gpui_timer_messages(session, CompletionRead::Drain).unwrap().is_empty());
         detach_gpui_timer_inbox(session, &[]);
         service.shutdown_checked().unwrap();
         release_gpui_timer(session);

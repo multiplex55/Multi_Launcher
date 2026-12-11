@@ -906,6 +906,18 @@ impl RootWindow {
             self.dashboard_timer_rows = rows;
         }
         let running = running_rows(&self.dashboard_timer_rows, usize::MAX);
+        let recent_timers = if self.timer_completion_dialog_enabled() {
+            Vec::new()
+        } else {
+            let limit = snapshot.slots.iter().filter_map(|slot| match &slot.widget {
+                Widget::Timers(config) if config.show_completed_recently => Some(config.count.max(1)),
+                _ => None,
+            }).max();
+            self.timer_session.as_ref().zip(limit).and_then(|(session, limit)| {
+                use multi_launcher::plugins::timer_session::CompletionRead;
+                session.try_completion_messages(CompletionRead::Recent(limit))
+            }).unwrap_or_default()
+        };
         if has_timers && !running.is_empty() && self.root_visibility.visible.load(Ordering::Acquire)
         {
             self.dashboard_tick(cx);
@@ -1034,13 +1046,17 @@ impl RootWindow {
                 Widget::Timers(config) => {
                     let identity = slot.identity.clone();
                     let generation = snapshot.generation;
+                    let heading = match &identity {
+                        SlotIdentity::Id { id, .. } => id.clone(),
+                        SlotIdentity::Position { widget, row, col, .. } => format!("{widget} ({row}, {col})"),
+                    };
                     card =
                         card.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(Label::new("Active Timers"))
+                                .child(Label::new(heading).text_size(px(metrics.heading_text_size)))
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "dashboard-new-timer-{slot_index}"
@@ -1084,6 +1100,15 @@ impl RootWindow {
                                     timer.id
                                 )),
                             ));
+                    }
+                    if config.show_completed_recently && !recent_timers.is_empty() {
+                        card = card.child(
+                            div().flex().flex_col().gap_1().border_t_1().border_color(border).pt_1()
+                                .child(Label::new("Recently completed"))
+                                .children(recent_timers.iter().take(config.count).enumerate().map(|(index, message)| {
+                                    Label::new(message.clone()).text_size(px(metrics.small_text_size)).id(SharedString::from(format!("dashboard-timer-completed-{slot_index}-{index}")))
+                                })),
+                        );
                     }
                 }
                 Widget::QuickTools { config, actions } => {
