@@ -4,6 +4,7 @@ pub(super) use multi_launcher::gui::mkmacro_dialog::Selection;
 use multi_launcher::mkmacro::editor_mutation::{
     MutationError, delete_selection, duplicate_selection, move_selection,
 };
+use multi_launcher::mkmacro::runtime::RuntimeState;
 use std::collections::BTreeSet;
 
 pub(super) const STEP_EDIT_WIDTH: f32 = 48.;
@@ -11,6 +12,7 @@ pub(super) const STEP_EDIT_GAP: f32 = 8.;
 
 #[derive(Clone, Copy)]
 pub(super) enum StepColumn {
+    Breakpoint,
     Number,
     Enabled,
     Action,
@@ -21,7 +23,8 @@ pub(super) enum StepColumn {
 }
 
 impl StepColumn {
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
+        Self::Breakpoint,
         Self::Number,
         Self::Enabled,
         Self::Action,
@@ -33,12 +36,13 @@ impl StepColumn {
 
     pub(super) fn size_cell<T: Styled>(self, cell: T) -> T {
         match self {
-            // The seven column minima, their gaps and Edit use 409px.
-            Self::Action => cell.w(px(94.)).min_w(px(46.)),
-            Self::Detail => cell.flex_1().min_w(px(40.)).max_w(px(190.)),
-            Self::Status => cell.w(px(74.)).min_w(px(49.)),
-            Self::Number => cell.w(px(28.)).flex_shrink_0(),
-            Self::Enabled => cell.w(px(59.)).flex_shrink_0(),
+            // The eight column minima, their gaps and Edit use 409px.
+            Self::Breakpoint => cell.w(px(26.)).flex_shrink_0(),
+            Self::Action => cell.w(px(94.)).min_w(px(40.)),
+            Self::Detail => cell.flex_1().min_w(px(32.)).max_w(px(190.)),
+            Self::Status => cell.w(px(74.)).min_w(px(41.)),
+            Self::Number => cell.w(px(24.)).flex_shrink_0(),
+            Self::Enabled => cell.w(px(55.)).flex_shrink_0(),
             Self::Repeat => cell.w(px(50.)).flex_shrink_0(),
             Self::Delay => cell.w(px(57.)).flex_shrink_0(),
         }
@@ -99,6 +103,8 @@ enum RowCommand {
     InsertAbove,
     InsertBelow,
     Duplicate,
+    ToggleEnabled,
+    ToggleBreakpoint,
     MoveUp,
     MoveDown,
     Delete,
@@ -174,6 +180,23 @@ pub(super) fn flat_step_rows(steps: &[MkStep]) -> bool {
         .all(|step| step.id != 0 && ids.insert(step.id) && step.action.block_marker().is_none())
 }
 
+pub(super) fn breakpoint_edit_locked(state: Option<RuntimeState>) -> bool {
+    matches!(state, Some(RuntimeState::Running | RuntimeState::Paused | RuntimeState::Stopping))
+}
+
+fn toggle_breakpoint_by_id(steps: &mut [MkStep], step_id: u64) -> bool {
+    if step_id == 0 {
+        return false;
+    }
+    let mut matches = steps.iter_mut().filter(|step| step.id == step_id);
+    let Some(step) = matches.next() else { return false; };
+    if matches.next().is_some() {
+        return false;
+    }
+    step.breakpoint = !step.breakpoint;
+    true
+}
+
 fn command_availability(
     command: RowCommand,
     steps: &[MkStep],
@@ -188,7 +211,8 @@ fn command_availability(
             .windows(2)
             .any(|pair| selected.contains(&pair[0].id) && !selected.contains(&pair[1].id)),
         RowCommand::Edit => action_draft::Kind::of(&steps[index].action).is_some(),
-        RowCommand::InsertAbove | RowCommand::InsertBelow => true,
+        RowCommand::ToggleEnabled => steps[index].action.can_be_disabled(),
+        RowCommand::InsertAbove | RowCommand::InsertBelow | RowCommand::ToggleBreakpoint => true,
         RowCommand::Duplicate | RowCommand::Delete => !selected.is_empty(),
     }
 }
@@ -238,7 +262,39 @@ fn mutate_context_row(
         document.macros[macro_index].steps.insert(index, inserted);
         return Ok(());
     }
-    mutate_rows(&mut document.macros[macro_index].steps, selection, command)
+    let steps = &mut document.macros[macro_index].steps;
+    if command == RowCommand::ToggleEnabled {
+        return toggle_selected_steps(steps, &selection.ids, clicked);
+    }
+    mutate_rows(steps, selection, command)
+}
+
+fn toggle_selected_steps(
+    steps: &mut [MkStep],
+    selected: &BTreeSet<u64>,
+    clicked: u64,
+) -> Result<(), MutationError> {
+    let Some(clicked_step) = steps.iter().find(|step| step.id == clicked) else {
+        return Err(MutationError::MissingStep(clicked));
+    };
+    if !selected.contains(&clicked) || !clicked_step.action.can_be_disabled() {
+        return Ok(());
+    }
+    let mut current = BTreeSet::new();
+    for step in steps.iter() {
+        if !current.insert(step.id) {
+            return Err(MutationError::DuplicateId(step.id));
+        }
+    }
+    if let Some(id) = selected.difference(&current).next() {
+        return Err(MutationError::MissingStep(*id));
+    }
+    for step in steps {
+        if selected.contains(&step.id) && step.action.can_be_disabled() {
+            step.enabled = !step.enabled;
+        }
+    }
+    Ok(())
 }
 
 fn mutate_rows(
@@ -259,7 +315,11 @@ fn mutate_rows(
             move_selection(steps, &selection.ids, command == RowCommand::MoveDown)?;
         }
         RowCommand::Delete => selection.replace(delete_selection(steps, &selection.ids)?),
-        RowCommand::Edit | RowCommand::InsertAbove | RowCommand::InsertBelow => {}
+        RowCommand::Edit
+        | RowCommand::InsertAbove
+        | RowCommand::InsertBelow
+        | RowCommand::ToggleEnabled
+        | RowCommand::ToggleBreakpoint => {}
     }
     Ok(())
 }
@@ -322,17 +382,25 @@ impl Manager {
         }
     }
 
+    fn row_host_current(
+        &self,
+        receipt: &RowReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        receipt.matches(self.selected, &self.step_table_epoch, &self.mount)
+            && self.live(&receipt.mount, window)
+            && self.authoring_unblocked()
+            && !window.has_active_dialog(cx)
+    }
+
     fn admitted_row(
         &self,
         receipt: &RowReceipt,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<usize> {
-        if !receipt.matches(self.selected, &self.step_table_epoch, &self.mount)
-            || !self.live(&receipt.mount, window)
-            || !self.authoring_unblocked()
-            || window.has_active_dialog(cx)
-        {
+        if !self.row_host_current(receipt, window, cx) {
             return None;
         }
         let item = self.selected()?;
@@ -362,6 +430,79 @@ impl Manager {
         true
     }
 
+    fn breakpoints_runtime_locked(&self, cx: &App) -> bool {
+        breakpoint_edit_locked(self.root.upgrade().and_then(|root| {
+            root.read(cx).mkmacro_playback.snapshot().map(|snapshot| snapshot.state)
+        }))
+    }
+
+    fn toggle_row_breakpoint(
+        &mut self,
+        receipt: &RowReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.row_host_current(receipt, window, cx)
+            || self.field_host != window.window_handle().window_id()
+            || !window.is_window_active()
+            || window.has_active_prompt()
+            || self.breakpoints_runtime_locked(cx)
+        {
+            return false;
+        }
+        let changed = self.selected_mut().is_some_and(|item| {
+            toggle_breakpoint_by_id(&mut item.steps, receipt.key.1)
+        });
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    fn breakpoint_cell(
+        &self,
+        receipt: &RowReceipt,
+        set: bool,
+        locked: bool,
+        runtime_locked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let receipt = receipt.clone();
+        let tooltip = if runtime_locked {
+            "Stop the current playback before changing breakpoints."
+        } else {
+            "Breakpoint
+Pauses before this step during Debug runs.
+Normal Run and macro hotkeys ignore breakpoints."
+        };
+        let caption = if set { "Remove Breakpoint" } else { "Set Breakpoint" };
+        let color = if set { gpui::rgb(0xef5350) } else { gpui::rgb(0xa0a0a0) };
+        StepColumn::Breakpoint
+            .size_cell(div().id("mkmacro-breakpoint-cell"))
+            .tooltip(move |_, cx| {
+                cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip)).into()
+            })
+            .child(
+                Button::new("mkmacro-step-breakpoint")
+                    .ghost()
+                    .small()
+                    .w(px(26.))
+                    .h(px(26.))
+                    .px(px(0.))
+                    .accessibility_label(caption)
+                    .tab_stop(!locked && !runtime_locked)
+                    .disabled(locked || runtime_locked)
+                    .child(Label::new(if set { "●" } else { "○" })
+                        .id("mkmacro-step-breakpoint-glyph")
+                        .text_size(px(13.))
+                        .text_color(color))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.toggle_row_breakpoint(&receipt, window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn run_row_command(
         &mut self,
         receipt: &RowReceipt,
@@ -369,6 +510,9 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if command == RowCommand::ToggleBreakpoint {
+            return self.toggle_row_breakpoint(receipt, window, cx);
+        }
         if !self.step_selection.ids.contains(&receipt.key.1) || self.preserves_numeric_text(cx) {
             return false;
         }
@@ -460,24 +604,36 @@ impl Manager {
                     Some((
                         view.step_selection_epoch.clone(),
                         command_availability(RowCommand::Edit, steps, index, selected),
+                        !view.breakpoints_runtime_locked(cx),
+                        if steps[index].enabled {
+                            "Disable"
+                        } else {
+                            "Enable"
+                        },
+                        command_availability(RowCommand::ToggleEnabled, steps, index, selected),
                         command_availability(RowCommand::MoveUp, steps, index, selected),
                         command_availability(RowCommand::MoveDown, steps, index, selected),
                     ))
                 })
                 .ok()
                 .flatten();
-            let Some((epoch, edit, move_up, move_down)) = admitted else {
+            let Some((epoch, edit, breakpoint, toggle_label, toggle, move_up, move_down)) = admitted else {
                 return menu;
             };
             for (label, command, enabled) in [
                 ("Edit", RowCommand::Edit, edit),
+                ("Toggle Breakpoint", RowCommand::ToggleBreakpoint, breakpoint),
                 ("Insert Above", RowCommand::InsertAbove, true),
                 ("Insert Below", RowCommand::InsertBelow, true),
                 ("Duplicate", RowCommand::Duplicate, true),
+                (toggle_label, RowCommand::ToggleEnabled, toggle),
                 ("Move Up", RowCommand::MoveUp, move_up),
                 ("Move Down", RowCommand::MoveDown, move_down),
                 ("Delete", RowCommand::Delete, true),
             ] {
+                if command == RowCommand::ToggleBreakpoint {
+                    menu = menu.separator();
+                }
                 let epoch = epoch.clone();
                 let owner = owner.clone();
                 let receipt = receipt.clone();
@@ -552,6 +708,7 @@ impl Manager {
         status: &str,
         locked: bool,
         flat: bool,
+        breakpoints_locked: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = (owner, step.id);
@@ -600,11 +757,12 @@ impl Manager {
             .min_w(px(0.))
             .items_center()
             .gap_1()
+            .child(self.breakpoint_cell(&receipt, step.breakpoint, locked, breakpoints_locked, cx))
             .child(number)
             .child(
                 StepColumn::Enabled
                     .size_cell(div())
-                    .child(self.step_enabled(key, step.enabled, locked, cx)),
+                    .child(self.step_enabled(key, step, locked, cx)),
             )
             .child(action)
             .child(detail);
@@ -893,12 +1051,14 @@ impl Manager {
     pub(super) fn step_enabled(
         &self,
         key: RowId,
-        enabled: bool,
+        step: &MkStep,
         locked: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let owner = cx.weak_entity();
-        let mount = self.mount.clone();
+        let receipt = self.step_row_receipt(key);
+        let enabled = step.enabled;
+        let eligible = step.action.can_be_disabled();
         let theme = cx.theme();
         let indicator = CheckboxIndicator::new()
             .checked(enabled)
@@ -916,17 +1076,22 @@ impl Manager {
             .child(if enabled { "✓" } else { "" });
         Checkbox::new("mkmacro-step-enabled")
             .checked(enabled)
-            .disabled(locked)
+            .disabled(locked || !eligible)
             .accessibility_label("Step enabled")
             .child(indicator)
             .on_change(move |state, _, window, app| {
                 let _ = owner.update(app, |view, cx| {
-                    if view.live(&mount, window)
+                    if receipt.matches(view.selected, &view.step_table_epoch, &view.mount)
+                        && view.live(&receipt.mount, window)
                         && view.authoring_unblocked()
-                        && view.selected == Some(key.0)
+                        && !window.has_active_dialog(cx)
                         && let Some(step) = exact_step(&mut view.draft, view.selected, key)
+                        && step.action.can_be_disabled()
+                        && step.enabled == enabled
+                        && step.enabled != (state == CheckboxState::Checked)
                     {
                         step.enabled = state == CheckboxState::Checked;
+                        view.step_table_epoch = Arc::new(());
                         cx.notify();
                     }
                 });
@@ -1037,6 +1202,31 @@ mod tests {
     }
 
     #[test]
+    fn mkmacro_breakpoint_edits_single_stable_row_and_locks_active_runtime_states() {
+        use super::{RuntimeState, breakpoint_edit_locked, toggle_breakpoint_by_id};
+        let mut steps = [row(25), row(7), row(13)];
+        let before = steps.clone();
+        assert!(toggle_breakpoint_by_id(&mut steps, 7));
+        assert_eq!(steps[0], before[0]);
+        assert_eq!(steps[2], before[2]);
+        let mut toggled = before[1].clone();
+        toggled.breakpoint = !toggled.breakpoint;
+        assert_eq!(steps[1], toggled);
+        assert!(!toggle_breakpoint_by_id(&mut steps, 400));
+        steps[0].id = 7;
+        let duplicated = steps.clone();
+        assert!(!toggle_breakpoint_by_id(&mut steps, 7));
+        assert_eq!(steps, duplicated);
+        for state in [RuntimeState::Running, RuntimeState::Paused, RuntimeState::Stopping] {
+            assert!(breakpoint_edit_locked(Some(state)));
+        }
+        for state in [RuntimeState::Idle, RuntimeState::Stopped, RuntimeState::Completed, RuntimeState::Failed] {
+            assert!(!breakpoint_edit_locked(Some(state)));
+        }
+        assert!(!breakpoint_edit_locked(None));
+    }
+
+    #[test]
     fn mkmacro_context_inserts_stock_delay_beside_clicked_row_without_replacing_selection() {
         use super::{
             MkAction, MkMacroDocument, MutationError, RowCommand as Command, Selection,
@@ -1098,6 +1288,53 @@ mod tests {
         ));
         assert_eq!(document, before);
         assert_eq!(selection.ids, expected.ids);
+    }
+
+    #[test]
+    fn mkmacro_context_toggle_inverts_each_eligible_selected_step() {
+        use super::{MutationError, toggle_selected_steps};
+        let mut steps = vec![
+            MkStep {
+                enabled: true,
+                ..row(11)
+            },
+            row(22),
+            MkStep {
+                enabled: true,
+                action: MkAction::EndIf,
+                ..row(33)
+            },
+            row(44),
+        ];
+        let selected = [11, 22, 33].into();
+        let original = steps.clone();
+        assert!(toggle_selected_steps(&mut steps, &selected, 33).is_ok());
+        assert_eq!(steps, original);
+        assert!(matches!(
+            toggle_selected_steps(&mut steps, &selected, 99),
+            Err(MutationError::MissingStep(99))
+        ));
+        assert!(matches!(
+            toggle_selected_steps(&mut steps, &[11, 99].into(), 11),
+            Err(MutationError::MissingStep(99))
+        ));
+        assert_eq!(steps, original);
+        toggle_selected_steps(&mut steps, &selected, 11).unwrap();
+        assert_eq!(
+            steps,
+            [
+                MkStep {
+                    enabled: false,
+                    ..original[0].clone()
+                },
+                MkStep {
+                    enabled: true,
+                    ..original[1].clone()
+                },
+                original[2].clone(),
+                original[3].clone(),
+            ]
+        );
     }
 
     #[test]

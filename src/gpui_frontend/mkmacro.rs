@@ -1450,14 +1450,27 @@ impl Manager {
                 ))
                 .into_any_element();
         };
-        let cells = |id: ElementId, values: [String; 7]| {
+        let cells = |id: ElementId, values: [String; 8]| {
             let mut row = div().id(id).flex().items_center().gap_1();
             for (column, value) in step_fields::StepColumn::ALL.into_iter().zip(values) {
+                let heading = SharedString::from(value);
+                let tooltip = heading.clone();
                 row = row.child(
                     column
-                        .size_cell(div())
+                        .size_cell(div().id(("mkmacro-step-heading", column as u64)))
                         .overflow_hidden()
-                        .child(Label::new(value).id(("mkmacro-step-cell", column as u64))),
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()))
+                                .into()
+                        })
+                        .child(
+                            Label::new(heading)
+                                .id(("mkmacro-step-cell", column as u64))
+                                .text_size(px(13.))
+                                .w_full()
+                                .min_w(px(0.))
+                                .truncate(),
+                        ),
                 );
             }
             row.w_full().pr(px(step_fields::STEP_EDIT_WIDTH + step_fields::STEP_EDIT_GAP))
@@ -1466,8 +1479,9 @@ impl Manager {
         let snapshot = self
             .root
             .upgrade()
-            .and_then(|root| root.read(cx).mkmacro_playback.snapshot())
-            .filter(|snapshot| snapshot.macro_id == Some(item.id));
+            .and_then(|root| root.read(cx).mkmacro_playback.snapshot());
+        let breakpoints_locked = step_fields::breakpoint_edit_locked(snapshot.as_ref().map(|snapshot| snapshot.state));
+        let snapshot = snapshot.filter(|snapshot| snapshot.macro_id == Some(item.id));
         let properties = properties
             .child(self.identity_properties(item, locked, cx))
             .when(self.property_presentation.show_sections(), |area| {
@@ -1489,7 +1503,7 @@ impl Manager {
                 cells(
                     "mkmacro-step-columns".into(),
                     [
-                        "#", "Enabled", "Action", "Details", "Repeat", "Delay", "Status",
+                        "●", "#", "Enabled", "Action", "Details", "Repeat", "Delay", "Status",
                     ]
                     .map(str::to_owned),
                 )
@@ -1596,7 +1610,7 @@ impl Manager {
                 format!("{} — ", step.metadata.label)
             };
             let text = format!("{annotations}{label}{text}");
-            let row = self.step_row(item.id, step, index, kind, text, status, locked, flat, cx);
+            let row = self.step_row(item.id, step, index, kind, text, status, locked, flat, breakpoints_locked, cx);
             let id = step.id;
             rows = rows.child(
                 div()
