@@ -5,6 +5,7 @@ use floating_workspace::{
 
 mod native;
 mod position_picker;
+mod window_picker;
 pub(in crate::gpui_frontend) use native::{ChildHosts, NativeChild};
 
 pub(in crate::gpui_frontend) const CATALOG_KEY: FloatingWindowKey =
@@ -95,6 +96,7 @@ pub(in crate::gpui_frontend) struct Pane {
     click_matcher_observers: Vec<Subscription>,
     editor: Option<Editor>,
     position_picker: Option<position_picker::PositionPicker>,
+    window_picker: Option<Entity<window_picker::Picker>>,
     rehost_button_bounds: Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     attached_frame_bounds: Rc<std::cell::Cell<Option<(MountIdentity, gpui::Bounds<gpui::Pixels>)>>>,
 }
@@ -206,6 +208,7 @@ impl Pane {
             click_matcher_observers: Vec::new(),
             editor: None,
             position_picker: None,
+            window_picker: None,
             rehost_button_bounds: Rc::default(),
             attached_frame_bounds: Rc::default(),
         }
@@ -661,6 +664,10 @@ impl Pane {
     }
 
     fn interactive(&self, cx: &App) -> bool {
+        self.window_picker.is_none() && self.picker_parent_interactive(cx)
+    }
+
+    fn picker_parent_interactive(&self, cx: &App) -> bool {
         !self.rehosting
             && self.manager.upgrade().is_some_and(|owner| {
                 let owner = owner.read(cx);
@@ -1120,7 +1127,9 @@ impl Pane {
             self.coordinate_target_choices(target, enabled, CoordinateSelector::Click, cx)
         };
         let matcher = (target == ClickTarget::MatchedWindow)
-            .then(|| Self::click_matcher_fields(fields, enabled));
+            .then(|| div().flex().flex_col().gap_1()
+                .child(Self::click_matcher_fields(fields, enabled))
+                .child(self.window_picker_trigger(position_picker::PositionSlot::Click, enabled, cx)));
         let point = matches!(
             target,
             ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow
@@ -1195,7 +1204,9 @@ impl Pane {
         let selector =
             selector.unwrap_or_else(|| self.coordinate_target_choices(target, enabled, CoordinateSelector::Move, cx));
         let matcher = (target == ClickTarget::MatchedWindow)
-            .then(|| Self::click_matcher_fields(fields, enabled));
+            .then(|| div().flex().flex_col().gap_1()
+                .child(Self::click_matcher_fields(fields, enabled))
+                .child(self.window_picker_trigger(position_picker::PositionSlot::Move, enabled, cx)));
         let point = matches!(
             target,
             ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow
@@ -1302,7 +1313,8 @@ impl Pane {
                     .id("mkmacro-drag-current-position"));
             }
             if target == ClickTarget::MatchedWindow {
-                row = row.child(Self::click_matcher_fields(values, enabled));
+                row = row.child(Self::click_matcher_fields(values, enabled))
+                    .child(self.window_picker_trigger(position_picker::PositionSlot::Drag(endpoint), enabled, cx));
             }
             if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow) {
                 row = row.child(Self::click_point_fields(values, enabled));

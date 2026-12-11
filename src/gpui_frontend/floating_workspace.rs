@@ -53,6 +53,7 @@ pub(super) enum FloatingWindowKey {
     MkMacro,
     MkMacroCatalog,
     MkMacroActionEditor,
+    MkMacroWindowPicker,
     FileSearch,
     FolderSize,
     FileLock,
@@ -140,7 +141,7 @@ impl FittedFloatingRect {
         self
     }
 
-    fn fit_compact_title(mut self, title: PreferredWindowSize, viewport: AppliedWindowSize) -> Self {
+    pub(super) fn fit_compact_title(mut self, title: PreferredWindowSize, viewport: AppliedWindowSize) -> Self {
         self.fitted = fit_rect(FloatingRect {
             width: title.width,
             height: title.height,
@@ -211,6 +212,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::MultiManager
                 | FloatingWindowKey::MultiManagerPaths
                 | FloatingWindowKey::FileSearch
+                | FloatingWindowKey::MkMacroWindowPicker
                 | FloatingWindowKey::CalculationPad
                 | FloatingWindowKey::Settings
                 | FloatingWindowKey::PluginEditor
@@ -281,6 +283,10 @@ impl FloatingWorkspace {
                 window.client_rect
             });
             let (x, y) = match key {
+                FloatingWindowKey::MkMacroWindowPicker => (
+                    (available.width - preferred.width).max(0.0),
+                    (available.height - preferred.height).max(0.0),
+                ),
                 FloatingWindowKey::PluginEditor => (0.0, 16.0),
                 FloatingWindowKey::MouseGestureSettings => (16.0, 16.0),
                 FloatingWindowKey::SnippetFill => (

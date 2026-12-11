@@ -6074,6 +6074,7 @@ impl RootWindow {
                     .screenshot_editors.get(&id).is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 image_crop::KEY => self.image_crop.as_ref().is_some_and(|crop| crop.mount == mount),
                 child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.mkmacro_child_mount_current(child, mount, cx),
+                floating_workspace::FloatingWindowKey::MkMacroWindowPicker => self.mkmacro_picker_mount_current(mount, cx),
                 file_search_preview::FLOATING_KEY => self
                     .attached_file_preview(cx).is_some_and(|(_, current)| current == mount),
                 diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).mount == mount),
@@ -6470,6 +6471,7 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
                     }
                 }
+                floating_workspace::FloatingWindowKey::MkMacroWindowPicker => self.focus_mkmacro_picker(None, window, cx),
                 key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => {
                     if let Some(view) = self.mkmacro_child(key, cx) {
                         view.update(cx, |view, cx| view.focus(window, cx));
@@ -6551,6 +6553,7 @@ impl RootWindow {
                 | image_crop::KEY
                 | mkmacro::CATALOG_KEY
                 | mkmacro::EDITOR_KEY
+                | floating_workspace::FloatingWindowKey::MkMacroWindowPicker
                 | file_search_preview::FLOATING_KEY
         ) && !is_zip_extractor_window(key))
             || !self.floating_workspace_mount_is_current(key, mount, cx)
@@ -6741,6 +6744,7 @@ impl RootWindow {
                     });
                 }
             }
+            floating_workspace::FloatingWindowKey::MkMacroWindowPicker => self.focus_mkmacro_picker(None, window, cx),
             key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => {
                 if let Some(view) = self.mkmacro_child(key, cx) {
                     view.update(cx, |view, cx| view.focus(window, cx));
@@ -7069,6 +7073,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
                 }
             }
+            floating_workspace::FloatingWindowKey::MkMacroWindowPicker => self.focus_mkmacro_picker(Some(payload.capture.kind), window, cx),
             key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => {
                 if let Some(view) = self.mkmacro_child(key, cx) {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
@@ -7383,6 +7388,7 @@ impl RootWindow {
                 regex_tester::floating::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, regex_tester::floating::DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::MkMacroWindowPicker => Some(self.mkmacro_picker_resize_sizes()),
             child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => {
                 let (minimum, maximum, default) = mkmacro::children::dimensions(child);
                 Some((minimum, maximum, self.floating_workspace.preferred_size(child, default)))
@@ -7549,6 +7555,7 @@ impl RootWindow {
             regex_tester::floating::KEY => self
                 .regex_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.mkmacro_child(child, cx).is_some_and(|view| view.read(cx).resize_focused(window)),
+            floating_workspace::FloatingWindowKey::MkMacroWindowPicker => self.mkmacro_picker_resize_focused(window, cx),
             file_search_preview::FLOATING_KEY => self
                 .attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).resize_focused(window)),
             diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
@@ -7763,6 +7770,7 @@ impl RootWindow {
             | image_crop::KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
+            | floating_workspace::FloatingWindowKey::MkMacroWindowPicker
             | file_search_preview::FLOATING_KEY
             | snippet_fill::KEY
             | floating_workspace::FloatingWindowKey::TimerFinished => {
@@ -7955,6 +7963,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
+            Some(floating_workspace::FloatingWindowKey::MkMacroWindowPicker) => self.focus_mkmacro_picker(None, window, cx),
             Some(key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY)) => {
                 if let Some(view) = self.mkmacro_child(key, cx) {
                     view.update(cx, |view, cx| view.focus(window, cx));
@@ -16461,6 +16470,7 @@ impl Render for RootWindow {
         let mut floating_crop_frame = image_crop::render_frame(self, cx, metrics, palette);
         let floating_mkmacro_catalog = mkmacro::children::render_frame(self, mkmacro::CATALOG_KEY, cx, metrics, palette);
         let floating_mkmacro_action = mkmacro::children::render_frame(self, mkmacro::EDITOR_KEY, cx, metrics, palette);
+        let mut floating_mkmacro_picker = self.render_mkmacro_window_picker(cx, metrics, palette);
         let floating_favorites_frame = favorites::render_current_frame(self, cx, metrics, palette);
         let floating_file_preview_frame = file_search_preview::render_current_frame(self, cx, metrics, palette);
         let mut floating_diff_frame = diff_view::render_frame(self, cx, metrics, palette);
@@ -17200,6 +17210,8 @@ impl Render for RootWindow {
             } else if key == mkmacro::CATALOG_KEY && let Some(frame) = floating_mkmacro_catalog.take() {
                 workspace = workspace.child(frame);
             } else if key == mkmacro::EDITOR_KEY && let Some(frame) = floating_mkmacro_action.take() {
+                workspace = workspace.child(frame);
+            } else if key == floating_workspace::FloatingWindowKey::MkMacroWindowPicker && let Some(frame) = floating_mkmacro_picker.take() {
                 workspace = workspace.child(frame);
             } else if key == diff_view::KEY && let Some(frame) = floating_diff_frame.take() {
                 workspace = workspace.child(frame);

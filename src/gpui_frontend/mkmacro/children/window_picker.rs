@@ -1,0 +1,1312 @@
+use super::*;
+use multi_launcher::mkmacro::{
+    MkWindowMatcher, validation::validate_window_matcher, windows::WindowCandidate,
+};
+
+const WIDTH: f32 = 720.;
+const HEIGHT: f32 = 600.;
+const TITLE_HEIGHT: f32 = 43.;
+const KEY: FloatingWindowKey = FloatingWindowKey::MkMacroWindowPicker;
+const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: WIDTH,
+    height: HEIGHT,
+};
+const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 320.,
+    height: 240.,
+};
+const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 2000.,
+    height: 1600.,
+};
+const CRITERIA: [&str; 4] = [
+    "Executable",
+    "Title contains",
+    "Regex (takes precedence over title contains)",
+    "Class",
+];
+
+#[derive(Clone, Copy)]
+enum Phase {
+    List,
+    Preview,
+}
+
+struct Destination {
+    pane: WeakEntity<Pane>,
+    pane_id: EntityId,
+    host: AnyWindowHandle,
+    mount: utility_mount::MountReceipt,
+    receipt: Receipt,
+    draft: EntityId,
+    slot: position_picker::PositionSlot,
+    fields: [Entity<InputState>; 4],
+    before: [SharedString; 4],
+}
+
+impl Destination {
+    fn current(&self, picker: EntityId, pane: &Pane, app: &App) -> bool {
+        pane.mount.is_current()
+            && pane.mount.matches(&self.mount)
+            && pane.host.window_id() == self.host.window_id()
+            && pane.receipt == self.receipt
+            && pane.picker_parent_interactive(app)
+            && pane.manager.upgrade().is_some_and(|manager| {
+                manager
+                    .read(app)
+                    .action_editor
+                    .as_ref()
+                    .is_some_and(|pane| pane.entity_id() == self.pane_id)
+            })
+            && pane.native_host.is_some_and(native_window_is_valid)
+            && pane
+                .window_picker
+                .as_ref()
+                .is_some_and(|view| view.entity_id() == picker)
+            && pane.editor.as_ref().is_some_and(|editor| {
+                let offset = self.slot.fields_start();
+                editor.comment.entity_id() == self.draft
+                    && self.slot.target(&editor.payload)
+                        == Some(action_draft::ClickTarget::MatchedWindow)
+                    && self.fields.iter().enumerate().all(|(index, field)| {
+                        editor
+                            .fields
+                            .get(offset + action_draft::CLICK_PROCESS + index)
+                            .is_some_and(|current| current.entity_id() == field.entity_id())
+                            && field.read(app).value() == self.before[index]
+                    })
+            })
+    }
+}
+
+pub(super) struct Picker {
+    destination: Destination,
+    host: AnyWindowHandle,
+    attached_host: AnyWindowHandle,
+    root: WeakEntity<RootWindow>,
+    popout: bool,
+    transition: bool,
+    focus: FocusHandle,
+    title_focus: FocusHandle,
+    resize_focus: FocusHandle,
+    window_owner: utility_mount::MountOwner,
+    window_mount: utility_mount::MountReceipt,
+    collapsed: bool,
+    focus_pending: bool,
+    focus_index: Option<usize>,
+    input: [Entity<InputState>; 5],
+    input_observers: Vec<Subscription>,
+    parent_observers: Vec<Subscription>,
+    criteria: [bool; 4],
+    phase: Phase,
+    process_path: String,
+    rows: Vec<WindowCandidate>,
+    selected: Option<usize>,
+    epoch: u64,
+    loading: bool,
+    error: Option<String>,
+    scroll: ScrollHandle,
+    preview_scroll: ScrollHandle,
+}
+
+impl Pane {
+    pub(super) fn window_picker_trigger(
+        &self,
+        slot: position_picker::PositionSlot,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        Button::new("mkmacro-choose-window")
+            .label("Choose Window…")
+            .accessibility_label("Choose Window")
+            .disabled(!enabled)
+            .on_click(
+                cx.listener(move |pane, _, window, cx| pane.open_window_picker(slot, window, cx)),
+            )
+    }
+
+    fn open_window_picker(
+        &mut self,
+        slot: position_picker::PositionSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.interactive(cx)
+            || !self.in_host(window)
+            || self.position_picker.is_some()
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || !self.native_host.is_some_and(|native| {
+                native_window_is_valid(native)
+                    && current_foreground_identity() == Some(native.identity)
+            })
+        {
+            return;
+        }
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        if slot.target(&editor.payload) != Some(action_draft::ClickTarget::MatchedWindow) {
+            return;
+        }
+        let start = slot.fields_start() + action_draft::CLICK_PROCESS;
+        let Some(fields) = editor.fields.get(start..start + 4) else {
+            return;
+        };
+        let fields = std::array::from_fn(|index| fields[index].clone());
+        let before = std::array::from_fn(|index| fields[index].read(cx).value());
+        let destination = Destination {
+            pane: cx.weak_entity(),
+            pane_id: cx.entity_id(),
+            host: self.host,
+            mount: self.mount.clone(),
+            receipt: self.receipt,
+            draft: editor.comment.entity_id(),
+            slot,
+            before,
+            fields,
+        };
+        let initial_host = self.host;
+        let root = self.root.clone();
+        let Some(attached_host) = root.upgrade().and_then(|root| root.read(cx).root_window) else {
+            return;
+        };
+        let native_parent = self.popout;
+        let window_owner = utility_mount::MountOwner::default();
+        let picker = cx.new(|cx| Picker {
+            destination,
+            host: initial_host,
+            attached_host,
+            root: root.clone(),
+            popout: false,
+            transition: false,
+            focus: cx.focus_handle(),
+            title_focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
+            window_mount: window_owner.attach(),
+            window_owner,
+            collapsed: false,
+            focus_pending: true,
+            focus_index: None,
+            input: Picker::inputs(Default::default(), window, cx),
+            input_observers: Vec::new(),
+            parent_observers: Vec::new(),
+            criteria: [true, true, false, false],
+            phase: Phase::List,
+            process_path: String::new(),
+            rows: Vec::new(),
+            selected: None,
+            epoch: 0,
+            loading: false,
+            error: None,
+            scroll: ScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
+        });
+        self.window_picker = Some(picker.clone());
+        let parent_entity = cx.entity();
+        picker.update(cx, |view, cx| {
+            view.observe_parent(&parent_entity, cx);
+            view.observe_inputs(cx);
+            view.refresh(cx);
+        });
+        window.defer(cx, move |window, app| {
+            if native_parent {
+                picker.update(app, |view, cx| view.rehost(window, cx));
+            }
+            let _ = root.update(app, |_, cx| cx.notify());
+        });
+        cx.notify();
+    }
+}
+
+impl Picker {
+    fn inputs(
+        values: [SharedString; 5],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Entity<InputState>; 5] {
+        values.map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)))
+    }
+
+    fn observe_parent(&mut self, parent: &Entity<Pane>, cx: &mut Context<Self>) {
+        self.parent_observers = vec![
+            cx.observe_release(parent, |view, _, cx| view.retire_host(cx)),
+            cx.observe(parent, |view, _, cx| {
+                if !view.parent_current(cx.entity_id(), cx) {
+                    view.retire_host(cx);
+                }
+            }),
+        ];
+    }
+
+    fn retire_host(&mut self, cx: &mut Context<Self>) {
+        if self.transition {
+            return;
+        }
+        self.transition = true;
+        let host = self.host;
+        let popout = self.popout;
+        let root = self.root.clone();
+        let parent = self.destination.pane.clone();
+        let id = cx.entity_id();
+        cx.defer(move |app| {
+            let _ = parent.update(app, |pane, cx| {
+                if pane
+                    .window_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.entity_id() == id)
+                {
+                    pane.window_picker = None;
+                    cx.notify();
+                }
+            });
+            if popout {
+                let _ = host.update(app, |_, window, _| window.remove_window());
+            }
+            let _ = root.update(app, |_, cx| cx.notify());
+        });
+    }
+
+    fn observe_inputs(&mut self, cx: &mut Context<Self>) {
+        self.input_observers = self
+            .input
+            .iter()
+            .map(|input| {
+                cx.subscribe(input, |_: &mut Self, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
+    }
+
+    fn parent_current(&self, id: EntityId, app: &App) -> bool {
+        self.destination
+            .pane
+            .upgrade()
+            .is_some_and(|pane| self.destination.current(id, pane.read(app), app))
+    }
+
+    fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        !self.transition
+            && self.host.window_id() == window.window_handle().window_id()
+            && self.parent_current(cx.entity_id(), cx)
+            && window.is_window_active()
+            && !window.has_active_dialog(cx)
+            && checked_native_window(window)
+                .ok()
+                .flatten()
+                .is_some_and(|native| {
+                    native_window_is_valid(native)
+                        && current_foreground_identity() == Some(native.identity)
+                })
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.epoch = self.epoch.wrapping_add(1);
+        let epoch = self.epoch;
+        self.selected = None;
+        self.rows.clear();
+        self.loading = true;
+        self.error = None;
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async {
+                    multi_launcher::multi_manager::win::enumerate_top_level_windows()
+                        .map(|windows| windows.into_iter().map(WindowCandidate::from).collect())
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            let _ = view.update(cx, |picker, cx| {
+                if picker.epoch != epoch || !picker.parent_current(cx.entity_id(), cx) {
+                    return;
+                }
+                picker.loading = false;
+                match result {
+                    Ok(rows) => picker.rows = rows,
+                    Err(error) => picker.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn offered(&self, index: usize, query: &str) -> Option<&WindowCandidate> {
+        let row = self.rows.get(index)?;
+        visible(row, query).then_some(row)
+    }
+
+    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.input[0].read(cx).value().to_lowercase();
+        let Some(row) = self
+            .selected
+            .and_then(|index| self.offered(index, &query))
+            .cloned()
+        else {
+            return;
+        };
+        let exe = row.executable.trim();
+        let executable = exe
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                row.process_path
+                    .trim()
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|name| !name.is_empty())
+            })
+            .unwrap_or_default()
+            .to_owned();
+        self.process_path = row.process_path;
+        let values = [executable, row.title, String::new(), row.class_name];
+        for (field, value) in self.input[1..].iter().zip(values) {
+            field.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        self.criteria = [true, true, false, false];
+        self.phase = Phase::Preview;
+        self.preview_scroll = ScrollHandle::new();
+        self.focus_index = None;
+        self.error = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn matcher(&self, app: &App) -> Result<MkWindowMatcher, String> {
+        let values = std::array::from_fn(|index| self.input[index + 1].read(app).value());
+        compose(self.criteria, &values)
+    }
+
+    fn finish(
+        &mut self,
+        matcher: Option<MkWindowMatcher>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.transition || self.host.window_id() != window.window_handle().window_id() {
+            return false;
+        }
+        let id = cx.entity_id();
+        let picker = cx.weak_entity();
+        let parent = self.destination.pane.clone();
+        let parent_host = self.destination.host;
+        let picker_host = self.host;
+        let popout = self.popout;
+        let root = self.root.clone();
+        self.transition = true;
+        window.defer(cx, move |window, app| {
+            if window.window_handle().window_id() != picker_host.window_id()
+                || !picker.upgrade().is_some_and(|picker| {
+                    let state = picker.read(app);
+                    state.transition
+                        && state.popout == popout
+                        && state.host.window_id() == picker_host.window_id()
+                })
+            {
+                return;
+            }
+            let apply = |window: &mut Window, app: &mut App| {
+                parent.update(app, |pane, cx| {
+                    let Some(view) = pane
+                        .window_picker
+                        .clone()
+                        .filter(|view| view.entity_id() == id)
+                    else {
+                        return false;
+                    };
+                    let current = view.read(cx).destination.current(id, pane, cx);
+                    let fields = view.read(cx).destination.fields.clone();
+                    pane.window_picker = None;
+                    if current {
+                        if let Some(matcher) = matcher {
+                            for (field, value) in fields.into_iter().zip([
+                                matcher.process,
+                                matcher.title,
+                                matcher.title_regex,
+                                matcher.class,
+                            ]) {
+                                field.update(cx, |input, cx| {
+                                    input.set_value(value.unwrap_or_default(), window, cx)
+                                });
+                            }
+                        }
+                        let return_field = view.read(cx).destination.slot.fields_start()
+                            + action_draft::CLICK_PROCESS;
+                        if let Some(editor) = &pane.editor {
+                            editor.fields[return_field]
+                                .focus_handle(cx)
+                                .focus(window, cx);
+                        }
+                    }
+                    cx.notify();
+                    current
+                })
+            };
+            let returned = if parent_host.window_id() == picker_host.window_id() {
+                Ok(apply(window, app))
+            } else {
+                parent_host.update(app, |_, window, app| apply(window, app))
+            };
+            let _ = root.update(app, |_, cx| cx.notify());
+            if popout {
+                window.remove_window();
+                if matches!(returned, Ok(Ok(true))) {
+                    let _ = parent_host.update(app, |_, window, _| window.activate_window());
+                }
+            }
+        });
+        true
+    }
+
+    fn transfer_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let values = std::array::from_fn(|index| self.input[index].read(cx).value());
+        let targets = Self::inputs(values, window, cx);
+        let mut receipts = Vec::with_capacity(targets.len());
+        for (source, target) in self.input.iter().zip(&targets) {
+            let receipt = source
+                .read(cx)
+                .preflight_transfer_to(target.read(cx))
+                .map_err(|_| {
+                    "Could not prepare the Window Picker input for transfer.".to_owned()
+                })?;
+            receipts.push(receipt);
+        }
+        let checked = self
+            .input
+            .iter()
+            .zip(&targets)
+            .zip(receipts)
+            .map(|((source, target), receipt)| {
+                source
+                    .read(cx)
+                    .validate_transfer_to(target.read(cx), receipt)
+                    .map_err(|_| "The Window Picker input changed during transfer.".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for ((source, target), receipt) in self.input.iter().zip(&targets).zip(checked) {
+            source
+                .update(cx, |source, cx| {
+                    target.update(cx, |target, cx| {
+                        target.apply_prevalidated_transfer_from(source, receipt, cx)
+                    })
+                })
+                .map_err(|_| "Could not transfer the Window Picker input.".to_owned())?;
+        }
+        self.input = targets;
+        self.observe_inputs(cx);
+        self.host = window.window_handle();
+        self.window_mount = self.window_owner.attach();
+        self.focus_pending = true;
+        self.transition = false;
+        cx.notify();
+        Ok(())
+    }
+
+    fn rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(window, cx) {
+            return;
+        }
+        let picker = cx.entity();
+        let id = cx.entity_id();
+        let old = self.host;
+        let attached_host = self.attached_host;
+        let root = self.root.clone();
+        let popout = self.popout;
+        self.transition = true;
+        window.defer(cx, move |_, app| {
+            if !picker.read(app).parent_current(id, app) {
+                picker.update(app, |picker, cx| {
+                    picker.transition = false;
+                    picker.retire_host(cx);
+                });
+                return;
+            }
+            if popout {
+                let mounted = attached_host.update(app, |_, window, app| {
+                    picker.update(app, |picker, cx| {
+                        picker.transfer_inputs(window, cx)?;
+                        picker.popout = false;
+                        window.activate_window();
+                        Ok::<(), String>(())
+                    })
+                });
+                let mounted = matches!(mounted, Ok(Ok(())));
+                if mounted {
+                    let _ = old.update(app, |_, window, _| window.remove_window());
+                } else {
+                    picker.update(app, |picker, cx| {
+                        picker.transition = false;
+                        picker.error = Some("Could not dock the Window Picker.".into());
+                        cx.notify();
+                    });
+                }
+            } else {
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::centered(size(px(WIDTH), px(HEIGHT)), app)),
+                    window_min_size: Some(size(px(320.), px(240.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Window Picker — 1".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let body = picker.clone();
+                let result = gpui_kit::open_window(options, app, move |window, app| {
+                    let close = body.downgrade();
+                    window.on_window_should_close(app, move |window, app| {
+                        close
+                            .update(app, |picker, cx| {
+                                if picker.host.window_id() != window.window_handle().window_id() {
+                                    return true;
+                                }
+                                picker.finish(None, window, cx);
+                                false
+                            })
+                            .unwrap_or(true)
+                    });
+                    body.update(app, |picker, cx| match picker.transfer_inputs(window, cx) {
+                        Ok(()) => picker.popout = true,
+                        Err(error) => picker.error = Some(error),
+                    });
+                    body
+                });
+                let failure = match result {
+                    Ok((host, _)) if picker.read(app).host.window_id() != host.window_id() => {
+                        let _ = host.update(app, |_, window, _| window.remove_window());
+                        Some(
+                            picker
+                                .read(app)
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "Could not move the Window Picker.".into()),
+                        )
+                    }
+                    Err(error) => Some(format!("Could not open the Window Picker: {error}")),
+                    Ok(_) => None,
+                };
+                if let Some(message) = failure {
+                    picker.update(app, |picker, cx| {
+                        picker.transition = false;
+                        if picker.host.window_id() != picker.attached_host.window_id() {
+                            let parent = picker.destination.pane.clone();
+                            let failure = message.clone();
+                            cx.defer(move |app| {
+                                let _ = parent.update(app, |pane, cx| {
+                                    *pane.host_error.borrow_mut() = Some(failure);
+                                    cx.notify();
+                                });
+                            });
+                            picker.retire_host(cx);
+                        } else {
+                            picker.error = Some(message);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            let _ = root.update(app, |_, cx| cx.notify());
+        });
+    }
+
+    fn button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Button {
+        Button::new(id)
+            .label(label)
+            .small()
+            .disabled(!enabled)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.current(window, cx) {
+                    action(view, window, cx);
+                }
+            }))
+    }
+
+    fn candidate_columns(values: [&str; 3]) -> gpui::Div {
+        div()
+            .flex()
+            .w_full()
+            .min_w(px(0.))
+            .gap_2()
+            .children(values.into_iter().enumerate().map(|(index, value)| {
+                let label = Label::new(value.to_owned())
+                    .id(("mkmacro-picker-column-label", index as u64))
+                    .w_full()
+                    .min_w(px(0.))
+                    .truncate();
+                div()
+                    .id(("mkmacro-picker-column", index as u64))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(label)
+            }))
+    }
+
+    fn list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.input[0].read(cx).value().to_lowercase();
+        let epoch = self.epoch;
+        let mut rows = div()
+            .id("mkmacro-window-candidates")
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll);
+        for (index, row) in self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| visible(row, &query))
+        {
+            let cells = Self::candidate_columns([&row.executable, &row.title, &row.class_name]);
+            rows = rows.child(
+                Button::new(("mkmacro-window-candidate", index as u64))
+                    .accessibility_label(format!(
+                        "{}, {}, {}",
+                        row.executable, row.title, row.class_name
+                    ))
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .justify_start()
+                    .px_1()
+                    .child(cells)
+                    .selected(self.selected == Some(index))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.epoch == epoch
+                            && view.current(window, cx)
+                            && view
+                                .offered(index, &view.input[0].read(cx).value().to_lowercase())
+                                .is_some()
+                        {
+                            view.selected = Some(index);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let chosen = self
+            .selected
+            .and_then(|index| self.offered(index, &query))
+            .is_some();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .gap_1()
+            .child(Label::new("Search").id("mkmacro-picker-search-label"))
+            .child(
+                Input::new(&self.input[0])
+                    .accessibility_id("mkmacro-picker-search")
+                    .w_full(),
+            )
+            .child(div().flex().child(self.button(
+                "refresh",
+                "Refresh",
+                !self.loading,
+                cx,
+                |view, _, cx| view.refresh(cx),
+            )))
+            .child(
+                div()
+                    .id("mkmacro-picker-column-headings")
+                    .child(Self::candidate_columns(["Application", "Title", "Class"])),
+            )
+            .child(rows)
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(self.button(
+                        "choose",
+                        "Choose Selected Window",
+                        chosen,
+                        cx,
+                        |view, window, cx| view.choose(window, cx),
+                    ))
+                    .child(
+                        self.button("cancel", "Cancel", true, cx, |view, window, cx| {
+                            view.finish(None, window, cx);
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn preview(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut fields = div()
+            .id("mkmacro-picker-criteria")
+            .flex()
+            .flex_col()
+            .gap_2();
+        let theme = cx.theme();
+        let (border, accent, foreground) = (theme.input, theme.accent, theme.accent_foreground);
+        for (index, label) in CRITERIA.into_iter().enumerate() {
+            let view = cx.weak_entity();
+            let checked = self.criteria[index];
+            let indicator = CheckboxIndicator::new()
+                .checked(checked)
+                .size(px(16.))
+                .rounded(px(3.))
+                .border_1()
+                .border_color(border)
+                .when(checked, |square| square.bg(accent).text_color(foreground))
+                .items_center()
+                .justify_center()
+                .child(if checked { "✓" } else { "" });
+            fields = fields.child(
+                div()
+                    .id(("mkmacro-picker-criterion-wrapper", index as u64))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Checkbox::new(("mkmacro-window-criterion", index as u64))
+                                    .accessibility_label(label)
+                                    .checked(checked)
+                                    .child(indicator)
+                                    .on_change(move |state, _, window, app| {
+                                        let _ = view.update(app, |view, cx| {
+                                            if view.current(window, cx) {
+                                                view.criteria[index] =
+                                                    state == CheckboxState::Checked;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Label::new(label)
+                                    .id(("mkmacro-picker-criterion-label", index as u64)),
+                            ),
+                    )
+                    .child(
+                        Input::new(&self.input[index + 1])
+                            .accessibility_id(format!("mkmacro-picker-criterion-{index}"))
+                            .w_full(),
+                    ),
+            );
+        }
+        let error = self.matcher(cx).err();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .gap_2()
+            .child(
+                div()
+                    .id("mkmacro-picker-preview-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .gap_2()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.preview_scroll)
+                    .child(Label::new("Window Target").id("mkmacro-picker-preview-heading"))
+                    .child(fields.flex_shrink_0())
+                    .child(
+                        Label::new(format!("Process path: {}", self.process_path))
+                            .id("mkmacro-picker-process-path"),
+                    )
+                    .children(error.as_ref().map(|message| {
+                        Label::new(message.clone()).id("mkmacro-picker-validation")
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        self.button("back", "Back / Retry", true, cx, |view, window, cx| {
+                            view.phase = Phase::List;
+                            view.focus_index = None;
+                            view.input[0].read(cx).focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        self.button("cancel", "Cancel", true, cx, |view, window, cx| {
+                            view.finish(None, window, cx);
+                        }),
+                    )
+                    .child(self.button(
+                        "use",
+                        "Use Target",
+                        error.is_none(),
+                        cx,
+                        |view, window, cx| {
+                            if let Ok(matcher) = view.matcher(cx) {
+                                view.finish(Some(matcher), window, cx);
+                            }
+                        },
+                    )),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for Picker {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.parent_current(cx.entity_id(), cx) {
+            if self.popout {
+                window.defer(cx, |window, _| window.remove_window());
+            }
+            return Empty.into_any_element();
+        }
+        if self.focus_pending && window.is_window_active() {
+            self.focus_pending = false;
+            if let Some(index) = self.focus_index.take() {
+                self.input[index].focus_handle(cx).focus(window, cx);
+            } else {
+                match self.phase {
+                    Phase::List => self.input[0].focus_handle(cx).focus(window, cx),
+                    Phase::Preview => self.focus.focus(window, cx),
+                }
+            }
+        }
+        if let Some(index) = self
+            .input
+            .iter()
+            .position(|field| field.focus_handle(cx).is_focused(window))
+        {
+            self.focus_index = Some(index);
+        }
+        let body = match self.phase {
+            Phase::List => self.list(cx),
+            Phase::Preview => self.preview(cx),
+        };
+        div()
+            .id("mkmacro-window-picker")
+            .role(Role::Group)
+            .aria_label("Window Picker")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h(px(0.))
+            .p_2()
+            .gap_1()
+            .capture_action(
+                cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
+                    if view.current(window, cx) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        view.finish(None, window, cx);
+                    }
+                }),
+            )
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && event.keystroke.modifiers == Modifiers::default()
+                    && !event.is_held
+                    && view.current(window, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    view.finish(None, window, cx);
+                }
+            }))
+            .child(div().flex().child(self.button(
+                "rehost",
+                if self.popout { "Dock" } else { "Pop Out" },
+                true,
+                cx,
+                |view, window, cx| view.rehost(window, cx),
+            )))
+            .children(
+                self.loading
+                    .then(|| Label::new("Loading windows…").id("mkmacro-picker-loading")),
+            )
+            .children(
+                self.error
+                    .as_ref()
+                    .map(|error| Label::new(error.clone()).id("mkmacro-picker-error")),
+            )
+            .child(body)
+            .into_any_element()
+    }
+}
+
+impl Picker {
+    fn attached_mount(
+        &self,
+        host: AnyWindowHandle,
+        id: EntityId,
+        app: &App,
+    ) -> Option<MountIdentity> {
+        (!self.popout
+            && !self.transition
+            && self.window_mount.is_current()
+            && self.host.window_id() == host.window_id()
+            && self.parent_current(id, app))
+        .then(|| MountIdentity {
+            generation: self.window_mount.generation(),
+            session_epoch: self.window_mount.owner_identity(),
+        })
+    }
+
+    fn focus_frame(
+        &self,
+        pointer: Option<PointerKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match pointer {
+            Some(PointerKind::Resize) if !self.collapsed => self.resize_focus.focus(window, cx),
+            _ if self.collapsed || pointer.is_some() => self.title_focus.focus(window, cx),
+            _ if !self.focus.contains_focused(window, cx)
+                && !self.title_focus.contains_focused(window, cx)
+                && !self.resize_focus.is_focused(window) =>
+            {
+                self.focus.focus(window, cx)
+            }
+            _ => {}
+        }
+    }
+}
+
+impl RootWindow {
+    fn attached_mkmacro_picker(&self, app: &App) -> Option<(Entity<Picker>, MountIdentity)> {
+        let pane = self.mkmacro_child(EDITOR_KEY, app)?;
+        let picker = pane.read(app).window_picker.clone()?;
+        let mount = picker
+            .read(app)
+            .attached_mount(self.root_window?, picker.entity_id(), app)?;
+        Some((picker, mount))
+    }
+
+    pub(in crate::gpui_frontend) fn mkmacro_picker_mount_current(
+        &self,
+        mount: MountIdentity,
+        app: &App,
+    ) -> bool {
+        self.attached_mkmacro_picker(app)
+            .is_some_and(|(_, current)| current == mount)
+    }
+
+    pub(in crate::gpui_frontend) fn focus_mkmacro_picker(
+        &self,
+        pointer: Option<PointerKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((picker, _)) = self.attached_mkmacro_picker(cx) {
+            picker.update(cx, |view, cx| view.focus_frame(pointer, window, cx));
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn mkmacro_picker_resize_focused(
+        &self,
+        window: &Window,
+        app: &App,
+    ) -> bool {
+        self.attached_mkmacro_picker(app).is_some_and(|(view, _)| {
+            let view = view.read(app);
+            !view.collapsed && view.resize_focus.is_focused(window)
+        })
+    }
+
+    pub(in crate::gpui_frontend) fn mkmacro_picker_resize_sizes(
+        &self,
+    ) -> (
+        PreferredWindowSize,
+        PreferredWindowSize,
+        PreferredWindowSize,
+    ) {
+        (
+            MIN_SIZE,
+            MAX_SIZE,
+            self.floating_workspace.preferred_size(KEY, DEFAULT_SIZE),
+        )
+    }
+
+    pub(in crate::gpui_frontend) fn render_mkmacro_window_picker(
+        &mut self,
+        cx: &mut Context<Self>,
+        metrics: multi_launcher::gui::theme::ThemeMetrics,
+        palette: multi_launcher::gui::theme::SemanticPalette,
+    ) -> Option<AnyElement> {
+        let Some((picker, mount)) = self.attached_mkmacro_picker(cx) else {
+            self.floating_workspace.unmount(KEY);
+            return None;
+        };
+        let workspace_origin = self.root_scroll.bounds().origin;
+        let workspace = &mut self.floating_workspace;
+        if !workspace.is_mounted(KEY, mount) {
+            workspace.mount(KEY, mount);
+        }
+        let collapsed = picker.read(cx).collapsed;
+        let preferred = workspace.preferred_size(KEY, DEFAULT_SIZE);
+        let fitted = workspace.fit_client_window_with_compact_title(
+            KEY,
+            preferred,
+            collapsed.then_some(PreferredWindowSize {
+                width: 202.,
+                height: TITLE_HEIGHT,
+            }),
+        )?;
+        let movement = workspace.reserve_capture(KEY, mount, PointerKind::Move)?;
+        let resize = (!collapsed)
+            .then(|| workspace.reserve_capture(KEY, mount, PointerKind::Resize))
+            .flatten();
+        let title_focus = picker.read(cx).title_focus.clone();
+        let resize_focus = picker.read(cx).resize_focus.clone();
+        let title_view = picker.downgrade();
+        let close_view = title_view.clone();
+        let escape_view = title_view.clone();
+        let title = div()
+            .id("mkmacro-picker-title-text")
+            .flex()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .child(Label::new("Window Picker").text_size(px(metrics.heading_text_size)));
+        let title = floating_workspace::pointer_region(
+            title,
+            movement,
+            if collapsed {
+                fitted.drag_visible_size()
+            } else {
+                fitted
+            },
+            cx,
+        );
+        let title = div()
+            .id("mkmacro-picker-title")
+            .track_focus(&title_focus)
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .h(px(TITLE_HEIGHT))
+            .px_1()
+            .bg(appearance::to_hsla(palette.control_active_fill))
+            .child(
+                Button::new("mkmacro-picker-collapse")
+                    .label(if collapsed { "▶" } else { "▼" })
+                    .accessibility_label(if collapsed {
+                        "Expand Window Picker"
+                    } else {
+                        "Collapse Window Picker"
+                    })
+                    .small()
+                    .ghost()
+                    .w(px(28.))
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        if !root.mkmacro_picker_mount_current(mount, cx) {
+                            return;
+                        }
+                        let _ = title_view.update(cx, |view, cx| {
+                            if view.current(window, cx) {
+                                view.collapsed = !view.collapsed;
+                                view.focus_pending = !view.collapsed;
+                                if view.collapsed {
+                                    view.title_focus.focus(window, cx);
+                                }
+                                cx.notify();
+                            }
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(title)
+            .child(
+                Button::new("mkmacro-picker-close")
+                    .label("×")
+                    .small()
+                    .ghost()
+                    .w(px(28.))
+                    .accessibility_label("Close Window Picker")
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        if root.mkmacro_picker_mount_current(mount, cx) {
+                            let _ = close_view.update(cx, |view, cx| {
+                                view.finish(None, window, cx);
+                            });
+                        }
+                    })),
+            );
+        let body = if let Some(resize) = resize {
+            let grip = div()
+                .id("mkmacro-picker-resize")
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .size(px(20.))
+                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                .role(Role::Button)
+                .aria_label("Resize Window Picker")
+                .track_focus(&resize_focus)
+                .tab_index(0)
+                .child(Label::new("↘"))
+                .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.modifiers == Modifiers::default()
+                        && root.resize_floating_workspace_by_key(
+                            KEY,
+                            mount,
+                            &event.keystroke.key,
+                            window,
+                            cx,
+                        )
+                    {
+                        cx.stop_propagation();
+                    }
+                }));
+            div()
+                .relative()
+                .flex()
+                .flex_1()
+                .min_h(px(0.))
+                .child(picker)
+                .child(floating_workspace::pointer_region(grip, resize, fitted, cx))
+                .into_any_element()
+        } else {
+            Empty.into_any_element()
+        };
+        let frame = floating_workspace::floating_frame(
+            "mkmacro-window-picker-attached".into(),
+            "Window Picker",
+            fitted.relative_to(workspace_origin),
+            appearance::to_hsla(palette.window_surface),
+            appearance::to_hsla(palette.control_border),
+            metrics.corner_radius,
+            title,
+            body,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _, window, cx| {
+                root.raise_floating_utility_preserving_child_focus(KEY, mount, window, cx);
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                let payload = event.drag(cx).clone();
+                root.update_floating_workspace_pointer_drag(
+                    KEY,
+                    &payload,
+                    event.event.position,
+                    cx,
+                );
+            },
+        ))
+        .capture_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape"
+                && !event.is_held
+                && event.keystroke.modifiers == Modifiers::default()
+                && root.mkmacro_picker_mount_current(mount, cx)
+                && escape_view
+                    .update(cx, |view, cx| {
+                        (view.title_focus.contains_focused(window, cx)
+                            || view.resize_focus.is_focused(window))
+                            && view.current(window, cx)
+                            && view.finish(None, window, cx)
+                    })
+                    .unwrap_or(false)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        }));
+        Some(frame.into_any_element())
+    }
+}
+
+fn visible(window: &WindowCandidate, lower_query: &str) -> bool {
+    lower_query.is_empty()
+        || [
+            &window.title,
+            &window.executable,
+            &window.class_name,
+            &window.process_path,
+        ]
+        .into_iter()
+        .any(|value| value.to_lowercase().contains(lower_query))
+}
+
+fn compose(criteria: [bool; 4], values: &[SharedString; 4]) -> Result<MkWindowMatcher, String> {
+    let enabled = |index: usize| {
+        let text = values[index].trim();
+        (criteria[index] && !text.is_empty()).then(|| text.to_owned())
+    };
+    let title_regex = enabled(2);
+    let matcher = MkWindowMatcher {
+        process: enabled(0),
+        title: if title_regex.is_some() {
+            None
+        } else {
+            enabled(1)
+        },
+        title_regex,
+        class: enabled(3),
+    };
+    validate_window_matcher(&matcher).map_err(|error| error.message)?;
+    Ok(matcher)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SharedString, WindowCandidate, compose, visible};
+
+    #[test]
+    fn mkmacro_window_picker_matcher_uses_stable_selected_criteria() {
+        let values = [
+            " fixture.exe ",
+            "Parity Matcher A",
+            "^Parity Matcher [AB]$",
+            "Fixture",
+        ]
+        .map(SharedString::from);
+        let default = compose([true, true, false, false], &values).unwrap();
+        assert_eq!(default.process.as_deref(), Some("fixture.exe"));
+        assert_eq!(default.title.as_deref(), Some("Parity Matcher A"));
+        assert!(default.class.is_none());
+        let regex = compose([true, true, true, true], &values).unwrap();
+        assert!(regex.title.is_none());
+        assert_eq!(regex.title_regex.as_deref(), Some("^Parity Matcher [AB]$"));
+        assert_eq!(regex.class.as_deref(), Some("Fixture"));
+        assert!(compose([false; 4], &values).is_err());
+        let invalid = ["fixture.exe", "Parity Matcher A", "[", ""].map(SharedString::from);
+        assert!(compose([true, true, true, false], &invalid).is_err());
+    }
+    #[test]
+    fn mkmacro_window_picker_query_distinguishes_windows_of_same_executable() {
+        let candidate = |handle, title: &str| WindowCandidate {
+            handle,
+            title: title.into(),
+            executable: "fixture.exe".into(),
+            process_path: r"C:\Parity\fixture.exe".into(),
+            class_name: "FixtureClass".into(),
+        };
+        let a = candidate(1, "Parity Matcher A");
+        let b = candidate(2, "Parity Matcher B");
+        assert!(visible(&a, "matcher a"));
+        assert!(!visible(&b, "matcher a"));
+        assert!(visible(&a, "fixture.exe"));
+        assert!(visible(&b, "fixture.exe"));
+        assert!(visible(&b, "fixtureclass"));
+        assert!(visible(&b, r"c:\parity"));
+    }
+}

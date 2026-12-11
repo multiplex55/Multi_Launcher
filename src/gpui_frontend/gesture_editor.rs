@@ -1731,7 +1731,8 @@ fn floating_owner_has_focus(
             root.timer_finished.owns_focus(window, cx)
         }
         floating_workspace::FloatingWindowKey::Favorites => root.result_favorites.owns_focus(window, cx),
-        floating_workspace::FloatingWindowKey::HashGenerator => false,
+        floating_workspace::FloatingWindowKey::HashGenerator
+        | floating_workspace::FloatingWindowKey::MkMacroWindowPicker => false,
     }
 }
 

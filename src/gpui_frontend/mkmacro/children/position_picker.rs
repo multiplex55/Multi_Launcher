@@ -46,14 +46,14 @@ pub(super) enum PositionSlot {
 }
 
 impl PositionSlot {
-    fn fields_start(self) -> usize {
+    pub(super) fn fields_start(self) -> usize {
         match self {
             Self::Click | Self::Move => 0,
             Self::Drag(endpoint) => endpoint.fields_start(),
         }
     }
 
-    fn target(self, payload: &action_draft::Payload) -> Option<ClickTarget> {
+    pub(super) fn target(self, payload: &action_draft::Payload) -> Option<ClickTarget> {
         use action_draft::Payload;
         match (self, payload) {
             (Self::Click, Payload::MouseClick { draft, .. }) => Some(draft.target()),
