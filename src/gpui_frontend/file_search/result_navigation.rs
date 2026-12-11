@@ -17,6 +17,16 @@ fn adjacent_position(direction: Direction, selected: Option<usize>, count: usize
     })
 }
 
+fn vertical_reveal_delta(clip: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> Pixels {
+    if top < clip.top() || bottom - top > clip.size.height {
+        clip.top() - top
+    } else if bottom > clip.bottom() {
+        clip.bottom() - bottom
+    } else {
+        px(0.0)
+    }
+}
+
 impl FileSearchView {
     pub(super) fn handle_result_arrow(
         &mut self,
@@ -73,11 +83,56 @@ impl FileSearchView {
                 .or_insert_with(|| cx.focus_handle()).clone(),
         };
         self.select_row(index, cx);
-        self.results_scroll.scroll_to_item(
-            position % MOUNTED_ROWS + usize::from(self.kind == SearchKind::Filename),
-        );
+        let item = position % MOUNTED_ROWS + usize::from(self.kind == SearchKind::Filename);
+        self.results_scroll.scroll_to_item(item);
+        self.arrow_reveal = (!self.popout).then_some((self.selection_revision, item));
         focus.focus(window, cx);
         true
+    }
+
+    pub(super) fn attach_arrow_outer_reveal(&self, viewport: gpui::Div, cx: &Context<Self>) -> gpui::Div {
+        let Some(request @ (selection_revision, item)) = self.arrow_reveal else {
+            return viewport;
+        };
+        let mount = self.mount_receipt.clone();
+        let page = self.page_revision();
+        let weak = cx.entity().downgrade();
+        viewport.on_children_prepainted(move |_, window, app| {
+            // Both scroll handles now describe this frame. The inner ScrollHandle
+            // stores child bounds before applying its own current scroll offset.
+            let mount = mount.clone();
+            let weak = weak.clone();
+            window.defer(app, move |window, app| {
+                let _ = weak.update(app, |view, cx| {
+                    if view.arrow_reveal != Some(request) {
+                        return;
+                    }
+                    view.arrow_reveal = None;
+                    if view.popout || view.page_revision() != page
+                        || view.selection_revision != selection_revision
+                        || !view.selected.and_then(|index| view.result_row_focus(index))
+                            .is_some_and(|focus| focus.is_focused(window))
+                        || !view.form_gesture_current(&mount, window, cx)
+                    {
+                        return;
+                    }
+                    let Some(row) = view.results_scroll.bounds_for_item(item) else {
+                        return;
+                    };
+                    let inner_y = view.results_scroll.offset().y;
+                    let clip = view.outer_scroll.bounds();
+                    let offset = view.outer_scroll.offset();
+                    let row_top = row.top() + inner_y;
+                    let row_bottom = row.bottom() + inner_y;
+                    let delta = vertical_reveal_delta(clip, row_top, row_bottom);
+                    let y = (offset.y + delta).clamp(-view.outer_scroll.max_offset().y, px(0.0));
+                    if y != offset.y {
+                        view.outer_scroll.set_offset(point(offset.x, y));
+                        window.refresh();
+                    }
+                });
+            });
+        })
     }
 
     fn result_row_focus(&self, index: usize) -> Option<&FocusHandle> {
@@ -91,7 +146,16 @@ impl FileSearchView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction, adjacent_position};
+    use super::{Direction, adjacent_position, vertical_reveal_delta};
+    use super::gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn file_search_arrow_outer_reveal_only_moves_clipped_rows() {
+        let clip = Bounds::new(point(px(0.0), px(100.0)), size(px(760.0), px(500.0)));
+        assert_eq!(vertical_reveal_delta(clip, px(540.0), px(570.0)), px(0.0));
+        assert_eq!(vertical_reveal_delta(clip, px(580.0), px(612.0)), px(-12.0));
+        assert_eq!(vertical_reveal_delta(clip, px(85.0), px(117.0)), px(15.0));
+    }
 
     #[test]
     fn file_search_arrow_navigation_selects_edges_and_steps_across_mounted_pages() {

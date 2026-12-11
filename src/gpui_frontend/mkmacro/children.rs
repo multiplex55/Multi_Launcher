@@ -86,6 +86,7 @@ pub(in crate::gpui_frontend) struct Pane {
     focus: FocusHandle,
     resize: FocusHandle,
     key_picker_focus: FocusHandle,
+    mouse_button_menu_epoch: Rc<std::cell::Cell<u64>>,
     triggers: [FocusHandle; action_draft::Kind::ALL.len()],
     catalog_trigger: action_draft::Kind,
     filter: Option<Entity<InputState>>,
@@ -105,6 +106,58 @@ enum Action {
     Open(action_draft::Kind),
     Close,
     Apply(MkAction, step_fields::Common, action_draft::StepSettings),
+}
+
+#[derive(Clone)]
+struct MouseButtonChoice {
+    pane: WeakEntity<Pane>,
+    mount: utility_mount::MountReceipt,
+    receipt: Receipt,
+    draft: EntityId,
+    opening: u64,
+    expected: multi_launcher::mkmacro::MkMouseButton,
+    selected: multi_launcher::mkmacro::MkMouseButton,
+}
+
+impl MouseButtonChoice {
+    fn deliver(self, popup_focus: Option<FocusHandle>, retries: u8, window: &mut Window, app: &mut App) {
+        let waiting = self.pane.update(app, |pane, cx| {
+            if !self.mount.is_current() || !self.mount.matches(&pane.mount)
+                || self.receipt != pane.receipt || self.opening != pane.mouse_button_menu_epoch.get()
+                || !pane.in_host(window) || !pane.interactive(cx)
+                || !window.is_window_active() || window.has_active_dialog(cx)
+                || !pane.native_host.is_some_and(|native| native_window_is_valid(native)
+                    && current_foreground_identity() == Some(native.identity))
+                || !pane.manager.upgrade().is_some_and(|manager| manager.read(cx).action_editor
+                    .as_ref().is_some_and(|editor| editor.entity_id() == cx.entity_id()))
+            {
+                return false;
+            }
+            let stack = window.context_stack();
+            let focus = window.focused(cx);
+            if context_stack_has_primary(&stack, "PopupMenu") {
+                return popup_focus.is_some() && focus == popup_focus;
+            }
+            if (focus.is_some() && !pane.owns_focus(window, cx))
+                || context_stack_has_primary(&stack, "Dialog")
+                || context_stack_has_primary(&stack, "AlertDialog")
+            {
+                return false;
+            }
+            if let Some(editor) = pane.editor.as_mut().filter(|editor| editor.comment.entity_id() == self.draft)
+                && let Some(button) = editor.payload.mouse_button_mut()
+                && *button == self.expected
+            {
+                *button = self.selected.clone();
+                editor.error = None;
+                cx.notify();
+            }
+            false
+        }).unwrap_or(false);
+        if waiting && retries > 0 {
+            window.on_next_frame(move |window, app| self.deliver(popup_focus, retries - 1, window, app));
+        }
+    }
 }
 
 impl Pane {
@@ -134,6 +187,7 @@ impl Pane {
             focus: cx.focus_handle(),
             resize: cx.focus_handle(),
             key_picker_focus: cx.focus_handle(),
+            mouse_button_menu_epoch: Default::default(),
             triggers: std::array::from_fn(|_| cx.focus_handle()),
             catalog_trigger: action_draft::Kind::Delay,
             filter: None,
@@ -1058,7 +1112,7 @@ impl Pane {
             ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow
         )
         .then(|| Self::click_point_fields(fields, enabled));
-        let buttons = self.click_button_choices(&draft.button, enabled, cx);
+        let buttons = self.mouse_button_choice(&draft.button, enabled, cx);
         div()
             .id("mkmacro-click-fields")
             .flex()
@@ -1079,6 +1133,20 @@ impl Pane {
                 105.,
                 enabled,
             ))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn mouse_button_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(Editor {
+            payload: action_draft::Payload::MouseButton { button, .. },
+            ..
+        }) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        div().flex().items_center().gap(px(6.0))
+            .child(self.mouse_button_choice(button, self.interactive(cx), cx))
+            .child(Label::new("Button").id("mkmacro-mouse-edge-button-label").text_sm())
             .into_any_element()
     }
 
@@ -1240,13 +1308,13 @@ impl Pane {
     }
 
     #[inline(never)]
-    fn click_button_choices(
+    fn mouse_button_choice(
         &self,
         button: &multi_launcher::mkmacro::MkMouseButton,
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use action_draft::Payload;
+        use gpui_kit::component::{Icon, IconName};
         use multi_launcher::mkmacro::MkMouseButton::{Left, Middle, Right, X1, X2};
         let choices = [
             ("Left", Left),
@@ -1255,33 +1323,42 @@ impl Pane {
             ("X1", X1),
             ("X2", X2),
         ];
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(
-                choices
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (label, choice))| {
-                        Button::new(("mkmacro-click-button", index))
-                            .label(label)
-                            .xsmall()
-                            .selected(*button == choice)
-                            .disabled(!enabled)
-                            .tab_stop(enabled)
-                            .on_click(cx.listener(move |pane, _, _, cx| {
-                                if pane.interactive(cx)
-                                    && let Some(editor) = pane.editor.as_mut()
-                                    && let Payload::MouseClick { draft, .. } = &mut editor.payload
-                                {
-                                    draft.button = choice.clone();
-                                    editor.error = None;
-                                    cx.notify();
-                                }
-                            }))
-                    }),
-            )
+        let Some(editor) = &self.editor else { return Empty.into_any_element(); };
+        let draft = editor.comment.entity_id();
+        let mount = self.mount.clone();
+        let receipt = self.receipt;
+        let epoch = self.mouse_button_menu_epoch.clone();
+        let pane = cx.weak_entity();
+        let current = button.clone();
+        let caption = choices.iter().find(|(_, choice)| choice == button).map(|(label, _)| *label);
+        Button::new("mkmacro-mouse-button")
+            .small()
+            .w(px(100.0))
+            .h(px(28.0))
+            .px(px(6.0))
+            .disabled(!enabled)
+            .tab_stop(enabled)
+            .accessibility_label("Button")
+            .child(div().flex().w_full().items_center().justify_between()
+                .child(Label::new(caption.unwrap_or("")).id("mkmacro-mouse-button-caption").text_sm())
+                .child(Icon::new(IconName::ChevronDown).size_3()))
+            .dropdown_menu(move |mut menu, _, _| {
+                let opening = epoch.get().wrapping_add(1);
+                epoch.set(opening);
+                for (label, choice) in &choices {
+                    let admission = MouseButtonChoice {
+                        pane: pane.clone(), mount: mount.clone(), receipt, draft, opening,
+                        expected: current.clone(), selected: choice.clone(),
+                    };
+                    menu = menu.item(PopupMenuItem::new(*label).checked(*choice == current)
+                        .on_click(move |_, window, app| {
+                            let admission = admission.clone();
+                            let popup_focus = window.focused(app);
+                            window.on_next_frame(move |window, app| admission.deliver(popup_focus, 2, window, app));
+                        }));
+                }
+                menu
+            })
             .into_any_element()
     }
 
@@ -1430,6 +1507,8 @@ impl Pane {
                     self.mouse_click_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseMove(_)) {
                     self.mouse_move_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::MouseButton { .. }) {
+                    self.mouse_button_fields(cx)
                 } else {
                     self.key_fields(cx)
                 })

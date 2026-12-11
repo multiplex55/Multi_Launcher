@@ -68,19 +68,23 @@ pub(super) enum Kind {
     MouseScroll,
     MouseClick,
     MouseMove,
+    MouseDown,
+    MouseUp,
 }
 
 impl Kind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Delay,
         Self::Press,
         Self::Down,
         Self::Up,
         Self::Hotkey,
         Self::Text,
-        Self::MouseClick,
-        Self::MouseScroll,
         Self::MouseMove,
+        Self::MouseClick,
+        Self::MouseDown,
+        Self::MouseUp,
+        Self::MouseScroll,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -93,6 +97,8 @@ impl Kind {
             Self::MouseScroll => 6,
             Self::MouseClick => 7,
             Self::MouseMove => 8,
+            Self::MouseDown => 9,
+            Self::MouseUp => 10,
         }
     }
     pub fn name(self) -> &'static str {
@@ -106,6 +112,8 @@ impl Kind {
             Self::MouseScroll => "Mouse Scroll",
             Self::MouseClick => "Mouse Click",
             Self::MouseMove => "Mouse Move",
+            Self::MouseDown => "Mouse Down",
+            Self::MouseUp => "Mouse Up",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -119,6 +127,8 @@ impl Kind {
             MkAction::MouseScroll { .. } => Some(Self::MouseScroll),
             MkAction::MouseClick(_) => Some(Self::MouseClick),
             MkAction::MouseMove(_) => Some(Self::MouseMove),
+            MkAction::MouseDown(_) => Some(Self::MouseDown),
+            MkAction::MouseUp(_) => Some(Self::MouseUp),
             _ => None,
         }
     }
@@ -150,12 +160,14 @@ impl Kind {
                 },
                 duration_ms: 0,
             }),
+            Self::MouseDown => MkAction::MouseDown(MkMouseButton::Left),
+            Self::MouseUp => MkAction::MouseUp(MkMouseButton::Left),
         }
     }
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay => "Timing",
-            Self::MouseClick | Self::MouseMove | Self::MouseScroll => "Mouse",
+            Self::MouseClick | Self::MouseMove | Self::MouseScroll | Self::MouseDown | Self::MouseUp => "Mouse",
             Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
         }
     }
@@ -447,6 +459,12 @@ impl MouseMoveDraft {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MouseButtonEdge {
+    Down,
+    Up,
+}
+
 pub(super) enum Payload {
     Delay {
         original: MkDelayPayload,
@@ -473,6 +491,10 @@ pub(super) enum Payload {
         clicks: u32,
     },
     MouseMove(MouseMoveDraft),
+    MouseButton {
+        edge: MouseButtonEdge,
+        button: MkMouseButton,
+    },
 }
 
 impl Payload {
@@ -504,6 +526,8 @@ impl Payload {
                 draft: MouseClickDraft::new(&payload),
             },
             MkAction::MouseMove(payload) => Self::MouseMove(MouseMoveDraft::new(&payload)),
+            MkAction::MouseDown(button) => Self::MouseButton { edge: MouseButtonEdge::Down, button },
+            MkAction::MouseUp(button) => Self::MouseButton { edge: MouseButtonEdge::Up, button },
             _ => return None,
         })
     }
@@ -530,6 +554,7 @@ impl Payload {
             Self::Text(_) => Vec::new(),
             Self::MouseClick { draft, clicks } => draft.values(*clicks),
             Self::MouseMove(draft) => draft.values(),
+            Self::MouseButton { .. } => Vec::new(),
         }
     }
 
@@ -553,6 +578,8 @@ impl Payload {
                     | Kind::Text
                     | Kind::MouseScroll
                     | Kind::MouseClick
+                    | Kind::MouseDown
+                    | Kind::MouseUp
                     | Kind::MouseMove => {
                         return Err("The action type changed.");
                     }
@@ -580,6 +607,15 @@ impl Payload {
             Self::Text(_) => Err("The Text editor is unavailable."),
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
+            Self::MouseButton { edge, button } => {
+                if !fields.is_empty() {
+                    return Err("Mouse button fields changed.");
+                }
+                Ok(match edge {
+                    MouseButtonEdge::Down => MkAction::MouseDown(button.clone()),
+                    MouseButtonEdge::Up => MkAction::MouseUp(button.clone()),
+                })
+            }
         }
     }
 
@@ -597,6 +633,14 @@ impl Payload {
         match self {
             Self::MouseClick { draft, .. } => Some(draft.target()),
             Self::MouseMove(draft) => Some(draft.target()),
+            _ => None,
+        }
+    }
+
+    pub fn mouse_button_mut(&mut self) -> Option<&mut MkMouseButton> {
+        match self {
+            Self::MouseClick { draft, .. } => Some(&mut draft.button),
+            Self::MouseButton { button, .. } => Some(button),
             _ => None,
         }
     }
@@ -664,6 +708,32 @@ mod tests {
         matching_keys, raw_key, toggle_hotkey_key,
     };
     use multi_launcher::mkmacro::MkStepAccent;
+
+    #[test]
+    fn mkmacro_mouse_button_edges_round_trip_exact_variants_and_stock_choices() {
+        use super::MkMouseButton::{Left, Middle, Right, X1, X2};
+        assert_eq!(
+            Kind::ALL.into_iter().filter(|kind| kind.category() == "Mouse").collect::<Vec<_>>(),
+            [Kind::MouseMove, Kind::MouseClick, Kind::MouseDown, Kind::MouseUp, Kind::MouseScroll]
+        );
+        for (kind, action) in [
+            (Kind::MouseDown, MkAction::MouseDown as fn(super::MkMouseButton) -> MkAction),
+            (Kind::MouseUp, MkAction::MouseUp),
+        ] {
+            assert_eq!(kind.default_action(), action(Left));
+            let mut draft = Payload::from_action(kind.default_action()).unwrap();
+            assert!(draft.values().is_empty());
+            assert!(draft.compose(["unexpected"]).is_err());
+            for button in [Left, Right, Middle, X1, X2] {
+                *draft.mouse_button_mut().unwrap() = button.clone();
+                let expected = action(button);
+                assert_eq!(draft.compose([]).unwrap(), expected);
+                let reopened = Payload::from_action(expected.clone()).unwrap();
+                assert_eq!(Kind::of(&expected), Some(kind));
+                assert_eq!(reopened.compose([]).unwrap(), expected);
+            }
+        }
+    }
 
     #[test]
     fn mkmacro_mouse_click_round_trips_ordinary_targets_and_all_mouse_buttons() {
@@ -1046,6 +1116,8 @@ mod tests {
                 | Kind::Text
                 | Kind::MouseScroll
                 | Kind::MouseClick
+                | Kind::MouseDown
+                | Kind::MouseUp
                 | Kind::MouseMove => {
                     unreachable!()
                 }

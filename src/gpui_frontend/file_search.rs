@@ -347,6 +347,7 @@ pub(super) struct FileSearchView {
     selection_revision: u64,
     page: usize,
     results_scroll: ScrollHandle,
+    arrow_reveal: Option<(u64, usize)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -463,6 +464,7 @@ impl FileSearchView {
             selection_revision: 0,
             page: 0,
             results_scroll: ScrollHandle::new(),
+            arrow_reveal: None,
             _subscriptions: subscriptions,
         };
         let subscription = view.subscribe_refinement(cx);
@@ -2570,7 +2572,7 @@ impl FileSearchView {
                     .into_any_element()
             }).collect::<Vec<_>>()
         };
-        let viewport = div()
+        let viewport = self.attach_arrow_outer_reveal(div(), cx)
             .id("file-search-results")
             .flex()
             .flex_col()
