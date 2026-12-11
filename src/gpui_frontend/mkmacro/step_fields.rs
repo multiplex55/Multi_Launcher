@@ -329,11 +329,23 @@ impl Manager {
         commands: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let details = id == "step-detail";
+        let tooltip = (details && !value.is_empty()).then(|| SharedString::from(value.clone()));
         let cell = div()
             .id(id)
             .w(px(width))
             .overflow_hidden()
-            .child(Label::new(value).id("value"));
+            .when_some(tooltip, |cell, text| {
+                cell.tooltip(move |_, cx| {
+                    cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(text.clone()))
+                        .into()
+                })
+            })
+            .child(
+                Label::new(value).id("value").when(details, |label| {
+                    label.w_full().min_w_0().truncate()
+                }),
+            );
         if !commands {
             return cell.into_any_element();
         }

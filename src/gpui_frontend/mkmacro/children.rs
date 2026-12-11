@@ -4,6 +4,7 @@ use floating_workspace::{
 };
 
 mod native;
+mod position_picker;
 pub(in crate::gpui_frontend) use native::{ChildHosts, NativeChild};
 
 pub(in crate::gpui_frontend) const CATALOG_KEY: FloatingWindowKey =
@@ -93,6 +94,9 @@ pub(in crate::gpui_frontend) struct Pane {
     _filter_observer: Option<Subscription>,
     click_matcher_observers: Vec<Subscription>,
     editor: Option<Editor>,
+    position_picker: Option<position_picker::PositionPicker>,
+    rehost_button_bounds: Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    attached_frame_bounds: Rc<std::cell::Cell<Option<(MountIdentity, gpui::Bounds<gpui::Pixels>)>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -201,6 +205,9 @@ impl Pane {
             _filter_observer: None,
             click_matcher_observers: Vec::new(),
             editor: None,
+            position_picker: None,
+            rehost_button_bounds: Rc::default(),
+            attached_frame_bounds: Rc::default(),
         }
     }
 
@@ -588,6 +595,7 @@ impl Pane {
 
     pub(in crate::gpui_frontend) fn retire(&mut self, cx: &mut Context<Self>) {
         let popup = self.popout.then_some(self.host);
+        self.position_picker = None;
         self.owner.retire();
         if let Some(popup) = popup {
             cx.defer(move |app| {
@@ -665,6 +673,7 @@ impl Pane {
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.position_picker.is_some() { return; }
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -1129,6 +1138,9 @@ impl Pane {
             .child(selector)
             .children(matcher)
             .children(point)
+            .when(matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow), |row| {
+                row.child(self.render_position_picker_button(position_picker::PositionSlot::Click, target, enabled, cx))
+            })
             .child(Label::new("Button").id("mkmacro-click-button-label"))
             .child(buttons)
             .child(Self::click_input(
@@ -1243,6 +1255,9 @@ impl Pane {
             .child(selector)
             .children(matcher)
             .children(point)
+            .when(matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow), |row| {
+                row.child(self.render_position_picker_button(position_picker::PositionSlot::Move, target, enabled, cx))
+            })
             .child(Label::new("Movement").id("mkmacro-move-mode-label"))
             .child(div().flex().gap_1().children(mode_buttons));
         if mode == MoveMode::Smooth {
@@ -1291,6 +1306,9 @@ impl Pane {
             }
             if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow) {
                 row = row.child(Self::click_point_fields(values, enabled));
+            }
+            if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow) {
+                row = row.child(self.render_position_picker_button(position_picker::PositionSlot::Drag(endpoint), target, enabled, cx));
             }
             panel = panel.child(row);
         }
@@ -1577,6 +1595,13 @@ impl Pane {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
+            .when(self.position_picker.is_some(), |panel| {
+                let warning = appearance::to_hsla(appearance::current(cx).palette.warning);
+                panel.child(div().flex().items_center().gap(px(5.0))
+                    .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(warning))
+                    .child(Label::new("Position capture: Move the mouse to the desired location. Left-click or press Enter to capture. Escape cancels.")
+                        .id("mkmacro-position-picker-help").text_sm().text_color(warning).flex_1().min_w(px(0.0)).whitespace_normal()))
+            })
             .child(self.annotations_fields(cx))
             .child(Label::new("Step settings").id("mkmacro-step-settings-label"))
             .child(
@@ -1677,6 +1702,36 @@ impl RootWindow {
             EDITOR_KEY => manager.action_editor.clone(),
             _ => None,
         }
+    }
+
+    pub(in crate::gpui_frontend) fn capture_attached_mkmacro_position(
+        &self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.button != MouseButton::Left
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+        {
+            return false;
+        }
+        let Some(view) = self.mkmacro_child(EDITOR_KEY, cx) else {
+            return false;
+        };
+        let pane = view.read(cx);
+        if pane.popout || !pane.in_host(window) || pane.position_picker.is_none() {
+            return false;
+        }
+        let Some((mount, bounds)) = pane.attached_frame_bounds.get() else {
+            return false;
+        };
+        if pane.mount_id() != Some(mount)
+            || !self.floating_workspace.is_mounted(EDITOR_KEY, mount)
+            || bounds.contains(&event.position)
+        {
+            return false;
+        }
+        view.update(cx, |pane, cx| pane.position_picker_mouse(event, window, cx))
     }
 
     pub(in crate::gpui_frontend) fn sync_mkmacro_child_mount(
@@ -1986,7 +2041,17 @@ impl Frame {
         if !active {
             return frame.into_any_element();
         }
+        let bounds = self.view.read(cx).attached_frame_bounds.clone();
         frame
+            .when(key == EDITOR_KEY, |frame| {
+                frame.child(
+                    gpui::canvas(|_, _, _| (), move |painted, _, _, _| {
+                        bounds.set(Some((mount, painted)));
+                    })
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .capture_any_mouse_down(
                 cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)),
             )
@@ -2015,17 +2080,35 @@ impl Pane {
     #[inline(never)]
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let enabled = self.interactive(cx);
+        let rehost_bounds = self.rehost_button_bounds.clone();
         div()
             .flex()
             .items_center()
             .gap_2()
             .p_2()
             .child(
-                Button::new("mkmacro-child-rehost")
-                    .label(if self.popout { "Dock" } else { "Pop Out" })
-                    .tab_stop(enabled)
-                    .disabled(!enabled)
-                    .on_click(cx.listener(|pane, _, window, cx| pane.request_rehost(window, cx))),
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("mkmacro-child-rehost")
+                            .label(if self.popout { "Dock" } else { "Pop Out" })
+                            .tab_stop(enabled)
+                            .disabled(!enabled)
+                            .on_click(cx.listener(|pane, _, window, cx| {
+                                pane.request_rehost(window, cx);
+                                if pane.rehosting {
+                                    pane.retire_position_picker(cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        gpui::canvas(|_, _, _| (), move |bounds, _, _, _| {
+                            rehost_bounds.set(Some(bounds));
+                        })
+                        .absolute()
+                        .inset_0(),
+                    ),
             )
             .children(
                 self.host_error
@@ -2040,6 +2123,9 @@ impl Pane {
 impl Render for Pane {
     #[inline(never)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.rehosting {
+            self.position_picker = None;
+        }
         if !self.in_host(window) {
             return Empty.into_any_element();
         }
@@ -2082,7 +2168,18 @@ impl Render for Pane {
             .flex_1()
             .min_h(px(0.))
             .size_full()
+            .capture_any_mouse_down(cx.listener(|pane, event, window, cx| {
+                if pane.position_picker_mouse(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
             .capture_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
+                if pane.position_picker_key(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers == Modifiers::default()
                     && !event.is_held

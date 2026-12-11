@@ -16657,7 +16657,12 @@ impl Render for RootWindow {
                     if let Some(view) = root.settings_navigation.clone() { view.update(cx, |view, _| view.release_enter()); }
                 }
             }))
-            .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+            .capture_any_mouse_down(cx.listener(|root, event, window, cx| {
+                if root.capture_attached_mkmacro_position(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 root.capture_root_pointer_down(cx);
             }))
             .capture_any_mouse_up(cx.listener(|root, _, window, cx| {
