@@ -503,3 +503,7 @@ Stock shows a [Debug menu](egui/debug-menu.jpg), opens the inspector at the [bre
 | Normal reset | [Capture](egui/debug-normal.jpg) | [Capture](gpui/debug-normal.jpg) |
 
 GPUI retained the completed snapshot through [Dock](gpui/debug-docked.jpg) and [Pop Out](gpui/debug-rehost.jpg). The stock layout, variable table headings and alignment, pre-execution callout, step indicators and full toolbar still differ. Debug From Here and Debug Selected remain open. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-checked-live-debug-scoped-tests)
+
+### Targeted Debug stock reference
+
+Selecting the Delay row enables [both targeted commands](egui/debug-targeted-menu.jpg). [From Here](egui/debug-targeted-from.jpg) and [Selected](egui/debug-targeted-selected.jpg) each pause on authored step #2, the first step of the filtered plan. The earlier Set Variable does not execute. [Selected completion](egui/debug-targeted-selected-completed.jpg) retains no score. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-targeted-debug-stock-reference)
