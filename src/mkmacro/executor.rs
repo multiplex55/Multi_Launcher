@@ -1221,7 +1221,7 @@ impl Drop for ClipboardTransaction {
 const PASTE_SETTLE_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Default)]
 struct ControlState {
-    launcher_lifetime: Arc<()>,
+    frontend_lifetime: Arc<()>,
     paused: bool,
     stopped: bool,
     active: bool,
@@ -1235,9 +1235,9 @@ pub struct RunControl {
     wake: Condvar,
 }
 impl RunControl {
-    pub(crate) fn launcher_lifetime(&self) -> std::sync::Weak<()> {
+    pub(crate) fn frontend_lifetime(&self) -> std::sync::Weak<()> {
         let state = self.state.lock().unwrap();
-        if state.stopped { std::sync::Weak::new() } else { Arc::downgrade(&state.launcher_lifetime) }
+        if state.stopped { std::sync::Weak::new() } else { Arc::downgrade(&state.frontend_lifetime) }
     }
     pub fn reset(&self) {
         self.reset_with_clock(Arc::new(SystemMonotonicClock::new()));
@@ -1253,7 +1253,7 @@ impl RunControl {
     }
     pub(crate) fn finish(&self) {
         let mut s = self.state.lock().unwrap();
-        s.launcher_lifetime = Arc::new(());
+        s.frontend_lifetime = Arc::new(());
         close_pause_interval(&mut s);
         s.active = false;
         self.wake.notify_all();
@@ -1278,7 +1278,7 @@ impl RunControl {
     }
     pub fn stop(&self) {
         let mut s = self.state.lock().unwrap();
-        s.launcher_lifetime = Arc::new(());
+        s.frontend_lifetime = Arc::new(());
         close_pause_interval(&mut s);
         s.stopped = true;
         self.wake.notify_all()

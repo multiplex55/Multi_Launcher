@@ -21207,6 +21207,9 @@ pub(crate) fn run_foundation_window(
                     if event.is_err() || !visibility.active.load(Ordering::Acquire) {
                         break;
                     }
+                    if mkmacro_commands.take_prompt_wake() {
+                        let _ = root_view.update(&mut *cx, |root, cx| root.drain_mkmacro_prompt(cx));
+                    }
                     let passive_changed = invocation_for_run.drain_passive();
                     let Some(turn) = invocation_for_run.turn() else { break; };
                     let Some(_operation) = restart_admission_for_hotkey.admit() else {

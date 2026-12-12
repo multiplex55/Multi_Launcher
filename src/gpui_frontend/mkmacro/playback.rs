@@ -10,6 +10,8 @@ use multi_launcher::mkmacro::{
 pub(in crate::gpui_frontend) struct Services {
     pair: std::sync::OnceLock<Arc<PlaybackRecorderPair>>,
     launcher: Arc<multi_launcher::mkmacro::LauncherCommandBroker>,
+    pub(super) prompts: Arc<multi_launcher::mkmacro::PromptBroker>,
+    prompt_wake: Arc<AtomicBool>,
     pub(super) shortcuts: recording_controls::Shortcuts,
 }
 
@@ -20,7 +22,18 @@ impl Services {
 
     pub(in crate::gpui_frontend) fn bind_wake(&self, wake: std::sync::mpsc::Sender<()>) {
         self.shortcuts.bind(wake.clone());
+        let prompt_wake = self.prompt_wake.clone();
+        let prompt_tx = wake.clone();
+        self.prompts.set_repaint(Arc::new(move || {
+            prompt_wake.store(true, Ordering::Release);
+            let _ = prompt_tx.send(());
+        }));
         self.launcher.set_repaint(Arc::new(move || { let _ = wake.send(()); }));
+    }
+
+    #[cfg(windows)]
+    pub(in crate::gpui_frontend) fn take_prompt_wake(&self) -> bool {
+        self.prompt_wake.swap(false, Ordering::AcqRel)
     }
 
     #[cfg(windows)]
@@ -38,11 +51,12 @@ pub(in crate::gpui_frontend) fn runtime_for_store(
     store: Arc<MkMacroStore>,
 ) -> Arc<PlaybackRecorderPair> {
     // Only the runtime worker can install production CheckedKeyboardInput,
-    // scoped to an admitted Run or Review target. The only untargeted effect
-    // installed here is the root's query-only launcher broker.
+    // scoped to an admitted Run or Review target. Other effects require
+    // explicitly installed frontend consumers.
     lifetime.pair
         .get_or_init(|| PlaybackRecorderPair::new(store, Backends {
             launcher: lifetime.launcher.clone(),
+            prompt: lifetime.prompts.clone(),
             ..Backends::unsupported()
         }))
         .clone()
@@ -199,6 +213,7 @@ pub(super) fn start_review(
     let keyboard = match prepared.kind() {
         ExplicitRunKind::NoInput => None,
         ExplicitRunKind::LauncherQuery => anyhow::bail!("Launcher Command requires a saved macro."),
+        ExplicitRunKind::Prompt => anyhow::bail!("Prompt for Input requires a saved macro."),
         ExplicitRunKind::Keyboard => {
             let receipt = acquire_keyboard()?;
             anyhow::ensure!(receipt.hand_back(), "The original macro keyboard target changed.");
@@ -225,6 +240,8 @@ pub(in crate::gpui_frontend) struct Owner {
     pub(super) launcher_mount: Option<utility_mount::MountReceipt>,
     #[cfg(windows)]
     pub(super) launcher_search_echo: Option<super::launcher_command::SearchEcho>,
+    #[cfg(windows)]
+    pub(super) prompt: Option<super::runtime_prompt::Host>,
     status: Option<String>,
 }
 
@@ -540,6 +557,8 @@ impl Owner {
             launcher_mount: None,
             #[cfg(windows)]
             launcher_search_echo: None,
+            #[cfg(windows)]
+            prompt: None,
             status: None,
         }
     }

@@ -374,13 +374,13 @@ pub(crate) struct OwnedMacroRun {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExplicitRunKind { NoInput, Keyboard, LauncherQuery }
+pub enum ExplicitRunKind { NoInput, Keyboard, LauncherQuery, Prompt }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExplicitRunMode { Run, Debug }
 
-/// Shared Review and explicit-run subset. The saved-macro launcher capability
-/// is admitted separately and can never share an exact keyboard destination.
+/// Shared Review and explicit-run subset. Saved-macro frontend capabilities
+/// are admitted separately and cannot share an exact keyboard destination.
 fn checked_step_kind(step: &super::MkStep, mode: ExplicitRunMode) -> ExecResult<ExplicitRunKind> {
     let keyboard = match (&mode, &step.action) {
         (_, super::MkAction::Delay(_) | super::MkAction::SetVariable { .. }) =>
@@ -551,6 +551,13 @@ impl PreparedExplicitRun {
                 continue;
             }
             let required = match (&step.action, mode) {
+                (super::MkAction::PromptInput(prompt), ExplicitRunMode::Run) => {
+                    if prompt.copy_to_clipboard || !matches!(step.on_error, super::MkErrorPolicy::Stop) {
+                        return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                            "Prompt for Input requires Stop on error and Copy to Clipboard off."));
+                    }
+                    ExplicitRunKind::Prompt
+                }
                 (super::MkAction::LauncherCommand(command), ExplicitRunMode::Run) => {
                     if command.legacy_resolved_action.is_some() || command.query.trim().is_empty()
                         || command.query.contains(['\r', '\n'])
@@ -566,7 +573,7 @@ impl PreparedExplicitRun {
             if step.enabled && required != ExplicitRunKind::NoInput {
                 if kind != ExplicitRunKind::NoInput && kind != required {
                     return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
-                        "Launcher Command cannot share a run with targeted keyboard input."));
+                        "Prompt for Input, Launcher Command and targeted keyboard input require separate runs."));
                 }
                 kind = required;
             }
@@ -705,7 +712,7 @@ impl ExplicitKeyboardRun {
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> ExecResult<Option<Self>> {
         match (kind, target) {
-            (ExplicitRunKind::NoInput | ExplicitRunKind::LauncherQuery, None) => Ok(None),
+            (ExplicitRunKind::NoInput | ExplicitRunKind::LauncherQuery | ExplicitRunKind::Prompt, None) => Ok(None),
             (ExplicitRunKind::Keyboard, Some(target)) if current() && target.is_current() =>
                 Ok(Some(Self { target, current: Arc::new(current) })),
             _ => Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget,
@@ -851,6 +858,7 @@ static RUNTIME_GENERATIONS: AtomicU64 = AtomicU64::new(1);
 static NEXT_PREVIEW_TICKET: AtomicU64 = AtomicU64::new(1);
 pub struct MacroRuntime {
     checked_launcher_queries: bool,
+    checked_prompts: bool,
     tx: mpsc::Sender<WorkerMessage>,
     store: Arc<MkMacroStore>,
     generation: u64,
@@ -937,6 +945,10 @@ impl MacroRuntime {
         target: Option<crate::active_window::ExternalKeyboardTarget>,
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> ExecResult<ExplicitRun> {
+        if prepared.kind() == ExplicitRunKind::Prompt && !self.checked_prompts {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                "The runtime prompt presenter is unavailable."));
+        }
         if prepared.kind() == ExplicitRunKind::LauncherQuery && !self.checked_launcher_queries {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
                 "The launcher query consumer is unavailable."));
@@ -1203,6 +1215,7 @@ impl MacroRuntime {
         });
         let s = shared.clone();
         let checked_launcher_queries = backends.launcher.supports_checked_queries();
+        let checked_prompts = backends.prompt.supports_checked_prompts();
         let worker_store = store.clone();
         let worker = thread::Builder::new()
             .name("mkmacro-runtime".into())
@@ -1210,6 +1223,7 @@ impl MacroRuntime {
             .expect("spawn macro runtime");
         Self {
             checked_launcher_queries,
+            checked_prompts,
             tx,
             store,
             generation: RUNTIME_GENERATIONS.fetch_add(1, Ordering::Relaxed),
@@ -7658,6 +7672,90 @@ mod run_mode_tests {
             )
             .unwrap();
         assert_eq!(recorder.stop().unwrap().target.macro_id, 1);
+    }
+
+    #[test]
+    fn checked_prompt_run_rejects_unowned_clipboard_and_mixed_effects_before_admission() {
+        let item = test_macro(701, true, vec![
+            step(1, MkAction::Delay(MkDelayPayload::default())),
+            step(2, MkAction::PromptInput(MkPromptInputPayload::default())),
+        ]);
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![item]);
+        let runtime = Arc::new(runtime);
+        let baseline = runtime.store.authoring_baseline().unwrap();
+        let prepared = PreparedExplicitRun::compile(&baseline, 701).unwrap();
+        assert_eq!(prepared.kind(), ExplicitRunKind::Prompt);
+        assert!(runtime.start_explicit(prepared, None, || true).is_err());
+        assert!(PreparedExplicitRun::required_debug_kind(baseline.document(), 701).is_err());
+        assert!(PreparedRecordingPreview::compile(baseline.document(), 701).is_err());
+        for action in [
+            MkAction::PromptInput(MkPromptInputPayload { copy_to_clipboard: true, ..Default::default() }),
+            MkAction::KeyPress(MkKey::Enter),
+            MkAction::LauncherCommand(crate::mkmacro::MkLauncherCommandPayload {
+                query: "hash".into(), ..Default::default()
+            }),
+        ] {
+            let mut mixed = baseline.document().as_ref().clone();
+            mixed.macros[0].steps.push(step(3, action));
+            assert!(PreparedExplicitRun::required_kind(&mixed, 701).is_err());
+            mixed.macros[0].steps.reverse();
+            assert!(PreparedExplicitRun::required_kind(&mixed, 701).is_err());
+        }
+        assert!(runtime.test_commands.lock().unwrap().is_empty());
+        assert!(backend.events().is_empty());
+    }
+
+    #[test]
+    fn checked_prompt_run_retires_taken_request_and_replacement_keeps_exact_answer() {
+        let broker = Arc::new(crate::mkmacro::PromptBroker::default());
+        let (wake, events) = mpsc::channel();
+        broker.set_repaint(Arc::new(move || { let _ = wake.send(()); }));
+        let backends = Backends { prompt: broker.clone(), ..Backends::unsupported() };
+        let item = test_macro(701, true, vec![
+            step(1, MkAction::PromptInput(MkPromptInputPayload {
+                variable: "answer".into(), default_value: "first".into(), ..Default::default()
+            })),
+            step(2, MkAction::PromptInput(MkPromptInputPayload {
+                title: "Confirm ${answer}".into(), prompt: "Value: ${answer}".into(),
+                default_value: "${answer}".into(), variable: "confirmed".into(), copy_to_clipboard: false,
+            })),
+        ]);
+        let (_dir, runtime, _guard) = runtime_with_backends(vec![item], backends);
+        let runtime = Arc::new(runtime);
+        let baseline = runtime.store.authoring_baseline().unwrap();
+        let start = || runtime.start_explicit(
+            PreparedExplicitRun::compile(&baseline, 701).unwrap(), None, || true,
+        ).unwrap();
+        let wake = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+        let old_run = start();
+        wake();
+        let stale = broker.take_pending().unwrap();
+        assert!(stale.is_live());
+        assert!(old_run.stop());
+        assert!(!stale.is_live());
+        wake();
+        assert!(broker.take_pending().is_none());
+        let stopped = wait_for_terminal(&runtime);
+        assert_eq!(stopped.state, RuntimeState::Stopped);
+        wait_for_admission_release(&runtime);
+        let replacement = start();
+        wake();
+        let first = broker.take_pending().unwrap();
+        assert_ne!(stale.request.id, first.request.id);
+        assert!(!old_run.stop());
+        assert!(!stale.respond(PromptResponse::Cancelled));
+        assert_eq!(first.request.default_value, "first");
+        assert!(first.respond(PromptResponse::Submitted("  東京  ".into())));
+        wake();
+        let second = broker.take_pending().unwrap();
+        assert!(second.is_live());
+        assert_eq!(second.request.title, "Confirm   東京  ");
+        assert_eq!(second.request.prompt, "Value:   東京  ");
+        assert_eq!(second.request.default_value, "  東京  ");
+        assert!(second.respond(PromptResponse::Submitted(String::new())));
+        let completed = wait_for_terminal_after(&runtime, stopped.run_id);
+        assert_eq!(completed.run_id, replacement.id());
+        assert_eq!(completed.state, RuntimeState::Completed);
     }
 
     #[test]

@@ -123,7 +123,7 @@ impl LauncherCommandBroker {
             LauncherCommandKind::ResolvedLegacy(action) => ("action", action.action.clone()),
         };
         let (tx, rx) = mpsc::channel();
-        let lifetime = control.launcher_lifetime();
+        let lifetime = control.frontend_lifetime();
         let request_id;
         {
             let mut pending = self.pending.lock().unwrap();

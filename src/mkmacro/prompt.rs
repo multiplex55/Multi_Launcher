@@ -17,14 +17,22 @@ pub enum PromptResponse {
     Cancelled,
 }
 pub trait PromptBackend: Send + Sync {
+    fn supports_checked_prompts(&self) -> bool { false }
     fn prompt(&self, request: PromptRequest, control: &RunControl) -> ExecResult<PromptResponse>;
 }
 
 pub struct PendingPrompt {
     pub request: PromptRequest,
+    lifetime: std::sync::Weak<()>,
     response: Option<mpsc::Sender<(u64, PromptResponse)>>,
 }
 impl PendingPrompt {
+    /// A taken prompt is still owned by the exact execution that requested it.
+    /// Stop, finish and reset invalidate it without consulting a new run.
+    pub fn is_live(&self) -> bool {
+        self.lifetime.strong_count() != 0
+    }
+
     pub fn respond(mut self, response: PromptResponse) -> bool {
         self.response
             .take()
@@ -50,16 +58,33 @@ impl PromptBroker {
     pub fn take_pending(&self) -> Option<PendingPrompt> {
         self.pending.lock().unwrap().take()
     }
-    fn withdraw(&self, id: u64) {
+    fn wake(&self) {
+        let wake = self.repaint.lock().unwrap().clone();
+        if let Some(wake) = wake { wake(); }
+    }
+
+    fn withdraw(&self, id: u64, lifetime: &std::sync::Weak<()>) {
         let mut p = self.pending.lock().unwrap();
-        if p.as_ref().is_some_and(|p| p.request.id == id) {
+        if p.as_ref().is_some_and(|p| p.request.id == id && p.lifetime.ptr_eq(lifetime)) {
             p.take();
         }
     }
 }
 impl PromptBackend for PromptBroker {
+    fn supports_checked_prompts(&self) -> bool {
+        self.repaint.lock().is_ok_and(|wake| wake.is_some())
+    }
+
     fn prompt(&self, request: PromptRequest, control: &RunControl) -> ExecResult<PromptResponse> {
         let (tx, rx) = mpsc::channel();
+        let lifetime = control.frontend_lifetime();
+        let cancelled = || {
+            self.withdraw(request.id, &lifetime);
+            self.wake();
+            ExecutionDiagnostic::new(DiagnosticKind::Cancelled,
+                "input prompt cancelled because automation stopped")
+        };
+        if lifetime.strong_count() == 0 { return Err(cancelled()); }
         {
             let mut slot = self.pending.lock().unwrap();
             if slot.is_some() {
@@ -71,25 +96,19 @@ impl PromptBackend for PromptBroker {
             }
             *slot = Some(PendingPrompt {
                 request: request.clone(),
+                lifetime: lifetime.clone(),
                 response: Some(tx),
             });
         }
-        if let Some(cb) = self.repaint.lock().unwrap().as_ref() {
-            cb();
-        }
+        self.wake();
         loop {
-            if control.is_stopped() {
-                self.withdraw(request.id);
-                return Err(ExecutionDiagnostic::new(
-                    DiagnosticKind::Cancelled,
-                    "input prompt cancelled because automation stopped",
-                ));
-            }
+            if lifetime.strong_count() == 0 { return Err(cancelled()); }
             match rx.recv_timeout(Duration::from_millis(20)) {
+                _ if lifetime.strong_count() == 0 => return Err(cancelled()),
                 Ok((id, response)) if id == request.id => return Ok(response),
                 Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.withdraw(request.id);
+                    self.withdraw(request.id, &lifetime);
                     return Err(ExecutionDiagnostic::new(
                         DiagnosticKind::Backend,
                         "prompt response channel disconnected",

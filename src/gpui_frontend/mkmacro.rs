@@ -20,6 +20,8 @@ mod folders;
 pub(super) mod playback;
 #[cfg(windows)]
 mod launcher_command;
+#[cfg(windows)]
+mod runtime_prompt;
 mod playback_properties;
 mod recording_controls;
 #[cfg(windows)]
