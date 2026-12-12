@@ -1,6 +1,6 @@
 # G19 — Macro authoring, recording review, and Screen Recorder
 
-**Status: not started.** Checkpoints A–D are not started. Work on the initiative's single branch; egui remains the no-argument default and GPUI remains native and opt-in.
+**Status: in implementation.** MkMacro authoring, the shared recording and playback owner, Review Apply and Delay-only trial playback, and live Record/Pause/Resume/Stop for Review have scoped evidence. Overall G19 acceptance is pending. See the [current resume point](../PROGRESS.md#current-resume-point) and [paired live recording evidence](../VALIDATION_LOG.md#mkmacro-live-recording-controls). Work on the initiative's single branch; egui remains the no-argument default and GPUI remains native and opt-in.
 
 ## Objective and dependencies
 
@@ -35,7 +35,7 @@ Screen Recorder includes setup, asynchronous window list/refresh, display/rectan
 
 ### G19-A — Inventory action coverage and share authoritative state
 
-**Status: not started.** **Owner:** G19 implementer and existing macro/recording services.
+**Status: in implementation.** **Owner:** G19 implementer and existing macro/recording services.
 
 **Work:** map every child module, action variant, command, settings callback, and host. Establish GPUI draft adapters and service subscriptions, with identity-aware cancellation.
 
@@ -47,7 +47,7 @@ Screen Recorder includes setup, asynchronous window list/refresh, display/rectan
 
 ### G19-B — Complete authoring and reusable macro workflows
 
-**Status: not started.** **Owner:** GPUI editor and child-view adapters.
+**Status: in implementation.** **Owner:** GPUI editor and child-view adapters.
 
 **Work:** implement all action fields, structured editing, navigation, pickers, prompts, signatures/calls, assets, packages/templates/help, and runtime inspection. Integrate ordinary and native child hosts.
 
@@ -59,7 +59,7 @@ Screen Recorder includes setup, asynchronous window list/refresh, display/rectan
 
 ### G19-C — Complete both recording workflows
 
-**Status: not started.** **Owner:** GPUI macro-recording and Screen Recorder adapters; existing workers own capture.
+**Status: in implementation for MkMacro, Screen Recorder pending.** **Owner:** GPUI macro-recording and Screen Recorder adapters; existing workers own capture.
 
 **Work:** implement Review/annotation/controller flows and full media-recorder setup/countdown/controller/results. Preserve hotkey conflicts, capture admission, outlines, and visibility behavior.
 
@@ -71,7 +71,7 @@ Screen Recorder includes setup, asynchronous window list/refresh, display/rectan
 
 ### G19-D — Close children, compatibility, and fallback gaps
 
-**Status: not started.** **Owner:** G19 implementer; review focuses on service ownership and stale completions.
+**Status: scoped evidence, full reconciliation pending.** **Owner:** G19 implementer; review focuses on service ownership and stale completions.
 
 **Work:** reconcile every catalog row, nested surface, settings callback, small-window interaction, and async failure. Verify egui still uses the same saved macros.
 

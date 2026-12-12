@@ -1,6 +1,6 @@
 # Resume Existing GPUI Goal — Full Agent Restart and Usage-Efficiency-First Strategy
 
-For the next fresh session, start from the latest committed [execution handoff](plans/gpui-ui-parity/PROGRESS.md#resume-at-zip-downloads-triage-native-replay) and reconcile it with this document's mandatory startup sequence. The goal and all existing acceptance criteria carry forward.
+The restart configuration and resume point below are historical. Use the checked-in [project configuration](../.codex/config.toml), [agent definitions](../.codex/agents), [execution strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md), and [current resume point](plans/gpui-ui-parity/PROGRESS.md#current-resume-point). Follow the [mandatory startup sequence](CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). The goal and its acceptance criteria carry forward.
 
 ## Primary instruction
 
