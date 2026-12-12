@@ -4,7 +4,8 @@ use gpui_kit::base::input::{InputTransferReceipt, TextareaTransferReceipt};
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::mkmacro::{
     MAX_DELAY_MS, MkAction, MkDelayMode, MkDelayPayload, MkMacro, MkMacroAuthoringBaseline,
-    MkMacroDocument, MkMacroStore, MkStep, repair_ids,
+    MkMacroDocument, MkMacroStore, MkStep, RecordingInsertError, RecordingPlan, RecordingTarget,
+    repair_ids,
 };
 
 mod action_draft;
@@ -540,6 +541,13 @@ impl Manager {
         if !self.open
             || self.admission.is_fenced()
             || self.rehosting
+            || (!self.popout
+                && self.baseline.is_none()
+                && self.pending.is_some()
+                && self
+                    .root
+                    .upgrade()
+                    .is_some_and(|root| root.read(cx).mkmacro_prefers_popout()))
             || !self.mounted(window.window_handle().window_id(), self.popout)
         {
             return;
@@ -585,6 +593,144 @@ impl Manager {
         let next = self.queued_recording_reviews.pop_front();
         self.current_recording_review_epoch = next.as_ref().map(|session| session.epoch());
         Some(next)
+    }
+
+    fn recording_review_owner_current(&self, pane: EntityId, epoch: u64) -> bool {
+        self.open
+            && self.current_recording_review_epoch == Some(epoch)
+            && self
+                .recording_review
+                .as_ref()
+                .is_some_and(|current| current.entity_id() == pane)
+    }
+
+    pub(super) fn recording_target_status(
+        &self,
+        pane: EntityId,
+        epoch: u64,
+        target: RecordingTarget,
+    ) -> Option<Result<(), RecordingInsertError>> {
+        self.recording_review_owner_current(pane, epoch)
+            .then(|| self.draft.recording_target_status(target))
+    }
+
+    pub(super) fn recording_target_choices(
+        &self,
+        pane: EntityId,
+        epoch: u64,
+    ) -> Option<Vec<(u64, String)>> {
+        if !self.recording_review_owner_current(pane, epoch) {
+            return None;
+        }
+        let mut occurrences = std::collections::HashMap::new();
+        for item in &self.draft.macros {
+            *occurrences.entry(item.id).or_insert(0usize) += 1;
+        }
+        Some(
+            self.draft
+                .macros
+                .iter()
+                .filter(|item| occurrences.get(&item.id) == Some(&1))
+                .map(|item| (item.id, item.name.clone()))
+                .collect(),
+        )
+    }
+
+    pub(super) fn apply_recording_review(
+        &mut self,
+        pane: EntityId,
+        epoch: u64,
+        target: RecordingTarget,
+        plan: RecordingPlan,
+        cx: &mut Context<Self>,
+    ) -> Option<Result<Option<multi_launcher::mkmacro::RecordingReviewSession>, RecordingInsertError>> {
+        if !self.recording_review_owner_current(pane, epoch) {
+            return None;
+        }
+        if !self.authoring_unblocked(cx)
+            || self.baseline.is_none()
+            || self.store.is_none()
+            || self.preserves_numeric_text(cx)
+            || self.pending_playback_value(cx)
+            || !self.rows_valid(cx)
+        {
+            self.status = Some("Finish or close the current macro edit before applying this recording.".into());
+            cx.notify();
+            return None;
+        }
+
+        let inserted = match self.draft.apply_recording_plan(target, &plan) {
+            Ok(inserted) => inserted,
+            Err(error) => {
+                self.status = Some(error.to_string());
+                cx.notify();
+                return Some(Err(error));
+            }
+        };
+        self.step_table_epoch = Arc::new(());
+        if self.selected == Some(target.macro_id) {
+            self.step_selection.replace(inserted);
+            self.step_selection_epoch = Arc::new(());
+            self.step_reveal = None;
+        }
+        self.defer_recording_review_rows_sync(cx);
+        self.status = None;
+        let next = self.queued_recording_reviews.pop_front();
+        self.current_recording_review_epoch = next.as_ref().map(|session| session.epoch());
+        cx.notify();
+        Some(Ok(next))
+    }
+
+    pub(super) fn can_undo_recording_insert(&self) -> bool {
+        self.draft.recording_insert_can_undo()
+    }
+
+    pub(super) fn can_redo_recording_insert(&self) -> bool {
+        self.draft.recording_insert_can_redo()
+    }
+
+    fn defer_recording_review_rows_sync(&self, cx: &mut Context<Self>) {
+        let host = self.host;
+        let mount = self.mount.clone();
+        cx.spawn(async move |manager, cx| {
+            let Some(entity) = manager.upgrade() else {
+                return;
+            };
+            let _ = update_kit_window_content(host, &entity, cx, |view, window, cx| {
+                if view.live(&mount, window) {
+                    view.sync_step_rows(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn undo_recording_insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_recording_insert(false, window, cx);
+    }
+
+    pub(super) fn redo_recording_insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_recording_insert(true, window, cx);
+    }
+
+    fn history_recording_insert(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let result = if redo {
+            self.draft.redo_recording_insert()
+        } else {
+            self.draft.undo_recording_insert()
+        };
+        match result {
+            Ok(()) => {
+                self.step_selection.clear();
+                self.step_selection_epoch = Arc::new(());
+                self.step_table_epoch = Arc::new(());
+                self.step_reveal = None;
+                self.status = None;
+                self.sync_step_rows(window, cx);
+            }
+            Err(error) => self.status = Some(error.to_string()),
+        }
+        cx.notify();
     }
 
     pub(super) fn dismiss_empty_recording_review(&mut self, pane: EntityId) -> bool {
@@ -1064,7 +1210,8 @@ impl Manager {
                     Ok(saved) => {
                         let canonical = saved.document().clone();
                         if saved.document().as_ref() != &*view.draft {
-                            view.draft.replace(saved.document().as_ref().clone());
+                            view.draft
+                                .replace_preserving_step_instances(saved.document().as_ref().clone());
                         }
                         view.step_table_epoch = Arc::new(());
                         view.observed = Some(saved.document().clone());
@@ -1354,6 +1501,7 @@ impl Manager {
             let added_index = item.steps.len();
             item.steps.push(new_step);
             repair_ids(&mut self.draft);
+            self.draft.reconcile_step_instances();
             // ID repair assigns the appended row's stable identity without
             // moving it. Select that exact row, not an equal action payload.
             if let Some(added) = self.selected().and_then(|item| item.steps.get(added_index))
@@ -2528,6 +2676,20 @@ impl Manager {
             .child(self.pause_button(active, active_state, cx))
             .child(self.resume_button(active, active_state, cx))
             .child(self.stop_button(active, cx))
+            .child(self.button(
+                "mkmacro-undo-recording-insert",
+                "Undo Recording Insert",
+                !self.can_undo_recording_insert(),
+                cx,
+                |view, window, cx| view.undo_recording_insert(window, cx),
+            ))
+            .child(self.button(
+                "mkmacro-redo-recording-insert",
+                "Redo Recording Insert",
+                !self.can_redo_recording_insert(),
+                cx,
+                |view, window, cx| view.redo_recording_insert(window, cx),
+            ))
             .into_any_element()
     }
 

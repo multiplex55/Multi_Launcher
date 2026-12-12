@@ -1,6 +1,7 @@
 use super::*;
 use multi_launcher::mkmacro::{
-    RecordingNote, RecordingReviewMode, RecordingReviewSession, RecordingReviewView,
+    RecordingInsertError, RecordingNote, RecordingReviewMode, RecordingReviewSession,
+    RecordingReviewView, RecordingTarget,
 };
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 
@@ -50,6 +51,7 @@ pub(in crate::gpui_frontend) struct Pane {
     presentation_error: Option<String>,
     geometry_error: Option<String>,
     reconfigure_confirmation: bool,
+    _manager_subscription: Option<Subscription>,
 }
 
 impl Pane {
@@ -62,6 +64,9 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
+        let manager_subscription = manager
+            .upgrade()
+            .map(|manager| cx.observe(&manager, |_, _, cx| cx.notify()));
         Self {
             manager,
             root,
@@ -80,6 +85,7 @@ impl Pane {
             presentation_error: None,
             geometry_error: None,
             reconfigure_confirmation: false,
+            _manager_subscription: manager_subscription,
         }
     }
 
@@ -269,6 +275,233 @@ impl Pane {
         }
     }
 
+    fn recording_target_state(
+        &self,
+        pane: EntityId,
+        epoch: u64,
+        target: RecordingTarget,
+        cx: &Context<Self>,
+    ) -> (Option<Result<(), RecordingInsertError>>, Vec<(u64, String)>) {
+        let Some(manager) = self.manager.upgrade() else {
+            return (None, Vec::new());
+        };
+        let status = manager
+            .read(cx)
+            .recording_target_status(pane, epoch, target);
+        let choices = if status.as_ref().is_some_and(|result| {
+            matches!(
+                result,
+                Err(RecordingInsertError::MissingTargetMacro
+                    | RecordingInsertError::AmbiguousTargetMacro)
+            )
+        }) {
+            manager
+                .read(cx)
+                .recording_target_choices(pane, epoch)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        (status, choices)
+    }
+
+    fn current_target_status(
+        &self,
+        pane: EntityId,
+        epoch: u64,
+        cx: &App,
+    ) -> Option<Result<(), RecordingInsertError>> {
+        let target = self.session.as_ref()?.effective_target();
+        let manager = self.manager.upgrade()?;
+        manager
+            .read(cx)
+            .recording_target_status(pane, epoch, target)
+    }
+
+    fn current_target_choices(
+        &self,
+        pane: EntityId,
+        epoch: u64,
+        cx: &App,
+    ) -> Option<Vec<(u64, String)>> {
+        let manager = self.manager.upgrade()?;
+        manager
+            .read(cx)
+            .recording_target_choices(pane, epoch)
+    }
+
+    fn target_recovery_controls(
+        &self,
+        expected_mount: utility_mount::MountReceipt,
+        epoch: u64,
+        window: &Window,
+        status: Option<&Result<(), RecordingInsertError>>,
+        choices: Vec<(u64, String)>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let target = self.session.as_ref()?.effective_target();
+        let can_interact = self.can_interact(&expected_mount, epoch, window);
+        let warning = match status {
+            Some(Ok(())) => return None,
+            Some(Err(error)) => error.to_string(),
+            None => "The MkMacro Manager is unavailable or this review has expired.".to_owned(),
+        };
+        let mut controls = div()
+            .id("mkmacro-review-recording-target")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Label::new(format!("Recording target macro #{}", target.macro_id)))
+            .child(Label::new(warning).text_color(cx.theme().warning));
+
+        match status {
+            Some(Err(
+                RecordingInsertError::MissingOrReusedAnchor | RecordingInsertError::AmbiguousAnchor,
+            )) => {
+                let append_mount = expected_mount;
+                controls = controls.child(
+                    Button::new("mkmacro-review-append-recovery")
+                        .label("Append to end")
+                        .tab_stop(true)
+                        .disabled(!can_interact)
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            if !pane.can_interact(&append_mount, epoch, window) {
+                                return;
+                            }
+                            if !matches!(
+                                pane.current_target_status(cx.entity().entity_id(), epoch, cx),
+                                Some(Err(
+                                    RecordingInsertError::MissingOrReusedAnchor
+                                        | RecordingInsertError::AmbiguousAnchor
+                                ))
+                            ) {
+                                pane.presentation_error = Some(
+                                    "The insertion point changed. Review the current target status before recovering."
+                                        .to_owned(),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            if let Some(session) = pane.session.as_mut() {
+                                session.recover_append_to_original_macro();
+                                pane.presentation_error = None;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            Some(Err(
+                RecordingInsertError::MissingTargetMacro | RecordingInsertError::AmbiguousTargetMacro,
+            )) => {
+                let has_choices = !choices.is_empty();
+                let mut options = div().flex().flex_wrap().items_center().gap_1();
+                for (macro_id, name) in choices {
+                    let retarget_mount = expected_mount.clone();
+                    options = options.child(
+                        Button::new(SharedString::from(format!(
+                            "mkmacro-review-retarget-{macro_id}"
+                        )))
+                        .label(format!("{} (#{macro_id})", name))
+                        .tab_stop(true)
+                        .disabled(!can_interact)
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            if !pane.can_interact(&retarget_mount, epoch, window) {
+                                return;
+                            }
+                            if !matches!(
+                                pane.current_target_status(cx.entity().entity_id(), epoch, cx),
+                                Some(Err(
+                                    RecordingInsertError::MissingTargetMacro
+                                        | RecordingInsertError::AmbiguousTargetMacro
+                                ))
+                            ) || !pane
+                                .current_target_choices(cx.entity().entity_id(), epoch, cx)
+                                .is_some_and(|choices| {
+                                    choices.iter().any(|(offered_id, _)| *offered_id == macro_id)
+                                })
+                            {
+                                pane.presentation_error = Some(
+                                    "The macro target changed. Choose from the current retarget options."
+                                        .to_owned(),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            if let Some(session) = pane.session.as_mut() {
+                                session.retarget_append(macro_id);
+                                pane.presentation_error = None;
+                                cx.notify();
+                            }
+                        })),
+                    );
+                }
+                controls = controls.child(Label::new("Retarget and append:"));
+                if has_choices {
+                    controls = controls.child(options);
+                } else {
+                    controls = controls.child(Label::new("No other saved macro is available."));
+                }
+            }
+            Some(Ok(())) => return None,
+            Some(Err(_)) | None => {}
+        }
+        Some(controls.into_any_element())
+    }
+
+    fn apply_current(
+        &mut self,
+        expected_mount: &utility_mount::MountReceipt,
+        epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_interact(expected_mount, epoch, window) {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else { return; };
+        if session.proposed_steps().is_empty() {
+            return;
+        }
+        let target = session.effective_target();
+        let plan = session.proposal_plan();
+        let pane_id = cx.entity().entity_id();
+        let result = self.manager.upgrade().and_then(|manager| {
+            manager.update(cx, |manager, cx| {
+                manager.apply_recording_review(pane_id, epoch, target, plan, cx)
+            })
+        });
+        match result {
+            Some(Ok(next)) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.clear_sensitive();
+                }
+                self.reconfigure_confirmation = false;
+                self.presentation_error = None;
+                let title = next
+                    .as_ref()
+                    .map(|session| format!("Recording Review — {}", session.epoch()));
+                self.set_session(next, cx);
+                if self.popout {
+                    window.set_window_title(title.as_deref().unwrap_or("Recording Review"));
+                }
+                if self.session.is_none() {
+                    self.retire_empty_review(expected_mount, window, cx);
+                }
+            }
+            Some(Err(error)) => {
+                self.presentation_error = Some(error.to_string());
+                cx.notify();
+            }
+            None => {
+                self.presentation_error = Some(
+                    "The MkMacro Manager could not apply this recording. Finish pending macro edits and check the target before retrying."
+                        .to_owned(),
+                );
+                cx.notify();
+            }
+        }
+    }
+
     fn retire_empty_review(
         &mut self,
         expected_mount: &utility_mount::MountReceipt,
@@ -422,7 +655,15 @@ impl Pane {
         Some(details.into_any_element())
     }
 
-    fn review_body(&self, expected_mount: utility_mount::MountReceipt, epoch: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn review_body(
+        &self,
+        expected_mount: utility_mount::MountReceipt,
+        epoch: u64,
+        window: &Window,
+        target_status: Option<Result<(), RecordingInsertError>>,
+        target_choices: Vec<(u64, String)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(session) = self.session.as_ref() else {
             return div()
                 .id("mkmacro-review-empty")
@@ -565,6 +806,16 @@ impl Pane {
         body = body.children(rows);
         body = body.child(div().h(px(1.)).w_full().bg(cx.theme().border));
         body = body.child(self.editing_controls(expected_mount.clone(), epoch, cx));
+        if let Some(controls) = self.target_recovery_controls(
+            expected_mount.clone(),
+            epoch,
+            window,
+            target_status.as_ref(),
+            target_choices,
+            cx,
+        ) {
+            body = body.child(controls);
+        }
         if self.reconfigure_confirmation {
             let confirm_mount = expected_mount.clone();
             let keep_mount = expected_mount.clone();
@@ -678,7 +929,13 @@ impl Pane {
             .into_any_element()
     }
 
-    fn footer(&self, expected_mount: utility_mount::MountReceipt, epoch: Option<u64>, cx: &mut Context<Self>) -> AnyElement {
+    fn footer(
+        &self,
+        expected_mount: utility_mount::MountReceipt,
+        epoch: Option<u64>,
+        can_apply: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let can_interact = self.open() && !self.rehosting;
         let mut footer = div()
             .id("mkmacro-review-footer")
@@ -697,13 +954,16 @@ impl Pane {
                     pane.retire_empty_review(&cancel_mount, window, cx);
                 }
             });
+            let apply_mount = expected_mount.clone();
+            let apply = cx.listener(move |pane, _, window, cx| {
+                pane.apply_current(&apply_mount, epoch, window, cx);
+            });
             footer = footer.child(div().flex().items_center().flex_wrap().gap_1()
                 .child(Button::new("mkmacro-review-play-all").label("Play All").small().tab_stop(true).disabled(true)
                     .tooltip("Trial playback is in a later Recording Review checkpoint"))
                 .child(Button::new("mkmacro-review-play-selected").label("Play Selected Range").small().tab_stop(true).disabled(true)
                     .tooltip("Trial playback is in a later Recording Review checkpoint"))
-                .child(Button::new("mkmacro-review-apply").label("Apply").small().tab_stop(true).disabled(true)
-                    .tooltip("Exact macro and anchor generation checks are in a later Recording Review checkpoint"))
+                .child(Button::new("mkmacro-review-apply").label("Apply").small().tab_stop(true).disabled(!can_apply).on_click(apply))
                 .child(Button::new("mkmacro-review-cancel").label("Cancel").small().tab_stop(true).disabled(!can_interact).on_click(cancel))
                 .into_any_element());
         } else {
@@ -747,6 +1007,23 @@ impl Render for Pane {
         }
         let epoch = self.session_epoch();
         let expected_mount = self.mount.clone();
+        let (target_status, target_choices) = match (epoch, self.session.as_ref()) {
+            (Some(epoch), Some(session)) => self.recording_target_state(
+                cx.entity().entity_id(),
+                epoch,
+                session.effective_target(),
+                cx,
+            ),
+            _ => (None, Vec::new()),
+        };
+        let can_apply = epoch.is_some()
+            && self.open()
+            && !self.rehosting
+            && target_status.as_ref().is_some_and(Result::is_ok)
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| !session.proposed_steps().is_empty());
         div()
             .id("mkmacro-recording-review")
             .role(Role::Group)
@@ -760,8 +1037,15 @@ impl Render for Pane {
             .child(self.toolbar(cx))
             .child(div().id("mkmacro-review-scroll-region").flex().flex_1().min_h(px(0.)).min_w(px(0.))
                 .overflow_y_scroll().track_scroll(&self.body_scroll)
-                .child(self.review_body(expected_mount.clone(), epoch.unwrap_or_default(), cx)))
-            .child(self.footer(expected_mount, epoch, cx))
+                .child(self.review_body(
+                    expected_mount.clone(),
+                    epoch.unwrap_or_default(),
+                    window,
+                    target_status,
+                    target_choices,
+                    cx,
+                )))
+            .child(self.footer(expected_mount, epoch, can_apply, cx))
             .into_any_element()
     }
 }

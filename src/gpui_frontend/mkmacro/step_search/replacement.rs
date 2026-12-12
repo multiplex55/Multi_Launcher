@@ -349,7 +349,7 @@ impl Pane {
                     {
                         return false;
                     }
-                    view.draft.replace(candidate);
+                    view.draft.replace_preserving_step_instances(candidate);
                     view.step_table_epoch = Arc::new(());
                     if let Some((step_id, index)) = target
                         && let Some(item) = view

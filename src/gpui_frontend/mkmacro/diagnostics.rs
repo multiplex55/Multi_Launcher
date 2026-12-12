@@ -1,7 +1,8 @@
 use super::*;
 use multi_launcher::mkmacro::{
     DiagnosticScope, DiagnosticSeverity, MkDiagnostic, MonitorValidation, ValidationContext, analyze_document,
-    monitor_descriptors, validate_document_with_context,
+    RecordingInsertError, RecordingInsertHistory, RecordingPlan, RecordingTarget,
+    StepInstanceGenerations, monitor_descriptors, validate_document_with_context,
 };
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
@@ -12,6 +13,8 @@ use std::ops::{Deref, DerefMut};
 pub(super) struct Draft {
     document: MkMacroDocument,
     revision: Arc<()>,
+    step_generations: StepInstanceGenerations,
+    recording_insert_history: RecordingInsertHistory,
 }
 
 impl Draft {
@@ -20,8 +23,85 @@ impl Draft {
     }
 
     pub(super) fn replace(&mut self, document: MkMacroDocument) {
+        self.step_generations
+            .reconcile(&MkMacroDocument::default());
+        self.recording_insert_history = RecordingInsertHistory::default();
         self.document = document;
         self.revision = Arc::new(());
+        self.step_generations.reconcile(&self.document);
+    }
+
+    /// Replaces the working document while preserving generations for rows
+    /// that survive the replacement. Use this for structural transactions
+    /// applied to a checked candidate and for store canonicalization after Save.
+    pub(super) fn replace_preserving_step_instances(&mut self, document: MkMacroDocument) {
+        self.document = document;
+        self.revision = Arc::new(());
+        self.step_generations.reconcile(&self.document);
+    }
+
+    pub(super) fn reconcile_step_instances(&mut self) {
+        self.step_generations.reconcile(&self.document);
+    }
+
+    pub(super) fn step_generation(&self, macro_id: u64, step_id: u64) -> Option<u64> {
+        self.step_generations.generation(macro_id, step_id)
+    }
+
+    pub(super) fn recording_target_status(
+        &self,
+        target: RecordingTarget,
+    ) -> Result<(), RecordingInsertError> {
+        if target.insertion_anchor_step_id.is_some()
+            && target.insertion_anchor_generation.is_none()
+        {
+            return Err(RecordingInsertError::MissingOrReusedAnchor);
+        }
+        multi_launcher::mkmacro::validate_recording_target(
+            &self.document,
+            target,
+            &self.step_generations,
+        )
+        .map(|_| ())
+    }
+
+    pub(super) fn apply_recording_plan(
+        &mut self,
+        target: RecordingTarget,
+        plan: &RecordingPlan,
+    ) -> Result<Vec<u64>, RecordingInsertError> {
+        self.recording_target_status(target)?;
+        let inserted = self.recording_insert_history.apply(
+            &mut self.document,
+            target,
+            plan,
+            &self.step_generations,
+        )?;
+        self.revision = Arc::new(());
+        self.step_generations.reconcile(&self.document);
+        Ok(inserted)
+    }
+
+    pub(super) fn recording_insert_can_undo(&self) -> bool {
+        self.recording_insert_history.can_undo(&self.document)
+    }
+
+    pub(super) fn recording_insert_can_redo(&self) -> bool {
+        self.recording_insert_history.can_redo(&self.document)
+    }
+
+    pub(super) fn undo_recording_insert(&mut self) -> Result<(), RecordingInsertError> {
+        self.recording_insert_history.undo(&mut self.document)?;
+        self.revision = Arc::new(());
+        self.step_generations.reconcile(&self.document);
+        Ok(())
+    }
+
+    pub(super) fn redo_recording_insert(&mut self) -> Result<(), RecordingInsertError> {
+        self.recording_insert_history.redo(&mut self.document)?;
+        self.revision = Arc::new(());
+        self.step_generations.reconcile(&self.document);
+        Ok(())
     }
 }
 
@@ -913,6 +993,59 @@ impl Manager {
 mod tests {
     use super::*;
 
+    fn recording_document() -> (MkMacroDocument, u64) {
+        let mut document = MkMacroDocument::default();
+        let macro_id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(
+            &mut document,
+            None,
+        )
+        .unwrap();
+        let item = document
+            .macros
+            .iter_mut()
+            .find(|item| item.id == macro_id)
+            .unwrap();
+        item.steps.push(MkStep {
+            id: 41,
+            enabled: true,
+            breakpoint: false,
+            repeat: 1,
+            delay_after_ms: 0,
+            on_error: Default::default(),
+            metadata: Default::default(),
+            action: MkAction::Delay(MkDelayPayload {
+                fixed_ms: 250,
+                ..Default::default()
+            }),
+        });
+        (document, macro_id)
+    }
+
+    fn delay_recording_plan() -> RecordingPlan {
+        use multi_launcher::mkmacro::{
+            PlannedStep, RecordingProvenance, RecordingSourceSpan, ReviewStepId,
+        };
+
+        RecordingPlan {
+            steps: vec![PlannedStep {
+                review_id: ReviewStepId(1),
+                source: RecordingSourceSpan { first: 0, last: 0 },
+                association_source: 0,
+                provenance: RecordingProvenance::Literal,
+                action: MkAction::Delay(MkDelayPayload {
+                    fixed_ms: 400,
+                    ..Default::default()
+                }),
+                enabled: true,
+                breakpoint: false,
+                delay_after_ms: 0,
+                repeat: 1,
+                on_error: Default::default(),
+                metadata: Default::default(),
+            }],
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn mkmacro_inline_diagnostics_use_exact_macro_step_and_current_revision() {
         let mut draft = Draft::default();
@@ -970,6 +1103,97 @@ mod tests {
         draft.replace(MkMacroDocument::default());
         let stale = InlineDiagnostics::from_result(Some(&result), &draft, 7);
         assert!(stale.macro_rows.is_empty() && stale.step_rows.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn recording_draft_apply_undo_redo_and_full_replacement_keep_anchor_lifetimes_exact() {
+        let (document, macro_id) = recording_document();
+        let mut draft = Draft::default();
+        draft.replace(document.clone());
+        let captured_generation = draft.step_generation(macro_id, 41).unwrap();
+        let target = RecordingTarget {
+            macro_id,
+            insertion_anchor_step_id: Some(41),
+            insertion_anchor_generation: Some(captured_generation),
+        };
+        assert_eq!(draft.recording_target_status(target), Ok(()));
+        assert_eq!(
+            draft.recording_target_status(RecordingTarget {
+                insertion_anchor_generation: None,
+                ..target
+            }),
+            Err(RecordingInsertError::MissingOrReusedAnchor)
+        );
+
+        let inserted = draft
+            .apply_recording_plan(target, &delay_recording_plan())
+            .unwrap();
+        assert_eq!(draft.macros[0].steps.len(), 2);
+        assert_eq!(draft.macros[0].steps[0].id, 41);
+        assert!(draft.recording_insert_can_undo());
+        assert_eq!(document.macros[0].steps.len(), 1);
+
+        draft.undo_recording_insert().unwrap();
+        assert_eq!(draft.macros[0].steps.len(), 1);
+        assert!(draft.recording_insert_can_redo());
+        draft.redo_recording_insert().unwrap();
+        assert_eq!(draft.macros[0].steps[1].id, inserted[0]);
+        assert!(draft.recording_insert_can_undo());
+
+        let surviving_generation = draft.step_generation(macro_id, 41).unwrap();
+        let canonical_document: MkMacroDocument = (&*draft).clone();
+        draft.replace_preserving_step_instances(canonical_document);
+        assert_eq!(draft.step_generation(macro_id, 41), Some(surviving_generation));
+        assert!(draft.recording_insert_can_undo());
+
+        draft.replace(document);
+        let replacement_generation = draft.step_generation(macro_id, 41).unwrap();
+        assert_ne!(replacement_generation, captured_generation);
+        assert!(!draft.recording_insert_can_undo());
+        assert_eq!(
+            draft.recording_target_status(target),
+            Err(RecordingInsertError::MissingOrReusedAnchor)
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn recording_draft_reconciles_deleted_and_reused_step_ids_between_edits() {
+        let (document, macro_id) = recording_document();
+        let mut draft = Draft::default();
+        draft.replace(document);
+        let captured_generation = draft.step_generation(macro_id, 41).unwrap();
+        let target = RecordingTarget {
+            macro_id,
+            insertion_anchor_step_id: Some(41),
+            insertion_anchor_generation: Some(captured_generation),
+        };
+
+        let mut without_anchor: MkMacroDocument = (&*draft).clone();
+        without_anchor.macros[0].steps.clear();
+        draft.replace_preserving_step_instances(without_anchor);
+        assert_eq!(draft.step_generation(macro_id, 41), None);
+
+        let mut reused: MkMacroDocument = (&*draft).clone();
+        reused.macros[0].steps.push(MkStep {
+            id: 41,
+            enabled: true,
+            breakpoint: false,
+            repeat: 1,
+            delay_after_ms: 0,
+            on_error: Default::default(),
+            metadata: Default::default(),
+            action: MkAction::Delay(MkDelayPayload {
+                fixed_ms: 250,
+                ..Default::default()
+            }),
+        });
+        draft.replace_preserving_step_instances(reused);
+
+        assert_ne!(draft.step_generation(macro_id, 41), Some(captured_generation));
+        assert_eq!(
+            draft.recording_target_status(target),
+            Err(RecordingInsertError::MissingOrReusedAnchor)
+        );
     }
 
     #[::core::prelude::v1::test]

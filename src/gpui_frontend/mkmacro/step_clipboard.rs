@@ -132,11 +132,13 @@ impl Manager {
                 selected,
             }) => {
                 self.draft.macros[owner].steps = steps;
+                self.draft.reconcile_step_instances();
                 self.step_clipboard.set(fragment);
                 self.finish_step_clipboard_edit(macro_id, selected, false, window, cx);
             }
             Ok(Change::Paste { steps, selected }) => {
                 self.draft.macros[owner].steps = steps;
+                self.draft.reconcile_step_instances();
                 self.finish_step_clipboard_edit(macro_id, selected, true, window, cx);
             }
             Err(error) => {

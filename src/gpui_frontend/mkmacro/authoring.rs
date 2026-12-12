@@ -70,6 +70,7 @@ impl Manager {
         self.sync_description_draft(cx);
         match duplicate_macro(&mut self.draft, id) {
             Ok(Some(copy)) => {
+                self.draft.reconcile_step_instances();
                 self.status = None;
                 self.select(Some(copy), window, cx);
             }
@@ -139,6 +140,7 @@ impl Manager {
             return;
         }
         if let Some(next) = delete_macro(&mut self.draft, id) {
+            self.draft.reconcile_step_instances();
             self.status = None;
             self.select(next, window, cx);
             self.focus.focus(window, cx);

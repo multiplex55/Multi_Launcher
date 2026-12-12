@@ -563,3 +563,13 @@ The GPUI launcher-attached title Close also [advanced to the next review](gpui/r
 | Dirty draft with the outside witness selected | [Capture](g19-if-delete-egui-result.jpg) | [Capture](g19-if-delete-gpui-result.jpg) |
 
 [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-if-marker-delete-block)
+
+## Paired fixed-anchor Apply and history
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Second queued review after Apply | [Capture](g19-apply-egui-second.jpg) | [Capture](g19-apply-gpui-second.jpg) |
+| Undo after cancelling the second review | [Capture](g19-apply-egui-undo.jpg) | [Capture](g19-apply-gpui-undo.jpg) |
+| Redo before explicit Save | [Capture](g19-apply-egui-redo.jpg) | [Capture](g19-apply-gpui-redo.jpg) |
+
+[Replay receipt](../../../VALIDATION_LOG.md#mkmacro-paired-fixed-anchor-apply-and-history)

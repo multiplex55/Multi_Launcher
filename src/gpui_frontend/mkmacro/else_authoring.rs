@@ -76,7 +76,7 @@ impl Manager {
             intent.target,
         ) {
             Ok(id) => {
-                self.draft.replace(candidate);
+                self.draft.replace_preserving_step_instances(candidate);
                 self.step_selection.replace([id]);
                 self.step_selection_epoch = Arc::new(());
                 self.step_table_epoch = Arc::new(());

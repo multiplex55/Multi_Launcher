@@ -737,6 +737,7 @@ Normal Run and macro hotkeys ignore breakpoints."
         let mut selection = self.step_selection.clone();
         match mutate_context_row(&mut self.draft, &mut selection, receipt.key, command) {
             Ok(()) => {
+                self.draft.reconcile_step_instances();
                 self.step_selection = selection;
                 self.step_selection_epoch = Arc::new(());
                 self.step_table_epoch = Arc::new(());
@@ -837,6 +838,7 @@ Normal Run and macro hotkeys ignore breakpoints."
                     self.step_folds.expand_ancestors(item.id, &steps, index);
                 }
                 self.draft.macros[owner].steps = steps;
+                self.draft.reconcile_step_instances();
                 self.step_table_epoch = Arc::new(());
                 self.step_folds.reconcile(&self.draft, &self.step_table_epoch);
                 if let Some(step) = selected {
@@ -865,6 +867,7 @@ Normal Run and macro hotkeys ignore breakpoints."
         let mut selection = self.step_selection.clone();
         match mutate_context_row(&mut self.draft, &mut selection, key, command) {
             Ok(()) => {
+                self.draft.reconcile_step_instances();
                 self.step_selection = selection;
                 self.step_selection_epoch = Arc::new(());
                 self.step_table_epoch = Arc::new(());
