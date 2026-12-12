@@ -44,25 +44,46 @@ impl Draft {
         self.step_generations.reconcile(&self.document);
     }
 
+    #[cfg(test)]
     pub(super) fn step_generation(&self, macro_id: u64, step_id: u64) -> Option<u64> {
         self.step_generations.generation(macro_id, step_id)
+    }
+
+    pub(super) fn macro_generation(&self, macro_id: u64) -> Option<u64> {
+        self.step_generations.macro_generation(macro_id)
+    }
+
+    pub(super) fn recording_target_choices(&self) -> Vec<(u64, u64, String)> {
+        let mut occurrences = std::collections::HashMap::new();
+        for item in &self.document.macros {
+            *occurrences.entry(item.id).or_insert(0usize) += 1;
+        }
+        self.document
+            .macros
+            .iter()
+            .filter(|item| occurrences.get(&item.id) == Some(&1))
+            .filter_map(|item| {
+                self.macro_generation(item.id)
+                    .map(|generation| (item.id, generation, item.name.clone()))
+            })
+            .collect()
     }
 
     pub(super) fn recording_target_status(
         &self,
         target: RecordingTarget,
     ) -> Result<(), RecordingInsertError> {
+        multi_launcher::mkmacro::validate_recording_target(
+            &self.document,
+            target,
+            &self.step_generations,
+        )?;
         if target.insertion_anchor_step_id.is_some()
             && target.insertion_anchor_generation.is_none()
         {
             return Err(RecordingInsertError::MissingOrReusedAnchor);
         }
-        multi_launcher::mkmacro::validate_recording_target(
-            &self.document,
-            target,
-            &self.step_generations,
-        )
-        .map(|_| ())
+        Ok(())
     }
 
     pub(super) fn apply_recording_plan(
@@ -83,22 +104,26 @@ impl Draft {
     }
 
     pub(super) fn recording_insert_can_undo(&self) -> bool {
-        self.recording_insert_history.can_undo(&self.document)
+        self.recording_insert_history
+            .can_undo(&self.document, &self.step_generations)
     }
 
     pub(super) fn recording_insert_can_redo(&self) -> bool {
-        self.recording_insert_history.can_redo(&self.document)
+        self.recording_insert_history
+            .can_redo(&self.document, &self.step_generations)
     }
 
     pub(super) fn undo_recording_insert(&mut self) -> Result<(), RecordingInsertError> {
-        self.recording_insert_history.undo(&mut self.document)?;
+        self.recording_insert_history
+            .undo(&mut self.document, &self.step_generations)?;
         self.revision = Arc::new(());
         self.step_generations.reconcile(&self.document);
         Ok(())
     }
 
     pub(super) fn redo_recording_insert(&mut self) -> Result<(), RecordingInsertError> {
-        self.recording_insert_history.redo(&mut self.document)?;
+        self.recording_insert_history
+            .redo(&mut self.document, &self.step_generations)?;
         self.revision = Arc::new(());
         self.step_generations.reconcile(&self.document);
         Ok(())
@@ -1113,6 +1138,7 @@ mod tests {
         let captured_generation = draft.step_generation(macro_id, 41).unwrap();
         let target = RecordingTarget {
             macro_id,
+            macro_generation: draft.macro_generation(macro_id),
             insertion_anchor_step_id: Some(41),
             insertion_anchor_generation: Some(captured_generation),
         };
@@ -1149,10 +1175,13 @@ mod tests {
         draft.replace(document);
         let replacement_generation = draft.step_generation(macro_id, 41).unwrap();
         assert_ne!(replacement_generation, captured_generation);
+        assert_ne!(draft.macro_generation(macro_id), target.macro_generation);
         assert!(!draft.recording_insert_can_undo());
+        // A full replacement retires the macro instance as well as its rows,
+        // so the shared macro identity error takes precedence over the stale anchor.
         assert_eq!(
             draft.recording_target_status(target),
-            Err(RecordingInsertError::MissingOrReusedAnchor)
+            Err(RecordingInsertError::MissingTargetMacro)
         );
     }
 
@@ -1164,6 +1193,7 @@ mod tests {
         let captured_generation = draft.step_generation(macro_id, 41).unwrap();
         let target = RecordingTarget {
             macro_id,
+            macro_generation: draft.macro_generation(macro_id),
             insertion_anchor_step_id: Some(41),
             insertion_anchor_generation: Some(captured_generation),
         };
@@ -1193,6 +1223,40 @@ mod tests {
         assert_eq!(
             draft.recording_target_status(target),
             Err(RecordingInsertError::MissingOrReusedAnchor)
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn recording_draft_rejects_deleted_and_recreated_macro_instances() {
+        let (document, macro_id) = recording_document();
+        let mut draft = Draft::default();
+        draft.replace(document.clone());
+        let captured_generation = draft.macro_generation(macro_id).unwrap();
+        let captured_target = RecordingTarget {
+            macro_id,
+            macro_generation: Some(captured_generation),
+            insertion_anchor_step_id: None,
+            insertion_anchor_generation: None,
+        };
+        assert_eq!(draft.recording_target_status(captured_target), Ok(()));
+
+        draft.replace_preserving_step_instances(MkMacroDocument::default());
+        draft.replace_preserving_step_instances(document);
+        let replacement_generation = draft.macro_generation(macro_id).unwrap();
+        assert_ne!(replacement_generation, captured_generation);
+        assert_eq!(
+            draft.recording_target_status(captured_target),
+            Err(RecordingInsertError::MissingTargetMacro)
+        );
+
+        let retargeted = RecordingTarget {
+            macro_generation: Some(replacement_generation),
+            ..captured_target
+        };
+        assert_eq!(draft.recording_target_status(retargeted), Ok(()));
+        assert_eq!(
+            draft.recording_target_choices(),
+            vec![(macro_id, replacement_generation, "New Macro".to_owned())]
         );
     }
 

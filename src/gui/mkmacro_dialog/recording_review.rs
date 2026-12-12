@@ -133,7 +133,7 @@ pub(in crate::gui) struct ReviewRuntime {
     pub apply_blocker: Option<String>,
     pub preview_active: bool,
     pub playback_active: bool,
-    pub macros: Vec<(u64, String)>,
+    pub macros: Vec<(u64, u64, String)>,
 }
 #[derive(Default)]
 pub(in crate::gui) struct ReviewActions {
@@ -143,7 +143,7 @@ pub(in crate::gui) struct ReviewActions {
 pub(in crate::gui) enum ReviewIntent {
     Edit(ReviewStepId),
     AppendRecovery,
-    Retarget(u64),
+    Retarget(u64, u64),
     StopPreview,
     Preview(bool),
     Apply,
@@ -587,12 +587,12 @@ fn render_review_body(
                                         !review_editor_open,
                                         eframe::egui::Button::new(format!(
                                             "{} (#{})",
-                                            macro_item.1, macro_item.0
+                                            macro_item.2, macro_item.0
                                         )),
                                     )
                                     .clicked()
                                 {
-                                    retarget = Some(macro_item.0);
+                                    retarget = Some((macro_item.0, macro_item.1));
                                 }
                             });
                         }
@@ -694,8 +694,8 @@ fn render_review_body(
     if append_recovery {
         commands.push(ReviewIntent::AppendRecovery);
     }
-    if let Some(id) = retarget {
-        commands.push(ReviewIntent::Retarget(id));
+    if let Some((id, generation)) = retarget {
+        commands.push(ReviewIntent::Retarget(id, generation));
     }
     if stop_preview {
         commands.push(ReviewIntent::StopPreview);
@@ -1098,6 +1098,7 @@ mod tests {
         RecordingResult {
             target: RecordingTarget {
                 macro_id: 7,
+                macro_generation: Some(1),
                 insertion_anchor_step_id: Some(8),
                 insertion_anchor_generation: None,
             },

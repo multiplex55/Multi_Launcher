@@ -573,3 +573,13 @@ The GPUI launcher-attached title Close also [advanced to the next review](gpui/r
 | Redo before explicit Save | [Capture](g19-apply-egui-redo.jpg) | [Capture](g19-apply-gpui-redo.jpg) |
 
 [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-paired-fixed-anchor-apply-and-history)
+
+## Retarget a review after deleting its macro
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Missing original target, Apply disabled | [Capture](g19-lifetime-egui-stale.jpg) | [Capture](g19-lifetime-gpui-stale.jpg) |
+| Explicit retarget, Apply enabled | [Capture](g19-lifetime-egui-retarget.jpg) | [Capture](g19-lifetime-gpui-retarget.jpg) |
+| Applied draft with the new row selected | [Capture](g19-lifetime-egui-applied.jpg) | [Capture](g19-lifetime-gpui-applied.jpg) |
+
+[Replay receipt](../../../VALIDATION_LOG.md#mkmacro-recording-target-lifetime-and-retarget)

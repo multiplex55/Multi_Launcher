@@ -19,6 +19,9 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordingTarget {
     pub macro_id: u64,
+    /// Process-local macro-instance generation captured by the authoring dialog.
+    /// It prevents a deleted macro ID from targeting a newly created macro.
+    pub macro_generation: Option<u64>,
     pub insertion_anchor_step_id: Option<u64>,
     /// Process-local step-instance generation captured by the authoring dialog.
     /// It distinguishes a surviving row from a delete/recreate that reuses its ID.
@@ -1031,6 +1034,7 @@ mod tests {
             .begin(
                 RecordingTarget {
                     macro_id: 1,
+                    macro_generation: None,
                     insertion_anchor_step_id: None,
                     insertion_anchor_generation: None,
                 },
@@ -1541,6 +1545,7 @@ mod tests {
         Session {
             target: RecordingTarget {
                 macro_id: 1,
+                macro_generation: None,
                 insertion_anchor_step_id: Some(9),
                 insertion_anchor_generation: None,
             },

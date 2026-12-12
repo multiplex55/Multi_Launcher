@@ -120,6 +120,7 @@ fn recorder_target(dialog: &MkMacroDialog) -> Option<crate::mkmacro::RecordingTa
         .and_then(|snapshot| snapshot.macro_id)
         .map(|macro_id| crate::mkmacro::RecordingTarget {
             macro_id,
+            macro_generation: dialog.step_instance_generations.macro_generation(macro_id),
             insertion_anchor_step_id: None,
             insertion_anchor_generation: None,
         })

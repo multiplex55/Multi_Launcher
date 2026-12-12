@@ -618,22 +618,11 @@ impl Manager {
         &self,
         pane: EntityId,
         epoch: u64,
-    ) -> Option<Vec<(u64, String)>> {
+    ) -> Option<Vec<(u64, u64, String)>> {
         if !self.recording_review_owner_current(pane, epoch) {
             return None;
         }
-        let mut occurrences = std::collections::HashMap::new();
-        for item in &self.draft.macros {
-            *occurrences.entry(item.id).or_insert(0usize) += 1;
-        }
-        Some(
-            self.draft
-                .macros
-                .iter()
-                .filter(|item| occurrences.get(&item.id) == Some(&1))
-                .map(|item| (item.id, item.name.clone()))
-                .collect(),
-        )
+        Some(self.draft.recording_target_choices())
     }
 
     pub(super) fn apply_recording_review(

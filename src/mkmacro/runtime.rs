@@ -3438,6 +3438,7 @@ fn qa_recording_review_fixture(
     RecordingResult {
         target: RecordingTarget {
             macro_id: QA_RECORDING_REVIEW_MACRO_ID,
+            macro_generation: Some(1),
             insertion_anchor_step_id: None,
             insertion_anchor_generation: None,
         },
@@ -6678,6 +6679,7 @@ mod run_mode_tests {
             .start_target(
                 RecordingTarget {
                     macro_id: 1,
+                    macro_generation: None,
                     insertion_anchor_step_id: None,
                     insertion_anchor_generation: None,
                 },
@@ -6695,6 +6697,7 @@ mod run_mode_tests {
             .start_target(
                 RecordingTarget {
                     macro_id: 1,
+                    macro_generation: None,
                     insertion_anchor_step_id: None,
                     insertion_anchor_generation: None,
                 },
@@ -7547,6 +7550,7 @@ mod recording_controller_tests {
         arm_recording(
             Some(RecordingTarget {
                 macro_id: 2,
+                macro_generation: None,
                 insertion_anchor_step_id: None,
                 insertion_anchor_generation: None,
             }),
@@ -7633,6 +7637,7 @@ mod recording_controller_tests {
         PENDING_RECORDINGS.lock().unwrap().push(RecordingResult {
             target: RecordingTarget {
                 macro_id: 1,
+                macro_generation: None,
                 insertion_anchor_step_id: None,
                 insertion_anchor_generation: None,
             },

@@ -233,6 +233,7 @@ mod recording_preview_document_tests {
             &draft,
             RecordingTarget {
                 macro_id: 7,
+                macro_generation: Some(1),
                 insertion_anchor_step_id: None,
                 insertion_anchor_generation: None,
             },
@@ -6092,11 +6093,7 @@ mod tests {
         let (directory, mut dialog, _runtime, _fake) = real_runtime_dialog();
         dialog.open = true;
         dialog.set_selected_macro(Some(1));
-        let target = crate::mkmacro::RecordingTarget {
-            macro_id: 1,
-            insertion_anchor_step_id: None,
-            insertion_anchor_generation: None,
-        };
+        let target = recording_target(&dialog, 1, None);
         let before = dialog.draft.clone();
         let revision = dialog.draft_revision;
         let ctx = egui::Context::default();
@@ -6354,11 +6351,7 @@ mod tests {
         };
         let (directory, mut dialog, _runtime, _fake) = real_runtime_dialog();
         dialog.open = true;
-        let target = crate::mkmacro::RecordingTarget {
-            macro_id: 1,
-            insertion_anchor_step_id: None,
-            insertion_anchor_generation: None,
-        };
+        let target = recording_target(&dialog, 1, None);
         dialog
             .open_recording_review(review_result(target, Vec::new()))
             .unwrap();
@@ -7364,6 +7357,22 @@ mod tests {
         }
     }
 
+    fn recording_target(
+        dialog: &MkMacroDialog,
+        macro_id: u64,
+        insertion_anchor_step_id: Option<u64>,
+    ) -> crate::mkmacro::RecordingTarget {
+        crate::mkmacro::RecordingTarget {
+            macro_id,
+            macro_generation: dialog
+                .step_instance_generations
+                .macro_generation(macro_id),
+            insertion_anchor_step_id,
+            insertion_anchor_generation: insertion_anchor_step_id
+                .and_then(|step_id| dialog.step_instance_generations.generation(macro_id, step_id)),
+        }
+    }
+
     fn freeze_review_result(
         target: crate::mkmacro::RecordingTarget,
         secret: &str,
@@ -7415,13 +7424,7 @@ mod tests {
             vec![delay_step(1, 1), delay_step(2, 2), delay_step(3, 3)];
         dialog.mark_dirty();
         let anchor = dialog.selected_macro().unwrap().steps[1].clone();
-        let target = crate::mkmacro::RecordingTarget {
-            macro_id,
-            insertion_anchor_step_id: Some(anchor.id),
-            insertion_anchor_generation: dialog
-                .step_instance_generations
-                .generation(macro_id, anchor.id),
-        };
+        let target = recording_target(&dialog, macro_id, Some(anchor.id));
         dialog.create_macro();
         let other_macro_id = dialog.selected_macro_id.unwrap();
         dialog.set_selected_macro(Some(macro_id));
@@ -7500,11 +7503,7 @@ mod tests {
 
         dialog
             .open_recording_review(review_result(
-                crate::mkmacro::RecordingTarget {
-                    macro_id,
-                    insertion_anchor_step_id: None,
-                    insertion_anchor_generation: None,
-                },
+                recording_target(&dialog, macro_id, None),
                 vec![MkAction::Delay(MkDelayPayload {
                     fixed_ms: 99,
                     ..Default::default()
@@ -7531,11 +7530,7 @@ mod tests {
         let macro_id = dialog.selected_macro_id.unwrap();
         dialog.save().unwrap();
         let stored_before = dialog.store.snapshot();
-        let target = crate::mkmacro::RecordingTarget {
-            macro_id,
-            insertion_anchor_step_id: None,
-            insertion_anchor_generation: None,
-        };
+        let target = recording_target(&dialog, macro_id, None);
 
         dialog
             .open_recording_review(freeze_review_result(target, SECRET))
@@ -7595,11 +7590,7 @@ mod tests {
         dialog.mark_dirty();
         dialog
             .open_recording_review(review_result(
-                crate::mkmacro::RecordingTarget {
-                    macro_id,
-                    insertion_anchor_step_id: None,
-                    insertion_anchor_generation: None,
-                },
+                recording_target(&dialog, macro_id, None),
                 vec![
                     MkAction::Delay(MkDelayPayload {
                         fixed_ms: 10,
@@ -7644,16 +7635,9 @@ mod tests {
         let macro_id = dialog.selected_macro_id.unwrap();
         dialog.selected_macro_mut().unwrap().steps = vec![delay_step(1, 1), delay_step(2, 2)];
         dialog.mark_dirty();
-        let generation = dialog
-            .step_instance_generations
-            .generation(macro_id, 1);
         dialog
             .open_recording_review(review_result(
-                crate::mkmacro::RecordingTarget {
-                    macro_id,
-                    insertion_anchor_step_id: Some(1),
-                    insertion_anchor_generation: generation,
-                },
+                recording_target(&dialog, macro_id, Some(1)),
                 vec![MkAction::Delay(MkDelayPayload {
                     fixed_ms: 9,
                     ..Default::default()
@@ -7694,11 +7678,7 @@ mod tests {
         dialog.set_selected_macro(Some(target_id));
         dialog
             .open_recording_review(review_result(
-                crate::mkmacro::RecordingTarget {
-                    macro_id: target_id,
-                    insertion_anchor_step_id: None,
-                    insertion_anchor_generation: None,
-                },
+                recording_target(&dialog, target_id, None),
                 vec![MkAction::Delay(MkDelayPayload {
                     fixed_ms: 9,
                     ..Default::default()
@@ -7709,11 +7689,15 @@ mod tests {
         dialog.delete_selected_macro();
         assert!(dialog.apply_recording_review().is_err());
         assert!(dialog.recording_review.is_some());
+        let recovery_generation = dialog
+            .step_instance_generations
+            .macro_generation(recovery_id)
+            .expect("the recovery macro still has its original instance");
         dialog
             .recording_review
             .as_mut()
             .unwrap()
-            .retarget_append(recovery_id);
+            .retarget_append(recovery_id, recovery_generation);
         dialog.apply_recording_review().unwrap();
         let recovery = dialog
             .draft
@@ -7725,6 +7709,119 @@ mod tests {
     }
 
     #[test]
+    fn deleted_and_recreated_macro_id_requires_explicit_retarget() {
+        let (_dir, mut dialog) = dialog();
+        dialog.create_macro();
+        let macro_id = dialog.selected_macro_id.unwrap();
+        let original_target = recording_target(&dialog, macro_id, None);
+        let original_generation = original_target.macro_generation.unwrap();
+        dialog
+            .open_recording_review(review_result(
+                original_target,
+                vec![MkAction::Delay(MkDelayPayload {
+                    fixed_ms: 13,
+                    ..Default::default()
+                })],
+            ))
+            .unwrap();
+
+        dialog.delete_selected_macro();
+        assert!(dialog.draft.macros.is_empty());
+        dialog.create_macro();
+        assert_eq!(dialog.selected_macro_id, Some(macro_id));
+        assert!(dialog.apply_recording_review().is_err());
+        assert!(dialog.selected_macro().unwrap().steps.is_empty());
+        assert!(dialog.recording_review.is_some());
+
+        let replacement_generation = dialog
+            .step_instance_generations
+            .macro_generation(macro_id)
+            .expect("the replacement macro has a live instance");
+        assert_ne!(replacement_generation, original_generation);
+        dialog
+            .recording_review
+            .as_mut()
+            .unwrap()
+            .retarget_append(macro_id, replacement_generation);
+        dialog.apply_recording_review().unwrap();
+        assert_eq!(dialog.selected_macro().unwrap().steps.len(), 1);
+    }
+
+    #[test]
+    fn recording_history_rejects_undo_and_redo_for_recreated_macro_ids() {
+        let (_undo_dir, mut undo_dialog) = dialog();
+        undo_dialog.create_macro();
+        let undo_macro_id = undo_dialog.selected_macro_id.unwrap();
+        undo_dialog
+            .open_recording_review(review_result(
+                recording_target(&undo_dialog, undo_macro_id, None),
+                vec![MkAction::Delay(MkDelayPayload {
+                    fixed_ms: 17,
+                    ..Default::default()
+                })],
+            ))
+            .unwrap();
+        undo_dialog.apply_recording_review().unwrap();
+        assert!(undo_dialog.can_undo_recording_insert());
+        undo_dialog.delete_selected_macro();
+        undo_dialog.create_macro();
+        assert_eq!(undo_dialog.selected_macro_id, Some(undo_macro_id));
+        assert!(!undo_dialog.can_undo_recording_insert());
+        assert!(undo_dialog.undo_last_recording_insert().is_err());
+
+        let (_redo_dir, mut redo_dialog) = dialog();
+        redo_dialog.create_macro();
+        let redo_macro_id = redo_dialog.selected_macro_id.unwrap();
+        redo_dialog
+            .open_recording_review(review_result(
+                recording_target(&redo_dialog, redo_macro_id, None),
+                vec![MkAction::Delay(MkDelayPayload {
+                    fixed_ms: 19,
+                    ..Default::default()
+                })],
+            ))
+            .unwrap();
+        redo_dialog.apply_recording_review().unwrap();
+        redo_dialog.undo_last_recording_insert().unwrap();
+        assert!(redo_dialog.can_redo_recording_insert());
+        redo_dialog.delete_selected_macro();
+        redo_dialog.create_macro();
+        assert_eq!(redo_dialog.selected_macro_id, Some(redo_macro_id));
+        assert!(!redo_dialog.can_redo_recording_insert());
+        assert!(redo_dialog.redo_last_recording_insert().is_err());
+    }
+
+    #[test]
+    fn full_draft_reload_invalidates_recording_macro_identity() {
+        let (_dir, mut dialog) = dialog();
+        dialog.create_macro();
+        let macro_id = dialog.selected_macro_id.unwrap();
+        dialog.save().unwrap();
+        let target = recording_target(&dialog, macro_id, None);
+        let original_generation = target.macro_generation.unwrap();
+        dialog
+            .open_recording_review(review_result(
+                target,
+                vec![MkAction::Delay(MkDelayPayload {
+                    fixed_ms: 23,
+                    ..Default::default()
+                })],
+            ))
+            .unwrap();
+        dialog.rename_selected("Discarded name");
+        assert!(dialog.dirty);
+        assert!(dialog.reload_with_decision(DirtyDecision::Discard));
+
+        let reloaded_generation = dialog
+            .step_instance_generations
+            .macro_generation(macro_id)
+            .expect("the reloaded macro has a live instance");
+        assert_ne!(reloaded_generation, original_generation);
+        assert!(dialog.apply_recording_review().is_err());
+        assert!(dialog.selected_macro().unwrap().steps.is_empty());
+    }
+
+    #[test]
     fn recording_insert_history_blocks_stale_undo_and_redo() {
         let (_dir, mut dialog) = dialog();
         dialog.create_macro();
@@ -7733,11 +7830,7 @@ mod tests {
         dialog.mark_dirty();
         dialog
             .open_recording_review(review_result(
-                crate::mkmacro::RecordingTarget {
-                    macro_id,
-                    insertion_anchor_step_id: None,
-                    insertion_anchor_generation: None,
-                },
+                recording_target(&dialog, macro_id, None),
                 vec![MkAction::Delay(MkDelayPayload {
                     fixed_ms: 2,
                     ..Default::default()
@@ -7781,11 +7874,7 @@ mod tests {
         let fake = Arc::new(crate::mkmacro::executor::fake::FakeBackend::default());
         let runtime = Arc::new(MacroRuntime::new(store.clone(), fake.clone().backends()));
         dialog.set_recording_preview_runtime_for_test(runtime.clone());
-        let target = crate::mkmacro::RecordingTarget {
-            macro_id,
-            insertion_anchor_step_id: None,
-            insertion_anchor_generation: None,
-        };
+        let target = recording_target(&dialog, macro_id, None);
         let long_preview = || {
             review_result(
                 target,
@@ -7878,13 +7967,7 @@ mod tests {
         let original = delay_step(8, 8);
         dialog.selected_macro_mut().unwrap().steps = vec![original.clone()];
         dialog.mark_dirty();
-        let target = crate::mkmacro::RecordingTarget {
-            macro_id,
-            insertion_anchor_step_id: Some(8),
-            insertion_anchor_generation: dialog
-                .step_instance_generations
-                .generation(macro_id, 8),
-        };
+        let target = recording_target(&dialog, macro_id, Some(8));
         dialog
             .open_recording_review(review_result(
                 target,
@@ -7921,17 +8004,14 @@ mod tests {
         let first_id = dialog.selected_macro_id.unwrap();
         dialog.create_macro();
         let second_id = dialog.selected_macro_id.unwrap();
-        let target = |macro_id| crate::mkmacro::RecordingTarget {
-            macro_id,
-            insertion_anchor_step_id: None,
-            insertion_anchor_generation: None,
-        };
+        let first_target = recording_target(&dialog, first_id, None);
+        let second_target = recording_target(&dialog, second_id, None);
         dialog
-            .open_recording_review(review_result(target(first_id), Vec::new()))
+            .open_recording_review(review_result(first_target, Vec::new()))
             .unwrap();
         assert_eq!(
             dialog
-                .open_recording_review(review_result(target(second_id), Vec::new()))
+                .open_recording_review(review_result(second_target, Vec::new()))
                 .unwrap(),
             RecordingReviewOpenDisposition::Queued
         );
@@ -7945,7 +8025,7 @@ mod tests {
             second_id
         );
         dialog
-            .open_recording_review(review_result(target(first_id), Vec::new()))
+            .open_recording_review(review_result(first_target, Vec::new()))
             .unwrap();
         assert!(dialog.close_with_decision(DirtyDecision::Discard));
         assert!(dialog.recording_review.is_none());
@@ -7958,11 +8038,7 @@ mod tests {
         dialog.create_macro();
         let macro_id = dialog.selected_macro_id.unwrap();
         dialog.save().unwrap();
-        let target = crate::mkmacro::RecordingTarget {
-            macro_id,
-            insertion_anchor_step_id: None,
-            insertion_anchor_generation: None,
-        };
+        let target = recording_target(&dialog, macro_id, None);
         dialog
             .open_recording_review(review_result(
                 target,
@@ -8404,7 +8480,19 @@ impl MkMacroDialog {
                 self.draft
                     .macros
                     .iter()
-                    .map(|m| (m.id, m.name.clone()))
+                    .filter(|item| {
+                        self.draft
+                            .macros
+                            .iter()
+                            .filter(|candidate| candidate.id == item.id)
+                            .count()
+                            == 1
+                    })
+                    .filter_map(|item| {
+                        self.step_instance_generations
+                            .macro_generation(item.id)
+                            .map(|generation| (item.id, generation, item.name.clone()))
+                    })
                     .collect()
             } else {
                 Vec::new()
@@ -8486,11 +8574,12 @@ impl MkMacroDialog {
                             review.recover_append_to_original_macro();
                         }
                     }
-                    ReviewIntent::Retarget(id) => {
-                        if self.draft.macros.iter().any(|item| item.id == id)
+                    ReviewIntent::Retarget(id, generation) => {
+                        if self.step_instance_generations.macro_generation(id) == Some(generation)
+                            && self.draft.macros.iter().filter(|item| item.id == id).count() == 1
                             && let Some(review) = &mut self.recording_review
                         {
-                            review.retarget_append(id);
+                            review.retarget_append(id, generation);
                         }
                     }
                     ReviewIntent::StopPreview => self.stop_owned_recording_preview(),
@@ -9278,7 +9367,12 @@ impl MkMacroDialog {
     #[cfg(test)]
     pub(crate) fn test_open_native_review(&mut self, ctx: &eframe::egui::Context) {
         let result = crate::mkmacro::RecordingResult {
-            target: crate::mkmacro::RecordingTarget { macro_id: 1, insertion_anchor_step_id: None, insertion_anchor_generation: None },
+            target: crate::mkmacro::RecordingTarget {
+                macro_id: 1,
+                macro_generation: self.step_instance_generations.macro_generation(1),
+                insertion_anchor_step_id: None,
+                insertion_anchor_generation: None,
+            },
             literal_steps: Vec::new(), plan: crate::mkmacro::RecordingPlan { steps: Vec::new() },
             suggestions: Vec::new(), clipboard_observations: Vec::new(), click_inspections: Vec::new(),
             window_observations: Vec::new(), notes: Vec::new(), capture_duration: std::time::Duration::ZERO,
@@ -10766,13 +10860,18 @@ impl MkMacroDialog {
             if self.dirty {
                 self.conflict = true;
             } else {
+                self.step_instance_generations
+                    .reconcile(&MkMacroDocument::default());
                 self.draft = (*current).clone();
+                self.step_instance_generations.reconcile(&self.draft);
                 self.recording_insert_history = Default::default();
                 self.record_draft_revision();
                 self.baseline = current;
                 self.cancel_folder_operations();
                 if self.selected_macro().is_none() {
                     self.set_selected_macro(None);
+                } else {
+                    self.publish_recording_target();
                 }
             }
         }
@@ -11121,7 +11220,10 @@ impl MkMacroDialog {
         }
         if self.dirty {
             let current = self.store.snapshot();
+            self.step_instance_generations
+                .reconcile(&MkMacroDocument::default());
             self.draft = (*current).clone();
+            self.step_instance_generations.reconcile(&self.draft);
             self.recording_insert_history = Default::default();
             self.record_draft_revision();
             self.baseline = current;
@@ -11142,7 +11244,10 @@ impl MkMacroDialog {
             return false;
         }
         let current = self.store.snapshot();
+        self.step_instance_generations
+            .reconcile(&MkMacroDocument::default());
         self.draft = (*current).clone();
+        self.step_instance_generations.reconcile(&self.draft);
         self.recording_insert_history = Default::default();
         self.record_draft_revision();
         self.baseline = current;
@@ -11150,6 +11255,11 @@ impl MkMacroDialog {
         self.conflict = false;
         self.cancel_folder_operations();
         self.prune_folder_ui_state();
+        if self.selected_macro().is_none() {
+            self.set_selected_macro(None);
+        } else {
+            self.publish_recording_target();
+        }
         true
     }
     pub fn open_recording_review(
@@ -11474,16 +11584,18 @@ impl MkMacroDialog {
     }
 
     pub fn can_undo_recording_insert(&self) -> bool {
-        self.recording_insert_history.can_undo(&self.draft)
+        self.recording_insert_history
+            .can_undo(&self.draft, &self.step_instance_generations)
     }
 
     pub fn can_redo_recording_insert(&self) -> bool {
-        self.recording_insert_history.can_redo(&self.draft)
+        self.recording_insert_history
+            .can_redo(&self.draft, &self.step_instance_generations)
     }
 
     pub fn undo_last_recording_insert(&mut self) -> Result<(), String> {
         self.recording_insert_history
-            .undo(&mut self.draft)
+            .undo(&mut self.draft, &self.step_instance_generations)
             .map_err(|error| error.to_string())?;
         self.selection.clear();
         self.mark_dirty();
@@ -11492,7 +11604,7 @@ impl MkMacroDialog {
 
     pub fn redo_last_recording_insert(&mut self) -> Result<(), String> {
         self.recording_insert_history
-            .redo(&mut self.draft)
+            .redo(&mut self.draft, &self.step_instance_generations)
             .map_err(|error| error.to_string())?;
         self.selection.clear();
         self.mark_dirty();
@@ -11532,6 +11644,7 @@ impl MkMacroDialog {
         }
         let target = crate::mkmacro::RecordingTarget {
             macro_id,
+            macro_generation: self.step_instance_generations.macro_generation(macro_id),
             insertion_anchor_step_id,
             insertion_anchor_generation: insertion_anchor_step_id
                 .and_then(|step_id| self.step_instance_generations.generation(macro_id, step_id)),
@@ -11571,6 +11684,7 @@ impl MkMacroDialog {
         else {
             return false;
         };
+        self.step_instance_generations.reconcile(&self.draft);
         self.set_selected_macro(Some(id));
         self.selection.clear();
         self.mark_dirty();
@@ -11588,6 +11702,7 @@ impl MkMacroDialog {
                 return;
             }
         };
+        self.step_instance_generations.reconcile(&self.draft);
         self.set_selected_macro(selected);
         self.selection.clear();
         self.mark_dirty();

@@ -720,6 +720,7 @@ fn complete_authoring_recording_and_playback_workflow_uses_typed_intents() {
     let recording_result = |macro_id| RecordingResult {
         target: RecordingTarget {
             macro_id,
+            macro_generation: (macro_id == id).then_some(1),
             insertion_anchor_step_id: None,
             insertion_anchor_generation: None,
         },

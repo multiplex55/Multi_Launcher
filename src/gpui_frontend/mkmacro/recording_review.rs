@@ -281,7 +281,7 @@ impl Pane {
         epoch: u64,
         target: RecordingTarget,
         cx: &Context<Self>,
-    ) -> (Option<Result<(), RecordingInsertError>>, Vec<(u64, String)>) {
+    ) -> (Option<Result<(), RecordingInsertError>>, Vec<(u64, u64, String)>) {
         let Some(manager) = self.manager.upgrade() else {
             return (None, Vec::new());
         };
@@ -323,7 +323,7 @@ impl Pane {
         pane: EntityId,
         epoch: u64,
         cx: &App,
-    ) -> Option<Vec<(u64, String)>> {
+    ) -> Option<Vec<(u64, u64, String)>> {
         let manager = self.manager.upgrade()?;
         manager
             .read(cx)
@@ -336,7 +336,7 @@ impl Pane {
         epoch: u64,
         window: &Window,
         status: Option<&Result<(), RecordingInsertError>>,
-        choices: Vec<(u64, String)>,
+        choices: Vec<(u64, u64, String)>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let target = self.session.as_ref()?.effective_target();
@@ -395,7 +395,7 @@ impl Pane {
             )) => {
                 let has_choices = !choices.is_empty();
                 let mut options = div().flex().flex_wrap().items_center().gap_1();
-                for (macro_id, name) in choices {
+                for (macro_id, macro_generation, name) in choices {
                     let retarget_mount = expected_mount.clone();
                     options = options.child(
                         Button::new(SharedString::from(format!(
@@ -417,7 +417,12 @@ impl Pane {
                             ) || !pane
                                 .current_target_choices(cx.entity().entity_id(), epoch, cx)
                                 .is_some_and(|choices| {
-                                    choices.iter().any(|(offered_id, _)| *offered_id == macro_id)
+                                    choices.iter().any(
+                                        |(offered_id, offered_generation, _)| {
+                                            *offered_id == macro_id
+                                                && *offered_generation == macro_generation
+                                        },
+                                    )
                                 })
                             {
                                 pane.presentation_error = Some(
@@ -428,7 +433,7 @@ impl Pane {
                                 return;
                             }
                             if let Some(session) = pane.session.as_mut() {
-                                session.retarget_append(macro_id);
+                                session.retarget_append(macro_id, macro_generation);
                                 pane.presentation_error = None;
                                 cx.notify();
                             }
@@ -661,7 +666,7 @@ impl Pane {
         epoch: u64,
         window: &Window,
         target_status: Option<Result<(), RecordingInsertError>>,
-        target_choices: Vec<(u64, String)>,
+        target_choices: Vec<(u64, u64, String)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(session) = self.session.as_ref() else {

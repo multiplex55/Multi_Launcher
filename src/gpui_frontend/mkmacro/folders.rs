@@ -83,6 +83,7 @@ impl Manager {
         }
         self.sync_description_draft(cx);
         if let Some(macro_id) = create_macro_in_folder(&mut self.draft, id) {
+            self.draft.reconcile_step_instances();
             if let Some(folder) = id {
                 self.collapsed_folders.remove(&folder);
             }

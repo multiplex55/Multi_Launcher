@@ -328,15 +328,17 @@ impl RecordingReviewSession {
     pub fn recover_append_to_original_macro(&mut self) {
         self.recovery_target = Some(RecordingTarget {
             macro_id: self.target.macro_id,
+            macro_generation: self.target.macro_generation,
             insertion_anchor_step_id: None,
             insertion_anchor_generation: None,
         });
         self.message = None;
     }
 
-    pub fn retarget_append(&mut self, macro_id: u64) {
+    pub fn retarget_append(&mut self, macro_id: u64, macro_generation: u64) {
         self.recovery_target = Some(RecordingTarget {
             macro_id,
+            macro_generation: Some(macro_generation),
             insertion_anchor_step_id: None,
             insertion_anchor_generation: None,
         });
@@ -672,21 +674,25 @@ fn assign_review_ids(steps: &mut [PlannedStep]) {
     }
 }
 
-/// Process-local identities for step instances in a mutable macro draft.
+/// Process-local identities for macro and step instances in a mutable draft.
 ///
-/// A stable step ID can be removed and reused during one authoring session. The
-/// generation distinguishes the new row from the captured recording target.
-/// It is intentionally not part of the persisted macro document.
+/// Stable macro and step IDs can be removed and reused during one authoring
+/// session. Generations distinguish the new instances from a captured
+/// recording target. They are intentionally not part of persisted documents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepInstanceGenerations {
+    current_macros: HashMap<u64, u64>,
     current: HashMap<(u64, u64), u64>,
+    next_macro: u64,
     next: u64,
 }
 
 impl Default for StepInstanceGenerations {
     fn default() -> Self {
         Self {
+            current_macros: HashMap::new(),
             current: HashMap::new(),
+            next_macro: 1,
             next: 1,
         }
     }
@@ -703,12 +709,37 @@ impl StepInstanceGenerations {
         self.current.get(&(macro_id, step_id)).copied()
     }
 
-    /// Retain identities for surviving rows and assign a fresh generation to
-    /// each row that was added since the last observed draft revision.
+    pub fn macro_generation(&self, macro_id: u64) -> Option<u64> {
+        self.current_macros.get(&macro_id).copied()
+    }
+
+    /// Retain identities for surviving macros and rows, and assign a fresh
+    /// generation to every instance added since the last observed revision.
     pub fn reconcile(&mut self, document: &MkMacroDocument) {
+        let mut macro_occurrences = HashMap::new();
+        for macro_item in &document.macros {
+            *macro_occurrences.entry(macro_item.id).or_insert(0usize) += 1;
+        }
+        let current_macro_ids = macro_occurrences
+            .into_iter()
+            .filter_map(|(macro_id, count)| (count == 1).then_some(macro_id))
+            .collect::<HashSet<_>>();
+        self.current_macros
+            .retain(|macro_id, _| current_macro_ids.contains(macro_id));
+        for macro_item in &document.macros {
+            if current_macro_ids.contains(&macro_item.id)
+                && !self.current_macros.contains_key(&macro_item.id)
+            {
+                let generation = self.next_macro;
+                self.next_macro = self.next_macro.wrapping_add(1).max(1);
+                self.current_macros.insert(macro_item.id, generation);
+            }
+        }
+
         let current_steps = document
             .macros
             .iter()
+            .filter(|macro_item| current_macro_ids.contains(&macro_item.id))
             .flat_map(|macro_item| {
                 macro_item
                     .steps
@@ -720,6 +751,9 @@ impl StepInstanceGenerations {
             .retain(|identity, _| current_steps.contains(identity));
 
         for macro_item in &document.macros {
+            if !current_macro_ids.contains(&macro_item.id) {
+                continue;
+            }
             for step in &macro_item.steps {
                 let identity = (macro_item.id, step.id);
                 if !self.current.contains_key(&identity) {
@@ -754,7 +788,7 @@ impl std::fmt::Display for RecordingInsertError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingTargetMacro => f.write_str(
-                "The recording target macro no longer exists. Choose a target macro or cancel.",
+                "The original recording target macro no longer exists. Choose a target macro or cancel.",
             ),
             Self::AmbiguousTargetMacro => {
                 f.write_str("The recording target macro ID is ambiguous.")
@@ -801,6 +835,7 @@ pub struct RecordingInsertHistory {
 #[derive(Debug, Clone, PartialEq)]
 struct RecordingInsertTransaction {
     macro_id: u64,
+    macro_generation: u64,
     before: Vec<MkStep>,
     after: Vec<MkStep>,
 }
@@ -813,6 +848,9 @@ impl RecordingInsertHistory {
         plan: &RecordingPlan,
         generations: &StepInstanceGenerations,
     ) -> Result<Vec<u64>, RecordingInsertError> {
+        let Some(macro_generation) = target.macro_generation else {
+            return Err(RecordingInsertError::MissingTargetMacro);
+        };
         let macro_index = validate_recording_target(document, target, generations)?;
         let fragment = super::materialize_plan(plan, 0);
         let before = document.macros[macro_index].steps.clone();
@@ -831,6 +869,7 @@ impl RecordingInsertHistory {
 
         self.undo.push(RecordingInsertTransaction {
             macro_id: target.macro_id,
+            macro_generation,
             before,
             after,
         });
@@ -838,19 +877,43 @@ impl RecordingInsertHistory {
         Ok(ids)
     }
 
-    pub fn can_undo(&self, document: &MkMacroDocument) -> bool {
+    pub fn can_undo(
+        &self,
+        document: &MkMacroDocument,
+        generations: &StepInstanceGenerations,
+    ) -> bool {
         self.undo.last().is_some_and(|transaction| {
-            macro_with_steps(document, transaction.macro_id, &transaction.after)
+            macro_with_lifetime_and_steps(
+                document,
+                generations,
+                transaction.macro_id,
+                transaction.macro_generation,
+                &transaction.after,
+            )
         })
     }
 
-    pub fn can_redo(&self, document: &MkMacroDocument) -> bool {
+    pub fn can_redo(
+        &self,
+        document: &MkMacroDocument,
+        generations: &StepInstanceGenerations,
+    ) -> bool {
         self.redo.last().is_some_and(|transaction| {
-            macro_with_steps(document, transaction.macro_id, &transaction.before)
+            macro_with_lifetime_and_steps(
+                document,
+                generations,
+                transaction.macro_id,
+                transaction.macro_generation,
+                &transaction.before,
+            )
         })
     }
 
-    pub fn undo(&mut self, document: &mut MkMacroDocument) -> Result<(), RecordingInsertError> {
+    pub fn undo(
+        &mut self,
+        document: &mut MkMacroDocument,
+        generations: &StepInstanceGenerations,
+    ) -> Result<(), RecordingInsertError> {
         let transaction = self
             .undo
             .last()
@@ -860,6 +923,10 @@ impl RecordingInsertHistory {
                 RecordingInsertError::MissingTargetMacro => RecordingInsertError::UndoTargetMissing,
                 _ => RecordingInsertError::UndoTargetAmbiguous,
             })?;
+        if generations.macro_generation(transaction.macro_id) != Some(transaction.macro_generation)
+        {
+            return Err(RecordingInsertError::UndoTargetMissing);
+        }
         if document.macros[macro_index].steps != transaction.after {
             return Err(RecordingInsertError::UndoConflict);
         }
@@ -872,7 +939,11 @@ impl RecordingInsertHistory {
         Ok(())
     }
 
-    pub fn redo(&mut self, document: &mut MkMacroDocument) -> Result<(), RecordingInsertError> {
+    pub fn redo(
+        &mut self,
+        document: &mut MkMacroDocument,
+        generations: &StepInstanceGenerations,
+    ) -> Result<(), RecordingInsertError> {
         let transaction = self
             .redo
             .last()
@@ -882,6 +953,10 @@ impl RecordingInsertHistory {
                 RecordingInsertError::MissingTargetMacro => RecordingInsertError::RedoTargetMissing,
                 _ => RecordingInsertError::RedoTargetAmbiguous,
             })?;
+        if generations.macro_generation(transaction.macro_id) != Some(transaction.macro_generation)
+        {
+            return Err(RecordingInsertError::RedoTargetMissing);
+        }
         if document.macros[macro_index].steps != transaction.before {
             return Err(RecordingInsertError::RedoConflict);
         }
@@ -901,6 +976,11 @@ pub fn validate_recording_target(
     generations: &StepInstanceGenerations,
 ) -> Result<usize, RecordingInsertError> {
     let macro_index = unique_macro_index(document, target.macro_id)?;
+    if target.macro_generation.is_none()
+        || generations.macro_generation(target.macro_id) != target.macro_generation
+    {
+        return Err(RecordingInsertError::MissingTargetMacro);
+    }
     if let Some(anchor_id) = target.insertion_anchor_step_id {
         let mut anchors = document.macros[macro_index]
             .steps
@@ -943,10 +1023,19 @@ fn unique_macro_index(
     Ok(index)
 }
 
-fn macro_with_steps(document: &MkMacroDocument, macro_id: u64, steps: &[MkStep]) -> bool {
+fn macro_with_lifetime_and_steps(
+    document: &MkMacroDocument,
+    generations: &StepInstanceGenerations,
+    macro_id: u64,
+    macro_generation: u64,
+    steps: &[MkStep],
+) -> bool {
     unique_macro_index(document, macro_id)
         .ok()
-        .is_some_and(|index| document.macros[index].steps.as_slice() == steps)
+        .is_some_and(|index| {
+            generations.macro_generation(macro_id) == Some(macro_generation)
+                && document.macros[index].steps.as_slice() == steps
+        })
 }
 
 #[cfg(test)]
@@ -1009,6 +1098,7 @@ mod tests {
         RecordingResult {
             target: RecordingTarget {
                 macro_id: 7,
+                macro_generation: Some(7),
                 insertion_anchor_step_id: None,
                 insertion_anchor_generation: None,
             },
@@ -1064,6 +1154,7 @@ mod tests {
             ..Default::default()
         };
         let mut generations = StepInstanceGenerations::for_document(&document);
+        let macro_generation = generations.macro_generation(7).unwrap();
         let first = generations.generation(7, 10).unwrap();
         let removed = generations.generation(7, 11).unwrap();
         let last = generations.generation(7, 12).unwrap();
@@ -1083,6 +1174,160 @@ mod tests {
         assert_ne!(generations.generation(7, 11), Some(removed));
         assert_eq!(generations.generation(7, 10), Some(first));
         assert_eq!(generations.generation(7, 12), Some(last));
+        assert_eq!(generations.macro_generation(7), Some(macro_generation));
+    }
+
+    #[test]
+    fn macro_instance_generation_rejects_a_deleted_and_recreated_target() {
+        let mut document = MkMacroDocument {
+            macros: vec![macro_item(7, Vec::new()), macro_item(8, Vec::new())],
+            ..Default::default()
+        };
+        let mut generations = StepInstanceGenerations::for_document(&document);
+        let captured_generation = generations.macro_generation(7).unwrap();
+        let target = RecordingTarget {
+            macro_id: 7,
+            macro_generation: Some(captured_generation),
+            insertion_anchor_step_id: None,
+            insertion_anchor_generation: None,
+        };
+        let mut history = RecordingInsertHistory::default();
+        let untargeted = RecordingTarget {
+            macro_generation: None,
+            ..target
+        };
+        assert_eq!(
+            history.apply(&mut document, untargeted, &delay_plan(300), &generations),
+            Err(RecordingInsertError::MissingTargetMacro)
+        );
+
+        document.macros.retain(|macro_item| macro_item.id != 7);
+        generations.reconcile(&document);
+        assert_eq!(generations.macro_generation(7), None);
+
+        document.macros.push(macro_item(7, Vec::new()));
+        generations.reconcile(&document);
+        let replacement_generation = generations.macro_generation(7).unwrap();
+        assert_ne!(replacement_generation, captured_generation);
+
+        let before = document.clone();
+        assert_eq!(
+            history.apply(&mut document, target, &delay_plan(400), &generations),
+            Err(RecordingInsertError::MissingTargetMacro)
+        );
+        assert_eq!(document, before);
+        assert!(!history.can_undo(&document, &generations));
+
+        let retargeted = RecordingTarget {
+            macro_generation: Some(replacement_generation),
+            ..target
+        };
+        assert!(
+            history
+                .apply(&mut document, retargeted, &delay_plan(400), &generations)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn ambiguous_macro_ids_retire_their_tracked_instances() {
+        let original_macro = macro_item(7, vec![delay_step(10, 100)]);
+        let mut document = MkMacroDocument {
+            macros: vec![original_macro.clone()],
+            ..Default::default()
+        };
+        let mut generations = StepInstanceGenerations::for_document(&document);
+        let original_macro_generation = generations.macro_generation(7).unwrap();
+        let original_step_generation = generations.generation(7, 10).unwrap();
+
+        document.macros.push(original_macro);
+        generations.reconcile(&document);
+        assert_eq!(generations.macro_generation(7), None);
+        assert_eq!(generations.generation(7, 10), None);
+
+        document.macros.pop();
+        generations.reconcile(&document);
+        assert_ne!(
+            generations.macro_generation(7),
+            Some(original_macro_generation)
+        );
+        assert_ne!(
+            generations.generation(7, 10),
+            Some(original_step_generation)
+        );
+    }
+
+    #[test]
+    fn recording_review_recovery_preserves_or_replaces_macro_generation_explicitly() {
+        let mut recording = empty_recording();
+        recording.target.macro_generation = Some(11);
+        let mut review = RecordingReviewSession::new(recording);
+
+        review.recover_append_to_original_macro();
+        assert_eq!(review.effective_target().macro_id, 7);
+        assert_eq!(review.effective_target().macro_generation, Some(11));
+        assert_eq!(review.effective_target().insertion_anchor_step_id, None);
+
+        review.retarget_append(19, 23);
+        assert_eq!(review.effective_target().macro_id, 19);
+        assert_eq!(review.effective_target().macro_generation, Some(23));
+        assert_eq!(review.effective_target().insertion_anchor_step_id, None);
+    }
+
+    #[test]
+    fn recording_history_cannot_reach_a_recreated_macro_instance() {
+        let mut document = MkMacroDocument {
+            macros: vec![macro_item(7, Vec::new())],
+            ..Default::default()
+        };
+        let mut generations = StepInstanceGenerations::for_document(&document);
+        let target = RecordingTarget {
+            macro_id: 7,
+            macro_generation: generations.macro_generation(7),
+            insertion_anchor_step_id: None,
+            insertion_anchor_generation: None,
+        };
+
+        let mut redo_history = RecordingInsertHistory::default();
+        redo_history
+            .apply(&mut document, target, &delay_plan(400), &generations)
+            .unwrap();
+        redo_history.undo(&mut document, &generations).unwrap();
+        assert!(redo_history.can_redo(&document, &generations));
+
+        document.macros.clear();
+        generations.reconcile(&document);
+        document.macros.push(macro_item(7, Vec::new()));
+        generations.reconcile(&document);
+        let before_redo = document.clone();
+        assert!(!redo_history.can_redo(&document, &generations));
+        assert_eq!(
+            redo_history.redo(&mut document, &generations),
+            Err(RecordingInsertError::RedoTargetMissing)
+        );
+        assert_eq!(document, before_redo);
+
+        let target = RecordingTarget {
+            macro_generation: generations.macro_generation(7),
+            ..target
+        };
+        let mut undo_history = RecordingInsertHistory::default();
+        undo_history
+            .apply(&mut document, target, &delay_plan(600), &generations)
+            .unwrap();
+        assert!(undo_history.can_undo(&document, &generations));
+        let replaced_steps = document.macros[0].steps.clone();
+        document.macros.clear();
+        generations.reconcile(&document);
+        document.macros.push(macro_item(7, replaced_steps));
+        generations.reconcile(&document);
+        let before_undo = document.clone();
+        assert!(!undo_history.can_undo(&document, &generations));
+        assert_eq!(
+            undo_history.undo(&mut document, &generations),
+            Err(RecordingInsertError::UndoTargetMissing)
+        );
+        assert_eq!(document, before_undo);
     }
 
     #[test]
@@ -1101,6 +1346,7 @@ mod tests {
 
         let stale_target = RecordingTarget {
             macro_id: 7,
+            macro_generation: generations.macro_generation(7),
             insertion_anchor_step_id: Some(10),
             insertion_anchor_generation: Some(captured_generation),
         };
@@ -1111,7 +1357,7 @@ mod tests {
             Err(RecordingInsertError::MissingOrReusedAnchor)
         );
         assert_eq!(document, before);
-        assert!(!history.can_undo(&document));
+        assert!(!history.can_undo(&document, &generations));
 
         document.macros[0].steps.push(original);
         let duplicate_target = RecordingTarget {
@@ -1140,6 +1386,7 @@ mod tests {
         let mut history = RecordingInsertHistory::default();
         let target = RecordingTarget {
             macro_id: 7,
+            macro_generation: generations.macro_generation(7),
             insertion_anchor_step_id: Some(1),
             insertion_anchor_generation: generations.generation(7, 1),
         };
@@ -1156,30 +1403,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, inserted[0], 2]
         );
-        assert!(history.can_undo(&document));
+        assert!(history.can_undo(&document, &generations));
 
         document.macros[1].steps.push(delay_step(3, 300));
-        assert!(history.can_undo(&document));
-        history.undo(&mut document).unwrap();
+        assert!(history.can_undo(&document, &generations));
+        history.undo(&mut document, &generations).unwrap();
         assert_eq!(document.macros[0].steps, before);
-        assert!(history.can_redo(&document));
+        assert!(history.can_redo(&document, &generations));
 
-        history.redo(&mut document).unwrap();
+        history.redo(&mut document, &generations).unwrap();
         assert_eq!(document.macros[0].steps[1].id, inserted[0]);
         assert_eq!(document.macros[0].steps[0], before[0]);
         assert_eq!(document.macros[0].steps[2], before[1]);
-        assert!(history.can_undo(&document));
+        assert!(history.can_undo(&document, &generations));
 
         document.macros[0].steps[0].delay_after_ms = 25;
         let changed = document.macros[0].steps.clone();
-        assert!(!history.can_undo(&document));
+        assert!(!history.can_undo(&document, &generations));
         assert_eq!(
-            history.undo(&mut document),
+            history.undo(&mut document, &generations),
             Err(RecordingInsertError::UndoConflict)
         );
         assert_eq!(document.macros[0].steps, changed);
         document.macros[0].steps[0].delay_after_ms = 0;
-        assert!(history.can_undo(&document));
+        assert!(history.can_undo(&document, &generations));
     }
 
     #[test]
@@ -1199,6 +1446,7 @@ mod tests {
                 &mut document,
                 RecordingTarget {
                     macro_id: 7,
+                    macro_generation: generations.macro_generation(7),
                     insertion_anchor_step_id: None,
                     insertion_anchor_generation: None,
                 },

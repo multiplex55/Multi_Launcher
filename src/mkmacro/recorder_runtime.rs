@@ -287,6 +287,7 @@ impl RecorderRuntime {
         self.start_target(
             RecordingTarget {
                 macro_id,
+                macro_generation: None,
                 insertion_anchor_step_id: None,
                 insertion_anchor_generation: None,
             },
