@@ -595,3 +595,16 @@ The GPUI launcher-attached title Close also [advanced to the next review](gpui/r
 | Explicit Append applied and selected | [Capture](g19-auto-final-stock-applied.jpg) | [Capture](g19-auto-final-gpui-applied.jpg) |
 
 [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-automatic-review-dock-and-anchor-recovery)
+
+## Recording Review trial playback
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Play All active | [Capture](g19-trial-egui-playing.jpg) | [Capture](g19-trial-gpui-playing.jpg) |
+| Play All completed | [Capture](g19-trial-egui-finished.jpg) | [Capture](g19-trial-gpui-finished.jpg) |
+| Selected range stopped | [Capture](g19-trial-egui-stopped.jpg) | [Capture](g19-trial-gpui-stopped.jpg) |
+| Preview active after Dock | [Capture](g19-trial-egui-docked.jpg) | [Capture](g19-trial-gpui-docked.jpg) |
+| Review 2 completed after active Close | [Capture](g19-trial-egui-fifo-played.jpg) | [Capture](g19-trial-gpui-fifo-played.jpg) |
+| Review 2 active after Apply during Review 1 | [Capture](g19-trial-egui-after-apply.jpg) | [Capture](g19-trial-gpui-after-apply.jpg) |
+
+[Replay receipt](../../../VALIDATION_LOG.md#mkmacro-recording-review-trial-playback)

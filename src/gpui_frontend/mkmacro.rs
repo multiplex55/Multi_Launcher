@@ -222,6 +222,15 @@ struct Transfer {
     )>,
 }
 
+pub(super) struct RecordingPreviewSource {
+    document: MkMacroDocument,
+    runtime: Arc<multi_launcher::mkmacro::runtime::MacroRuntime>,
+    manager_mount: utility_mount::MountReceipt,
+    draft_revision: Arc<()>,
+    target: RecordingTarget,
+    target_generation: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Child {
     None,
@@ -240,6 +249,7 @@ impl Child {
 
 pub(super) struct Manager {
     pub(super) root: WeakEntity<RootWindow>,
+    playback_lifetime: playback::Lifetime,
     admission: Arc<RestartAdmission>,
     pub(super) host: AnyWindowHandle,
     native: Option<NativeWindow>,
@@ -315,6 +325,7 @@ pub(super) struct Manager {
 impl Manager {
     fn new(
         root: WeakEntity<RootWindow>,
+        playback_lifetime: playback::Lifetime,
         admission: Arc<RestartAdmission>,
         native: Option<NativeWindow>,
         property_presentation: properties_presentation::Presentation,
@@ -325,6 +336,7 @@ impl Manager {
         let description = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 10));
         let mut view = Self {
             root,
+            playback_lifetime,
             admission,
             host: window.window_handle(),
             native,
@@ -732,6 +744,90 @@ impl Manager {
             return None;
         }
         Some(self.draft.recording_target_choices())
+    }
+
+    pub(super) fn recording_preview_available(
+        &self,
+        pane: EntityId,
+        epoch: u64,
+        pane_mount: &utility_mount::MountReceipt,
+        target: RecordingTarget,
+        cx: &App,
+    ) -> bool {
+        self.recording_review_owner_current(pane, epoch)
+            && self.mount.is_current()
+            && pane_mount.is_current()
+            && !self.busy()
+            && !self.fenced()
+            && !self.close_prompt
+            && self.authoring_confirmation.is_none()
+            && self.folder_operation.is_none()
+            && !matches!(self.child, Child::Editor { .. })
+            && self.baseline.is_some()
+            && self.store.is_some()
+            && target.macro_generation.is_some()
+            && self.draft.macro_generation(target.macro_id) == target.macro_generation
+            && !self.preserves_numeric_text(cx)
+            && !self.pending_playback_value(cx)
+    }
+
+    pub(super) fn recording_preview_runtime(
+        &self,
+        pane: EntityId,
+        epoch: u64,
+        pane_mount: &utility_mount::MountReceipt,
+    ) -> Option<Arc<multi_launcher::mkmacro::runtime::MacroRuntime>> {
+        (self.recording_review_owner_current(pane, epoch)
+            && self.mount.is_current()
+            && pane_mount.is_current())
+            .then(|| self.playback_lifetime.get().cloned())
+            .flatten()
+    }
+
+    pub(super) fn recording_preview_source(
+        &self,
+        pane: EntityId,
+        epoch: u64,
+        pane_mount: &utility_mount::MountReceipt,
+        target: RecordingTarget,
+        plan: &RecordingPlan,
+        cx: &App,
+    ) -> Option<Result<RecordingPreviewSource, RecordingInsertError>> {
+        if !self.recording_preview_available(pane, epoch, pane_mount, target, cx) {
+            return None;
+        }
+        let Some(store) = self.store.as_ref().cloned() else {
+            return None;
+        };
+        Some(self.draft.recording_preview_document(target, plan).map(|document| {
+            RecordingPreviewSource {
+                document,
+                runtime: playback::runtime_for_store(&self.playback_lifetime, store),
+                manager_mount: self.mount.clone(),
+                draft_revision: self.draft.revision().clone(),
+                target,
+                target_generation: self.draft.macro_generation(target.macro_id),
+            }
+        }))
+    }
+
+    pub(super) fn recording_preview_source_current(
+        &self,
+        pane: EntityId,
+        epoch: u64,
+        pane_mount: &utility_mount::MountReceipt,
+        source: &RecordingPreviewSource,
+        cx: &App,
+    ) -> bool {
+        self.recording_preview_available(pane, epoch, pane_mount, source.target, cx)
+            && self.mount.matches(&source.manager_mount)
+            && source.manager_mount.is_current()
+            && Arc::ptr_eq(self.draft.revision(), &source.draft_revision)
+            && self.draft.macro_generation(source.target.macro_id) == source.target_generation
+            && source.target.macro_generation == source.target_generation
+            && self.playback_lifetime.get().is_some_and(|runtime| {
+                Arc::ptr_eq(runtime, &source.runtime)
+            })
     }
 
     pub(super) fn apply_recording_review(
@@ -3014,7 +3110,8 @@ impl RootWindow {
             .and_then(|view| view.read(cx).selected);
         let native = self.native_window;
         let property_presentation = properties_presentation::Presentation::load(self.settings_path.clone());
-        let view = cx.new(|cx| Manager::new(root, admission, native, property_presentation, window, cx));
+        let playback_lifetime = self.mkmacro_playback.lifetime.clone();
+        let view = cx.new(|cx| Manager::new(root, playback_lifetime, admission, native, property_presentation, window, cx));
         self.mkmacro = Some(view.clone());
         view.update(cx, |view, cx| {
             view.selected = prior_selection;

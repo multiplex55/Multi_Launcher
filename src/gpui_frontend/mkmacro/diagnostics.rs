@@ -86,6 +86,19 @@ impl Draft {
         Ok(())
     }
 
+    pub(super) fn recording_preview_document(
+        &self,
+        target: RecordingTarget,
+        plan: &RecordingPlan,
+    ) -> Result<MkMacroDocument, RecordingInsertError> {
+        multi_launcher::mkmacro::recording_review_preview_document(
+            &self.document,
+            target,
+            plan,
+            &self.step_generations,
+        )
+    }
+
     pub(super) fn apply_recording_plan(
         &mut self,
         target: RecordingTarget,
@@ -1258,6 +1271,34 @@ mod tests {
             draft.recording_target_choices(),
             vec![(macro_id, replacement_generation, "New Macro".to_owned())]
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn recording_preview_uses_the_current_draft_generation_without_mutating_it() {
+        let (document, macro_id) = recording_document();
+        let mut draft = Draft::default();
+        draft.replace(document.clone());
+        let target = RecordingTarget {
+            macro_id,
+            macro_generation: draft.macro_generation(macro_id),
+            insertion_anchor_step_id: Some(999),
+            insertion_anchor_generation: Some(1),
+        };
+
+        let preview = draft
+            .recording_preview_document(target, &delay_recording_plan())
+            .expect("preview should use the captured live macro without requiring an insertion anchor");
+
+        assert_eq!(draft.document, document);
+        assert_eq!(preview.macros[0].steps.len(), 1);
+        assert!(preview.macros[0].enabled);
+
+        draft.replace(document.clone());
+        assert_eq!(
+            draft.recording_preview_document(target, &delay_recording_plan()),
+            Err(RecordingInsertError::MissingTargetMacro)
+        );
+        assert_eq!(draft.document, document);
     }
 
     #[::core::prelude::v1::test]

@@ -26,6 +26,30 @@ pub(super) fn next_epoch() -> u64 {
     NEXT_REVIEW_EPOCH.fetch_add(1, Ordering::Relaxed).max(1)
 }
 
+fn recording_preview_block_reason(
+    runtime: Option<&multi_launcher::mkmacro::runtime::MacroRuntime>,
+) -> Option<&'static str> {
+    if multi_launcher::mkmacro::runtime::record_stop_pending()
+        || multi_launcher::mkmacro::runtime::recorder_snapshot()
+            .is_some_and(|snapshot| {
+                snapshot.state != multi_launcher::mkmacro::RecorderRuntimeState::Idle
+            })
+    {
+        return Some("Stop recording before previewing.");
+    }
+    runtime
+        .map(|runtime| runtime.snapshot())
+        .filter(|snapshot| {
+            matches!(
+                snapshot.state,
+                multi_launcher::mkmacro::RuntimeState::Running
+                    | multi_launcher::mkmacro::RuntimeState::Paused
+                    | multi_launcher::mkmacro::RuntimeState::Stopping
+            )
+        })
+        .map(|_| "Another playback operation is active.")
+}
+
 #[derive(Default)]
 pub(in crate::gpui_frontend) struct HostState {
     pub(in crate::gpui_frontend) view: Option<Entity<Pane>>,
@@ -51,7 +75,29 @@ pub(in crate::gpui_frontend) struct Pane {
     presentation_error: Option<String>,
     geometry_error: Option<String>,
     reconfigure_confirmation: bool,
+    preview_owner: Option<PreviewOwner>,
     _manager_subscription: Option<Subscription>,
+}
+
+struct PreviewOwner {
+    pane_id: EntityId,
+    mount: utility_mount::MountReceipt,
+    epoch: u64,
+    runtime: Arc<multi_launcher::mkmacro::runtime::MacroRuntime>,
+}
+
+impl PreviewOwner {
+    fn matches(
+        &self,
+        pane_id: EntityId,
+        mount: &utility_mount::MountReceipt,
+        epoch: u64,
+    ) -> bool {
+        self.pane_id == pane_id
+            && self.epoch == epoch
+            && self.mount.matches(mount)
+            && self.mount.is_current()
+    }
 }
 
 impl Pane {
@@ -85,6 +131,7 @@ impl Pane {
             presentation_error: None,
             geometry_error: None,
             reconfigure_confirmation: false,
+            preview_owner: None,
             _manager_subscription: manager_subscription,
         }
     }
@@ -144,6 +191,9 @@ impl Pane {
     }
 
     pub(super) fn set_session(&mut self, session: Option<RecordingReviewSession>, cx: &mut Context<Self>) {
+        if self.session_epoch() != session.as_ref().map(RecordingReviewSession::epoch) {
+            self.stop_current_preview();
+        }
         self.session = session;
         self.reconfigure_confirmation = false;
         self.presentation_error = None;
@@ -173,11 +223,325 @@ impl Pane {
         self.native = native;
         self.field_host = host.window_id();
         self.mount = self.owner.attach();
+        let session_epoch = self.session_epoch();
+        let session_ticket = self.session.as_ref().and_then(RecordingReviewSession::preview_ticket);
+        if let Some(preview) = self.preview_owner.as_mut()
+            && session_epoch == Some(preview.epoch)
+            && session_ticket.is_some()
+        {
+            preview.mount = self.mount.clone();
+        }
     }
 
     pub(in crate::gpui_frontend) fn retire(&mut self) {
+        self.stop_current_preview();
         self.owner.retire();
         self.rehosting = false;
+    }
+
+    fn stop_current_preview(&mut self) {
+        let Some(owner) = self.preview_owner.take() else {
+            return;
+        };
+        if let Some(ticket) = self
+            .session
+            .as_ref()
+            .filter(|session| session.epoch() == owner.epoch)
+            .and_then(RecordingReviewSession::preview_ticket)
+        {
+            owner.runtime.stop_recording_preview(ticket);
+        }
+    }
+
+    fn current_preview_ticket(
+        &self,
+        pane_id: EntityId,
+        epoch: u64,
+    ) -> Option<u64> {
+        let session = self.session.as_ref()?;
+        let ticket = session.preview_ticket()?;
+        self.preview_owner
+            .as_ref()
+            .filter(|owner| owner.matches(pane_id, &self.mount, epoch))
+            .map(|_| ticket)
+    }
+
+    fn current_preview_runtime(
+        &self,
+        pane_id: EntityId,
+        epoch: u64,
+    ) -> Option<Arc<multi_launcher::mkmacro::runtime::MacroRuntime>> {
+        self.current_preview_ticket(pane_id, epoch)?;
+        self.preview_owner
+            .as_ref()
+            .filter(|owner| owner.matches(pane_id, &self.mount, epoch))
+            .map(|owner| owner.runtime.clone())
+    }
+
+    fn observe_preview_status(
+        &mut self,
+        pane_id: EntityId,
+        epoch: u64,
+        ticket: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        if !self.open()
+            || self.session_epoch() != Some(epoch)
+            || self.current_preview_ticket(pane_id, epoch) != Some(ticket)
+        {
+            return None;
+        }
+        let prior_state = self.session.as_ref().map(|session| {
+            (
+                session.preview_state(),
+                session
+                    .preview_diagnostic()
+                    .map(|diagnostic| diagnostic.message.clone()),
+            )
+        });
+        let runtime = self.current_preview_runtime(pane_id, epoch)?;
+        let (active, snapshot) = runtime.recording_preview_status(ticket);
+        if let Some(snapshot) = snapshot.filter(|snapshot| {
+            snapshot.origin
+                == (multi_launcher::mkmacro::RuntimeOrigin::RecordingPreview { ticket })
+        }) {
+            if let Some(session) = self.session.as_mut() {
+                session.observe_preview(&snapshot);
+            }
+        } else if !active
+            && let Some(session) = self.session.as_mut()
+        {
+            session.preview_state = Some(multi_launcher::mkmacro::RuntimeState::Stopped);
+        }
+        let current_state = self.session.as_ref().map(|session| {
+            (
+                session.preview_state(),
+                session
+                    .preview_diagnostic()
+                    .map(|diagnostic| diagnostic.message.clone()),
+            )
+        });
+        if prior_state != current_state {
+            cx.notify();
+        }
+        Some(active)
+    }
+
+    fn start_preview_observer(
+        &self,
+        pane_id: EntityId,
+        epoch: u64,
+        ticket: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let active = pane
+                    .update(cx, |pane, cx| {
+                        pane.observe_preview_status(pane_id, epoch, ticket, cx)
+                    })
+                    .ok()
+                    .flatten();
+                if active != Some(true) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn can_preview(
+        &self,
+        pane_id: EntityId,
+        epoch: u64,
+        cx: &App,
+    ) -> bool {
+        if !self.open() || self.rehosting || self.admission.is_fenced() {
+            return false;
+        }
+        let Some(target) = self
+            .session
+            .as_ref()
+            .filter(|session| session.epoch() == epoch)
+            .map(RecordingReviewSession::effective_target)
+        else {
+            return false;
+        };
+        let Some(manager) = self.manager.upgrade() else {
+            return false;
+        };
+        let manager = manager.read(cx);
+        if !manager.recording_preview_available(pane_id, epoch, &self.mount, target, cx) {
+            return false;
+        }
+        let runtime = manager.recording_preview_runtime(pane_id, epoch, &self.mount);
+        recording_preview_block_reason(runtime.as_deref()).is_none()
+    }
+
+    fn play_preview(
+        &mut self,
+        expected_mount: &utility_mount::MountReceipt,
+        epoch: u64,
+        selected_range: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_interact(expected_mount, epoch, window) {
+            return;
+        }
+        let pane_id = cx.entity().entity_id();
+        if self.session.as_ref().is_none_or(|session| session.epoch() != epoch) {
+            return;
+        }
+        if self.current_preview_ticket(pane_id, epoch).is_some_and(|ticket| {
+            self.current_preview_runtime(pane_id, epoch)
+                .is_some_and(|runtime| runtime.recording_preview_status(ticket).0)
+        }) {
+            return;
+        }
+        let manager_runtime = self.manager.upgrade().and_then(|manager| {
+            manager
+                .read(cx)
+                .recording_preview_runtime(pane_id, epoch, &self.mount)
+        });
+        if let Some(reason) = recording_preview_block_reason(manager_runtime.as_deref()) {
+            self.presentation_error = Some(reason.to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(session) = self.session.as_ref().filter(|session| session.epoch() == epoch) else {
+            return;
+        };
+        let target = session.effective_target();
+        let plan = match session.preview_plan(selected_range) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.presentation_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if plan.steps.is_empty() {
+            self.presentation_error = Some("There are no reviewed actions to preview.".into());
+            cx.notify();
+            return;
+        }
+
+        let pane_mount = self.mount.clone();
+        let Some(manager) = self.manager.upgrade() else {
+            self.presentation_error = Some("The MkMacro Manager is unavailable.".into());
+            cx.notify();
+            return;
+        };
+        let source = manager.read(cx).recording_preview_source(
+            pane_id,
+            epoch,
+            &pane_mount,
+            target,
+            &plan,
+            cx,
+        );
+        let Some(source) = source else {
+            self.presentation_error = Some(
+                "The MkMacro draft or Recording Review changed before trial playback.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        let source = match source {
+            Ok(source) => source,
+            Err(error) => {
+                self.presentation_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let still_current = manager.read(cx).recording_preview_source_current(
+            pane_id,
+            epoch,
+            &pane_mount,
+            &source,
+            cx,
+        );
+        if !still_current
+            || !self.can_interact(expected_mount, epoch, window)
+            || self.session.as_ref().is_none_or(|session| {
+                session.epoch() != epoch || session.effective_target() != target
+            })
+        {
+            self.presentation_error = Some(
+                "The MkMacro draft or Recording Review changed before trial playback.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Some(reason) = recording_preview_block_reason(Some(&source.runtime)) {
+            self.presentation_error = Some(reason.to_owned());
+            cx.notify();
+            return;
+        }
+
+        let ticket = match source.runtime.preview_document(
+            &source.document,
+            target.macro_id,
+        ) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.presentation_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.preview_owner = Some(PreviewOwner {
+            pane_id,
+            mount: pane_mount,
+            epoch,
+            runtime: source.runtime,
+        });
+        if let Some(session) = self.session.as_mut() {
+            session.preview_ticket = Some(ticket);
+            session.preview_state = Some(multi_launcher::mkmacro::RuntimeState::Running);
+            session.preview_diagnostic = None;
+            session.message = None;
+        }
+        self.presentation_error = None;
+        self.start_preview_observer(pane_id, epoch, ticket, cx);
+        cx.notify();
+    }
+
+    fn stop_preview(
+        &mut self,
+        expected_mount: &utility_mount::MountReceipt,
+        epoch: u64,
+        ticket: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_interact(expected_mount, epoch, window) {
+            return;
+        }
+        let pane_id = cx.entity().entity_id();
+        if self.current_preview_ticket(pane_id, epoch) != Some(ticket) {
+            return;
+        }
+        let Some(runtime) = self.current_preview_runtime(pane_id, epoch) else {
+            return;
+        };
+        if runtime.stop_recording_preview(ticket) {
+            if let Some(session) = self.session.as_mut()
+                && session.epoch() == epoch
+                && session.preview_ticket() == Some(ticket)
+            {
+                session.preview_state = Some(multi_launcher::mkmacro::RuntimeState::Stopping);
+            }
+            cx.notify();
+        } else {
+            self.observe_preview_status(pane_id, epoch, ticket, cx);
+        }
     }
 
     pub(in crate::gpui_frontend) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -710,10 +1074,35 @@ impl Pane {
             RecordingReviewMode::Editable => "Editable mode",
         });
         let preview_state = session.preview_state().map(|state| {
-            Label::new(format!("Trial playback: {state:?}")).text_color(cx.theme().muted_foreground)
+            Label::new(match state {
+                multi_launcher::mkmacro::RuntimeState::Running => "Previewing",
+                multi_launcher::mkmacro::RuntimeState::Paused => "Preview Paused",
+                multi_launcher::mkmacro::RuntimeState::Stopping => "Preview Stopping",
+                multi_launcher::mkmacro::RuntimeState::Completed => "Preview Completed",
+                multi_launcher::mkmacro::RuntimeState::Stopped => "Preview Stopped",
+                multi_launcher::mkmacro::RuntimeState::Failed => "Preview Failed",
+                multi_launcher::mkmacro::RuntimeState::Idle => "Preview Idle",
+            })
+            .text_color(cx.theme().muted_foreground)
         });
         let preview_diagnostic = session.preview_diagnostic().map(|diagnostic| {
-            Label::new(format!("Trial playback failed: {}", diagnostic.message)).text_color(cx.theme().danger)
+            let mut details = div()
+                .id("mkmacro-review-preview-diagnostic")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    Label::new(format!("Preview failed: {}", diagnostic.message))
+                        .text_color(cx.theme().danger),
+                );
+            for (key, value) in &diagnostic.context {
+                details = details.child(
+                    Label::new(format!("{key}: {value}"))
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground),
+                );
+            }
+            details.into_any_element()
         });
         let suggestions = self.suggestion_rows(expected_mount.clone(), epoch, cx);
         let selected_details = self.selected_details();
@@ -783,7 +1172,6 @@ impl Pane {
             .children(status)
             .child(self.view_tabs(expected_mount.clone(), epoch, cx))
             .child(mode);
-        body = body.children(preview_state).children(preview_diagnostic);
         if !suggestions.is_empty() {
             body = body
                 .child(Label::new("Smart transformations").text_color(cx.theme().muted_foreground))
@@ -806,9 +1194,6 @@ impl Pane {
         if !session.window_observations().is_empty() {
             body = body.child(Label::new(format!("{} window observations · {} control inspections", session.window_observations().len(), session.click_inspections().len()))
                 .text_color(cx.theme().muted_foreground));
-        }
-        if let Some(message) = session.message() {
-            body = body.child(Label::new(message.to_owned()).text_color(cx.theme().danger));
         }
         body = body.child(div().h(px(1.)).w_full().bg(cx.theme().border));
         body = body.children(rows);
@@ -845,6 +1230,10 @@ impl Pane {
                     .into_any_element(),
             );
         }
+        if let Some(message) = session.message() {
+            body = body.child(Label::new(message.to_owned()).text_color(cx.theme().danger));
+        }
+        body = body.children(preview_diagnostic).children(preview_state);
         body.into_any_element()
     }
 
@@ -942,6 +1331,8 @@ impl Pane {
         expected_mount: utility_mount::MountReceipt,
         epoch: Option<u64>,
         can_apply: bool,
+        active_preview_ticket: Option<u64>,
+        can_preview: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let can_interact = self.open() && !self.rehosting;
@@ -966,11 +1357,62 @@ impl Pane {
             let apply = cx.listener(move |pane, _, window, cx| {
                 pane.apply_current(&apply_mount, epoch, window, cx);
             });
-            footer = footer.child(div().flex().items_center().flex_wrap().gap_1()
-                .child(Button::new("mkmacro-review-play-all").label("Play All").small().tab_stop(true).disabled(true)
-                    .tooltip("Trial playback is in a later Recording Review checkpoint"))
-                .child(Button::new("mkmacro-review-play-selected").label("Play Selected Range").small().tab_stop(true).disabled(true)
-                    .tooltip("Trial playback is in a later Recording Review checkpoint"))
+            let preview_actions = if let Some(ticket) = active_preview_ticket {
+                let stop_mount = expected_mount.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        Button::new("mkmacro-review-stop-preview")
+                            .label("Stop Preview")
+                            .small()
+                            .tab_stop(true)
+                            .disabled(!can_interact)
+                            .on_click(cx.listener(move |pane, _, window, cx| {
+                                pane.stop_preview(&stop_mount, epoch, ticket, window, cx);
+                            })),
+                    )
+            } else {
+                let all_mount = expected_mount.clone();
+                let range_mount = expected_mount.clone();
+                let has_steps = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !session.proposed_steps().is_empty());
+                let has_selection = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !session.selection().is_empty());
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        Button::new("mkmacro-review-play-all")
+                            .label("Play All")
+                            .small()
+                            .tab_stop(true)
+                            .disabled(!can_preview || !has_steps)
+                            .on_click(cx.listener(move |pane, _, window, cx| {
+                                pane.play_preview(&all_mount, epoch, false, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("mkmacro-review-play-selected")
+                            .label("Play Selected Range")
+                            .small()
+                            .tab_stop(true)
+                            .disabled(!can_preview || !has_selection)
+                            .tooltip("Plays from the first through the last selected action, including intervening rows")
+                            .on_click(cx.listener(move |pane, _, window, cx| {
+                                pane.play_preview(&range_mount, epoch, true, window, cx);
+                            })),
+                    )
+            };
+            footer = footer.child(preview_actions
                 .child(Button::new("mkmacro-review-apply").label("Apply").small().tab_stop(true).disabled(!can_apply).on_click(apply))
                 .child(Button::new("mkmacro-review-cancel").label("Cancel").small().tab_stop(true).disabled(!can_interact).on_click(cancel))
                 .into_any_element());
@@ -1014,6 +1456,18 @@ impl Render for Pane {
                 .track_focus(&self.focus).size_full().into_any_element();
         }
         let epoch = self.session_epoch();
+        let pane_id = cx.entity().entity_id();
+        let preview_ticket = epoch.and_then(|epoch| self.current_preview_ticket(pane_id, epoch));
+        let preview_active = match (epoch, preview_ticket) {
+            (Some(epoch), Some(ticket)) => self
+                .observe_preview_status(pane_id, epoch, ticket, cx)
+                .unwrap_or(false),
+            _ => false,
+        };
+        let active_preview_ticket = preview_active.then_some(preview_ticket).flatten();
+        let can_preview = epoch.is_some_and(|epoch| {
+            self.can_preview(pane_id, epoch, cx) && !preview_active
+        });
         let expected_mount = self.mount.clone();
         let (target_status, target_choices) = match (epoch, self.session.as_ref()) {
             (Some(epoch), Some(session)) => self.recording_target_state(
@@ -1053,8 +1507,21 @@ impl Render for Pane {
                     target_choices,
                     cx,
                 )))
-            .child(self.footer(expected_mount, epoch, can_apply, cx))
+            .child(self.footer(
+                expected_mount,
+                epoch,
+                can_apply,
+                active_preview_ticket,
+                can_preview,
+                cx,
+            ))
             .into_any_element()
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.stop_current_preview();
     }
 }
 

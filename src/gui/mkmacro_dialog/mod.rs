@@ -179,75 +179,6 @@ fn mkmacro_native_identity(
     })
 }
 
-#[cfg(test)]
-mod recording_preview_document_tests {
-    use super::*;
-    use crate::mkmacro::{
-        MkMacroOutput, MkMacroParameter, MkMacroSignature, MkParameterInputKind, MkSignatureId,
-        MkValueType, RecordingPlan, RecordingTarget,
-    };
-
-    #[test]
-    fn preview_clone_clears_only_the_ephemeral_root_contract() {
-        let signature = MkMacroSignature {
-            parameters: vec![MkMacroParameter {
-                id: MkSignatureId(1),
-                name: "required".into(),
-                value_type: MkValueType::String,
-                input_kind: MkParameterInputKind::Text,
-                description: String::new(),
-                default_value: None,
-            }],
-            outputs: vec![MkMacroOutput {
-                id: MkSignatureId(2),
-                name: "result".into(),
-                value_type: MkValueType::String,
-                description: String::new(),
-            }],
-        };
-        let root = MkMacro {
-            signature: signature.clone(),
-            id: 7,
-            name: "Root".into(),
-            description: String::new(),
-            enabled: true,
-            hotkey: None,
-            hotkey_scope: Default::default(),
-            folder_id: None,
-            playback: crate::mkmacro::MkPlayback {
-                speed_percent: 125,
-                ..Default::default()
-            },
-            steps: vec![],
-        };
-        let callee = MkMacro {
-            id: 8,
-            name: "Callee".into(),
-            ..root.clone()
-        };
-        let draft = MkMacroDocument {
-            macros: vec![root, callee.clone()],
-            ..Default::default()
-        };
-        let preview = build_recording_preview_document(
-            &draft,
-            RecordingTarget {
-                macro_id: 7,
-                macro_generation: Some(1),
-                insertion_anchor_step_id: None,
-                insertion_anchor_generation: None,
-            },
-            &RecordingPlan { steps: vec![] },
-        )
-        .unwrap();
-
-        assert_eq!(draft.macros[0].signature, signature);
-        assert_eq!(preview.macros[0].signature, MkMacroSignature::default());
-        assert_eq!(preview.macros[0].playback.speed_percent, 125);
-        assert_eq!(preview.macros[1], callee);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordingReviewOpenDisposition {
     Opened,
@@ -8082,29 +8013,6 @@ mod tests {
         assert_eq!(reviewed.on_error, crate::mkmacro::MkErrorPolicy::Continue);
     }
 }
-fn build_recording_preview_document(
-    draft: &MkMacroDocument,
-    target: crate::mkmacro::RecordingTarget,
-    plan: &crate::mkmacro::RecordingPlan,
-) -> anyhow::Result<MkMacroDocument> {
-    let mut document = draft.clone();
-    let preview = document
-        .macros
-        .iter_mut()
-        .find(|macro_item| macro_item.id == target.macro_id)
-        .ok_or_else(|| anyhow::anyhow!("The recording target macro no longer exists"))?;
-    preview.name = format!("{} — Recording Preview", preview.name);
-    preview.enabled = true;
-    preview.hotkey = None;
-    // A recording proposal is an argument/output-free fragment. Keep the
-    // target ID, playback settings and document dependency closure, while
-    // preventing unrelated required parameters/Return contracts from
-    // blocking it. The authored draft remains untouched.
-    preview.signature = Default::default();
-    preview.steps = crate::mkmacro::materialize_plan(plan, 0);
-    Ok(document)
-}
-
 impl MkMacroDialog {
     pub(super) fn start_property_record_hotkey_capture(&mut self) {
         self.record_hotkey_capture = true;
@@ -11424,7 +11332,12 @@ impl MkMacroDialog {
             review.preview_diagnostic = None;
             review.message = None;
         }
-        let document = build_recording_preview_document(&self.draft, target, &plan)?;
+        let document = crate::mkmacro::recording_review_preview_document(
+            &self.draft,
+            target,
+            &plan,
+            &self.step_instance_generations,
+        )?;
         let ticket = self.submit_recording_preview(&document, target.macro_id)?;
         let review = self.recording_review.as_mut().unwrap();
         review.preview_ticket = Some(ticket);

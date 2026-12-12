@@ -975,12 +975,7 @@ pub fn validate_recording_target(
     target: RecordingTarget,
     generations: &StepInstanceGenerations,
 ) -> Result<usize, RecordingInsertError> {
-    let macro_index = unique_macro_index(document, target.macro_id)?;
-    if target.macro_generation.is_none()
-        || generations.macro_generation(target.macro_id) != target.macro_generation
-    {
-        return Err(RecordingInsertError::MissingTargetMacro);
-    }
+    let macro_index = validate_recording_macro_instance(document, target, generations)?;
     if let Some(anchor_id) = target.insertion_anchor_step_id {
         let mut anchors = document.macros[macro_index]
             .steps
@@ -1000,6 +995,48 @@ pub fn validate_recording_target(
         {
             return Err(RecordingInsertError::MissingOrReusedAnchor);
         }
+    }
+    Ok(macro_index)
+}
+
+/// Build an isolated document for trial playback of the current review plan.
+///
+/// The target macro instance must still be the exact live instance captured by
+/// the recording. Its insertion anchor is intentionally irrelevant to preview
+/// playback: the proposal replaces steps only in the cloned target macro.
+/// Dependencies and all other document data remain available to the runtime,
+/// while the caller's draft is never mutated.
+pub fn recording_review_preview_document(
+    document: &MkMacroDocument,
+    target: RecordingTarget,
+    plan: &RecordingPlan,
+    generations: &StepInstanceGenerations,
+) -> Result<MkMacroDocument, RecordingInsertError> {
+    let macro_index = validate_recording_macro_instance(document, target, generations)?;
+    let mut preview_document = document.clone();
+    let preview = &mut preview_document.macros[macro_index];
+    preview.name = format!("{} — Recording Preview", preview.name);
+    preview.enabled = true;
+    preview.hotkey = None;
+    // A recording proposal is an argument/output-free fragment. Keep the
+    // target ID, playback settings and document dependency closure, while
+    // preventing unrelated required parameters/Return contracts from
+    // blocking it. The authored draft remains untouched.
+    preview.signature = Default::default();
+    preview.steps = super::materialize_plan(plan, 0);
+    Ok(preview_document)
+}
+
+fn validate_recording_macro_instance(
+    document: &MkMacroDocument,
+    target: RecordingTarget,
+    generations: &StepInstanceGenerations,
+) -> Result<usize, RecordingInsertError> {
+    let macro_index = unique_macro_index(document, target.macro_id)?;
+    if target.macro_generation.is_none()
+        || generations.macro_generation(target.macro_id) != target.macro_generation
+    {
+        return Err(RecordingInsertError::MissingTargetMacro);
     }
     Ok(macro_index)
 }
@@ -1226,6 +1263,99 @@ mod tests {
             history
                 .apply(&mut document, retargeted, &delay_plan(400), &generations)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn recording_review_preview_clones_only_the_live_macro_for_trial_playback() {
+        let signature = super::super::MkMacroSignature {
+            parameters: vec![super::super::MkMacroParameter {
+                id: super::super::MkSignatureId(1),
+                name: "required".into(),
+                value_type: super::super::MkValueType::String,
+                input_kind: super::super::MkParameterInputKind::Text,
+                description: String::new(),
+                default_value: None,
+            }],
+            outputs: vec![super::super::MkMacroOutput {
+                id: super::super::MkSignatureId(2),
+                name: "result".into(),
+                value_type: super::super::MkValueType::String,
+                description: String::new(),
+            }],
+        };
+        let mut root = macro_item(7, vec![delay_step(90, 100)]);
+        root.name = "Root".into();
+        root.enabled = false;
+        root.hotkey = Some(super::super::MkHotkey {
+            key: super::super::MkKey::Function(8),
+            modifiers: Vec::new(),
+        });
+        root.playback.speed_percent = 125;
+        root.signature = signature;
+        let callee = macro_item(8, vec![delay_step(91, 200)]);
+        let document = MkMacroDocument {
+            macros: vec![root, callee],
+            folders: vec![super::super::MkMacroFolder {
+                id: 3,
+                name: "Folder".into(),
+            }],
+            ..Default::default()
+        };
+        let before = document.clone();
+        let generations = StepInstanceGenerations::for_document(&document);
+        let plan = delay_plan(500);
+        let target = RecordingTarget {
+            macro_id: 7,
+            macro_generation: generations.macro_generation(7),
+            // A stale/missing insertion point must not prevent trial playback.
+            insertion_anchor_step_id: Some(999),
+            insertion_anchor_generation: Some(1000),
+        };
+
+        let preview = recording_review_preview_document(&document, target, &plan, &generations)
+            .expect("the exact live macro should be previewable without its insertion anchor");
+
+        let mut expected = before.clone();
+        let preview_root = &mut expected.macros[0];
+        preview_root.name = "Root — Recording Preview".into();
+        preview_root.enabled = true;
+        preview_root.hotkey = None;
+        preview_root.signature = Default::default();
+        preview_root.steps = crate::mkmacro::materialize_plan(&plan, 0);
+        assert_eq!(preview, expected);
+        assert_eq!(document, before, "trial playback must not mutate the draft");
+        assert_eq!(preview.macros[0].playback.speed_percent, 125);
+        assert_eq!(preview.macros[1], before.macros[1]);
+        assert_eq!(preview.folders, before.folders);
+    }
+
+    #[test]
+    fn recording_review_preview_rejects_a_reused_macro_id() {
+        let mut document = MkMacroDocument {
+            macros: vec![macro_item(7, Vec::new())],
+            ..Default::default()
+        };
+        let mut generations = StepInstanceGenerations::for_document(&document);
+        let target = RecordingTarget {
+            macro_id: 7,
+            macro_generation: generations.macro_generation(7),
+            insertion_anchor_step_id: None,
+            insertion_anchor_generation: None,
+        };
+        document.macros.clear();
+        generations.reconcile(&document);
+        document.macros.push(macro_item(7, Vec::new()));
+        generations.reconcile(&document);
+
+        assert_eq!(
+            recording_review_preview_document(
+                &document,
+                target,
+                &RecordingPlan { steps: Vec::new() },
+                &generations,
+            ),
+            Err(RecordingInsertError::MissingTargetMacro)
         );
     }
 

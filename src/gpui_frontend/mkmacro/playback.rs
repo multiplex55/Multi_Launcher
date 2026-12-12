@@ -7,6 +7,15 @@ use multi_launcher::mkmacro::{
 
 pub(in crate::gpui_frontend) type Lifetime = Arc<std::sync::OnceLock<Arc<MacroRuntime>>>;
 
+pub(in crate::gpui_frontend) fn runtime_for_store(
+    lifetime: &Lifetime,
+    store: Arc<MkMacroStore>,
+) -> Arc<MacroRuntime> {
+    lifetime
+        .get_or_init(|| Arc::new(MacroRuntime::new(store, Backends::unsupported())))
+        .clone()
+}
+
 #[derive(Clone)]
 struct KeyboardRun {
     reveal: MacroKeyboardReveal,

@@ -4698,9 +4698,10 @@ fn maybe_seed_qa_mkmacro_recording_review(
     use std::ffi::OsStr;
 
     const OPT_IN_ENV: &str = "ML_QA_MKMACRO_RECORDING_REVIEW";
-    let anchor_v1 = match std::env::var_os(OPT_IN_ENV).as_deref() {
-        Some(token) if token == OsStr::new("seed-v1") => false,
-        Some(token) if token == OsStr::new("anchor-v1") => true,
+    let (anchor_v1, trial_v1) = match std::env::var_os(OPT_IN_ENV).as_deref() {
+        Some(token) if token == OsStr::new("seed-v1") => (false, false),
+        Some(token) if token == OsStr::new("anchor-v1") => (true, false),
+        Some(token) if token == OsStr::new("trial-v1") => (false, true),
         _ => return Ok(()),
     };
 
@@ -4778,7 +4779,9 @@ fn maybe_seed_qa_mkmacro_recording_review(
         );
     }
 
-    let seed = if anchor_v1 {
+    let seed = if trial_v1 {
+        multi_launcher::mkmacro::runtime::seed_qa_recording_review_trial_fixtures()
+    } else if anchor_v1 {
         multi_launcher::mkmacro::runtime::seed_qa_recording_review_anchor_fixtures()
     } else {
         multi_launcher::mkmacro::runtime::seed_qa_recording_review_fixtures()

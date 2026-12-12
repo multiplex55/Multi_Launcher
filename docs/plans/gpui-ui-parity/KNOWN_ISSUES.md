@@ -29,3 +29,7 @@ A December 1, 2026 replay with the saved Always on top value enabled reproduced 
 ### Recording Review target macro lifetime
 
 G19 now checks the in-memory macro instance for Apply, explicit retarget offers, Undo and Redo while preserving the persisted schema and ID allocator. Same-ID deletion and recreation passed scoped tests. Paired Windows replay verified the separate missing-target path with a different-ID replacement and explicit retarget. Automatic Review reveal and Dock/Pop Out passed on the paired native fixture. Recovery text placement and broader foreground timing replay remain open. [Verification](VALIDATION_LOG.md#mkmacro-recording-target-lifetime-and-retarget)
+
+### GPUI Recording Review production input and recorder ownership
+
+The paired Delay-only trial passed using the existing owned GPUI playback runtime. That runtime still uses unsupported backends for ordinary recorded input. Real recording and playback require a shared operation guard in one owned pair, native checked shutdown and exact foreground target admission before input-producing trial playback can be accepted. Separate launcher and prompt broker integration remains an explicit dependency.

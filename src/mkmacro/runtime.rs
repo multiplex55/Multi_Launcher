@@ -1167,6 +1167,18 @@ impl MacroRuntime {
             InvocationSource::RecordingPreview,
         ))
     }
+    /// Compile and submit an ephemeral preview using this runtime instance.
+    /// The ticket namespace is shared with the process-level recording preview
+    /// API so callers can safely retain and stop the exact admission.
+    pub fn preview_document(
+        &self,
+        document: &super::MkMacroDocument,
+        macro_id: u64,
+    ) -> Result<u64> {
+        let ticket = NEXT_PREVIEW_TICKET.fetch_add(1, Ordering::Relaxed);
+        self.preview(document, macro_id, ticket)?;
+        Ok(ticket)
+    }
     fn submit_command(
         &self,
         c: RuntimeCommand,
@@ -3072,9 +3084,7 @@ pub fn debug_run_selection_with_source(
 /// the store. It shares the normal worker, admission, controls, diagnostics,
 /// and executor cleanup path.
 pub fn preview_document(document: &super::MkMacroDocument, macro_id: u64) -> Result<u64> {
-    let ticket = NEXT_PREVIEW_TICKET.fetch_add(1, Ordering::Relaxed);
-    global()?.preview(document, macro_id, ticket)?;
-    Ok(ticket)
+    global()?.preview_document(document, macro_id)
 }
 pub fn stop_recording_preview(ticket: u64) -> bool {
     RUNTIME
@@ -3367,6 +3377,7 @@ pub const QA_RECORDING_REVIEW_ANCHOR_GENERATION: u64 = 2;
 enum QaRecordingReviewFixtureMode {
     SeedV1,
     AnchorV1,
+    TrialV1,
 }
 
 /// Queue two compiled-in, side-effect-free review proposals for the paired
@@ -3383,6 +3394,13 @@ pub fn seed_qa_recording_review_fixtures() -> Result<(), String> {
 #[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
 pub fn seed_qa_recording_review_anchor_fixtures() -> Result<(), String> {
     seed_qa_recording_review_fixtures_for_mode(QaRecordingReviewFixtureMode::AnchorV1)
+}
+
+/// Queue an immutable, multi-row delay-only proposal followed by the existing
+/// short FIFO witness for paired native trial-playback verification.
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+pub fn seed_qa_recording_review_trial_fixtures() -> Result<(), String> {
+    seed_qa_recording_review_fixtures_for_mode(QaRecordingReviewFixtureMode::TrialV1)
 }
 
 #[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
@@ -3409,7 +3427,12 @@ fn seed_qa_recording_review_fixtures_for_mode(
 fn qa_recording_review_fixtures(
     mode: QaRecordingReviewFixtureMode,
 ) -> [RecordingResult; 2] {
-    let mut first = qa_recording_review_fixture("QA review one · 401 ms delay", 4, 401);
+    let mut first = match mode {
+        QaRecordingReviewFixtureMode::TrialV1 => qa_recording_review_trial_fixture(),
+        QaRecordingReviewFixtureMode::SeedV1 | QaRecordingReviewFixtureMode::AnchorV1 => {
+            qa_recording_review_fixture("QA review one · 401 ms delay", 4, 401)
+        }
+    };
     if matches!(mode, QaRecordingReviewFixtureMode::AnchorV1) {
         first.target.insertion_anchor_step_id = Some(QA_RECORDING_REVIEW_ANCHOR_STEP_ID);
         first.target.insertion_anchor_generation =
@@ -3419,6 +3442,65 @@ fn qa_recording_review_fixtures(
         first,
         qa_recording_review_fixture("QA review two · 602 ms delay", 6, 602),
     ]
+}
+
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+fn qa_recording_review_trial_fixture() -> RecordingResult {
+    use super::{
+        MkAction, MkDelayMode, MkDelayPayload, MkErrorPolicy, MkStepMetadata, PlannedStep,
+        RecordingPlan, RecordingProvenance, RecordingSourceSpan, ReviewStepId,
+    };
+
+    let steps = [
+        (1, "QA trial delay 1 · 1400 ms", 1_400),
+        (2, "QA trial delay 2 · 2200 ms", 2_200),
+        (3, "QA trial delay 3 · 1400 ms", 1_400),
+    ]
+        .into_iter()
+        .map(|(review_id, label, delay_ms)| {
+            let mut metadata = MkStepMetadata::default();
+            metadata.label = label.to_owned();
+            PlannedStep {
+                review_id: ReviewStepId(review_id),
+                source: RecordingSourceSpan { first: 0, last: 0 },
+                association_source: 0,
+                provenance: RecordingProvenance::Literal,
+                action: MkAction::Delay(MkDelayPayload {
+                    mode: MkDelayMode::Fixed,
+                    fixed_ms: delay_ms,
+                    minimum_ms: 0,
+                    maximum_ms: 0,
+                }),
+                enabled: true,
+                breakpoint: false,
+                delay_after_ms: 0,
+                repeat: 1,
+                on_error: MkErrorPolicy::Stop,
+                metadata,
+            }
+        })
+        .collect();
+
+    RecordingResult {
+        target: RecordingTarget {
+            macro_id: QA_RECORDING_REVIEW_MACRO_ID,
+            macro_generation: Some(1),
+            insertion_anchor_step_id: None,
+            insertion_anchor_generation: None,
+        },
+        // Trial playback consumes only the typed proposal; no recorder events
+        // or synthesized input actions are present in this fixture.
+        literal_steps: Vec::new(),
+        plan: RecordingPlan { steps },
+        suggestions: Vec::new(),
+        clipboard_observations: Vec::new(),
+        click_inspections: Vec::new(),
+        window_observations: Vec::new(),
+        notes: Vec::new(),
+        capture_duration: std::time::Duration::from_secs(5),
+        raw_event_count: 0,
+        dropped_event_count: 0,
+    }
 }
 
 #[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
@@ -7724,6 +7806,56 @@ mod recording_controller_tests {
         assert_eq!(second.target.insertion_anchor_step_id, None);
         assert_eq!(second.target.insertion_anchor_generation, None);
         assert_eq!(second.plan.steps[0].metadata.label, "QA review two · 602 ms delay");
+    }
+
+    #[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+    #[test]
+    fn qa_recording_review_trial_fixture_is_delay_only_multirow_fifo() {
+        // Inspect the immutable proposal directly so this test does not consume
+        // the process-wide single-seed guard used by the FIFO test.
+        let [first, second] =
+            qa_recording_review_fixtures(QaRecordingReviewFixtureMode::TrialV1);
+
+        assert_eq!(first.target.macro_id, QA_RECORDING_REVIEW_MACRO_ID);
+        assert_eq!(first.target.insertion_anchor_step_id, None);
+        assert_eq!(first.target.insertion_anchor_generation, None);
+        assert!(first.literal_steps.is_empty());
+        assert_eq!(first.capture_duration, Duration::from_secs(5));
+        assert_eq!(first.raw_event_count, 0);
+        assert_eq!(first.plan.steps.len(), 3);
+        let expected = [
+            ("QA trial delay 1 · 1400 ms", 1_400),
+            ("QA trial delay 2 · 2200 ms", 2_200),
+            ("QA trial delay 3 · 1400 ms", 1_400),
+        ];
+        for (step, (label, delay_ms)) in first.plan.steps.iter().zip(expected) {
+            assert_eq!(step.metadata.label, label);
+            assert!(step.enabled);
+            assert!(!step.breakpoint);
+            assert_eq!(step.delay_after_ms, 0);
+            assert_eq!(step.repeat, 1);
+            assert_eq!(step.on_error, super::super::MkErrorPolicy::Stop);
+            assert!(matches!(
+                &step.action,
+                super::super::MkAction::Delay(payload)
+                    if payload.mode == super::super::MkDelayMode::Fixed
+                        && payload.fixed_ms == delay_ms
+                        && payload.minimum_ms == 0
+                        && payload.maximum_ms == 0
+            ));
+        }
+        assert!(first.suggestions.is_empty());
+        assert!(first.clipboard_observations.is_empty());
+        assert!(first.click_inspections.is_empty());
+        assert!(first.window_observations.is_empty());
+        assert_eq!(second.plan.steps.len(), 1);
+        assert_eq!(second.plan.steps[0].metadata.label, "QA review two · 602 ms delay");
+        assert!(matches!(
+            &second.plan.steps[0].action,
+            super::super::MkAction::Delay(payload)
+                if payload.mode == super::super::MkDelayMode::Fixed
+                    && payload.fixed_ms == 602
+        ));
     }
 }
 
