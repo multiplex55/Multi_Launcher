@@ -18,6 +18,7 @@ mod todo;
 mod tempfiles;
 mod recent_commands;
 mod pinned_commands;
+mod quick_tools;
 pub(super) use pinned_commands::Draft as DashboardJumpDraft;
 mod frequent_commands;
 mod clipboard_snippets;
@@ -99,6 +100,7 @@ pub(super) struct UiState {
     todo: todo::UiState,
     tempfiles: tempfiles::UiState,
     pinned_commands: pinned_commands::UiState,
+    quick_tool_echo: Option<quick_tools::SearchEcho>,
 }
 
 struct RecentNotesSnapshot {
@@ -290,7 +292,6 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                         .queries
                         .iter()
                         .enumerate()
-                        .filter(|(_, entry)| !entry.auto_submit)
                         .filter_map(|(index, entry)| {
                             let action = QuickToolsWidget::action_for(entry)?;
                             let occurrence = duplicates
@@ -1358,12 +1359,19 @@ impl RootWindow {
                             self.dashboard_ui.focuses.insert(focus_key, entry);
                             let action = tool.action.action.clone();
                             let label = action.label.clone();
+                            let auto = tool.action.query_override.is_none();
+                            let painted = snapshot.clone();
                             let button = Button::new(SharedString::from(format!(
                                         "dashboard-tool-{slot_index}-{index}-{occurrence}"
                                     )))
-                                    .label(label.clone())
                                     .accessibility_label(label.clone())
-                                    .tooltip(label)
+                                    .map(|button| if auto {
+                                        button.tooltip(format!("{label} ↵\nAuto submit enabled"))
+                                            .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(label))
+                                            .child("↵")
+                                    } else {
+                                        button.label(label.clone()).tooltip(label)
+                                    })
                                     .track_focus(&focus)
                                     .small()
                                     .w(px(cell_width))
@@ -1372,11 +1380,18 @@ impl RootWindow {
                                     .min_w(px(0.0))
                                     .overflow_hidden()
                                     .on_click(cx.listener(move |root, _, window, cx| {
-                                        if window.has_active_dialog(cx)
+                                        if window.has_active_dialog(cx) || window.has_active_prompt()
                                             || !root.dashboard_action_current(
                                                 generation, &identity, epoch, revision, window, cx,
                                             )
                                         {
+                                            return;
+                                        }
+                                        if auto {
+                                            root.submit_dashboard_quick_tool(
+                                                &painted, &identity, index, occurrence, &action,
+                                                epoch, revision, window, cx,
+                                            );
                                             return;
                                         }
                                         let Some(outcome) = manual_outcome(&action) else {
@@ -1588,6 +1603,7 @@ mod tests {
             vec![
                 (0, 0, "query:sys"),
                 (1, 1, "query:sys"),
+                (2, 0, "queryexec:danger"),
                 (4, 0, "query:net")
             ]
         );
@@ -1682,9 +1698,23 @@ mod tests {
         );
         let mut empty = snapshot.layout.clone();
         empty.slots.retain(|slot| slot.widget == "quick_tools");
-        empty.slots[0].settings =
-            serde_json::json!({"queries":[" ", {"query":"danger","auto_submit":true}]});
-        assert!(project(&empty).is_empty());
+        empty.slots[0].settings = serde_json::json!({"queries":[
+            " ", {"query":"danger","auto_submit":true}, {"query":" danger ","auto_submit":true}
+        ]});
+        let projected = project(&empty);
+        let Widget::QuickTools { actions, .. } = &projected[0].widget else { unreachable!() };
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0].action.action.action, "queryexec:danger");
+        assert_eq!((actions[1].index, actions[1].occurrence), (2, 1));
+        let auto_snapshot = Snapshot {
+            generation: 5, slots: projected, layout: empty.clone(),
+            pinned_favorites: None, pinned_favorites_stamp: None,
+        };
+        let action = super::QuickToolsWidget::action_for(&auto).unwrap().action;
+        assert!(matching_tool(&auto_snapshot, 5, &identity, 2, 1, &action));
+        assert!(!matching_tool(&auto_snapshot, 5, &identity, 2, 0, &action));
+        assert!(!matching_tool(&auto_snapshot, 4, &identity, 2, 1, &action));
+        empty.slots[0].settings = serde_json::json!({"queries":[" ", ""]});
         assert!(project(&empty).is_empty());
         assert!(body_visible(true, true, ""));
     }

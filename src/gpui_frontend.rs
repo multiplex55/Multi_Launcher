@@ -3385,6 +3385,7 @@ fn result_click_source(is_keyboard: bool) -> ActivationSource {
 enum LauncherResultActivationOrigin {
     DeferredSearchEnter,
     DeferredGesture,
+    DashboardQuickTool,
     ResultWidget,
 }
 
@@ -10931,7 +10932,7 @@ impl RootWindow {
     }
 
     /// Publish one editor change through the same retained Search owner for
-    /// interactive edits and synchronously claimed macro commands.
+    /// interactive edits and synchronously claimed macro and Dashboard commands.
     fn apply_launcher_query_change(&mut self, query: String, cx: &mut Context<Self>) -> bool {
         self.note_remove.revoke_if_query_changed(&query);
         self.external_launch.retire_timer_before_effect();
@@ -13035,7 +13036,7 @@ impl RootWindow {
         cx.notify();
     }
 
-    /// Common acknowledged Search routes for ordinary activation and MkMacro.
+    /// Common acknowledged Search routes for ordinary activation, Dashboard and MkMacro.
     fn dispatch_search_utility(
         &mut self,
         installed: InstalledSearchInvocation,
@@ -20556,6 +20557,7 @@ pub(crate) fn run_foundation_window(
                         match event {
                             InputEvent::Change => {
                                 let query_text = query.read(cx).value().to_string();
+                                if root.consume_quick_tool_search_echo(&query_text) { return; }
                                 #[cfg(windows)]
                                 if root.consume_mkmacro_search_echo(&query_text) { return; }
                                 #[cfg(windows)]
