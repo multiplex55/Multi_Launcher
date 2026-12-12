@@ -1,7 +1,7 @@
 //! Disposable native windows for launcher acceptance tests.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-const USAGE: &str = "multi_launcher_test_fixture --window TITLE X Y WIDTH HEIGHT [--window TITLE X Y WIDTH HEIGHT ...]";
+const USAGE: &str = "multi_launcher_test_fixture [--input-witness] --window TITLE X Y WIDTH HEIGHT [--window TITLE X Y WIDTH HEIGHT ...]";
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
@@ -17,7 +17,13 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut windows = Vec::new();
+    let mut input_witness = false;
     while let Some(flag) = args.next() {
+        if flag == "--input-witness" {
+            ensure!(!input_witness, "Specify --input-witness only once");
+            input_witness = true;
+            continue;
+        }
         ensure!(flag == "--window", "{USAGE}");
         let title = args.next().context(USAGE)?;
         ensure!(!title.trim().is_empty(), "Window title must not be empty");
@@ -38,9 +44,15 @@ fn main() -> anyhow::Result<()> {
             y,
             width,
             height,
+            input_witness: false,
         });
     }
     ensure!(!windows.is_empty(), "{USAGE}");
+    if input_witness {
+        for window in &mut windows {
+            window.input_witness = true;
+        }
+    }
     native::run(windows)
 }
 
@@ -51,16 +63,26 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 mod native {
-    use std::{cell::Cell, os::windows::ffi::OsStrExt};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashMap,
+        os::windows::ffi::OsStrExt,
+    };
     use windows::{
         Win32::{
-            Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-            Graphics::Gdi::{COLOR_WINDOW, HBRUSH},
+            Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+            Graphics::Gdi::{
+                BeginPaint, COLOR_WINDOW, HBRUSH, InvalidateRect, PAINTSTRUCT, SetBkMode,
+                SetTextColor, TRANSPARENT, TextOutW,
+            },
             System::LibraryLoader::GetModuleHandleW,
             UI::WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IDC_ARROW,
                 LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, ShowWindow,
-                TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                TranslateMessage, WINDOW_EX_STYLE, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+                WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
+                WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
             },
         },
         core::{Error, PCWSTR, w},
@@ -68,6 +90,15 @@ mod native {
 
     thread_local! {
         static OPEN_WINDOWS: Cell<usize> = const { Cell::new(0) };
+        static INPUT_WITNESSES: RefCell<HashMap<isize, InputWitness>> = RefCell::default();
+    }
+
+    #[derive(Default)]
+    struct InputWitness {
+        key_messages: u64,
+        text_chars: u64,
+        mouse_events: u64,
+        last_event: String,
     }
 
     pub(super) struct WindowSpec {
@@ -76,6 +107,53 @@ mod native {
         pub y: i32,
         pub width: i32,
         pub height: i32,
+        pub input_witness: bool,
+    }
+
+    fn draw_text(dc: windows::Win32::Graphics::Gdi::HDC, x: i32, y: i32, text: &str) {
+        let wide = text.encode_utf16().collect::<Vec<_>>();
+        let _ = unsafe { TextOutW(dc, x, y, &wide) };
+    }
+
+    fn paint_input_witness(hwnd: HWND) {
+        let (key_messages, text_chars, mouse_events, last_event) = INPUT_WITNESSES
+            .with(|witnesses| {
+                witnesses.borrow().get(&(hwnd.0 as isize)).map(|witness| {
+                    (
+                        witness.key_messages,
+                        witness.text_chars,
+                        witness.mouse_events,
+                        witness.last_event.clone(),
+                    )
+                })
+            })
+            .unwrap_or_default();
+
+        let mut paint = PAINTSTRUCT::default();
+        let dc = unsafe { BeginPaint(hwnd, &mut paint) };
+        if dc.0.is_null() {
+            let _ = unsafe { windows::Win32::Graphics::Gdi::EndPaint(hwnd, &paint) };
+            return;
+        }
+        unsafe {
+            let _ = SetBkMode(dc, TRANSPARENT);
+            let _ = SetTextColor(dc, COLORREF(0x00000000));
+        }
+        draw_text(dc, 16, 18, "Disposable input witness for this window");
+        draw_text(
+            dc,
+            16,
+            42,
+            &format!("Keyboard: {key_messages} key messages, {text_chars} text character messages"),
+        );
+        draw_text(dc, 16, 66, &format!("Mouse: {mouse_events} input messages"));
+        let last_event = if last_event.is_empty() {
+            "none"
+        } else {
+            &last_event
+        };
+        draw_text(dc, 16, 90, &format!("Last input: {last_event}"));
+        let _ = unsafe { windows::Win32::Graphics::Gdi::EndPaint(hwnd, &paint) };
     }
 
     unsafe extern "system" fn window_proc(
@@ -84,7 +162,57 @@ mod native {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let observed = INPUT_WITNESSES.with(|witnesses| {
+            let Ok(mut witnesses) = witnesses.try_borrow_mut() else {
+                return false;
+            };
+            let Some(witness) = witnesses.get_mut(&(hwnd.0 as isize)) else {
+                return false;
+            };
+            let Some(event) = (match message {
+                WM_KEYDOWN | WM_SYSKEYDOWN => Some(format!("key-down 0x{:02X}", wparam.0)),
+                WM_KEYUP | WM_SYSKEYUP => Some(format!("key-up 0x{:02X}", wparam.0)),
+                WM_CHAR | WM_SYSCHAR => Some("text character".to_owned()),
+                WM_MOUSEMOVE => Some("mouse move".to_owned()),
+                WM_MOUSEWHEEL => Some("mouse wheel".to_owned()),
+                WM_LBUTTONDOWN | WM_LBUTTONUP => Some("left button".to_owned()),
+                WM_MBUTTONDOWN | WM_MBUTTONUP => Some("middle button".to_owned()),
+                WM_RBUTTONDOWN | WM_RBUTTONUP => Some("right button".to_owned()),
+                _ => None,
+            }) else {
+                return false;
+            };
+            match message {
+                WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+                    witness.key_messages = witness.key_messages.saturating_add(1);
+                }
+                WM_CHAR | WM_SYSCHAR => {
+                    witness.text_chars = witness.text_chars.saturating_add(1);
+                }
+                _ => witness.mouse_events = witness.mouse_events.saturating_add(1),
+            }
+            witness.last_event = event;
+            true
+        });
+        if observed {
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, BOOL(1));
+            }
+        }
+
+        if message == windows::Win32::UI::WindowsAndMessaging::WM_PAINT {
+            let is_witness = INPUT_WITNESSES
+                .with(|witnesses| witnesses.borrow().contains_key(&(hwnd.0 as isize)));
+            if is_witness {
+                paint_input_witness(hwnd);
+                return LRESULT(0);
+            }
+        }
+
         if message == WM_DESTROY {
+            INPUT_WITNESSES.with(|witnesses| {
+                witnesses.borrow_mut().remove(&(hwnd.0 as isize));
+            });
             if OPEN_WINDOWS.with(|count| {
                 let remaining = count.get().saturating_sub(1);
                 count.set(remaining);
@@ -135,6 +263,13 @@ mod native {
                     instance,
                     None,
                 )?;
+                if spec.input_witness {
+                    INPUT_WITNESSES.with(|witnesses| {
+                        witnesses
+                            .borrow_mut()
+                            .insert(hwnd.0 as isize, InputWitness::default());
+                    });
+                }
                 OPEN_WINDOWS.with(|count| count.set(count.get() + 1));
                 let _ = ShowWindow(hwnd, SW_SHOW);
             }
