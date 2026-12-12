@@ -73,6 +73,9 @@ pub(in crate::gpui_frontend) struct Pane {
     notes_expanded: bool,
     details_expanded: bool,
     preview_owner: Option<PreviewOwner>,
+    pub(super) editor: Option<children::review::Host>,
+    pub(super) edit_focus: FocusHandle,
+    next_editor: u64,
     _manager_subscription: Option<Subscription>,
 }
 
@@ -108,6 +111,9 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
+        cx.on_release(|pane, app| {
+            if let Some(editor) = pane.editor.take() { editor.retire(app); }
+        }).detach();
         let manager_subscription = manager
             .upgrade()
             .map(|manager| cx.observe(&manager, |_, _, cx| cx.notify()));
@@ -132,6 +138,9 @@ impl Pane {
             notes_expanded: false,
             details_expanded: false,
             preview_owner: None,
+            editor: None,
+            edit_focus: cx.focus_handle(),
+            next_editor: 0,
             _manager_subscription: manager_subscription,
         }
     }
@@ -160,6 +169,7 @@ impl Pane {
     ) -> bool {
         let Some(native) = native else { return false; };
         self.mounted(id, true)
+            && self.editor.is_none()
             && !self.rehosting
             && self.native == Some(native)
             && checked_native_window(window) == Ok(Some(native))
@@ -182,6 +192,10 @@ impl Pane {
     }
 
     pub(in crate::gpui_frontend) fn can_interact(&self, expected_mount: &utility_mount::MountReceipt, epoch: u64, window: &Window) -> bool {
+        self.editor.is_none() && self.host_current(expected_mount, epoch, window)
+    }
+
+    fn host_current(&self, expected_mount: &utility_mount::MountReceipt, epoch: u64, window: &Window) -> bool {
         self.open()
             && !self.rehosting
             && expected_mount.is_current()
@@ -191,6 +205,7 @@ impl Pane {
     }
 
     pub(super) fn set_session(&mut self, session: Option<RecordingReviewSession>, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.take() { editor.retire(cx); }
         if self.session_epoch() != session.as_ref().map(RecordingReviewSession::epoch) {
             self.stop_current_preview();
             self.notes_expanded = false;
@@ -235,7 +250,8 @@ impl Pane {
         }
     }
 
-    pub(in crate::gpui_frontend) fn retire(&mut self) {
+    pub(in crate::gpui_frontend) fn retire(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.take() { editor.retire(cx); }
         self.stop_current_preview();
         self.owner.retire();
         self.rehosting = false;
@@ -355,7 +371,7 @@ impl Pane {
         epoch: u64,
         cx: &App,
     ) -> bool {
-        if !self.open() || self.rehosting || self.admission.is_fenced() {
+        if !self.open() || self.rehosting || self.editor.is_some() || self.admission.is_fenced() {
             return false;
         }
         let Some(target) = self
@@ -539,7 +555,7 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_interact(expected_mount, epoch, window) {
+        if !self.host_current(expected_mount, epoch, window) {
             return;
         }
         let pane_id = cx.entity().entity_id();
@@ -589,7 +605,7 @@ impl Pane {
 
     pub(super) fn request_rehost(&mut self, expected_mount: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) {
         if !expected_mount.is_current() || !self.mount.matches(expected_mount)
-            || !self.in_host(window) || self.rehosting || !self.open()
+            || !self.in_host(window) || self.rehosting || !self.open() || self.editor.is_some()
         {
             return;
         }
@@ -935,7 +951,7 @@ impl Pane {
             // Keep the popup registration until its checked close observer retires the shell.
             window.remove_window();
         } else {
-            self.retire();
+            self.retire(cx);
             self.root.update(cx, |root, cx| {
                 root.retire_mkmacro_recording_review(pane_id, cx)
             }).ok();
@@ -960,7 +976,7 @@ impl Pane {
                     .small()
                     .when(selected, |button| button.primary())
                     .when(!selected, |button| button.ghost())
-                    .disabled(!self.open() || self.rehosting)
+                    .disabled(!self.open() || self.rehosting || self.editor.is_some())
                     .tab_stop(true)
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         if pane.can_interact(&expected_mount, epoch, window)
@@ -986,7 +1002,7 @@ impl Pane {
             let owner = cx.weak_entity();
             let expected_mount = expected_mount.clone();
             let mode_generated = session.mode() == RecordingReviewMode::Generated;
-            let unavailable = !self.open() || self.rehosting;
+            let unavailable = !self.open() || self.rehosting || self.editor.is_some();
             div()
                 .id(("mkmacro-review-suggestion", id.0))
                 .flex()
@@ -1317,7 +1333,26 @@ impl Pane {
     }
 
     fn editing_controls(&self, expected_mount: utility_mount::MountReceipt, epoch: u64, cx: &mut Context<Self>) -> AnyElement {
-        let can_interact = self.open() && !self.rehosting;
+        let can_interact = self.open() && !self.rehosting && self.editor.is_none();
+        let offer = self.session.as_ref().and_then(|session| {
+            children::review::Offer::capture(session, expected_mount.clone())
+        });
+        let can_open = can_interact && !self.reconfigure_confirmation && offer.is_some();
+        let open_editor = cx.listener(move |pane, _, window, cx| {
+            let Some(offer) = offer.clone() else { return; };
+            if pane.editor.is_some() || pane.reconfigure_confirmation { return; }
+            let Some(_permit) = pane.admission.admit() else { return; };
+            let serial = pane.next_editor.saturating_add(1);
+            match children::review::Host::open(pane, offer, serial, window, cx) {
+                Ok(host) => {
+                    pane.editor = Some(host);
+                    pane.next_editor = serial;
+                    pane.presentation_error = None;
+                }
+                Err(error) => pane.presentation_error = Some(error),
+            }
+            cx.notify();
+        });
         let can_edit = can_interact
             && self.session.as_ref().is_some_and(|session| {
                 session.view() == RecordingReviewView::Actions && !session.selection().is_empty()
@@ -1372,8 +1407,10 @@ impl Pane {
                 .child(Button::new("mkmacro-review-delete").label("Delete selected").tab_stop(true).disabled(!can_edit).on_click(delete))
                 .child(Button::new("mkmacro-review-trim-before").label("Trim before").tab_stop(true).disabled(!can_edit).on_click(trim_before))
                 .child(Button::new("mkmacro-review-trim-after").label("Trim after").tab_stop(true).disabled(!can_edit).on_click(trim_after))
-                .child(Button::new("mkmacro-review-edit-action").label("Edit action").tab_stop(true).disabled(true)
-                    .tooltip("The retained action editor is in a later Recording Review checkpoint"))
+                .child(Button::new("mkmacro-review-edit-action").label("Edit action")
+                    .track_focus(&self.edit_focus).tab_stop(can_open).disabled(!can_open)
+                    .tooltip("Select one Delay, Key Press, Key Down, Key Up or Text action")
+                    .on_click(open_editor))
                 .child(Button::new("mkmacro-review-undo").label("Undo review edit").tab_stop(true).disabled(!can_undo).on_click(undo))
                 .child(Button::new("mkmacro-review-redo").label("Redo review edit").tab_stop(true).disabled(!can_redo).on_click(redo)))
             .child(div().flex().items_center().gap_1()
@@ -1396,9 +1433,12 @@ impl Pane {
                     .label(if self.popout { "Dock" } else { "Pop Out" })
                     .small()
                     .tab_stop(true)
-                    .disabled(!self.open() || self.rehosting)
+                    .disabled(!self.open() || self.rehosting || self.editor.is_some())
                     .on_click(cx.listener(move |pane, _, window, cx| pane.request_rehost(&expected_mount, window, cx))),
             )
+            .when(self.editor.is_some(), |bar| bar.child(Label::new(
+                "Finish or cancel the Action Editor before changing this review."
+            )))
             .children(self.presentation_error.as_deref().map(|error| Label::new(error.to_owned()).text_color(cx.theme().danger)))
             .children(self.geometry_error.as_deref().map(|error| Label::new(error.to_owned()).text_color(cx.theme().danger)))
             .when(!enabled, |toolbar| toolbar.opacity(0.9))
@@ -1494,7 +1534,7 @@ impl Pane {
             };
             footer = footer.child(preview_actions
                 .child(Button::new("mkmacro-review-apply").label("Apply").small().tab_stop(true).disabled(!can_apply).on_click(apply))
-                .child(Button::new("mkmacro-review-cancel").label("Cancel").small().tab_stop(true).disabled(!can_interact).on_click(cancel))
+                .child(Button::new("mkmacro-review-cancel").label("Cancel").small().tab_stop(true).disabled(!can_interact || self.editor.is_some()).on_click(cancel))
                 .into_any_element());
         } else {
             let close_mount = expected_mount.clone();
@@ -1559,6 +1599,7 @@ impl Render for Pane {
             _ => (None, Vec::new()),
         };
         let can_apply = epoch.is_some()
+            && self.editor.is_none()
             && self.open()
             && !self.rehosting
             && target_status.as_ref().is_some_and(Result::is_ok)
@@ -1900,6 +1941,7 @@ impl ReviewFrame {
         let displayed_epoch = view.read(cx).session_epoch();
         let title = div().flex().items_center().h(px(36.)).px_2().child(title).child(
             Button::new("mkmacro-review-title-close").label("×").small().ghost().tab_stop(true)
+                .disabled(view.read(cx).editor.is_some())
                 .accessibility_label("Cancel current recording review")
                 .on_click(cx.listener(move |root, _, window, cx| {
                     if let Some(pane) = root.mkmacro_recording_review.view.as_ref()
@@ -1919,7 +1961,7 @@ impl ReviewFrame {
                             }
                         });
                         if exhausted {
-                            pane.update(cx, |pane, _| pane.retire());
+                            pane.update(cx, |pane, cx| pane.retire(cx));
                             root.retire_mkmacro_recording_review(pane_id, cx);
                         }
                     }

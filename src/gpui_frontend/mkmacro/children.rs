@@ -4,6 +4,7 @@ use floating_workspace::{
 };
 
 mod native;
+pub(super) mod review;
 mod condition;
 mod repeat_form;
 mod position_picker;
@@ -42,14 +43,19 @@ pub(in crate::gpui_frontend) fn dimensions(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Receipt {
-    pub(super) macro_id: u64,
-    pub(super) origin: Child,
+pub(super) enum Receipt {
+    Manager { macro_id: u64, origin: Child },
+    Review { epoch: u64, step: multi_launcher::mkmacro::ReviewStepId },
 }
 
 impl Receipt {
     pub(super) fn matches(self, selected: Option<u64>, active: Child) -> bool {
-        selected == Some(self.macro_id) && self.origin == active
+        matches!(self, Self::Manager { macro_id, origin }
+            if selected == Some(macro_id) && origin == active)
+    }
+
+    fn catalog(self) -> bool {
+        matches!(self, Self::Manager { origin: Child::Catalog, .. })
     }
 
     fn admits(
@@ -148,6 +154,7 @@ struct Editor {
 
 pub(in crate::gpui_frontend) struct Pane {
     manager: WeakEntity<Manager>,
+    review: Option<review::Link>,
     root: WeakEntity<RootWindow>,
     receipt: Receipt,
     catalog_offer: Option<CatalogOffer>,
@@ -267,6 +274,7 @@ impl Pane {
         let owner = utility_mount::MountOwner::default();
         Self {
             manager,
+            review: None,
             root,
             receipt,
             catalog_offer: None,
@@ -740,7 +748,7 @@ impl Pane {
     }
 
     pub(super) fn independent_catalog(&self, manager: WindowId) -> bool {
-        self.receipt.origin == Child::Catalog && self.mount.is_current()
+        self.receipt.catalog() && self.mount.is_current()
             && self.popout && !self.rehosting
             && self.native_host.is_some_and(native_window_is_valid)
             && self.host.window_id() != manager
@@ -751,7 +759,7 @@ impl Pane {
     }
 
     fn action_scope(&self, manager: &Manager) -> bool {
-        if self.receipt.origin == Child::Catalog {
+        if self.receipt.catalog() {
             manager.child == Child::Catalog
         } else {
             self.receipt.matches(manager.selected, manager.child)
@@ -760,6 +768,10 @@ impl Pane {
 
     fn deliver(&self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if !self.in_host(window) || !self.interactive(cx) {
+            return;
+        }
+        if let Some(review) = &self.review {
+            review.deliver(self, action, window, cx);
             return;
         }
         let Some(manager) = self.manager.upgrade() else { return; };
@@ -777,7 +789,7 @@ impl Pane {
         };
         window.defer(cx, move |window, app| {
             let _ = owner.update(app, |manager, cx| {
-                let pane = if matches!(receipt.origin, Child::Catalog) {
+                let pane = if receipt.catalog() {
                     manager.catalog.as_ref()
                 } else {
                     manager.action_editor.as_ref()
@@ -794,7 +806,7 @@ impl Pane {
                         let shown = pane.read(cx);
                         pane.entity_id() == entity && shown.mount.matches(&mount)
                             && shown.in_host(window) && !shown.rehosting
-                            && (if receipt.origin == Child::Catalog {
+                            && (if receipt.catalog() {
                                 manager.child == Child::Catalog
                             } else {
                                 receipt.admits(manager.selected, manager.child, true, &mount)
@@ -811,7 +823,7 @@ impl Pane {
                 {
                     return;
                 }
-                let catalog_choice = receipt.origin == Child::Catalog
+                let catalog_choice = receipt.catalog()
                     && matches!(&action, Action::Open(_, _, _) | Action::InsertElse(_, _, _));
                 if catalog_choice {
                     let Some(offer) = offered.as_ref() else { return; };
@@ -882,6 +894,9 @@ impl Pane {
     }
 
     fn interactive(&self, cx: &App) -> bool {
+        if let Some(review) = &self.review {
+            return review.live(self);
+        }
         self.window_picker.is_none() && !self.selecting_region() && self.picker_parent_interactive(cx)
     }
 
@@ -900,7 +915,34 @@ impl Pane {
             })
     }
 
+    fn composing_review_text(&self, cx: &App) -> bool {
+        self.review.is_some() && self.editor.as_ref().is_some_and(|editor| {
+            editor.fields.iter().any(|field| field.read(cx).has_active_composition())
+                || editor.comment.read(cx).has_active_composition()
+                || editor.text.as_ref().is_some_and(|field| field.read(cx).has_active_composition())
+        })
+    }
+
+    fn escape_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.as_mut()
+            && let Some(picker) = match &mut editor.payload {
+                action_draft::Payload::Key { picker, .. }
+                | action_draft::Payload::Hotkey { picker, .. } => Some(picker),
+                _ => None,
+            }
+            && *picker
+        {
+            *picker = false;
+            self.focus_field = None;
+            self.key_picker_focus.focus(window, cx);
+            cx.notify();
+        } else {
+            self.deliver(Action::Close, window, cx);
+        }
+    }
+
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composing_review_text(cx) { return; }
         if self.position_picker.is_some() || self.selecting_region() { return; }
         let Some(editor) = self.editor.as_mut() else {
             return;
@@ -2071,7 +2113,7 @@ mod tests {
             editor: 1,
             step: Some(51),
         };
-        let receipt = Receipt {
+        let receipt = Receipt::Manager {
             macro_id: 41,
             origin: phase,
         };
@@ -2484,6 +2526,7 @@ impl Frame {
 impl Pane {
     #[inline(never)]
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.review.is_some() { return Empty.into_any_element(); }
         let enabled = self.interactive(cx);
         let rehost_bounds = self.rehost_button_bounds.clone();
         div()
@@ -2584,6 +2627,17 @@ impl Render for Pane {
                     cx.stop_propagation();
                 }
             }))
+            .when(self.review.is_some(), |body| body.capture_action(
+                cx.listener(|pane, _: &gpui_kit::base::input::Escape, window, cx| {
+                    if pane.interactive(cx) && !pane.composing_review_text(cx)
+                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    {
+                        pane.escape_editor(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }),
+            ))
             .capture_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
                 if pane.region_escape(event, window, cx) || pane.position_picker_key(event, window, cx) {
                     window.prevent_default();
@@ -2593,24 +2647,11 @@ impl Render for Pane {
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers == Modifiers::default()
                     && !event.is_held
+                    && !pane.composing_review_text(cx)
                     && pane.interactive(cx)
                     && !window.has_active_dialog(cx)
                 {
-                    if let Some(editor) = pane.editor.as_mut()
-                        && let Some(picker) = match &mut editor.payload {
-                            action_draft::Payload::Key { picker, .. }
-                            | action_draft::Payload::Hotkey { picker, .. } => Some(picker),
-                            _ => None,
-                        }
-                        && *picker
-                    {
-                        *picker = false;
-                        pane.focus_field = None;
-                        pane.key_picker_focus.focus(window, cx);
-                        cx.notify();
-                    } else {
-                        pane.deliver(Action::Close, window, cx);
-                    }
+                    pane.escape_editor(window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
                 }

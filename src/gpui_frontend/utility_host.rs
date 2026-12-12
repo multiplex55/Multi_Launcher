@@ -1050,7 +1050,7 @@ impl HostedUtility for super::mkmacro::recording_review::Pane {
     fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
         if let Some(view) = root.mkmacro_recording_review.view.clone() {
             let id = view.entity_id();
-            view.update(cx, |view, _| view.retire());
+            view.update(cx, |view, cx| view.retire(cx));
             root.retire_mkmacro_recording_review(id, cx);
         }
     }
@@ -1136,7 +1136,7 @@ impl HostedUtility for super::mkmacro::recording_review::Pane {
     fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
     fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
-    fn shutdown(&mut self, _: &mut Context<Self>) { self.retire(); }
+    fn shutdown(&mut self, cx: &mut Context<Self>) { self.retire(cx); }
     fn pinned(_: &RootWindow) -> bool { false }
 }
 

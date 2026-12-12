@@ -57,10 +57,10 @@ impl Manager {
         intent: Intent,
         cx: &mut Context<Self>,
     ) {
-        if preview.origin != Child::Catalog
-            || !preview.matches(self.selected, self.child)
+        let children::Receipt::Manager { macro_id, origin: Child::Catalog } = preview else { return; };
+        if !preview.matches(self.selected, self.child)
             || !intent.matches(
-                preview.macro_id,
+                macro_id,
                 self.draft.revision(),
                 &self.step_selection_epoch,
                 &self.step_selection.ids,

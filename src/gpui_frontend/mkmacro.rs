@@ -1532,7 +1532,7 @@ impl Manager {
         };
         let owner = cx.weak_entity();
         let root = self.root.clone();
-        let receipt = children::Receipt {
+        let receipt = children::Receipt::Manager {
             macro_id,
             origin: Child::Catalog,
         };
@@ -1667,7 +1667,7 @@ impl Manager {
             editor: self.next_editor,
             step,
         };
-        let receipt = children::Receipt {
+        let receipt = children::Receipt::Manager {
             macro_id,
             origin: phase,
         };
@@ -1697,7 +1697,7 @@ impl Manager {
         block_intent: Option<repeat_authoring::Intent>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let Child::Editor { step, .. } = preview.origin else {
+        let children::Receipt::Manager { origin: Child::Editor { step, .. }, .. } = preview else {
             return Ok(());
         };
         if !preview.matches(self.selected, self.child) {
