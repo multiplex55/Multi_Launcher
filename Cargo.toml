@@ -276,6 +276,7 @@ gpui_windows = { package = "gpui-pre-windows", version = "=0.3.12", default-feat
 [features]
 unstable_grab = ["rdev/unstable_grab"]
 qa-framebuffer-capture = []
+qa-mkmacro-recording-review = []
 dev-smoke-binaries = []
 perf-harness = [
     "windows/Win32_System_JobObjects",

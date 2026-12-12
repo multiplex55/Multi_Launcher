@@ -4462,6 +4462,7 @@ impl Render for NoteEditor {
             | xml_utility::KEY
             | regex_tester::floating::KEY
             | mkmacro::FLOATING_KEY
+            | mkmacro::recording_review::FLOATING_KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
             | floating_workspace::FloatingWindowKey::MkMacroWindowPicker
@@ -6000,6 +6001,7 @@ impl RootWindow {
             | xml_utility::KEY
             | regex_tester::floating::KEY
             | mkmacro::FLOATING_KEY
+            | mkmacro::recording_review::FLOATING_KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
             | floating_workspace::FloatingWindowKey::MkMacroWindowPicker

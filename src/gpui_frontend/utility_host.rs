@@ -991,6 +991,113 @@ impl HostedUtility for super::mkmacro::Manager {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl HostedUtility for super::mkmacro::recording_review::Pane {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::MkMacroRecordingReview;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = super::mkmacro::recording_review::KEY;
+    const TITLE: &'static str = "Recording Review";
+    const INITIAL: (f32, f32) = (780.0, 620.0);
+    const MINIMUM: (f32, f32) = (320.0, 240.0);
+
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> {
+        root.mkmacro_recording_review.view.clone()
+    }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> {
+        root.mkmacro_recording_review.popup.as_ref()
+    }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> {
+        &mut root.mkmacro_recording_review.popup
+    }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> {
+        &mut root.mkmacro_recording_review.retiring
+    }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) {
+        root.drain_host_geometry::<Self>(cx, detach);
+    }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.reattach_host_geometry::<Self>(cx);
+    }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.mkmacro_recording_review.view.clone() {
+            view.update(cx, |view, cx| { view.set_geometry_error(message); cx.notify(); });
+        }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        match mode {
+            RememberedPresentation::Popout => root.floating_workspace.unmount(super::mkmacro::recording_review::FLOATING_KEY),
+            RememberedPresentation::Docked => {
+                if root.sync_mkmacro_recording_review_mount(cx).is_some() {
+                    root.floating_workspace.raise(super::mkmacro::recording_review::FLOATING_KEY);
+                }
+            }
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, _: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(super::mkmacro::recording_review::FLOATING_KEY);
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.sync_mkmacro_recording_review_mount(cx);
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.mkmacro_recording_review.view.clone() {
+            let id = view.entity_id();
+            view.update(cx, |view, _| view.retire());
+            root.retire_mkmacro_recording_review(id, cx);
+        }
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open() }
+    fn rehosting(&self) -> bool { self.rehosting() }
+    fn popout_activation_source(&self, root: &RootWindow) -> Option<(AnyWindowHandle, bool)> {
+        let host = self.host;
+        Some((host, root.root_window.is_none_or(|root| root.window_id() != host.window_id())))
+    }
+    fn close_blocked(&self, cx: &App) -> bool {
+        self.session.is_some() || self.manager.upgrade().is_some_and(|manager| manager.read(cx).has_recording_review())
+    }
+    fn allow_native_close_in_window(
+        &mut self,
+        id: WindowId,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.native_close_current(id, native, window) || window.has_active_dialog(cx) {
+            return false;
+        }
+        if let Some(epoch) = self.session_epoch() {
+            let receipt = self.receipt();
+            self.cancel_current(&receipt, epoch, window, cx);
+            // Keep the checked shell open when Cancel advances the FIFO. The
+            // final Cancel leaves an empty pane and follows the normal observer.
+            return self.session.is_none();
+        }
+        !self.close_blocked(cx)
+    }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.mkmacro_recording_review.popup.as_ref().is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+            && root.mkmacro_recording_review.view.as_ref().is_some_and(|view| view.read(cx).mounted(id, true))
+    }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { self.admission.is_fenced() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.receipt() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.mounted(id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, _: &mut Context<Self>) {
+        self.replace(host, native);
+    }
+    fn set_popout(&mut self, value: bool) { self.set_popout(value); }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) { self.set_rehosting(value, cx); }
+    fn set_error(&mut self, value: Option<String>) { self.set_error(value); }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.set_geometry_error(value); }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn shutdown(&mut self, _: &mut Context<Self>) { self.retire(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl HostedUtility for super::file_search::FileSearchView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::FileSearch;
     const PANEL: Option<Panel> = Some(Panel::FileSearchDialog);
@@ -2341,7 +2448,7 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
+    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 struct UtilityShell<T: HostedUtility> {
@@ -2657,6 +2764,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::MkMacro => &mut root.mkmacro_retiring,
         utility_mount::UtilityKind::MkMacroCatalog => &mut root.mkmacro_children.catalog.retiring,
         utility_mount::UtilityKind::MkMacroActionEditor => &mut root.mkmacro_children.editor.retiring,
+        utility_mount::UtilityKind::MkMacroRecordingReview => &mut root.mkmacro_recording_review.retiring,
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
         utility_mount::UtilityKind::UnusedNoteAssets => &mut root.unused_assets_retiring,
         utility_mount::UtilityKind::NoteImageViewer => &mut root.note_image_viewer_retiring,
@@ -3185,6 +3293,21 @@ impl RootWindow {
     pub(super) fn drain_mkmacro_child_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
         self.drain_host_geometry::<super::mkmacro::children::NativeChild<false>>(cx, detach);
         self.drain_host_geometry::<super::mkmacro::children::NativeChild<true>>(cx, detach);
+    }
+    pub(super) fn drain_mkmacro_recording_review_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        self.drain_host_geometry::<super::mkmacro::recording_review::Pane>(cx, detach);
+    }
+    pub(super) fn start_mkmacro_recording_review_host_rehost(
+        &mut self,
+        popout: bool,
+        source: utility_mount::MountReceipt,
+        gesture: hash_dock::Gesture,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_hosted_rehost::<super::mkmacro::recording_review::Pane>(popout, Some(gesture), source, None, None, cx);
+    }
+    pub(super) fn reveal_mkmacro_recording_review_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_hosted_popup::<super::mkmacro::recording_review::Pane>(window, cx);
     }
     pub(super) fn start_mkmacro_child_rehost(&mut self, key: floating_workspace::FloatingWindowKey, pane: Entity<super::mkmacro::children::Pane>, popout: bool, source: utility_mount::MountReceipt, gesture: hash_dock::Gesture, cx: &mut Context<Self>) {
         use super::mkmacro::{CATALOG_KEY, EDITOR_KEY, children::NativeChild};

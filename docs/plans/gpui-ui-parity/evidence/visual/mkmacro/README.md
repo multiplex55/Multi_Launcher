@@ -525,3 +525,16 @@ The GPUI toolbar [enables both target commands](gpui/debug-targeted-menu.jpg) fo
 ## Recording controls reference
 
 The stock manager exposes Record and Record Options below the main toolbar. [Record Options](egui/record-options-reference.jpg) opens groups for Keyboard, Input, Mouse Movement, Timing, Window Context, Smart Cleanup, Recorder Hotkeys and Advanced. The [GPUI baseline](gpui/record-options-baseline.jpg) has no recording controls in that position. This replay inspected the entry and menu without starting capture. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-recording-controls-stock-reference)
+
+## Retained Recording Review
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| First native review, 401 ms proposal | [Capture](egui/recording-review-first.jpg) | [Capture](gpui/recording-review-first.jpg) |
+| Literal view | [Capture](egui/recording-review-literal.jpg) | [Capture](gpui/recording-review-literal.jpg) |
+| Cleaned view | [Capture](egui/recording-review-cleaned.jpg) | [Capture](gpui/recording-review-cleaned.jpg) |
+| Second review, 602 ms proposal | [Capture](egui/recording-review-second.jpg) | [Capture](gpui/recording-review-second.jpg) |
+| Reopened after Dock | [Capture](egui/recording-review-revealed.jpg) | [Capture](gpui/recording-review-revealed.jpg) |
+| Manager after final native title Close | [Capture](egui/recording-review-exhausted.jpg) | [Capture](gpui/recording-review-exhausted.jpg) |
+
+GPUI initially revealed the review in the [launcher host](gpui/recording-review-root-reveal.jpg) and then used Pop Out for the matched native capture. Stock opened native directly from the native Manager. GPUI footer Cancel advances the queue and leaves an [empty shell](gpui/recording-review-empty-footer.jpg) on final Cancel. Its checked Close then retires the shell. Stock retires the shell immediately. Placement, action-control position, compact typography and exact title stay open, along with checked Apply and trial playback. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-retained-recording-review-qa-replay)

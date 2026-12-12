@@ -2763,6 +2763,8 @@ static RECORDING_ARM: Lazy<RwLock<RecordingArm>> = Lazy::new(|| {
 static RECORDING_STATUS: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
 static RECORDING_ANNOTATION_ACTIVE: AtomicU64 = AtomicU64::new(0);
 static PENDING_RECORDINGS: Lazy<Mutex<Vec<RecordingResult>>> = Lazy::new(|| Mutex::new(Vec::new()));
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+static QA_RECORDING_REVIEW_FIXTURES_SEEDED: AtomicBool = AtomicBool::new(false);
 static RECORD_STOP_COORDINATOR: Lazy<(Mutex<bool>, Condvar)> =
     Lazy::new(|| (Mutex::new(false), Condvar::new()));
 struct RecordStopJob {
@@ -3349,6 +3351,100 @@ pub fn recording_status() -> Option<String> {
 }
 pub fn take_pending_recordings() -> Vec<RecordingResult> {
     std::mem::take(&mut *PENDING_RECORDINGS.lock().unwrap())
+}
+
+/// Stable synthetic target identity accepted by the opt-in native review
+/// fixture in the application startup path.
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+pub const QA_RECORDING_REVIEW_MACRO_ID: u64 = 904_019;
+
+/// Queue two compiled-in, side-effect-free review proposals for the paired
+/// native replay. The caller must first admit the exact disposable profile.
+/// This uses the same FIFO as completed native recordings and never starts a
+/// recorder, plays a proposal, or writes the macro store.
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+pub fn seed_qa_recording_review_fixtures() -> Result<(), String> {
+    let mut pending = PENDING_RECORDINGS
+        .lock()
+        .map_err(|_| "the recording review queue is unavailable".to_owned())?;
+    if !pending.is_empty() {
+        return Err("refusing to seed QA recording reviews into a nonempty queue".to_owned());
+    }
+    if QA_RECORDING_REVIEW_FIXTURES_SEEDED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("QA recording review fixtures were already seeded in this process".to_owned());
+    }
+    pending.extend([
+        qa_recording_review_fixture("QA review one · 401 ms delay", 4, 401),
+        qa_recording_review_fixture("QA review two · 602 ms delay", 6, 602),
+    ]);
+    Ok(())
+}
+
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+fn qa_recording_review_fixture(
+    label: &str,
+    capture_seconds: u64,
+    delay_ms: u64,
+) -> RecordingResult {
+    use super::{
+        MkAction, MkDelayMode, MkDelayPayload, MkErrorPolicy, MkStepMetadata, PlannedStep,
+        RecordedAction, RecordedStep, RecordingPlan, RecordingProvenance, RecordingSourceSpan,
+        ReviewStepId,
+    };
+
+    let mut metadata = MkStepMetadata::default();
+    metadata.label = label.to_owned();
+    RecordingResult {
+        target: RecordingTarget {
+            macro_id: QA_RECORDING_REVIEW_MACRO_ID,
+            insertion_anchor_step_id: None,
+            insertion_anchor_generation: None,
+        },
+        // Literal recorder rows model an inert pointer observation. They are
+        // presentation-only fixture data; the editable and previewable plan is
+        // delay-only and contains no captured user input.
+        literal_steps: vec![RecordedStep {
+            timestamp_us: 0,
+            delay_after_ms: delay_ms,
+            action: RecordedAction::Move {
+                x: 0,
+                y: 0,
+                duration_ms: delay_ms,
+            },
+            context: None,
+        }],
+        plan: RecordingPlan {
+            steps: vec![PlannedStep {
+                review_id: ReviewStepId(1),
+                source: RecordingSourceSpan { first: 0, last: 0 },
+                association_source: 0,
+                provenance: RecordingProvenance::Literal,
+                action: MkAction::Delay(MkDelayPayload {
+                    mode: MkDelayMode::Fixed,
+                    fixed_ms: delay_ms,
+                    minimum_ms: 0,
+                    maximum_ms: 0,
+                }),
+                enabled: true,
+                breakpoint: false,
+                delay_after_ms: 0,
+                repeat: 1,
+                on_error: MkErrorPolicy::Stop,
+                metadata,
+            }],
+        },
+        suggestions: Vec::new(),
+        clipboard_observations: Vec::new(),
+        click_inspections: Vec::new(),
+        window_observations: Vec::new(),
+        notes: Vec::new(),
+        capture_duration: std::time::Duration::from_secs(capture_seconds),
+        raw_event_count: 1,
+        dropped_event_count: 0,
+    }
 }
 
 /// Callback used by the global recorder control. It exchanges only thread-safe runtime state;
@@ -7516,6 +7612,51 @@ mod recording_controller_tests {
         assert!(recording_review_pending().unwrap());
         assert_eq!(take_pending_recordings().len(), 1);
         assert!(!recording_review_pending().unwrap());
+    }
+
+    #[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+    #[test]
+    #[serial_test::serial]
+    fn qa_recording_review_fixture_is_inert_fifo_and_single_use() {
+        take_pending_recordings();
+        assert!(seed_qa_recording_review_fixtures().is_ok());
+        assert!(recording_review_pending().unwrap());
+
+        let results = take_pending_recordings();
+        assert_eq!(results.len(), 2);
+        assert!(!recording_review_pending().unwrap());
+        assert_eq!(results[0].target.macro_id, QA_RECORDING_REVIEW_MACRO_ID);
+        assert_eq!(results[1].target.macro_id, QA_RECORDING_REVIEW_MACRO_ID);
+        assert_eq!(results[0].target.insertion_anchor_step_id, None);
+        assert_eq!(results[1].target.insertion_anchor_step_id, None);
+        assert_eq!(results[0].capture_duration, Duration::from_secs(4));
+        assert_eq!(results[1].capture_duration, Duration::from_secs(6));
+
+        let expected = [
+            ("QA review one · 401 ms delay", 401),
+            ("QA review two · 602 ms delay", 602),
+        ];
+        for (result, (label, delay_ms)) in results.iter().zip(expected) {
+            assert_eq!(result.literal_steps.len(), 1);
+            assert!(matches!(
+                &result.literal_steps[0].action,
+                super::super::RecordedAction::Move { x: 0, y: 0, .. }
+            ));
+            assert_eq!(result.plan.steps.len(), 1);
+            let planned = &result.plan.steps[0];
+            assert_eq!(planned.metadata.label, label);
+            assert!(matches!(
+                &planned.action,
+                super::super::MkAction::Delay(payload)
+                    if payload.mode == super::super::MkDelayMode::Fixed
+                        && payload.fixed_ms == delay_ms
+            ));
+            assert!(result.suggestions.is_empty());
+            assert!(result.clipboard_observations.is_empty());
+            assert!(result.click_inspections.is_empty());
+            assert!(result.window_observations.is_empty());
+        }
+        assert!(seed_qa_recording_review_fixtures().is_err());
     }
 }
 

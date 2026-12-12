@@ -100,6 +100,7 @@ impl DebugRunMenuReceipt {
             && Arc::ptr_eq(&view.step_selection_epoch, &self.selection)
             && Arc::ptr_eq(view.draft.revision(), &self.revision)
             && view.authoring_unblocked(cx)
+            && view.recording_review_block_reason().is_none()
             && view.baseline.is_some()
             && view.rows_valid(cx)
             && view.selected().is_some_and(|item| item.enabled)
@@ -465,6 +466,17 @@ impl Owner {
 }
 
 impl Manager {
+    pub(super) fn recording_review_block_reason(&self) -> Option<String> {
+        if self.has_recording_review() {
+            return Some("Close Recording Review before running a saved macro".into());
+        }
+        match multi_launcher::mkmacro::runtime::recording_review_pending() {
+            Ok(false) => None,
+            Ok(true) => Some("Close Recording Review before running a saved macro".into()),
+            Err(reason) => Some(format!("Could not check Recording Review before running a saved macro: {reason}")),
+        }
+    }
+
     pub(super) fn active_run(&self, cx: &App) -> Option<u64> {
         self.root
             .upgrade()
@@ -702,12 +714,8 @@ impl Manager {
         if !item.enabled {
             return Some("The selected macro is disabled".into());
         }
-        match multi_launcher::mkmacro::runtime::recording_review_pending() {
-            Ok(true) => {
-                return Some("Close Recording Review before running a saved macro".into());
-            }
-            Ok(false) => {}
-            Err(reason) => return Some(reason),
+        if let Some(reason) = self.recording_review_block_reason() {
+            return Some(reason);
         }
         if multi_launcher::mkmacro::runtime::recorder_snapshot()
             .is_some_and(|snapshot| snapshot.state != multi_launcher::mkmacro::RecorderRuntimeState::Idle)
@@ -990,6 +998,7 @@ impl Manager {
             revision: self.draft.revision().clone(),
             selection: self.step_selection_epoch.clone(),
             eligible_when_rendered: self.authoring_unblocked(cx)
+                && self.recording_review_block_reason().is_none()
                 && self.baseline.is_some()
                 && self.rows_valid(cx)
                 && self.selected().is_some_and(|item| item.enabled)
@@ -1087,6 +1096,11 @@ impl Manager {
             || !self.rows_valid(cx)
             || self.selected().is_none_or(|item| !item.enabled)
         {
+            return;
+        }
+        if let Some(reason) = self.recording_review_block_reason() {
+            self.status = Some(reason);
+            cx.notify();
             return;
         }
         let (Some(id), Some(store), Some(root)) =
@@ -1208,9 +1222,14 @@ impl Manager {
                     view.observed = Some(baseline.document().clone());
                 }
                 view.baseline = Some(baseline);
+                let review_block_reason = view.recording_review_block_reason();
                 let current = view.open && view.mount.matches(&mount) && mount.is_current()
                     && view.authoring_unblocked(cx) && view.selected == Some(id)
-                    && view.selected().is_some_and(|item| item.enabled);
+                    && view.selected().is_some_and(|item| item.enabled)
+                    && review_block_reason.is_none();
+                if let Some(reason) = review_block_reason {
+                    view.status = Some(reason);
+                }
                 let result = match prepared {
                     Ok(prepared) if current => Some(prepared),
                     Ok(_) => None,
@@ -1234,8 +1253,13 @@ impl Manager {
                     }
                 }
                 let admitted = root.update(cx, |root, cx| {
-                    let entity_current = view.upgrade().is_some_and(|view| root.mkmacro.as_ref().is_some_and(|current| current.entity_id() == view.entity_id()));
+                    let manager = view.upgrade();
+                    let entity_current = manager.as_ref().is_some_and(|manager| root.mkmacro.as_ref().is_some_and(|current| current.entity_id() == manager.entity_id()));
                     anyhow::ensure!(entity_current && mount.is_current() && !root.restart_admission.is_fenced(), "The macro editor changed before Run.");
+                    let manager = manager.ok_or_else(|| anyhow::anyhow!("The macro editor is unavailable."))?;
+                    if let Some(reason) = manager.read(cx).recording_review_block_reason() {
+                        anyhow::bail!(reason);
+                    }
                     let run = root.mkmacro_playback.start(ready, keyboard)?;
                     if !debug
                         && let Some(manager) = view.upgrade()

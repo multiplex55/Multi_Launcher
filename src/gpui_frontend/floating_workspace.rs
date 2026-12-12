@@ -53,6 +53,7 @@ pub(super) enum FloatingWindowKey {
     MkMacro,
     MkMacroCatalog,
     MkMacroActionEditor,
+    MkMacroRecordingReview,
     MkMacroWindowPicker,
     MkMacroStepSearch,
     FileSearch,
@@ -215,6 +216,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::FileSearch
                 | FloatingWindowKey::MkMacroWindowPicker
                 | FloatingWindowKey::MkMacroStepSearch
+                | FloatingWindowKey::MkMacroRecordingReview
                 | FloatingWindowKey::CalculationPad
                 | FloatingWindowKey::Settings
                 | FloatingWindowKey::PluginEditor
@@ -470,6 +472,7 @@ impl FloatingWorkspace {
             let stagger = self.windows.len() as f32 * 24.0;
             let (x, y) = initial_position.unwrap_or_else(|| match key {
                 FloatingWindowKey::PasteSequences | FloatingWindowKey::MkMacro | FloatingWindowKey::FileSearch => (16.0, 12.0),
+                FloatingWindowKey::MkMacroRecordingReview => (48.0, 36.0),
                 FloatingWindowKey::FilePreview => (36.0, 32.0),
                 _ => (20.0 + stagger, 20.0 + stagger),
             });

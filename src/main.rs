@@ -4689,6 +4689,94 @@ fn spawn_gui(
     )
 }
 
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+fn maybe_seed_qa_mkmacro_recording_review(
+    app_data_root: &AppDataRoot,
+    settings: &Settings,
+    settings_admitted: bool,
+) -> anyhow::Result<()> {
+    use std::ffi::OsStr;
+
+    const OPT_IN_ENV: &str = "ML_QA_MKMACRO_RECORDING_REVIEW";
+    const OPT_IN_TOKEN: &str = "seed-v1";
+    if std::env::var_os(OPT_IN_ENV).as_deref() != Some(OsStr::new(OPT_IN_TOKEN)) {
+        return Ok(());
+    }
+
+    anyhow::ensure!(
+        settings_admitted,
+        "QA recording review requires a successful ordinary settings load"
+    );
+    anyhow::ensure!(
+        settings.paste_sequence.next_hotkey.is_none()
+            && settings.paste_sequence.cancel_hotkey.is_none(),
+        "QA recording review requires Paste Sequence next and cancel shortcuts to be unset"
+    );
+    let settings_path = app_data_root.path().join("settings.json");
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&settings_path)
+            .is_ok_and(|metadata| metadata.file_type().is_file()),
+        "QA recording review requires a regular settings.json in the disposable profile"
+    );
+
+    let document = multi_launcher::mkmacro::read_hotkey_reservation_document(app_data_root.path())?
+        .ok_or_else(|| anyhow::anyhow!("QA recording review profile has no mkmacros.json"))?;
+    anyhow::ensure!(
+        document.schema_version == multi_launcher::mkmacro::model::SCHEMA_VERSION,
+        "QA recording review profile must use the current MkMacro schema"
+    );
+    anyhow::ensure!(
+        document.macros.len() == 1 && document.folders.is_empty(),
+        "QA recording review requires exactly one macro and no folders"
+    );
+    let fixture = &document.macros[0];
+    anyhow::ensure!(
+        fixture.id == multi_launcher::mkmacro::runtime::QA_RECORDING_REVIEW_MACRO_ID
+            && fixture.name == "QA Recording Review Fixture"
+            && fixture.enabled
+            && fixture.hotkey.is_none()
+            && fixture.folder_id.is_none()
+            && fixture.signature.parameters.is_empty()
+            && fixture.signature.outputs.is_empty(),
+        "QA recording review target identity does not match the required fixture"
+    );
+    let expected_steps = [
+        (904_101, "QA target delay 1", 401),
+        (904_102, "QA target delay 2", 602),
+        (904_103, "QA target delay 3", 803),
+    ];
+    anyhow::ensure!(
+        fixture.steps.len() == expected_steps.len(),
+        "QA recording review target must contain exactly three delay steps"
+    );
+    for (step, (id, label, delay_ms)) in fixture.steps.iter().zip(expected_steps) {
+        anyhow::ensure!(
+            step.id == id
+                && step.enabled
+                && !step.breakpoint
+                && step.repeat == 1
+                && step.delay_after_ms == 0
+                && step.on_error == multi_launcher::mkmacro::MkErrorPolicy::Stop
+                && step.metadata.label == label
+                && step.metadata.comment.is_empty()
+                && step.metadata.accent == multi_launcher::mkmacro::MkStepAccent::Default
+                && !step.metadata.bookmarked
+                && matches!(
+                    &step.action,
+                    multi_launcher::mkmacro::MkAction::Delay(payload)
+                        if payload.mode == multi_launcher::mkmacro::MkDelayMode::Fixed
+                            && payload.fixed_ms == delay_ms
+                            && payload.minimum_ms == 0
+                            && payload.maximum_ms == 0
+                ),
+            "QA recording review target contains unexpected steps or effects"
+        );
+    }
+
+    multi_launcher::mkmacro::runtime::seed_qa_recording_review_fixtures()
+        .map_err(anyhow::Error::msg)
+}
+
 fn main() -> anyhow::Result<()> {
     if let Some(exit_code) = startup_runtime::brightness_service::run_internal_helper_if_requested()
     {
@@ -4740,6 +4828,15 @@ fn main() -> anyhow::Result<()> {
             error = %diagnostic.error(),
             "settings startup used temporary defaults without replacing the persisted file"
         );
+    }
+    #[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+    if let Err(error) = maybe_seed_qa_mkmacro_recording_review(
+        &app_data_root,
+        &settings,
+        startup_settings_diagnostic.is_none(),
+    ) {
+        tracing::error!(%error, "opt-in QA Recording Review fixture was rejected");
+        return Err(error);
     }
     let actions_timer = multi_launcher::performance::Timer::start();
     let startup_actions = load_startup_actions("actions.json");

@@ -2906,6 +2906,7 @@ struct RootWindow {
     mkmacro_popup: Option<utility_mount::UtilityPopup>,
     mkmacro_retiring: Vec<RetiringHashWindow>,
     mkmacro_children: mkmacro::children::ChildHosts,
+    mkmacro_recording_review: mkmacro::recording_review::HostState,
     mkmacro_region_overlay: std::cell::OnceCell<multi_launcher::gui::mkmacro_dialog::visual_capture_workflow::RegionAuthoringOverlay>,
     #[cfg(windows)]
     downloads_triage: Option<Entity<downloads_triage::DownloadsTriageView>>,
@@ -6075,6 +6076,12 @@ impl RootWindow {
                     .zip_extractor_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 mkmacro::FLOATING_KEY => self
                     .mkmacro.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                mkmacro::recording_review::FLOATING_KEY => self.mkmacro_recording_review.view.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    self.root_window.is_some_and(|root| view.mounted(root.window_id(), false))
+                        && view.mount.generation() == mount.generation
+                        && view.mount.owner_identity() == mount.session_epoch
+                }),
                 legacy_macros::KEY => self
                     .legacy_macros.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 json_utility::KEY => self
@@ -6465,6 +6472,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
                     }
                 }
+                mkmacro::recording_review::FLOATING_KEY => {
+                    if let Some(view) = &self.mkmacro_recording_review.view {
+                        view.update(cx, |view, cx| view.focus_host(window, cx));
+                    }
+                }
                 legacy_macros::KEY => {
                     if let Some(view) = &self.legacy_macros {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
@@ -6730,6 +6742,11 @@ impl RootWindow {
                     view.update(cx, |view, cx| {
                         if !view.owns_focus(window, cx) { view.focus_host(window, cx); }
                     });
+                }
+            }
+            mkmacro::recording_review::FLOATING_KEY => {
+                if let Some(view) = &self.mkmacro_recording_review.view {
+                    view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
             legacy_macros::KEY => {
@@ -7070,6 +7087,11 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
                 }
             }
+            mkmacro::recording_review::FLOATING_KEY => {
+                if let Some(view) = &self.mkmacro_recording_review.view {
+                    view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
+                }
+            }
             legacy_macros::KEY => {
                 if let Some(view) = &self.legacy_macros {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
@@ -7386,6 +7408,11 @@ impl RootWindow {
                 mkmacro::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, mkmacro::DEFAULT_SIZE),
             )),
+            mkmacro::recording_review::FLOATING_KEY => Some((
+                mkmacro::recording_review::MIN_SIZE,
+                mkmacro::recording_review::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, mkmacro::recording_review::DEFAULT_SIZE),
+            )),
             legacy_macros::KEY => Some((
                 legacy_macros::MIN_SIZE,
                 legacy_macros::MAX_SIZE,
@@ -7565,6 +7592,8 @@ impl RootWindow {
                 .zip_extractor_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             mkmacro::FLOATING_KEY => self
                 .mkmacro.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
+            mkmacro::recording_review::FLOATING_KEY => self
+                .mkmacro_recording_review.view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             legacy_macros::KEY => self
                 .legacy_macros.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             json_utility::KEY => self
@@ -7628,6 +7657,7 @@ impl RootWindow {
                 #[cfg(windows)]
                 zip_extractor::FLOATING_KEY => self.save_zip_extractor_attached_size(preferred, cx),
                 mkmacro::FLOATING_KEY => self.save_mkmacro_attached_size(preferred, cx),
+                mkmacro::recording_review::FLOATING_KEY => self.save_mkmacro_recording_review_size(preferred, cx),
                 legacy_macros::KEY => self.save_legacy_macros_attached_size(preferred, cx),
                 json_utility::KEY => self.save_json_attached_size(preferred, cx),
                 xml_utility::KEY => self.save_xml_attached_size(preferred, cx),
@@ -7718,6 +7748,7 @@ impl RootWindow {
                         #[cfg(windows)]
                         zip_extractor::FLOATING_KEY => self.save_zip_extractor_attached_size(size, cx),
                         mkmacro::FLOATING_KEY => self.save_mkmacro_attached_size(size, cx),
+                        mkmacro::recording_review::FLOATING_KEY => self.save_mkmacro_recording_review_size(size, cx),
                         legacy_macros::KEY => self.save_legacy_macros_attached_size(size, cx),
                         json_utility::KEY => self.save_json_attached_size(size, cx),
                         xml_utility::KEY => self.save_xml_attached_size(size, cx),
@@ -7782,6 +7813,7 @@ impl RootWindow {
             | todo_quick_add::FLOATING_KEY
             | duplicate_finder::FLOATING_KEY
             | mkmacro::FLOATING_KEY
+            | mkmacro::recording_review::FLOATING_KEY
             | legacy_macros::KEY
             | json_utility::KEY
             | xml_utility::KEY
@@ -7961,6 +7993,11 @@ impl RootWindow {
             }
             Some(mkmacro::FLOATING_KEY) => {
                 if let Some(view) = &self.mkmacro {
+                    view.update(cx, |view, cx| view.focus_host(window, cx));
+                }
+            }
+            Some(mkmacro::recording_review::FLOATING_KEY) => {
+                if let Some(view) = &self.mkmacro_recording_review.view {
                     view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
@@ -9178,6 +9215,10 @@ impl RootWindow {
             else if cfg!(windows) { return Err("Paste Sequences has no checked native handle.".to_owned()); }
         }
         if self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("File Search is changing presentation. Wait for it to finish before restarting.".to_owned()); }
+        if !matches!(multi_launcher::mkmacro::runtime::recording_review_pending(), Ok(false)) {
+            self.block_mkmacro_close(cx);
+            return Err("A completed recording is waiting in Recording Review; cancel it explicitly before restarting.".into());
+        }
         if self.mkmacro.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx)) {
             self.block_mkmacro_close(cx);
             return Err("Finish closing Mouse/Keyboard Macros before restarting.".into());
@@ -9188,6 +9229,13 @@ impl RootWindow {
             child_windows.push(popup.window);
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("Mouse/Keyboard Macros has no checked native handle.".into()); }
+        }
+        self.mkmacro_recording_review.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.mkmacro_recording_review.retiring.is_empty() { return Err("A previous Recording Review window has not retired.".into()); }
+        if let Some(popup) = &self.mkmacro_recording_review.popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("Recording Review has no checked native handle.".into()); }
         }
         if self.mkmacro_child_rehosting(cx) { return Err("Wait for the macro companion to finish moving.".into()); }
         for lane in [&mut self.mkmacro_children.catalog.retiring, &mut self.mkmacro_children.editor.retiring] {
@@ -15343,6 +15391,19 @@ impl RootWindow {
         if self.start_multi_manager_exit_binding_save(cx) {
             return true;
         }
+        match multi_launcher::mkmacro::runtime::recording_review_pending() {
+            Ok(false) => {}
+            Ok(true) => {
+                self.restart_status = Some("A completed recording is waiting. Open Recording Review and Cancel it explicitly before closing Multi Launcher.".into());
+                cx.notify();
+                return true;
+            }
+            Err(error) => {
+                self.restart_status = Some(format!("Could not check queued Recording Review state: {error}"));
+                cx.notify();
+                return true;
+            }
+        }
         if self.dashboard_disclosure_exit_needed(cx)
             || self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).recovery_needs_exit_route())
             || self.gesture_owner.is_some()
@@ -15378,6 +15439,8 @@ impl RootWindow {
             || self.mkmacro_popup.is_some()
             || !self.mkmacro_retiring.is_empty()
             || self.mkmacro_children.has_native_windows()
+            || self.mkmacro_recording_review.popup.is_some()
+            || !self.mkmacro_recording_review.retiring.is_empty()
             || self.regex_popup.is_some()
             || !self.regex_retiring.is_empty()
             || self.clipboard_popup.is_some()
@@ -15515,6 +15578,8 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.mkmacro_retiring));
         retiring_search.extend(self.mkmacro_children.take_native_windows());
         if let Some(popup) = self.mkmacro_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        retiring_search.extend(std::mem::take(&mut self.mkmacro_recording_review.retiring));
+        if let Some(popup) = self.mkmacro_recording_review.popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.file_search_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_search.extend(std::mem::take(&mut self.folder_size_retiring));
         if let Some(popup) = self.folder_size_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
@@ -15667,7 +15732,12 @@ impl RootWindow {
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FolderSize); }
         if self.paste_playback.busy() || self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).busy()) { return Some(RootCloseBlocker::PasteSequences); }
         if self.legacy_macros.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::LegacyMacrosWrite); }
-        if self.mkmacro_child_rehosting(cx) || self.mkmacro.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx)) { return Some(RootCloseBlocker::MkMacro); }
+        if !matches!(multi_launcher::mkmacro::runtime::recording_review_pending(), Ok(false))
+            || self.mkmacro_child_rehosting(cx)
+            || self.mkmacro.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx))
+        {
+            return Some(RootCloseBlocker::MkMacro);
+        }
         if self.external_launch.auxiliary_effect_pending() || self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).host_effect_pending(cx)) { return Some(RootCloseBlocker::FileSearchEffect); }
         if self.tempfile_alias.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::TempfileAlias); }
         if self.tempfile_view.as_ref().is_some_and(|view| view.read(cx).pending) { return Some(RootCloseBlocker::TempfileSave); }
@@ -16484,6 +16554,7 @@ impl Render for RootWindow {
         #[cfg(not(windows))]
         let zip_has_frame = false;
         let floating_mkmacro_frame = mkmacro::render_current_frame(self, cx, metrics, palette);
+        let floating_mkmacro_recording_review = mkmacro::recording_review::render_current_frame(self, cx, metrics, palette);
         let floating_legacy_macros = legacy_macros::render_frame(self, cx, metrics, palette);
         let floating_json = json_utility::render_frame(self, cx, metrics, palette);
         let floating_xml = xml_utility::render_frame(self, cx, metrics, palette);
@@ -16989,6 +17060,7 @@ impl Render for RootWindow {
             || floating_duplicate_finder.is_some()
             || zip_has_frame
             || floating_mkmacro_frame.is_some()
+            || floating_mkmacro_recording_review.is_some()
             || floating_legacy_macros.is_some()
             || floating_json.is_some()
             || floating_xml.is_some()
@@ -17085,6 +17157,7 @@ impl Render for RootWindow {
         let mut floating_paste_sequences_frame = floating_paste_sequences_frame;
         let mut floating_file_search_frame = floating_file_search_frame;
         let mut floating_mkmacro_frame = floating_mkmacro_frame;
+        let mut floating_mkmacro_recording_review = floating_mkmacro_recording_review;
         let mut floating_legacy_macros = floating_legacy_macros;
         let mut floating_json = floating_json;
         let mut floating_xml = floating_xml;
@@ -17219,6 +17292,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == mkmacro::FLOATING_KEY
                 && let Some(frame) = floating_mkmacro_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == mkmacro::recording_review::FLOATING_KEY
+                && let Some(frame) = floating_mkmacro_recording_review.take()
             {
                 workspace = workspace.child(frame);
             } else if key == legacy_macros::KEY && let Some(frame) = floating_legacy_macros.take() {
@@ -18782,6 +18859,13 @@ impl RootWindow {
             }),
             utility_mount::UtilityKind::MkMacroCatalog => self.mkmacro_child_destination(mkmacro::CATALOG_KEY, receipt, window, cx),
             utility_mount::UtilityKind::MkMacroActionEditor => self.mkmacro_child_destination(mkmacro::EDITOR_KEY, receipt, window, cx),
+            utility_mount::UtilityKind::MkMacroRecordingReview => self.mkmacro_recording_review.view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.mounted(window, false) && receipt.matches(&view.mount) && receipt.is_current()
+                    && self.floating_workspace.is_mounted(mkmacro::recording_review::FLOATING_KEY, floating_workspace::MountIdentity {
+                        generation: view.mount.generation(), session_epoch: view.mount.owner_identity(),
+                    })
+            }),
             utility_mount::UtilityKind::FileSearch => self.file_search.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 (view.is_mounted_in(window, false) && receipt.matches(&view.mount_receipt()) && receipt.is_current())
@@ -20171,6 +20255,7 @@ pub(crate) fn run_foundation_window(
                 mkmacro_popup: None,
                 mkmacro_retiring: Vec::new(),
                 mkmacro_children: Default::default(),
+                mkmacro_recording_review: Default::default(),
                 mkmacro_region_overlay: Default::default(),
                 #[cfg(windows)]
                 downloads_triage: None,
@@ -21627,6 +21712,10 @@ pub(crate) fn run_foundation_window(
                                     .map(|(receipt, _)| receipt);
                                 let mkmacro_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MkMacro)
                                     .map(|(receipt, _)| receipt);
+                                let mkmacro_review_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MkMacroRecordingReview)
+                                    .map(|(receipt, _)| receipt);
+                                let mkmacro_review_view = mkmacro_review_receipt.as_ref()
+                                    .and_then(|_| root.mkmacro_recording_review.view.as_ref()).cloned();
                                 let mkmacro_child = utility.and_then(|(receipt, kind)| {
                                     let key = match kind {
                                         utility_mount::UtilityKind::MkMacroCatalog => mkmacro::CATALOG_KEY,
@@ -21673,7 +21762,7 @@ pub(crate) fn run_foundation_window(
                                 let plugin_editor_view = plugin_editor_receipt.as_ref().and_then(|_| root.plugin_editor.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
                                 let paste_settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::PastePlaybackSettings);
-                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && todo_receipt.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
+                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && todo_receipt.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_review_view.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
                                 if let Some(receipt) = studio_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_markdown_studio_dock(receipt, window, cx);
@@ -21858,6 +21947,8 @@ pub(crate) fn run_foundation_window(
                                     }
                                 } else if let Some(receipt) = mkmacro_receipt {
                                     utility_focus_delivered = root.focus_mkmacro_dock(receipt, window, cx);
+                                } else if let (Some(receipt), Some(_view)) = (mkmacro_review_receipt, mkmacro_review_view) {
+                                    utility_focus_delivered = root.focus_mkmacro_recording_review_dock(receipt, window, cx);
                                 } else if let Some((receipt, key)) = mkmacro_child {
                                     utility_focus_delivered = root.focus_mkmacro_child_dock(key, receipt, window, cx);
                                 } else if let (Some(view), Some(receipt)) = (file_search_view, file_search_receipt) {

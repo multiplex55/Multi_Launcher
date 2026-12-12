@@ -23,6 +23,7 @@ pub(super) enum UtilityKind {
     MkMacro,
     MkMacroCatalog,
     MkMacroActionEditor,
+    MkMacroRecordingReview,
     PastePlaybackSettings,
     FileSearch,
     FolderSize,

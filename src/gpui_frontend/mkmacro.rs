@@ -13,6 +13,7 @@ mod else_authoring;
 mod outline;
 mod authoring;
 pub(super) mod children;
+pub(super) mod recording_review;
 mod floating;
 mod folders;
 pub(super) mod playback;
@@ -279,6 +280,9 @@ pub(super) struct Manager {
     catalog_query: String,
     child_dispatch_epoch: Arc<()>,
     action_editor: Option<Entity<children::Pane>>,
+    recording_review: Option<Entity<recording_review::Pane>>,
+    queued_recording_reviews: std::collections::VecDeque<multi_launcher::mkmacro::RecordingReviewSession>,
+    current_recording_review_epoch: Option<u64>,
     status: Option<String>,
     pending: Option<Arc<()>>,
     fields: [Entity<InputState>; 7],
@@ -361,6 +365,9 @@ impl Manager {
             catalog_query: String::new(),
             child_dispatch_epoch: Arc::new(()),
             action_editor: None,
+            recording_review: None,
+            queued_recording_reviews: std::collections::VecDeque::new(),
+            current_recording_review_epoch: None,
             status: None,
             pending: None,
             fields: std::array::from_fn(|index| cx.new(|cx| {
@@ -487,9 +494,118 @@ impl Manager {
         self.pending.is_some() || self.rehosting
     }
 
+    pub(super) fn has_recording_review(&self) -> bool {
+        self.current_recording_review_epoch.is_some() || !self.queued_recording_reviews.is_empty()
+    }
+
+    pub(super) fn has_recording_review_pane(&self) -> bool {
+        self.recording_review.is_some()
+    }
+
+    fn recording_review_depends_on_manager_host(&self, cx: &App) -> bool {
+        self.popout
+            && self.recording_review.as_ref().is_some_and(|pane| {
+                let pane = pane.read(cx);
+                !pane.popout && pane.host.window_id() == self.host.window_id()
+            })
+    }
+
+    fn install_recording_review(
+        &mut self,
+        session: multi_launcher::mkmacro::RecordingReviewSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.current_recording_review_epoch = Some(session.epoch());
+        if let Some(pane) = self.recording_review.as_ref().cloned() {
+            pane.update(cx, |pane, cx| pane.set_session(Some(session), cx));
+            let root = self.root.clone();
+            window.defer(cx, move |window, app| {
+                let _ = root.update(app, |root, cx| root.open_mkmacro_recording_review(&pane, window, cx));
+            });
+            return;
+        }
+        let manager = cx.entity().downgrade();
+        let root = self.root.clone();
+        let admission = self.admission.clone();
+        let pane = cx.new(|cx| recording_review::Pane::new(manager, root, session, admission, window, cx));
+        self.recording_review = Some(pane.clone());
+        let root = self.root.clone();
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| root.open_mkmacro_recording_review(&pane, window, cx));
+        });
+    }
+
+    pub(super) fn drain_pending_recordings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open
+            || self.admission.is_fenced()
+            || self.rehosting
+            || !self.mounted(window.window_handle().window_id(), self.popout)
+        {
+            return;
+        }
+        let results = multi_launcher::mkmacro::runtime::take_pending_recordings();
+        if results.is_empty() {
+            return;
+        }
+        for result in results {
+            let mut session = multi_launcher::mkmacro::RecordingReviewSession::new(result);
+            if session.assign_epoch(recording_review::next_epoch()) {
+                self.queued_recording_reviews.push_back(session);
+            }
+        }
+        if self.current_recording_review_epoch.is_none()
+            && let Some(session) = self.queued_recording_reviews.pop_front()
+        {
+            self.install_recording_review(session, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_recording_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drain_pending_recordings(window, cx);
+        if self.recording_review.is_some() {
+            let root = self.root.clone();
+            window.defer(cx, move |window, app| {
+                let _ = root.update(app, |root, cx| root.reveal_mkmacro_recording_review(window, cx));
+            });
+        }
+    }
+
+    pub(super) fn cancel_recording_review(
+        &mut self,
+        pane: EntityId,
+        epoch: u64,
+    ) -> Option<Option<multi_launcher::mkmacro::RecordingReviewSession>> {
+        if !self.recording_review.as_ref().is_some_and(|current| current.entity_id() == pane)
+            || self.current_recording_review_epoch != Some(epoch)
+        {
+            return None;
+        }
+        let next = self.queued_recording_reviews.pop_front();
+        self.current_recording_review_epoch = next.as_ref().map(|session| session.epoch());
+        Some(next)
+    }
+
+    pub(super) fn dismiss_empty_recording_review(&mut self, pane: EntityId) -> bool {
+        if self.recording_review.as_ref().is_none_or(|current| current.entity_id() != pane)
+            || self.has_recording_review()
+        {
+            return false;
+        }
+        self.recording_review = None;
+        self.current_recording_review_epoch = None;
+        true
+    }
+
+    pub(super) fn retire_recording_review_pane(&mut self, pane: EntityId) -> bool {
+        self.dismiss_empty_recording_review(pane)
+    }
+
     pub(super) fn blocks_root_close(&self, cx: &App) -> bool {
         self.open
-            && (self.busy()
+            && (self.has_recording_review_pane()
+                || self.busy()
                 || self.dirty(cx)
                 || self.preserves_numeric_text(cx)
                 || self.authoring_confirmation.is_some()
@@ -618,6 +734,16 @@ impl Manager {
             || self.authoring_confirmation.is_some()
             || self.folder_operation.is_some()
         {
+            return false;
+        }
+        if self.has_recording_review_pane() {
+            self.status = Some("Close Recording Review explicitly before closing Mouse/Keyboard Macros.".into());
+            cx.notify();
+            return false;
+        }
+        if !matches!(multi_launcher::mkmacro::runtime::recording_review_pending(), Ok(false)) {
+            self.status = Some("A completed recording is waiting. Open Recording Review and cancel it explicitly before closing.".into());
+            cx.notify();
             return false;
         }
         if self.dirty(cx)
@@ -1249,6 +1375,7 @@ impl Manager {
             || self.folder_delete_pending()
             || self.close_prompt
             || self.child_blocks_manager(cx)
+            || self.recording_review_depends_on_manager_host(cx)
             || !self.live(&self.mount, window)
         {
             return;
@@ -1374,7 +1501,9 @@ impl Manager {
         source: &utility_mount::MountReceipt,
         cx: &App,
     ) -> Result<Option<u64>, String> {
-        if self.child_blocks_manager(cx) || !source.matches(&self.mount)
+        if self.child_blocks_manager(cx)
+            || self.recording_review_depends_on_manager_host(cx)
+            || !source.matches(&self.mount)
             || !source.is_current()
             || self.pending.is_some()
             || self.transfer.is_some()
@@ -2197,7 +2326,7 @@ impl Manager {
         if !self.popout || self.close_prompt {
             return Vec::new();
         }
-        [self.catalog.as_ref(), self.action_editor.as_ref()]
+        let mut children: Vec<AnyElement> = [self.catalog.as_ref(), self.action_editor.as_ref()]
             .into_iter()
             .enumerate()
             .filter_map(|(index, pane)| Some((index, pane?)))
@@ -2219,7 +2348,26 @@ impl Manager {
                     panel.left_2().into_any_element()
                 }
             })
-            .collect()
+            .collect();
+        if let Some(pane) = self.recording_review.as_ref()
+            .filter(|pane| pane.read(cx).in_host(window) && !pane.read(cx).popout)
+        {
+            children.push(
+                div()
+                    .id("mkmacro-native-recording-review")
+                    .absolute()
+                    .top(px(46.))
+                    .left_2()
+                    .right_2()
+                    .bottom_2()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .child(pane.clone())
+                    .into_any_element(),
+            );
+        }
+        children
     }
     #[inline(never)]
     fn child_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2295,6 +2443,7 @@ impl Manager {
             .tab_stop(true)
             .disabled(
                 self.child_blocks_manager(cx)
+                    || self.recording_review_depends_on_manager_host(cx)
                     || self.close_prompt
                     || self.busy()
                     || self.fenced()
@@ -2312,6 +2461,7 @@ impl Manager {
     #[inline(never)]
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let scoped = self.child_blocks_manager(cx) || self.close_prompt;
+        let recording_review_blocks_playback = self.recording_review_block_reason().is_some();
         let active = self.active_run(cx);
         let active_state = self.active_run_state(cx);
         let debug_supported = self.selected.is_some_and(|id| {
@@ -2321,6 +2471,8 @@ impl Manager {
             )
             .is_ok()
         });
+        let recording_review_available = self.has_recording_review()
+            || !matches!(multi_launcher::mkmacro::runtime::recording_review_pending(), Ok(false));
         div()
             .flex()
             .items_center()
@@ -2341,6 +2493,14 @@ impl Manager {
                 cx,
                 |view, window, cx| view.save(false, None, window, cx),
             ))
+            .children(recording_review_available.then(|| {
+                Button::new("mkmacro-open-recording-review")
+                    .label(if self.has_recording_review() { "Open Recording Review" } else { "Open queued Recording Review" })
+                    .small()
+                    .tab_stop(true)
+                    .disabled(scoped || self.fenced())
+                    .on_click(cx.listener(|view, _, window, cx| view.open_recording_review(window, cx)))
+            }))
             .child(self.step_search_menu(cx))
             .child(self.button(
                 "mkmacro-add-action",
@@ -2354,6 +2514,7 @@ impl Manager {
                     "mkmacro-run",
                     "Run",
                     scoped
+                        || recording_review_blocks_playback
                         || self.selected().is_none_or(|item| !item.enabled)
                         || self.baseline.is_none()
                         || active.is_some()
@@ -2363,7 +2524,7 @@ impl Manager {
                 )
                 .track_focus(&self.run_focus),
             )
-            .child(self.debug_menu_button(scoped, debug_supported, cx))
+            .child(self.debug_menu_button(scoped || recording_review_blocks_playback, debug_supported, cx))
             .child(self.pause_button(active, active_state, cx))
             .child(self.resume_button(active, active_state, cx))
             .child(self.stop_button(active, cx))
@@ -2392,6 +2553,7 @@ impl Render for Manager {
         if !self.mounted(window.window_handle().window_id(), self.popout) {
             return Empty.into_any_element();
         }
+        self.drain_pending_recordings(window, cx);
         if self.field_host != window.window_handle().window_id() {
             return div()
                 .id("mkmacro-transfer")
@@ -2665,8 +2827,11 @@ impl RootWindow {
     }
 
     pub(super) fn block_mkmacro_close(&mut self, cx: &mut Context<Self>) {
-        self.restart_status =
-            Some("Finish closing Mouse/Keyboard Macros before continuing.".into());
+        self.restart_status = Some(match multi_launcher::mkmacro::runtime::recording_review_pending() {
+            Ok(true) => "A completed recording is waiting. Open Mouse/Keyboard Macros, then open Recording Review and Cancel it explicitly before closing.".into(),
+            Err(error) => format!("Could not check queued Recording Review state: {error}"),
+            Ok(false) => "Finish closing Mouse/Keyboard Macros before continuing.".into(),
+        });
         if let Some(view) = self.mkmacro.clone() {
             view.update(cx, |view, cx| {
                 let _ = view.allow_close(cx);
