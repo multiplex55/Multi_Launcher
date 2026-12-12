@@ -3816,3 +3816,7 @@ A configured planner established stock preparation order. Fresh configured Luna 
 ## G19 retained structural marker popup
 
 Fresh configured Luna Max implementers delivered adaptive pointer placement and the retained menu. Independent configured reviewers found a clipboard return mismatch and a reentrant focus activation path. The implementer corrected both and handled Escape through the checked manager close after native replay exposed popup-only dismissal. All nine selected tests passed. Paired Windows replay verified placement, dimming, outside-click consumption, condition editor Cancel and byte-identical block Copy/Paste. GPUI also verified keyboard activation, focus loss and clean and dirty Escape. Effective worker model and effort and measured subscription allowance were unverified. The prior Astra account rejection still applies. Insert Above/Below, Cut, Delete, residual visual and keyboard differences, and runtime and recording remain open. [Windows verification](VALIDATION_LOG.md#mkmacro-retained-structural-marker-popup)
+
+## G19 If marker insertion replay
+
+Insert Above and Below on Else have paired native screenshots and byte-identical Save on the same stable artifact. Cut and Delete and the earlier visual differences remain open. [Windows verification](VALIDATION_LOG.md#mkmacro-if-marker-insertions)

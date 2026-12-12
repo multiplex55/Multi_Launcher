@@ -463,3 +463,12 @@ The final GPUI menu measures about 162 × 493 pixels compared with stock at abou
 | Owning condition editor opened from End If | [Capture](egui/if-host-editor.jpg) | [Capture](gpui/if-host-editor.jpg) |
 
 Both 922 × 652 managers centered a tall menu along the pointer when it fit at the side and placed the menu immediately above the pointer at the lower marker. The marker table starts at different heights, so the equivalent row clicks have different window coordinates. Backdrop dimming is scoped to the content. Escape closes the clean manager and preserves a dirty GPUI draft behind its checked prompt. GPUI Down and Enter activated the named condition action. Stock Down showed no visible highlight during the same probe. [Dirty close prompt](gpui/if-host-escape-dirty.jpg) · [Test and replay receipt](../../../VALIDATION_LOG.md#mkmacro-retained-structural-marker-popup)
+
+## Insert Above and Below on Else
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Default Delay inserted above Else | [Capture](egui/if-insert-above.jpg) | [Capture](gpui/if-insert-above.jpg) |
+| Default Delay inserted below Else | [Capture](egui/if-insert-below.jpg) | [Capture](gpui/if-insert-below.jpg) |
+
+Both frontends kept Else selected and inserted a fixed 1000 ms Delay on each side. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-if-marker-insertions)
