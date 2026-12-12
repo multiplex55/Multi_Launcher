@@ -386,6 +386,7 @@ pub struct PreparedExplicitRun {
     baseline: super::MkMacroAuthoringBaseline,
     kind: ExplicitRunKind,
     mode: ExplicitRunMode,
+    subset: MkInvocationSubset,
 }
 
 impl PreparedExplicitRun {
@@ -397,11 +398,29 @@ impl PreparedExplicitRun {
         Self::classify(document, id, ExplicitRunMode::Debug).map(|(_, kind)| kind)
     }
 
+    pub fn required_debug_kind_for_subset(
+        document: &super::MkMacroDocument,
+        id: u64,
+        subset: &MkInvocationSubset,
+    ) -> ExecResult<ExplicitRunKind> {
+        Self::check_debug_subset_draft(document, id, subset)
+    }
+
     fn classify(
         document: &super::MkMacroDocument,
         id: u64,
         mode: ExplicitRunMode,
     ) -> ExecResult<(&super::MkMacro, ExplicitRunKind)> {
+        Self::classify_subset(document, id, mode, &MkInvocationSubset::Whole)
+            .map(|(item, kind, _)| (item, kind))
+    }
+
+    fn classify_subset<'a>(
+        document: &'a super::MkMacroDocument,
+        id: u64,
+        mode: ExplicitRunMode,
+        subset: &MkInvocationSubset,
+    ) -> ExecResult<(&'a super::MkMacro, ExplicitRunKind, MkInvocationSubset)> {
         let mut matches = document.macros.iter().filter(|item| item.id == id);
         let Some(item) = matches.next().filter(|item| item.enabled) else {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "Select an enabled macro."));
@@ -411,8 +430,64 @@ impl PreparedExplicitRun {
         {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run requires an enabled step and no parameters or outputs."));
         }
+        let subset = match subset {
+            MkInvocationSubset::Whole => MkInvocationSubset::Whole,
+            MkInvocationSubset::From(step_id) => {
+                if !item.steps.iter().any(|step| step.id == *step_id) {
+                    return Err(ExecutionDiagnostic::new(
+                        DiagnosticKind::TargetNotFound,
+                        format!("step {step_id} was not found"),
+                    ));
+                }
+                MkInvocationSubset::From(*step_id)
+            }
+            MkInvocationSubset::Selected(ids) => {
+                if ids.is_empty() {
+                    return Err(ExecutionDiagnostic::new(
+                        DiagnosticKind::InvalidSelection,
+                        "selection is empty",
+                    ));
+                }
+                let mut wanted: std::collections::HashSet<_> = ids.iter().copied().collect();
+                let mut selected = Vec::with_capacity(wanted.len());
+                for step in &item.steps {
+                    if wanted.remove(&step.id) {
+                        selected.push(step.id);
+                    }
+                }
+                if !wanted.is_empty() {
+                    return Err(ExecutionDiagnostic::new(
+                        DiagnosticKind::TargetNotFound,
+                        "selection contains an unknown step",
+                    ));
+                }
+                MkInvocationSubset::Selected(selected)
+            }
+        };
+        let relevant_steps: Vec<_> = match &subset {
+            MkInvocationSubset::Whole => item.steps.iter().collect(),
+            MkInvocationSubset::From(step_id) => {
+                let start = item.steps.iter().position(|step| step.id == *step_id)
+                    .ok_or_else(|| ExecutionDiagnostic::new(DiagnosticKind::TargetNotFound, format!("step {step_id} was not found")))?;
+                item.steps[start..].iter().collect()
+            }
+            MkInvocationSubset::Selected(ids) => {
+                let wanted: std::collections::HashSet<_> = ids.iter().copied().collect();
+                item.steps.iter().filter(|step| wanted.contains(&step.id)).collect()
+            }
+        };
+        if !relevant_steps.iter().any(|step| step.enabled) {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run requires an enabled step and no parameters or outputs."));
+        }
         let mut kind = ExplicitRunKind::NoInput;
-        for step in &item.steps {
+        for step in relevant_steps {
+            if mode == ExplicitRunMode::Debug
+                && subset != MkInvocationSubset::Whole
+                && step.action.is_structural()
+            {
+                // The shared root-subset compiler owns the established structured-plan refusal.
+                continue;
+            }
             let (supported, keyboard, require_stop) = match (&mode, &step.action) {
                 (_, super::MkAction::Delay(_))
                 | (_, super::MkAction::SetVariable { .. }) => (true, false, false),
@@ -435,7 +510,7 @@ impl PreparedExplicitRun {
             }
             if step.enabled && keyboard { kind = ExplicitRunKind::Keyboard; }
         }
-        Ok((item, kind))
+        Ok((item, kind, subset))
     }
 
     pub fn check_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
@@ -446,35 +521,102 @@ impl PreparedExplicitRun {
         Self::check_draft_for_mode(document, id, ExplicitRunMode::Debug)
     }
 
+    pub fn check_debug_subset_draft(
+        document: &super::MkMacroDocument,
+        id: u64,
+        subset: &MkInvocationSubset,
+    ) -> ExecResult<ExplicitRunKind> {
+        let (item, kind, subset) = Self::classify_subset(document, id, ExplicitRunMode::Debug, subset)?;
+        Self::check_debug_root_subset_structure(item, &subset)?;
+        let mut invocation = MkInvocation::new(id);
+        invocation.mode = ExecutionMode::Debug;
+        invocation.subset = subset;
+        super::invocation::compile_invocation_program(document, &invocation).map(|_| kind)
+    }
+
+    pub fn classify_debug_subset_draft(
+        document: &super::MkMacroDocument,
+        id: u64,
+        subset: &MkInvocationSubset,
+    ) -> ExecResult<ExplicitRunKind> {
+        let (item, kind, subset) = Self::classify_subset(document, id, ExplicitRunMode::Debug, subset)?;
+        Self::check_debug_root_subset_structure(item, &subset)?;
+        Ok(kind)
+    }
+
+    fn check_debug_root_subset_structure(
+        item: &super::MkMacro,
+        subset: &MkInvocationSubset,
+    ) -> ExecResult {
+        if *subset != MkInvocationSubset::Whole
+            && item.steps.iter().any(|step| step.action.is_structural())
+        {
+            let message = match subset {
+                MkInvocationSubset::From(_) => "run-from cannot enter a structured control-flow plan",
+                MkInvocationSubset::Selected(_) => "structural selections must include a complete executable plan",
+                MkInvocationSubset::Whole => return Ok(()),
+            };
+            return Err(ExecutionDiagnostic::new(
+                DiagnosticKind::InvalidSelection,
+                message,
+            ));
+        }
+        Ok(())
+    }
+
     fn check_draft_for_mode(
         document: &super::MkMacroDocument,
         id: u64,
         mode: ExplicitRunMode,
     ) -> ExecResult<ExplicitRunKind> {
         let (_, kind) = Self::classify(document, id, mode)?;
-        super::invocation::compile_invocation_program(document, &MkInvocation::new(id)).map(|_| kind)
+        let mut invocation = MkInvocation::new(id);
+        invocation.mode = match mode {
+            ExplicitRunMode::Run => ExecutionMode::Normal,
+            ExplicitRunMode::Debug => ExecutionMode::Debug,
+        };
+        super::invocation::compile_invocation_program(document, &invocation).map(|_| kind)
     }
 
     pub fn compile(baseline: &super::MkMacroAuthoringBaseline, id: u64) -> ExecResult<Self> {
-        Self::compile_for_mode(baseline, id, ExplicitRunMode::Run)
+        Self::compile_for_mode(baseline, id, ExplicitRunMode::Run, MkInvocationSubset::Whole)
     }
 
     pub fn compile_debug(baseline: &super::MkMacroAuthoringBaseline, id: u64) -> ExecResult<Self> {
-        Self::compile_for_mode(baseline, id, ExplicitRunMode::Debug)
+        Self::compile_for_mode(baseline, id, ExplicitRunMode::Debug, MkInvocationSubset::Whole)
+    }
+
+    pub fn compile_debug_subset(
+        baseline: &super::MkMacroAuthoringBaseline,
+        id: u64,
+        subset: &MkInvocationSubset,
+    ) -> ExecResult<Self> {
+        let (_, _, subset) = Self::classify_subset(
+            baseline.document(), id, ExplicitRunMode::Debug, subset,
+        )?;
+        Self::compile_for_mode(baseline, id, ExplicitRunMode::Debug, subset)
     }
 
     fn compile_for_mode(
         baseline: &super::MkMacroAuthoringBaseline,
         id: u64,
         mode: ExplicitRunMode,
+        subset: MkInvocationSubset,
     ) -> ExecResult<Self> {
         let document = baseline.document();
-        let (expected, kind) = Self::classify(document, id, mode)?;
-        let program = super::invocation::compile_invocation_program(document, &MkInvocation::new(id))?;
-        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), kind, mode })
+        let (expected, kind, subset) = Self::classify_subset(document, id, mode, &subset)?;
+        let mut invocation = MkInvocation::new(id);
+        invocation.mode = match mode {
+            ExplicitRunMode::Run => ExecutionMode::Normal,
+            ExplicitRunMode::Debug => ExecutionMode::Debug,
+        };
+        invocation.subset = subset.clone();
+        let program = super::invocation::compile_invocation_program(document, &invocation)?;
+        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), kind, mode, subset })
     }
 
     pub fn kind(&self) -> ExplicitRunKind { self.kind }
+    pub fn subset(&self) -> &MkInvocationSubset { &self.subset }
 }
 
 /// Completion and Stop authority for one exact explicit run.
@@ -726,9 +868,13 @@ impl MacroRuntime {
         };
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let start_gate = OwnedRunStartGate::new();
-        let command = match prepared.mode {
-            ExplicitRunMode::Run => RuntimeCommand::Run(prepared.expected.id),
-            ExplicitRunMode::Debug => RuntimeCommand::DebugRun(prepared.expected.id),
+        let command = match (prepared.mode, &prepared.subset) {
+            (ExplicitRunMode::Run, MkInvocationSubset::Whole) => RuntimeCommand::Run(prepared.expected.id),
+            (ExplicitRunMode::Run, MkInvocationSubset::From(step_id)) => RuntimeCommand::RunFrom(prepared.expected.id, *step_id),
+            (ExplicitRunMode::Run, MkInvocationSubset::Selected(ids)) => RuntimeCommand::RunSelection(prepared.expected.id, ids.clone()),
+            (ExplicitRunMode::Debug, MkInvocationSubset::Whole) => RuntimeCommand::DebugRun(prepared.expected.id),
+            (ExplicitRunMode::Debug, MkInvocationSubset::From(step_id)) => RuntimeCommand::DebugRunFrom(prepared.expected.id, *step_id),
+            (ExplicitRunMode::Debug, MkInvocationSubset::Selected(ids)) => RuntimeCommand::DebugRunSelection(prepared.expected.id, ids.clone()),
         };
         let (result, run_id) = self.submit_command_with_owner(
             command, Some(prepared.program), Some(vec![prepared.expected]),
@@ -6587,6 +6733,112 @@ mod run_mode_tests {
         assert!(normal_finished.debug_snapshot.is_none());
         assert!(normal_finished.debug_variables.is_empty());
         assert!(backend.events().is_empty());
+    }
+
+    #[test]
+    fn explicit_targeted_debug_runs_only_the_compiled_root_subset() {
+        let target = test_macro(
+            701,
+            true,
+            vec![
+                step(1, MkAction::SetVariable {
+                    name: "score".into(),
+                    value: MkValue::Number(42.0),
+                }),
+                {
+                    let mut breakpoint = step(2, MkAction::Delay(MkDelayPayload::default()));
+                    breakpoint.breakpoint = true;
+                    breakpoint
+                },
+                step(3, MkAction::SetVariable {
+                    name: "score".into(),
+                    value: MkValue::Number(43.0),
+                }),
+            ],
+        );
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![target]);
+        let runtime = Arc::new(runtime);
+        let baseline = runtime.store.authoring_baseline().unwrap();
+
+        let from = PreparedExplicitRun::compile_debug_subset(
+            &baseline,
+            701,
+            &MkInvocationSubset::From(2),
+        ).unwrap();
+        assert_eq!(from.subset(), &MkInvocationSubset::From(2));
+        let from_run = runtime.start_explicit(from, None, || true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let paused = loop {
+            let snapshot = runtime.snapshot();
+            if snapshot.state == RuntimeState::Paused { break snapshot; }
+            assert!(Instant::now() < deadline, "targeted Debug did not pause: {snapshot:?}");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(paused.run_id, from_run.id());
+        assert_eq!(paused.total_steps, 2);
+        assert_eq!(paused.breakpoint_occurrence().unwrap().step.step_id, 2);
+        assert!(paused.debug_variables.get("score").is_none());
+        assert_eq!(
+            runtime.test_commands.lock().unwrap().last(),
+            Some(&RuntimeCommand::DebugRunFrom(701, 2)),
+        );
+        assert!(from_run.resume());
+        assert_eq!(from_run.0.wait_completion(Duration::from_secs(2)).unwrap().state, RuntimeState::Completed);
+        assert_eq!(runtime.snapshot().debug_variables.get("score"), Some(&MkValue::Number(43.0)));
+
+        let selected = PreparedExplicitRun::compile_debug_subset(
+            &baseline,
+            701,
+            &MkInvocationSubset::Selected(vec![3, 2]),
+        ).unwrap();
+        assert_eq!(selected.subset(), &MkInvocationSubset::Selected(vec![2, 3]));
+        let selected_run = runtime.start_explicit(selected, None, || true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let paused = loop {
+            let snapshot = runtime.snapshot();
+            if snapshot.state == RuntimeState::Paused { break snapshot; }
+            assert!(Instant::now() < deadline, "selected Debug did not pause: {snapshot:?}");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(paused.run_id, selected_run.id());
+        assert_eq!(paused.total_steps, 2);
+        assert_eq!(paused.breakpoint_occurrence().unwrap().step.step_id, 2);
+        assert!(paused.debug_variables.get("score").is_none());
+        assert_eq!(
+            runtime.test_commands.lock().unwrap().last(),
+            Some(&RuntimeCommand::DebugRunSelection(701, vec![2, 3])),
+        );
+        assert!(selected_run.resume());
+        assert_eq!(selected_run.0.wait_completion(Duration::from_secs(2)).unwrap().state, RuntimeState::Completed);
+        assert_eq!(runtime.snapshot().debug_variables.get("score"), Some(&MkValue::Number(43.0)));
+        assert!(backend.events().is_empty());
+    }
+
+    #[test]
+    fn explicit_targeted_debug_rejects_unsafe_targets_and_structured_roots() {
+        let unsafe_target = test_macro(701, true, vec![
+            step(1, MkAction::Delay(MkDelayPayload::default())),
+            step(2, MkAction::KeyPress(crate::mkmacro::MkKey::Character("x".into()))),
+        ]);
+        let structured = test_macro(702, true, vec![
+            step(1, MkAction::If(crate::mkmacro::MkCondition::All { conditions: Vec::new() })),
+            step(2, MkAction::Delay(MkDelayPayload::default())),
+            step(3, MkAction::EndIf),
+        ]);
+        let mut document = MkMacroDocument { macros: vec![unsafe_target.clone(), structured], ..Default::default() };
+        assert!(PreparedExplicitRun::required_debug_kind_for_subset(
+            &document, 701, &MkInvocationSubset::From(1),
+        ).is_err());
+        assert!(PreparedExplicitRun::required_debug_kind_for_subset(
+            &document, 701, &MkInvocationSubset::Selected(vec![999]),
+        ).is_err());
+        assert!(PreparedExplicitRun::required_debug_kind_for_subset(
+            &document, 702, &MkInvocationSubset::From(2),
+        ).is_err());
+        document.macros[0].steps[1].enabled = false;
+        assert!(PreparedExplicitRun::check_debug_subset_draft(
+            &document, 701, &MkInvocationSubset::Selected(vec![2]),
+        ).is_err());
     }
 
     #[test]

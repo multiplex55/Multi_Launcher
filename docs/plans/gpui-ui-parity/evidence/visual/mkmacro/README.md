@@ -507,3 +507,17 @@ GPUI retained the completed snapshot through [Dock](gpui/debug-docked.jpg) and [
 ### Targeted Debug stock reference
 
 Selecting the Delay row enables [both targeted commands](egui/debug-targeted-menu.jpg). [From Here](egui/debug-targeted-from.jpg) and [Selected](egui/debug-targeted-selected.jpg) each pause on authored step #2, the first step of the filtered plan. The earlier Set Variable does not execute. [Selected completion](egui/debug-targeted-selected-completed.jpg) retains no score. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-targeted-debug-stock-reference)
+
+The four-step fixture distinguishes the ignored earlier breakpoint from the final one. On the same stable artifact, [stock From Here](egui/debug-targeted-suffix.jpg) ran authored rows 3–4, paused at plan step 2/2 and showed score 42. The [GPUI baseline](gpui/debug-targeted-baseline.jpg) left both targeted commands disabled with the same authored row selected.
+
+The separate dirty fixture began with both steps enabled. Disabling Set Variable left the [draft unsaved](egui/debug-targeted-dirty.jpg). [Row-context Debug From Here](egui/debug-targeted-dirty-menu.jpg) on Delay saved that edit and [paused at authored step 2](egui/debug-targeted-dirty-paused.jpg) before executing it.
+
+### Targeted Debug and inspector reconciliation
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Dirty row-context menu | [Capture](egui/debug-targeted-dirty-menu.jpg) | [Capture](gpui/debug-targeted-dirty-menu.jpg) |
+| Autosaved draft paused on Delay | [Capture](egui/debug-targeted-dirty-paused.jpg) | [Capture](gpui/debug-targeted-dirty-paused.jpg) |
+| From Here on the four-step fixture | [Capture](egui/debug-targeted-suffix.jpg) | [Final variables](gpui/debug-targeted-final-vars.jpg) |
+
+The GPUI toolbar [enables both target commands](gpui/debug-targeted-menu.jpg) for the selected row. [Debug Selected](gpui/debug-targeted-selected.jpg) pauses on only the chosen breakpoint. The [unsaved GPUI draft](gpui/debug-targeted-dirty.jpg) becomes a [retained completion](gpui/debug-targeted-dirty-completed.jpg) with the same saved bytes as stock. The [structured marker refusal](gpui/debug-targeted-structured-refused.jpg) remains visible. The first candidate showed a [clipped type](gpui/debug-targeted-suffix-vars.jpg) at the [correct breakpoint](gpui/debug-targeted-suffix.jpg). The final candidate shows complete types with [both groups open](gpui/debug-targeted-final-builtin.jpg), and retains them [after Resume](gpui/debug-targeted-final-retained.jpg). Toolbar density, pause ordinal text and row status icons remain different. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-targeted-debug-stock-reference)

@@ -6,7 +6,7 @@ use multi_launcher::mkmacro::editor_mutation::{
 };
 use multi_launcher::mkmacro::runtime::RuntimeState;
 use multi_launcher::mkmacro::editor_mutation::{delete_block, unwrap_block};
-use multi_launcher::mkmacro::{MkBlockKind, StructuralBlock, analyze_structure};
+use multi_launcher::mkmacro::{MkBlockKind, MkInvocationSubset, StructuralBlock, analyze_structure};
 use std::collections::BTreeSet;
 
 pub(super) mod marker_menu;
@@ -982,6 +982,16 @@ pub(super) fn finish_step_clipboard_edit(
                     view.step_selection_epoch = Arc::new(());
                     let steps = &view.selected()?.steps;
                     let selected = &view.step_selection.ids;
+                    let debug_subset = MkInvocationSubset::From(receipt.key.1);
+                    let debug_support = if view.dirty(cx) {
+                        multi_launcher::mkmacro::runtime::PreparedExplicitRun::classify_debug_subset_draft(
+                            &view.draft, receipt.key.0, &debug_subset,
+                        )
+                    } else {
+                        multi_launcher::mkmacro::runtime::PreparedExplicitRun::required_debug_kind_for_subset(
+                            &view.draft, receipt.key.0, &debug_subset,
+                        )
+                    };
                     Some((
                         view.step_selection_epoch.clone(),
                         command_availability(RowCommand::Edit, steps, index, selected),
@@ -996,11 +1006,15 @@ pub(super) fn finish_step_clipboard_edit(
                         command_availability(RowCommand::MoveDown, steps, index, selected),
                         view.draft.revision().clone(),
                         view.step_clipboard.epoch.clone(),
+                        view.baseline.is_some()
+                            && view.active_run(cx).is_none()
+                            && view.selected().is_some_and(|item| item.enabled)
+                            && debug_support.is_ok(),
                     ))
                 })
                 .ok()
                 .flatten();
-            let Some((epoch, edit, breakpoint, toggle_label, toggle, move_up, move_down, revision, clipboard_epoch)) = admitted else {
+            let Some((epoch, edit, breakpoint, toggle_label, toggle, move_up, move_down, revision, clipboard_epoch, debug_from)) = admitted else {
                 return menu;
             };
             for (label, command, enabled, separator_before) in [
@@ -1032,6 +1046,10 @@ pub(super) fn finish_step_clipboard_edit(
                 let revision = revision.clone();
                 let clipboard_epoch = clipboard_epoch.clone();
                 let popup_focus = popup_focus.clone();
+                let debug_epoch = epoch.clone();
+                let debug_owner = owner.clone();
+                let debug_receipt = receipt.clone();
+                let debug_popup_focus = popup_focus.clone();
                 menu = menu.item(PopupMenuItem::new(label).disabled(!enabled).on_click(
                     move |_, window, app| {
                         let _ = owner.update(app, |view, cx| {
@@ -1046,6 +1064,37 @@ pub(super) fn finish_step_clipboard_edit(
                         });
                     },
                 ));
+                if label == "Edit" {
+                    menu = menu.item(PopupMenuItem::new("Debug From Here")
+                        .disabled(!debug_from)
+                        .on_click(move |_, window, app| {
+                            let _ = debug_owner.update(app, |view, cx| {
+                                let subset = MkInvocationSubset::From(debug_receipt.key.1);
+                                let debug_support = if view.dirty(cx) {
+                                    multi_launcher::mkmacro::runtime::PreparedExplicitRun::classify_debug_subset_draft(
+                                        &view.draft, debug_receipt.key.0, &subset,
+                                    )
+                                } else {
+                                    multi_launcher::mkmacro::runtime::PreparedExplicitRun::required_debug_kind_for_subset(
+                                        &view.draft, debug_receipt.key.0, &subset,
+                                    )
+                                };
+                                let current = window.is_window_active()
+                                    && (view.step_table_focus.is_focused(window)
+                                        || debug_popup_focus.contains_focused(window, cx))
+                                    && Arc::ptr_eq(&debug_epoch, &view.step_selection_epoch)
+                                    && view.admitted_row(&debug_receipt, window, cx).is_some()
+                                    && view.baseline.is_some()
+                                    && view.active_run(cx).is_none()
+                                    && view.selected().is_some_and(|item| item.enabled)
+                                    && debug_support.is_ok();
+                                if current {
+                                    view.start_debug_run_subset(subset, window, cx);
+                                }
+                                current
+                            });
+                        }));
+                }
             }
             menu
         })

@@ -65,8 +65,11 @@ struct DebugRunMenuReceipt {
     host: AnyWindowHandle,
     field_host: WindowId,
     selected: Option<u64>,
+    selected_steps: std::collections::BTreeSet<u64>,
     revision: Arc<()>,
+    selection: Arc<()>,
     eligible_when_rendered: bool,
+    whole_debug_supported: bool,
     menu_epoch: Rc<Cell<u64>>,
 }
 
@@ -77,8 +80,10 @@ impl DebugRunMenuReceipt {
         window: &mut Window,
         cx: &mut App,
         opening: Option<u64>,
+        subset: &MkInvocationSubset,
     ) -> bool {
         self.eligible_when_rendered
+            && (*subset != MkInvocationSubset::Whole || self.whole_debug_supported)
             && opening.is_none_or(|opening| self.menu_epoch.get() == opening)
             && view.live(&self.mount, window)
             && view.host == self.host
@@ -91,13 +96,20 @@ impl DebugRunMenuReceipt {
             && view.authoring_confirmation.is_none()
             && view.folder_operation.is_none()
             && view.selected == self.selected
+            && view.step_selection.ids == self.selected_steps
+            && Arc::ptr_eq(&view.step_selection_epoch, &self.selection)
             && Arc::ptr_eq(view.draft.revision(), &self.revision)
             && view.authoring_unblocked(cx)
             && view.baseline.is_some()
             && view.rows_valid(cx)
             && view.selected().is_some_and(|item| item.enabled)
             && self.selected.is_some_and(|id| {
-                PreparedExplicitRun::required_debug_kind(&view.draft, id).is_ok()
+                let supported = if view.dirty(cx) {
+                    PreparedExplicitRun::classify_debug_subset_draft(&view.draft, id, subset)
+                } else {
+                    PreparedExplicitRun::required_debug_kind_for_subset(&view.draft, id, subset)
+                };
+                supported.is_ok()
             })
             && view.active_run(cx).is_none()
     }
@@ -107,6 +119,7 @@ struct DebugRunMenuCommand {
     receipt: DebugRunMenuReceipt,
     menu_focus: FocusHandle,
     opening: u64,
+    subset: MkInvocationSubset,
 }
 
 impl DebugRunMenuCommand {
@@ -120,7 +133,7 @@ impl DebugRunMenuCommand {
             .receipt
             .owner
             .update(app, |view, cx| {
-                if !self.receipt.current(view, window, cx, Some(self.opening)) {
+                if !self.receipt.current(view, window, cx, Some(self.opening), &self.subset) {
                     return false;
                 }
                 let contexts = window.context_stack();
@@ -133,8 +146,8 @@ impl DebugRunMenuCommand {
                 {
                     return false;
                 }
-                if self.receipt.current(view, window, cx, Some(self.opening)) {
-                    view.start_debug_run(window, cx);
+                if self.receipt.current(view, window, cx, Some(self.opening), &self.subset) {
+                    view.start_debug_run_subset(self.subset.clone(), window, cx);
                 }
                 false
             })
@@ -164,13 +177,70 @@ pub(super) struct MarkerPreflight {
     pub(super) store: Arc<MkMacroStore>,
     pub(super) macro_id: u64,
     pub(super) step_id: u64,
-    pub(super) position: usize,
+    pub(super) command: MarkerRunFrom,
+    pub(super) subset: MkInvocationSubset,
+    subset_positions: StepSubsetPositions,
+    selected_steps: std::collections::BTreeSet<u64>,
+    marker_refusal_check: bool,
     pub(super) revision: Arc<()>,
     pub(super) selection: Arc<()>,
     pub(super) operation: Arc<()>,
     pub(super) diagnostics_operation: Arc<()>,
     pub(super) root_failure: Option<String>,
     pub(super) canonical_document: Option<Arc<MkMacroDocument>>,
+    debug_permit: Option<Arc<EffectPermit>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StepSubsetPositions {
+    Whole,
+    From(usize),
+    Selected(Vec<usize>),
+}
+
+fn capture_step_subset_positions(
+    document: &MkMacroDocument,
+    macro_id: u64,
+    subset: &MkInvocationSubset,
+) -> Result<StepSubsetPositions, String> {
+    let item = document.macros.iter().find(|item| item.id == macro_id)
+        .ok_or_else(|| "Selected macro no longer exists".to_owned())?;
+    match subset {
+        MkInvocationSubset::Whole => Ok(StepSubsetPositions::Whole),
+        MkInvocationSubset::From(step_id) => item.steps.iter().position(|step| step.id == *step_id)
+            .map(StepSubsetPositions::From)
+            .ok_or_else(|| "Selected step no longer exists".to_owned()),
+        MkInvocationSubset::Selected(ids) => {
+            if ids.is_empty() { return Err("Select at least one step".to_owned()); }
+            let mut wanted: std::collections::HashSet<_> = ids.iter().copied().collect();
+            let positions = item.steps.iter().enumerate().filter_map(|(position, step)| {
+                wanted.remove(&step.id).then_some(position)
+            }).collect::<Vec<_>>();
+            if !wanted.is_empty() { return Err("Selected step no longer exists".to_owned()); }
+            if positions.is_empty() { return Err("Select at least one step".to_owned()); }
+            Ok(StepSubsetPositions::Selected(positions))
+        }
+    }
+}
+
+fn remap_step_subset_positions(
+    document: &MkMacroDocument,
+    macro_id: u64,
+    positions: &StepSubsetPositions,
+) -> Result<MkInvocationSubset, String> {
+    let item = document.macros.iter().find(|item| item.id == macro_id)
+        .ok_or_else(|| "Selected macro no longer exists after save".to_owned())?;
+    let step_id = |position: usize| item.steps.get(position).map(|step| step.id)
+        .ok_or_else(|| "Selected step no longer exists after save".to_owned());
+    match positions {
+        StepSubsetPositions::Whole => Ok(MkInvocationSubset::Whole),
+        StepSubsetPositions::From(position) => Ok(MkInvocationSubset::From(step_id(*position)?)),
+        StepSubsetPositions::Selected(positions) => {
+            let ids = positions.iter().map(|position| step_id(*position)).collect::<Result<Vec<_>, _>>()?;
+            if ids.is_empty() { return Err("Select at least one step".to_owned()); }
+            Ok(MkInvocationSubset::Selected(ids))
+        }
+    }
 }
 
 impl MarkerPreflight {
@@ -195,12 +265,14 @@ impl MarkerPreflight {
             && view.folder_operation.is_none()
             && !view.child_blocks_manager(cx)
             && view.selected == Some(self.macro_id)
+            && view.step_selection.ids == self.selected_steps
             && Arc::ptr_eq(view.draft.revision(), &self.revision)
             && Arc::ptr_eq(&view.step_selection_epoch, &self.selection)
             && view
                 .store
                 .as_ref()
                 .is_some_and(|store| Arc::ptr_eq(store, &self.store))
+            && (self.command != MarkerRunFrom::Debug || self.debug_permit.is_some())
             && self.canonical_document.as_ref().is_none_or(|expected| {
                 view.baseline
                     .as_ref()
@@ -212,27 +284,17 @@ impl MarkerPreflight {
         &mut self,
         document: &Arc<MkMacroDocument>,
     ) -> Result<(), String> {
-        self.step_id = remap_saved_step_id(document, self.macro_id, self.position)?;
+        self.subset = remap_step_subset_positions(
+            document,
+            self.macro_id,
+            &self.subset_positions,
+        )?;
+        if let MkInvocationSubset::From(step_id) = &self.subset {
+            self.step_id = *step_id;
+        }
         self.canonical_document = Some(document.clone());
         Ok(())
     }
-}
-
-fn remap_saved_step_id(
-    document: &MkMacroDocument,
-    macro_id: u64,
-    position: usize,
-) -> Result<u64, String> {
-    let macro_item = document
-        .macros
-        .iter()
-        .find(|item| item.id == macro_id)
-        .ok_or_else(|| "Selected macro no longer exists after save".to_owned())?;
-    macro_item
-        .steps
-        .get(position)
-        .map(|step| step.id)
-        .ok_or_else(|| "Selected step no longer exists after save".to_owned())
 }
 
 fn marker_target(
@@ -249,6 +311,23 @@ fn marker_target(
         .iter()
         .position(|step| step.id == step_id)
         .map(|position| (step_id, position))
+}
+
+fn selected_step_subset(
+    item: Option<&MkMacro>,
+    selected: &std::collections::BTreeSet<u64>,
+) -> Option<MkInvocationSubset> {
+    if selected.is_empty() { return None; }
+    let item = item?;
+    let mut wanted: std::collections::HashSet<_> = selected.iter().copied().collect();
+    let ids = item.steps.iter().filter_map(|step| {
+        wanted.remove(&step.id).then_some(step.id)
+    }).collect::<Vec<_>>();
+    (wanted.is_empty() && !ids.is_empty()).then_some(MkInvocationSubset::Selected(ids))
+}
+
+fn toolbar_from_subset(selected: &std::collections::BTreeSet<u64>) -> Option<MkInvocationSubset> {
+    selected.iter().next().copied().map(MkInvocationSubset::From)
 }
 
 fn check_marker_subset(
@@ -275,6 +354,11 @@ fn check_marker_subset(
         &MkInvocationSubset::From(step_id),
     )
     .map_err(|error| error.to_string())
+}
+
+enum MarkerSubsetCheck {
+    RunFrom(Result<(), String>),
+    Debug(PreparedExplicitRun),
 }
 
 impl Owner {
@@ -432,6 +516,16 @@ impl Manager {
         let Some(store) = self.store.clone() else {
             return;
         };
+        let debug_permit = if command == MarkerRunFrom::Debug {
+            let Some(permit) = self.admission.admit() else {
+                self.status = Some("The macro editor is closing".into());
+                cx.notify();
+                return;
+            };
+            Some(Arc::new(permit))
+        } else {
+            None
+        };
         let operation = Arc::new(());
         self.pending = Some(operation.clone());
         self.status = None;
@@ -443,13 +537,95 @@ impl Manager {
                 store,
                 macro_id,
                 step_id,
-                position,
+                command,
+                subset: MkInvocationSubset::From(step_id),
+                subset_positions: StepSubsetPositions::From(position),
+                selected_steps: self.step_selection.ids.clone(),
+                marker_refusal_check: true,
                 revision,
                 selection,
                 operation,
                 diagnostics_operation: Arc::new(()),
                 root_failure: None,
                 canonical_document: None,
+                debug_permit,
+            },
+            cx,
+        );
+    }
+
+    fn begin_debug_subset_preflight(
+        &mut self,
+        subset: MkInvocationSubset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.authoring_unblocked(cx)
+            || !self.rows_valid(cx)
+            || !self.live(&self.mount, window)
+            || self.field_host != window.window_handle().window_id()
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || window.has_active_prompt()
+            || self.close_prompt
+            || self.authoring_confirmation.is_some()
+            || self.folder_operation.is_some()
+            || self.child_blocks_manager(cx)
+        {
+            return;
+        }
+        let (Some(macro_id), Some(store), Some(item)) =
+            (self.selected, self.store.clone(), self.selected())
+        else {
+            return;
+        };
+        if !item.enabled {
+            self.status = Some("The selected macro is disabled".into());
+            cx.notify();
+            return;
+        }
+        let subset_positions = match capture_step_subset_positions(&self.draft, macro_id, &subset) {
+            Ok(StepSubsetPositions::Whole) => return,
+            Ok(positions) => positions,
+            Err(reason) => {
+                self.status = Some(reason);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(permit) = self.admission.admit() else {
+            self.status = Some("The macro editor is closing".into());
+            cx.notify();
+            return;
+        };
+        let step_id = match &subset {
+            MkInvocationSubset::From(step_id) => *step_id,
+            MkInvocationSubset::Selected(ids) => ids.first().copied().unwrap_or_default(),
+            MkInvocationSubset::Whole => 0,
+        };
+        let operation = Arc::new(());
+        self.pending = Some(operation.clone());
+        self.status = None;
+        self.launch_marker_preflight(
+            MarkerPreflight {
+                mount: self.mount.clone(),
+                host: window.window_handle(),
+                field_host: self.field_host,
+                store,
+                macro_id,
+                step_id,
+                command: MarkerRunFrom::Debug,
+                subset,
+                subset_positions,
+                selected_steps: self.step_selection.ids.clone(),
+                marker_refusal_check: false,
+                revision: self.draft.revision().clone(),
+                selection: self.step_selection_epoch.clone(),
+                operation,
+                diagnostics_operation: Arc::new(()),
+                root_failure: None,
+                canonical_document: None,
+                debug_permit: Some(Arc::new(permit)),
             },
             cx,
         );
@@ -572,7 +748,12 @@ impl Manager {
         let store = request.store.clone();
         let macro_id = request.macro_id;
         let step_id = request.step_id;
+        let command = request.command;
+        let subset = request.subset.clone();
+        let marker_refusal_check = request.marker_refusal_check;
         let host = request.host;
+        let operation = request.operation.clone();
+        let diagnostics_operation = request.diagnostics_operation.clone();
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
@@ -583,8 +764,26 @@ impl Manager {
                         anyhow::bail!("The saved macro document changed before Run. Review it and try again.");
                     }
                     let document = baseline.document().clone();
-                    let subset = check_marker_subset(&document, macro_id, step_id);
-                    Ok::<_, anyhow::Error>((document, subset))
+                    let check = match command {
+                        MarkerRunFrom::Run => MarkerSubsetCheck::RunFrom(
+                            check_marker_subset(&document, macro_id, step_id),
+                        ),
+                        MarkerRunFrom::Debug => {
+                            if marker_refusal_check
+                                && let MkInvocationSubset::From(step_id) = &subset
+                            {
+                                check_marker_subset(&document, macro_id, *step_id)
+                                    .map_err(anyhow::Error::msg)?;
+                            }
+                            MarkerSubsetCheck::Debug(PreparedExplicitRun::compile_debug_subset(
+                                &baseline,
+                                macro_id,
+                                &subset,
+                            )
+                            .map_err(|error| anyhow::Error::msg(error.to_string()))?)
+                        }
+                    };
+                    Ok::<_, anyhow::Error>((document, check))
                 })
                 .await;
             let Some(entity) = view.upgrade() else {
@@ -607,19 +806,20 @@ impl Manager {
                 }
                 match result {
                     Err(error) => view.fail_marker_preflight(&request, error.to_string(), cx),
-                    Ok((_document, Err(reason))) => {
+                    Ok((_document, MarkerSubsetCheck::RunFrom(Err(reason)))) => {
                         view.fail_marker_preflight(&request, reason, cx)
                     }
-                    Ok((_document, Ok(()))) => view.fail_marker_preflight(
+                    Ok((_document, MarkerSubsetCheck::RunFrom(Ok(())))) => view.fail_marker_preflight(
                         &request,
                         "Run From did not produce the expected structured-plan refusal",
                         cx,
                     ),
+                    Ok((_document, MarkerSubsetCheck::Debug(prepared))) => {
+                        view.start_prepared_marker_debug(request, prepared, window, cx)
+                    }
                 }
             });
             if completion.is_err() {
-                let operation = request.operation.clone();
-                let diagnostics_operation = request.diagnostics_operation.clone();
                 let _ = entity.update(cx, |view, cx| {
                     view.abandon_marker_preflight(
                         &operation,
@@ -631,6 +831,42 @@ impl Manager {
         })
         .detach();
         cx.notify();
+    }
+
+    fn start_prepared_marker_debug(
+        &mut self,
+        request: MarkerPreflight,
+        prepared: PreparedExplicitRun,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !request.source_current(self, window, cx)
+            || self.marker_playback_block_reason(request.root_failure.as_deref(), cx).is_some()
+            || request.debug_permit.is_none()
+        {
+            self.fail_marker_preflight(&request, "The macro editor changed before Debug", cx);
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            self.fail_marker_preflight(&request, "The macro runtime is unavailable", cx);
+            return;
+        };
+        let store = request.store.clone();
+        let outcome = root.update(cx, move |root, cx| {
+            let lifetime = root.mkmacro_playback.lifetime.clone();
+            lifetime.get_or_init(|| Arc::new(MacroRuntime::new(store, Backends::unsupported())));
+            let run = root.mkmacro_playback.start(prepared, None)?;
+            root.poll_mkmacro_run(run, cx);
+            Ok::<_, anyhow::Error>(())
+        });
+        match outcome {
+            Ok(()) => {
+                self.pending = None;
+                self.status = None;
+                cx.notify();
+            }
+            Err(error) => self.fail_marker_preflight(&request, error.to_string(), cx),
+        }
     }
 
     pub(super) fn stop_button(&self, active: Option<u64>, cx: &mut Context<Self>) -> Button {
@@ -723,11 +959,19 @@ impl Manager {
     }
 
     pub(super) fn start_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_run_mode(false, window, cx);
+        self.start_run_mode(false, MkInvocationSubset::Whole, window, cx);
     }
 
     pub(super) fn start_debug_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_run_mode(true, window, cx);
+        self.start_run_mode(true, MkInvocationSubset::Whole, window, cx);
+    }
+
+    pub(super) fn start_debug_run_subset(&mut self, subset: MkInvocationSubset, window: &mut Window, cx: &mut Context<Self>) {
+        if subset == MkInvocationSubset::Whole {
+            self.start_debug_run(window, cx);
+        } else {
+            self.begin_debug_subset_preflight(subset, window, cx);
+        }
     }
 
     pub(super) fn debug_menu_button(
@@ -742,16 +986,20 @@ impl Manager {
             host: self.host,
             field_host: self.field_host,
             selected: self.selected,
+            selected_steps: self.step_selection.ids.clone(),
             revision: self.draft.revision().clone(),
-            eligible_when_rendered: debug_supported
-                && self.authoring_unblocked(cx)
+            selection: self.step_selection_epoch.clone(),
+            eligible_when_rendered: self.authoring_unblocked(cx)
                 && self.baseline.is_some()
                 && self.rows_valid(cx)
                 && self.selected().is_some_and(|item| item.enabled)
                 && self.active_run(cx).is_none(),
+            whole_debug_supported: debug_supported,
             menu_epoch: self.debug_menu_epoch.clone(),
         };
         let menu_epoch = self.debug_menu_epoch.clone();
+        let from_subset = toolbar_from_subset(&receipt.selected_steps);
+        let selected_subset = selected_step_subset(self.selected(), &receipt.selected_steps);
         let disabled = trigger_disabled
             || self.busy()
             || self.fenced()
@@ -765,11 +1013,12 @@ impl Manager {
                 let opening = menu_epoch.get().wrapping_add(1);
                 menu_epoch.set(opening);
                 let menu_focus = menu.focus_handle(app);
+                let whole_subset = MkInvocationSubset::Whole;
                 let debug_run_enabled = receipt
                     .owner
                     .upgrade()
                     .is_some_and(|owner| owner.update(app, |view, cx| {
-                        receipt.current(view, window, cx, None)
+                        receipt.current(view, window, cx, None, &whole_subset)
                     }));
                 let debug_receipt = receipt.clone();
                 let debug_menu_focus = menu_focus.clone();
@@ -780,17 +1029,60 @@ impl Manager {
                             receipt: debug_receipt.clone(),
                             menu_focus: debug_menu_focus.clone(),
                             opening,
+                            subset: MkInvocationSubset::Whole,
                         };
                         window.defer(app, move |window, app| command.deliver(2, window, app));
                     }));
                 menu = menu.separator();
-                menu = menu.item(PopupMenuItem::new("Debug From Here").disabled(true));
-                menu.item(PopupMenuItem::new("Debug Selected").disabled(true))
+                let from_subset = from_subset.clone();
+                let from_enabled = from_subset.as_ref().is_some_and(|subset| receipt
+                    .owner
+                    .upgrade()
+                    .is_some_and(|owner| owner.update(app, |view, cx| {
+                        receipt.current(view, window, cx, None, subset)
+                    })));
+                let from_receipt = receipt.clone();
+                let from_focus = menu_focus.clone();
+                menu = menu.item(PopupMenuItem::new("Debug From Here")
+                    .disabled(!from_enabled)
+                    .on_click(move |_, window, app| {
+                        if let Some(subset) = from_subset.clone() {
+                            let command = DebugRunMenuCommand {
+                                receipt: from_receipt.clone(),
+                                menu_focus: from_focus.clone(),
+                                opening,
+                                subset,
+                            };
+                            window.defer(app, move |window, app| command.deliver(2, window, app));
+                        }
+                    }));
+                let selected_subset = selected_subset.clone();
+                let selected_enabled = selected_subset.as_ref().is_some_and(|subset| receipt
+                    .owner
+                    .upgrade()
+                    .is_some_and(|owner| owner.update(app, |view, cx| {
+                        receipt.current(view, window, cx, None, subset)
+                    })));
+                let selected_receipt = receipt.clone();
+                let selected_focus = menu_focus.clone();
+                menu.item(PopupMenuItem::new("Debug Selected")
+                    .disabled(!selected_enabled)
+                    .on_click(move |_, window, app| {
+                        if let Some(subset) = selected_subset.clone() {
+                            let command = DebugRunMenuCommand {
+                                receipt: selected_receipt.clone(),
+                                menu_focus: selected_focus.clone(),
+                                opening,
+                                subset,
+                            };
+                            window.defer(app, move |window, app| command.deliver(2, window, app));
+                        }
+                    }))
             })
             .into_any_element()
     }
 
-    fn start_run_mode(&mut self, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_run_mode(&mut self, debug: bool, subset: MkInvocationSubset, window: &mut Window, cx: &mut Context<Self>) {
         if !self.authoring_unblocked(cx)
             || !self.rows_valid(cx)
             || self.selected().is_none_or(|item| !item.enabled)
@@ -812,8 +1104,17 @@ impl Manager {
             return;
         }
         self.sync_description_draft(cx);
+        let subset_positions = match capture_step_subset_positions(&self.draft, id, &subset) {
+            Ok(positions) => positions,
+            Err(reason) => { self.status = Some(reason); cx.notify(); return; }
+        };
+        let dirty = self.dirty(cx);
         let kind = match if debug {
-            PreparedExplicitRun::required_debug_kind(&self.draft, id)
+            if dirty {
+                PreparedExplicitRun::classify_debug_subset_draft(&self.draft, id, &subset)
+            } else {
+                PreparedExplicitRun::required_debug_kind_for_subset(&self.draft, id, &subset)
+            }
         } else {
             PreparedExplicitRun::required_kind(&self.draft, id)
         } {
@@ -851,7 +1152,6 @@ impl Manager {
             }
             Some(receipt)
         } else { None };
-        let dirty = self.dirty(cx);
         let Some(baseline) = self.baseline.take() else {
             return;
         };
@@ -864,6 +1164,7 @@ impl Manager {
         self.status = None;
         self.pending = Some(operation.clone());
         let worker_keyboard = keyboard.clone();
+        let worker_subset = subset.clone();
         cx.spawn(async move |view, cx| {
             let (baseline, saved, prepared) = cx.background_executor().spawn(async move {
                 let mut baseline = baseline;
@@ -871,7 +1172,7 @@ impl Manager {
                 let result = (|| -> anyhow::Result<PreparedExplicitRun> {
                     if dirty {
                         let checked_kind = if debug {
-                            PreparedExplicitRun::check_debug_draft(&draft, id)?
+                            PreparedExplicitRun::classify_debug_subset_draft(&draft, id, &worker_subset)?
                         } else {
                             PreparedExplicitRun::check_draft(&draft, id)?
                         };
@@ -885,8 +1186,11 @@ impl Manager {
                     } else {
                         anyhow::ensure!(store.authoring_baseline_is_current(&baseline)?, "The saved macro document changed before Run. Review it and try again.");
                     }
+                    let canonical_subset = remap_step_subset_positions(
+                        baseline.document(), id, &subset_positions,
+                    ).map_err(anyhow::Error::msg)?;
                     let prepared = if debug {
-                        PreparedExplicitRun::compile_debug(&baseline, id)?
+                        PreparedExplicitRun::compile_debug_subset(&baseline, id, &canonical_subset)?
                     } else {
                         PreparedExplicitRun::compile(&baseline, id)?
                     };
@@ -1125,8 +1429,68 @@ mod marker_preflight_tests {
         let canonical = saved.document();
         assert_ne!(canonical.macros[0].steps[0].id, canonical.macros[0].steps[1].id);
         assert_eq!(
-            remap_saved_step_id(canonical, macro_id, 1).unwrap(),
-            canonical.macros[0].steps[1].id
+            remap_step_subset_positions(canonical, macro_id, &StepSubsetPositions::From(1))
+                .unwrap(),
+            MkInvocationSubset::From(canonical.macros[0].steps[1].id)
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_debug_toolbar_uses_lowest_from_id_and_document_order_selection() {
+        let mut document = MkMacroDocument::default();
+        let macro_id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(
+            &mut document,
+            None,
+        )
+        .unwrap();
+        document.macros[0].steps = vec![
+            step(100, MkAction::Delay(Default::default())),
+            step(50, MkAction::Delay(Default::default())),
+            step(200, MkAction::Delay(Default::default())),
+        ];
+        let selection = std::collections::BTreeSet::from([50, 100]);
+        assert_eq!(toolbar_from_subset(&selection), Some(MkInvocationSubset::From(50)));
+        assert_eq!(
+            selected_step_subset(document.macros.iter().find(|item| item.id == macro_id), &selection),
+            Some(MkInvocationSubset::Selected(vec![100, 50])),
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_debug_subset_remaps_selected_rows_by_position_after_id_repair() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let mut document = MkMacroDocument::default();
+        let macro_id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(
+            &mut document,
+            None,
+        )
+        .unwrap();
+        document.macros[0].steps = vec![
+            step(7, MkAction::Delay(Default::default())),
+            step(7, MkAction::Delay(Default::default())),
+            step(8, MkAction::Delay(Default::default())),
+        ];
+        let before_save = capture_step_subset_positions(
+            &document,
+            macro_id,
+            &MkInvocationSubset::Selected(vec![8, 7]),
+        ).unwrap();
+        let baseline = store.authoring_baseline().unwrap();
+        let saved = store.save_authoring(&baseline, document).unwrap();
+        let canonical = saved.document();
+        assert_ne!(canonical.macros[0].steps[0].id, canonical.macros[0].steps[1].id);
+        assert_eq!(before_save, StepSubsetPositions::Selected(vec![0, 2]));
+        assert_eq!(
+            remap_step_subset_positions(canonical, macro_id, &before_save).unwrap(),
+            MkInvocationSubset::Selected(vec![
+                canonical.macros[0].steps[0].id,
+                canonical.macros[0].steps[2].id,
+            ]),
+        );
+        assert_eq!(
+            remap_step_subset_positions(canonical, macro_id, &StepSubsetPositions::From(2)).unwrap(),
+            MkInvocationSubset::From(canonical.macros[0].steps[2].id),
         );
     }
 }
