@@ -1,7 +1,7 @@
 //! Disposable native windows for launcher acceptance tests.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-const USAGE: &str = "multi_launcher_test_fixture [--input-witness] [--editable-witness] --window TITLE X Y WIDTH HEIGHT [--window TITLE X Y WIDTH HEIGHT ...]";
+const USAGE: &str = "multi_launcher_test_fixture [--input-witness] [--editable-witness | --editable-key-witness] --window TITLE X Y WIDTH HEIGHT [--window TITLE X Y WIDTH HEIGHT ...]";
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
@@ -19,6 +19,7 @@ fn main() -> anyhow::Result<()> {
     let mut windows = Vec::new();
     let mut input_witness = false;
     let mut editable_witness = false;
+    let mut editable_key_witness = false;
     while let Some(flag) = args.next() {
         if flag == "--input-witness" {
             ensure!(!input_witness, "Specify --input-witness only once");
@@ -28,6 +29,14 @@ fn main() -> anyhow::Result<()> {
         if flag == "--editable-witness" {
             ensure!(!editable_witness, "Specify --editable-witness only once");
             editable_witness = true;
+            continue;
+        }
+        if flag == "--editable-key-witness" {
+            ensure!(
+                !editable_key_witness,
+                "Specify --editable-key-witness only once"
+            );
+            editable_key_witness = true;
             continue;
         }
         ensure!(flag == "--window", "{USAGE}");
@@ -52,13 +61,15 @@ fn main() -> anyhow::Result<()> {
             height,
             input_witness: false,
             editable_witness: false,
+            editable_key_witness: false,
         });
     }
     ensure!(!windows.is_empty(), "{USAGE}");
-    if input_witness || editable_witness {
+    if input_witness || editable_witness || editable_key_witness {
         for window in &mut windows {
             window.input_witness = true;
-            window.editable_witness = editable_witness;
+            window.editable_witness = editable_witness || editable_key_witness;
+            window.editable_key_witness = editable_key_witness;
         }
     }
     native::run(windows)
@@ -102,7 +113,7 @@ mod native {
         static OPEN_WINDOWS: Cell<usize> = const { Cell::new(0) };
         static INPUT_WITNESSES: RefCell<HashMap<isize, InputWitness>> = RefCell::default();
         static ROOT_WINDOWS: RefCell<HashSet<isize>> = RefCell::default();
-        static EDIT_WITNESSES: RefCell<HashMap<isize, HWND>> = RefCell::default();
+        static EDIT_WITNESSES: RefCell<HashMap<isize, EditWitness>> = RefCell::default();
     }
 
     #[derive(Default)]
@@ -113,6 +124,21 @@ mod native {
         last_event: String,
     }
 
+    struct EditWitness {
+        hwnd: HWND,
+        observe_keys: bool,
+        keys: KeyWitness,
+    }
+
+    #[derive(Default)]
+    struct KeyWitness {
+        initial_key_downs: u64,
+        repeat_key_downs: u64,
+        key_ups: u64,
+        held_keys: HashSet<u32>,
+        last_key: Option<u32>,
+    }
+
     pub(super) struct WindowSpec {
         pub title: String,
         pub x: i32,
@@ -121,6 +147,7 @@ mod native {
         pub height: i32,
         pub input_witness: bool,
         pub editable_witness: bool,
+        pub editable_key_witness: bool,
     }
 
     fn draw_text(dc: windows::Win32::Graphics::Gdi::HDC, x: i32, y: i32, text: &str) {
@@ -166,12 +193,45 @@ mod native {
             &last_event
         };
         draw_text(dc, 16, 90, &format!("Last input: {last_event}"));
-        if EDIT_WITNESSES.with(|edits| edits.borrow().contains_key(&(hwnd.0 as isize))) {
+        let edit_witness = EDIT_WITNESSES.with(|edits| {
+            edits.borrow().get(&(hwnd.0 as isize)).map(|edit| {
+                (
+                    edit.observe_keys,
+                    edit.keys.initial_key_downs,
+                    edit.keys.repeat_key_downs,
+                    edit.keys.key_ups,
+                    edit.keys.last_key,
+                    edit.keys
+                        .last_key
+                        .is_some_and(|key| edit.keys.held_keys.contains(&key)),
+                )
+            })
+        });
+        if edit_witness.is_some() {
             draw_text(
                 dc,
                 16,
                 114,
                 "Editable witness: type here to confirm the exact focused Edit target",
+            );
+        }
+        if let Some((true, initial_downs, repeat_downs, key_ups, last_key, is_held)) = edit_witness
+        {
+            draw_text(
+                dc,
+                16,
+                174,
+                &format!(
+                    "Edit keys: {initial_downs} initial down, {repeat_downs} repeat, {key_ups} up"
+                ),
+            );
+            let last_key =
+                last_key.map_or_else(|| "none".to_owned(), |key| format!("VK 0x{key:02X}"));
+            draw_text(
+                dc,
+                16,
+                198,
+                &format!("Last Edit key: {last_key}; logically held: {is_held}"),
             );
         }
         let _ = unsafe { windows::Win32::Graphics::Gdi::EndPaint(hwnd, &paint) };
@@ -184,8 +244,8 @@ mod native {
         lparam: LPARAM,
     ) -> LRESULT {
         if message == WM_SETFOCUS
-            && let Some(edit) =
-                EDIT_WITNESSES.with(|edits| edits.borrow().get(&(hwnd.0 as isize)).copied())
+            && let Some(edit) = EDIT_WITNESSES
+                .with(|edits| edits.borrow().get(&(hwnd.0 as isize)).map(|edit| edit.hwnd))
         {
             unsafe {
                 let _ = SetFocus(edit);
@@ -264,6 +324,38 @@ mod native {
         unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
     }
 
+    fn observe_edit_key(message: &MSG) -> Option<HWND> {
+        if message.message != WM_KEYDOWN && message.message != WM_KEYUP {
+            return None;
+        }
+
+        EDIT_WITNESSES.with(|edits| {
+            let mut edits = edits.borrow_mut();
+            let (root, edit) = edits
+                .iter_mut()
+                .find(|(_, edit)| edit.hwnd == message.hwnd && edit.observe_keys)?;
+            let key = message.wParam.0 as u32;
+            edit.keys.last_key = Some(key);
+            if message.message == WM_KEYDOWN {
+                let lparam = message.lParam.0 as u32;
+                // Bit 30 distinguishes an initial down from an autorepeat.
+                if lparam & (1 << 30) == 0 {
+                    edit.keys.initial_key_downs = edit.keys.initial_key_downs.saturating_add(1);
+                } else {
+                    // The low word reports how many repeats this message represents.
+                    let repeats = u64::from(lparam as u16).max(1);
+                    edit.keys.repeat_key_downs = edit.keys.repeat_key_downs.saturating_add(repeats);
+                }
+                // Virtual-key codes are byte-sized, so this held-key set is bounded to 256.
+                edit.keys.held_keys.insert(key);
+            } else {
+                edit.keys.key_ups = edit.keys.key_ups.saturating_add(1);
+                edit.keys.held_keys.remove(&key);
+            }
+            Some(HWND(*root as *mut _))
+        })
+    }
+
     pub(super) fn run(windows: Vec<WindowSpec>) -> anyhow::Result<()> {
         let class_name = w!("MultiLauncherTestFixture");
         // All class and window calls stay on this thread. Win32 copies each
@@ -330,7 +422,14 @@ mod native {
                         None,
                     )?;
                     EDIT_WITNESSES.with(|edits| {
-                        edits.borrow_mut().insert(hwnd.0 as isize, edit);
+                        edits.borrow_mut().insert(
+                            hwnd.0 as isize,
+                            EditWitness {
+                                hwnd: edit,
+                                observe_keys: spec.editable_key_witness,
+                                keys: KeyWitness::default(),
+                            },
+                        );
                     });
                 }
                 OPEN_WINDOWS.with(|count| count.set(count.get() + 1));
@@ -344,6 +443,9 @@ mod native {
                     _ => {
                         let _ = TranslateMessage(&message);
                         DispatchMessageW(&message);
+                        if let Some(root) = observe_edit_key(&message) {
+                            let _ = InvalidateRect(root, None, BOOL(1));
+                        }
                     }
                 }
             }
