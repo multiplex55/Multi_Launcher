@@ -554,3 +554,12 @@ Apply inserted the 401 ms proposal after the captured second row even with no se
 The [corrected GPUI compact layout](gpui/recording-review-compact-corrected.jpg) shows all three tabs and wraps Cancel fully onto its own row. Cancel [advanced to review #2](gpui/recording-review-compact-second.jpg), then [retired the final native shell](gpui/recording-review-compact-exhausted.jpg) directly.
 
 The GPUI launcher-attached title Close also [advanced to the next review](gpui/recording-review-attached-second.jpg) and then [removed the exhausted pane](gpui/recording-review-attached-exhausted.jpg) without closing the launcher or the native Manager.
+
+## Delete an If block from Else
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Else context menu | [Capture](g19-if-delete-egui-menu.jpg) | [Capture](g19-if-delete-gpui-menu.jpg) |
+| Dirty draft with the outside witness selected | [Capture](g19-if-delete-egui-result.jpg) | [Capture](g19-if-delete-gpui-result.jpg) |
+
+[Replay receipt](../../../VALIDATION_LOG.md#mkmacro-if-marker-delete-block)

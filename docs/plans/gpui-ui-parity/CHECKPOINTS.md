@@ -3852,3 +3852,7 @@ The configured implementer delivered exact captured-target validation and genera
 ## G19 compact Recording Review and exact cancellation
 
 The configured presenter implementer reconciled the scrollable editing controls, pinned wrapping footer, dynamic title and final retirement. Independent review identified an attached title Close exhaustion path and nested root-borrow risk, both corrected before the native build. The final-source launcher compiled and replayed both attached title Close and 322 × 272 native footer Cancel through two FIFO entries. The remembered initial native Manager host still needs a queue-ingress correction. The GPUI Apply integration now owns that gate and the shared transaction wiring. Runtime effort and measured allowance were unverified. [Compact and fixed-anchor replay](VALIDATION_LOG.md#mkmacro-fixed-anchor-stock-replay)
+
+## G19 If marker Delete Block replay
+
+A fresh configured Luna Max implementer traced Delete Block from Else through the checked structural mutation and identified existing menu and deletion coverage. It found no source change necessary. Effective model and effort and measured allowance were unverified. Paired Windows replay confirmed the dirty draft, exact following-row selection and byte-identical Save. Both outside steps and the sibling macro were unchanged. The popup and manager density differences and broader G19 recording and runtime gates remain open. [Verification and captures](VALIDATION_LOG.md#mkmacro-if-marker-delete-block)
