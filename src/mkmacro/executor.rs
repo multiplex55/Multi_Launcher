@@ -251,6 +251,11 @@ pub trait InputBackend: Send + Sync {
     fn paired_key_press(&self, _key: &MkKey) -> Option<ExecResult> {
         None
     }
+    /// Only for checked plans that have preflighted every explicit Down/Up
+    /// as an adjacent zero-gap tap. Return the resolved VK already released.
+    fn paired_step_down(&self, _key: &MkKey) -> Option<ExecResult<u16>> {
+        None
+    }
     fn button_down(&self, button: MkMouseButton) -> ExecResult;
     fn button_up(&self, button: MkMouseButton) -> ExecResult;
     fn move_mouse(&self, point: MkPoint) -> ExecResult;
@@ -1445,6 +1450,8 @@ pub struct InputCleanupGuard {
     backend: Arc<dyn InputBackend>,
     keys: Vec<MkKey>,
     buttons: Vec<MkMouseButton>,
+    // A source-step receipt, never an owned hold. Stop must not release it again.
+    completed_tap: Option<u16>,
 }
 impl InputCleanupGuard {
     pub fn new(backend: Arc<dyn InputBackend>) -> Self {
@@ -1452,7 +1459,29 @@ impl InputCleanupGuard {
             backend,
             keys: vec![],
             buttons: vec![],
+            completed_tap: None,
         }
+    }
+    fn step_down(&mut self, key: &MkKey) -> ExecResult {
+        if self.completed_tap.is_some() {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                "Expected the matching Key Up before another Key Down."));
+        }
+        if let Some(result) = self.backend.paired_step_down(key) {
+            self.completed_tap = Some(result?);
+            return Ok(());
+        }
+        self.down_key(key)
+    }
+    fn step_up(&mut self, key: &MkKey) -> ExecResult {
+        if let Some(vk) = self.completed_tap.take() {
+            if super::input::checked_tap_key(key) != Some(vk) {
+                return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                    "Key Up did not match the completed editing key tap."));
+            }
+            return Ok(());
+        }
+        self.up_key(key)
     }
     fn down_key(&mut self, k: &MkKey) -> ExecResult {
         self.backend.key_down(k)?;
@@ -4763,8 +4792,8 @@ impl Executor {
                     .set_text(&text)
                     .map_err(|error| safe_clipboard_backend_error("write text", error))
             }
-            MkAction::KeyDown(k) => g.down_key(k),
-            MkAction::KeyUp(k) => g.up_key(k),
+            MkAction::KeyDown(k) => g.step_down(k),
+            MkAction::KeyUp(k) => g.step_up(k),
             MkAction::KeyPress(k) => {
                 if let Some(result) = self.backends.input.paired_key_press(k) {
                     result

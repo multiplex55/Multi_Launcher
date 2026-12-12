@@ -3910,3 +3910,7 @@ The configured Astra Medium worker connected the saved macro runtime to a visibl
 ## G19 runtime prompt
 
 The configured Astra Medium worker installed a retained native PromptInput window and connected it to the owned playback pair. Sol Low review found a synchronous native-close observer could reenter an already borrowed root during programmatic removal. The worker revoked and unsubscribed that exact observer before removal, and re-review cleared it. Six library tests, four launcher tests and paired native text propagation passed. GPUI proved Manager Stop with a taken request and prompt ownership after minimizing the root. Keep the hidden-root, failed mount and broader action profile cases open. [Windows replay](VALIDATION_LOG.md#g19-paired-runtime-prompt) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## G19 adjacent editing key pairs
+
+The configured Astra Medium worker preserved the two source steps while using the existing guarded tap path for matching zero-gap editing pairs. A silently removed Windows LL hook cannot certify ownership of an outstanding held key. Genuine holds stay gated. Sol Low review cleared the source and requested an actual selected-half test, which the worker added. Ten library and four launcher tests passed, and scoped Windows replay verified refusal, unchanged independent fixtures and portable stock readback. Continue the named MkMacro Search gap on the same watched store. [Windows guard](VALIDATION_LOG.md#g19-adjacent-editing-pairs-windows-guard) · [Windowing](DAILY_DRIVER_WINDOWING.md)

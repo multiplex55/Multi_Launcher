@@ -216,6 +216,18 @@ impl CheckedKeyboardInput {
 }
 
 impl<S: InputSink> CheckedKeyboardInput<S> {
+    #[cfg(test)]
+    pub(crate) fn with_test_sink(sink: S, current: KeyboardRunGuard, control: Arc<super::RunControl>) -> Self {
+        Self { backend: Win32InputBackend::with_sink(sink), current, control, keys_clear: |_| true }
+    }
+
+    fn checked_tap(&self, key: &MkKey) -> ExecResult<u16> {
+        let Some(vk) = checked_tap_key(key) else { return unsupported_checked_input(); };
+        self.check_submission(Some(vk))?;
+        self.backend.tap(key)?;
+        Ok(vk)
+    }
+
     fn check_submission(&self, key: Option<u16>) -> ExecResult {
         self.control.checkpoint()?;
         if !(self.current)() {
@@ -253,10 +265,11 @@ impl<S: InputSink> InputBackend for CheckedKeyboardInput<S> {
     fn scroll(&self, _: MkMouseScrollAxis, _: i32) -> ExecResult { unsupported_checked_input() }
 
     fn paired_key_press(&self, key: &MkKey) -> Option<ExecResult> {
-        Some(checked_tap_key(key).map_or_else(unsupported_checked_input, |vk| {
-            self.check_submission(Some(vk))?;
-            self.backend.tap(key)
-        }))
+        Some(self.checked_tap(key).map(drop))
+    }
+
+    fn paired_step_down(&self, key: &MkKey) -> Option<ExecResult<u16>> {
+        Some(self.checked_tap(key))
     }
 
     fn text(&self, payload: &MkTextPayload) -> ExecResult {

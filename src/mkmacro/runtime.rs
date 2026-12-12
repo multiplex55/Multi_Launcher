@@ -379,13 +379,50 @@ pub enum ExplicitRunKind { NoInput, Keyboard, LauncherQuery, Prompt }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExplicitRunMode { Run, Debug }
 
+/// A real hold could outlive the original foreground or overlap a new physical
+/// press. Only accept a pair that can be submitted in one checked tap, with no
+/// pacing or other enabled instruction between its two source boundaries.
+fn check_adjacent_key_pairs<'a>(
+    steps: impl Iterator<Item = &'a super::MkStep>,
+    random_delay_ms: u64,
+) -> ExecResult {
+    let invalid = |id: u64| {
+        ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+            "Key Down and Key Up require matching adjacent editing keys, one repetition, Stop on error, and no delay between them. Timed holds are unavailable.")
+            .context("step_id", id.to_string())
+    };
+    let mut enabled = steps.filter(|step| step.enabled);
+    while let Some(down) = enabled.next() {
+        let key = match &down.action {
+            super::MkAction::KeyDown(key) => key,
+            super::MkAction::KeyUp(_) => return Err(invalid(down.id)),
+            _ => continue,
+        };
+        let vk = super::input::checked_tap_key(key).ok_or_else(|| invalid(down.id))?;
+        if down.repeat != 1 || down.delay_after_ms != 0 || random_delay_ms != 0
+            || !matches!(down.on_error, super::MkErrorPolicy::Stop)
+        {
+            return Err(invalid(down.id));
+        }
+        let up = enabled.next().ok_or_else(|| invalid(down.id))?;
+        if up.repeat != 1 || !matches!(up.on_error, super::MkErrorPolicy::Stop)
+            || !matches!(&up.action, super::MkAction::KeyUp(key)
+                if super::input::checked_tap_key(key) == Some(vk))
+        {
+            return Err(invalid(up.id));
+        }
+    }
+    Ok(())
+}
+
 /// Shared Review and explicit-run subset. Saved-macro frontend capabilities
 /// are admitted separately and cannot share an exact keyboard destination.
 fn checked_step_kind(step: &super::MkStep, mode: ExplicitRunMode) -> ExecResult<ExplicitRunKind> {
     let keyboard = match (&mode, &step.action) {
         (_, super::MkAction::Delay(_) | super::MkAction::SetVariable { .. }) =>
             return Ok(ExplicitRunKind::NoInput),
-        (ExplicitRunMode::Run, super::MkAction::KeyPress(key)) =>
+        (ExplicitRunMode::Run, super::MkAction::KeyPress(key)
+            | super::MkAction::KeyDown(key) | super::MkAction::KeyUp(key)) =>
             super::input::checked_tap_key(key).is_some(),
         (ExplicitRunMode::Run, super::MkAction::Text(text)) => text.mode == super::MkTextMode::Type,
         _ => false,
@@ -394,7 +431,7 @@ fn checked_step_kind(step: &super::MkStep, mode: ExplicitRunMode) -> ExecResult<
         return Ok(ExplicitRunKind::Keyboard);
     }
     let message = match mode {
-        ExplicitRunMode::Run => "Run supports Delay, Set Variable, editing key taps and Text Type. Keyboard steps must stop on error.",
+        ExplicitRunMode::Run => "Run supports Delay, Set Variable, editing key taps (including adjacent Down/Up pairs) and Text Type. Keyboard steps must stop on error.",
         ExplicitRunMode::Debug => "Debug supports flat Delay and Set Variable steps.",
     };
     Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, message))
@@ -428,6 +465,9 @@ impl PreparedRecordingPreview {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
                 "Recording preview cannot accept parameters or outputs."));
         }
+        check_adjacent_key_pairs(
+            plan.instructions.iter().map(|row| row.step.as_ref()), plan.playback.random_delay_ms,
+        )?;
         let mut kind = ExplicitRunKind::NoInput;
         for instruction in plan.instructions.iter().filter(|row| row.step.enabled) {
             // Calls and control flow are refused here, so only this root can execute.
@@ -540,6 +580,9 @@ impl PreparedExplicitRun {
         };
         if !relevant_steps.iter().any(|step| step.enabled) {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run requires an enabled step and no parameters or outputs."));
+        }
+        if mode == ExplicitRunMode::Run {
+            check_adjacent_key_pairs(relevant_steps.iter().copied(), item.playback.random_delay_ms)?;
         }
         let mut kind = ExplicitRunKind::NoInput;
         for step in relevant_steps {
@@ -7831,6 +7874,124 @@ mod run_mode_tests {
         assert!(runtime.start_explicit(prepared, None, || true).is_err());
         assert!(runtime.shared.admission.lock().unwrap().is_none());
         assert!(backend.events().is_empty());
+    }
+
+    #[test]
+    fn checked_adjacent_key_pairs_keep_both_steps_and_release_only_once() {
+        use crate::mkmacro::input::{CheckedKeyboardInput, InputSink, RawInputEvent, KEYEVENTF_KEYUP_};
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<Vec<RawInputEvent>>>>);
+        impl InputSink for Sink {
+            fn send(&self, events: &[RawInputEvent]) -> Result<usize, String> {
+                self.0.lock().unwrap().push(events.to_vec());
+                Ok(events.len())
+            }
+        }
+        let mut up = step(43, MkAction::KeyUp(MkKey::Character("A".into())));
+        up.delay_after_ms = 1;
+        let mut skipped = step(42, MkAction::Delay(MkDelayPayload::default()));
+        skipped.enabled = false;
+        let item = test_macro(701, true, vec![
+            step(41, MkAction::KeyDown(MkKey::Character("a".into()))), skipped, up,
+        ]);
+        let (_dir, runtime, _guard, _backend) = runtime_with_effects(vec![item]);
+        let baseline = runtime.store.authoring_baseline().unwrap();
+        let saved = PreparedExplicitRun::compile(&baseline, 701).unwrap();
+        let review = PreparedRecordingPreview::compile(baseline.document(), 701).unwrap();
+        assert_eq!(saved.kind(), ExplicitRunKind::Keyboard);
+        assert_eq!(review.kind(), ExplicitRunKind::Keyboard);
+        assert!(PreparedExplicitRun::check_debug_draft(baseline.document(), 701).is_err());
+        for (program, stop, current) in [
+            (&saved.program, false, true), (&review.program, true, true), (&review.program, false, false),
+        ] {
+            let sink = Sink::default();
+            let control = Arc::new(RunControl::default());
+            control.reset();
+            let mut backends = Backends::unsupported();
+            backends.input = Arc::new(CheckedKeyboardInput::with_test_sink(
+                sink.clone(), Arc::new(move || current), control.clone(),
+            ));
+            let completed = Mutex::new(Vec::new());
+            let result = Executor::new(backends, control.clone()).execute_program(
+                program, &MkInvocationValues::new(), ExecutionOptions::normal(), &|_, event| {
+                    if let ExecutionEvent::StepFinished(id) = event {
+                        completed.lock().unwrap().push(id);
+                        if stop && id == 41 { control.stop(); }
+                    }
+                },
+            );
+            let calls = sink.0.lock().unwrap();
+            if !current {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, DiagnosticKind::InvalidTarget);
+                assert_eq!(error.context.get("origin_step_id").map(String::as_str), Some("41"));
+                assert!(calls.is_empty());
+                continue;
+            }
+            if stop {
+                assert_eq!(result.unwrap_err().kind, DiagnosticKind::Cancelled);
+                assert_eq!(*completed.lock().unwrap(), [41]);
+            } else {
+                result.unwrap();
+                assert_eq!(*completed.lock().unwrap(), [41, 43]);
+            }
+            assert_eq!(calls.len(), 1);
+            assert!(matches!(calls[0].as_slice(), [
+                RawInputEvent::Keyboard { vk: 0x41, flags: 0, .. },
+                RawInputEvent::Keyboard { vk: 0x41, flags: KEYEVENTF_KEYUP_, .. },
+            ]));
+        }
+    }
+
+    #[test]
+    fn checked_adjacent_key_pairs_reject_gaps_unbalanced_ranges_and_unsafe_suffixes() {
+        use crate::mkmacro::MkErrorPolicy;
+        let valid = test_macro(701, true, vec![
+            step(1, MkAction::Text(MkTextPayload { text: "prefix".into(), mode: MkTextMode::Type })),
+            step(2, MkAction::KeyDown(MkKey::Left)),
+            step(3, MkAction::KeyUp(MkKey::Left)),
+        ]);
+        let reject = |item: MkMacro| {
+            let document = MkMacroDocument { macros: vec![item], ..Default::default() };
+            assert!(PreparedExplicitRun::check_draft(&document, 701).is_err());
+            assert!(PreparedRecordingPreview::compile(&document, 701).is_err());
+        };
+        for index in [1, 2] {
+            let mut item = valid.clone();
+            item.steps[index].enabled = false;
+            reject(item);
+            let mut item = valid.clone();
+            item.steps[index].repeat = 2;
+            reject(item);
+            let mut item = valid.clone();
+            item.steps[index].on_error = MkErrorPolicy::Continue;
+            reject(item);
+        }
+        let mut item = valid.clone();
+        item.playback.random_delay_ms = 1;
+        reject(item);
+        let mut item = valid.clone();
+        item.steps[1].delay_after_ms = 1;
+        reject(item);
+        let mut item = valid.clone();
+        item.steps[2].action = MkAction::KeyUp(MkKey::Right);
+        reject(item);
+        let mut item = valid.clone();
+        item.steps[1].action = MkAction::KeyDown(MkKey::Control);
+        item.steps[2].action = MkAction::KeyUp(MkKey::Control);
+        reject(item);
+        for action in [
+            MkAction::KeyDown(MkKey::Left),
+            MkAction::KeyPress(MkKey::Left),
+            MkAction::Delay(MkDelayPayload::default()),
+        ] {
+            let mut item = valid.clone();
+            item.steps.insert(2, step(4, action));
+            reject(item);
+        }
+        let mut item = valid;
+        item.steps.push(step(4, MkAction::MouseDown(MkMouseButton::Left)));
+        reject(item);
     }
 
     #[test]

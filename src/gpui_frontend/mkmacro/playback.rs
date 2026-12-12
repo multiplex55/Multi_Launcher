@@ -1606,6 +1606,8 @@ mod marker_preflight_tests {
                 row(MkAction::KeyPress(MkKey::Character("a".into()))),
                 row(MkAction::MouseDown(MkMouseButton::Left)),
                 row(MkAction::Delay(Default::default())),
+                row(MkAction::KeyDown(MkKey::Character("a".into()))),
+                row(MkAction::KeyUp(MkKey::Character("A".into()))),
             ] },
             suggestions: Vec::new(),
             clipboard_observations: Vec::new(),
@@ -1616,10 +1618,14 @@ mod marker_preflight_tests {
             capture_duration: Duration::ZERO,
             raw_event_count: 0,
         });
+        let acquisitions = std::cell::Cell::new(0);
         let attempt = |review: &RecordingReviewSession, selected| {
             let plan = review.preview_plan(selected).unwrap();
             let preview = draft.recording_preview_document(target, &plan).unwrap();
-            start_review(&pair, &preview, macro_id, || anyhow::bail!("no keyboard origin"))
+            start_review(&pair, &preview, macro_id, || {
+                acquisitions.set(acquisitions.get() + 1);
+                anyhow::bail!("no keyboard origin")
+            })
                 .err().unwrap().to_string()
         };
         assert!(attempt(&review, false).contains("Run supports"));
@@ -1627,6 +1633,17 @@ mod marker_preflight_tests {
         assert_eq!(attempt(&review, true), "no keyboard origin");
         review.select(ReviewStepId(3), true, false);
         assert!(attempt(&review, true).contains("Run supports"));
+        assert_eq!(acquisitions.get(), 1);
+        // Project each half independently. Neither may consume the one-use
+        // origin, even though the complete adjacent pair is a checked tap.
+        for id in [4, 5] {
+            review.select(ReviewStepId(id), false, false);
+            assert!(attempt(&review, true).contains("Key Down and Key Up"));
+            assert_eq!(acquisitions.get(), 1);
+        }
+        review.select(ReviewStepId(4), true, false);
+        assert_eq!(attempt(&review, true), "no keyboard origin");
+        assert_eq!(acquisitions.get(), 2);
         assert_eq!(pair.playback().snapshot().state, RuntimeState::Idle);
         assert_eq!(*draft, document);
         shutdown(&lifetime).unwrap();
