@@ -1734,6 +1734,7 @@ fn floating_owner_has_focus(
         floating_workspace::FloatingWindowKey::HashGenerator
         | mkmacro::recording_review::FLOATING_KEY
         | floating_workspace::FloatingWindowKey::MkMacroWindowPicker
+        | floating_workspace::FloatingWindowKey::MkMacroRecordingAnnotation
         | floating_workspace::FloatingWindowKey::MkMacroStepSearch => false,
     }
 }

@@ -911,6 +911,9 @@ impl Manager {
     }
 
     fn history_recording_insert(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.attached_annotation_blocks_manager(cx) {
+            return;
+        }
         let result = if redo {
             self.draft.redo_recording_insert()
         } else {
@@ -1502,6 +1505,9 @@ impl Manager {
     }
 
     fn child_blocks_manager(&self, cx: &App) -> bool {
+        if self.attached_annotation_blocks_manager(cx) {
+            return true;
+        }
         match self.child {
             Child::None => false,
             Child::Catalog => !self.catalog.as_ref().is_some_and(|pane| {
@@ -1512,7 +1518,7 @@ impl Manager {
     }
 
     fn open_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.child != Child::None || self.preserves_numeric_text(cx) {
+        if self.child != Child::None || !self.authoring_unblocked(cx) || self.preserves_numeric_text(cx) {
             return;
         }
         let Some(macro_id) = self.selected else {
@@ -2825,7 +2831,7 @@ impl Manager {
     }
 
     #[inline(never)]
-    fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn toolbar(&self, record: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let scoped = self.child_blocks_manager(cx) || self.close_prompt;
         let recording_review_blocks_playback = self.recording_review_block_reason().is_some();
         let active = self.active_run(cx);
@@ -2871,7 +2877,7 @@ impl Manager {
             .child(self.button(
                 "mkmacro-add-action",
                 "+ Action",
-                self.child != Child::None || self.close_prompt || self.selected.is_none() || self.preserves_numeric_text(cx),
+                self.child != Child::None || scoped || self.selected.is_none() || self.preserves_numeric_text(cx),
                 cx,
                 |view, window, cx| view.open_catalog(window, cx),
             ))
@@ -2894,21 +2900,21 @@ impl Manager {
             .child(self.pause_button(active, active_state, cx))
             .child(self.resume_button(active, active_state, cx))
             .child(self.stop_button(active, cx))
-            .child(self.recording_controls.toolbar(self, cx))
             .child(self.button(
                 "mkmacro-undo-recording-insert",
                 "Undo Recording Insert",
-                !self.can_undo_recording_insert(),
+                scoped || !self.can_undo_recording_insert(),
                 cx,
                 |view, window, cx| view.undo_recording_insert(window, cx),
             ))
             .child(self.button(
                 "mkmacro-redo-recording-insert",
                 "Redo Recording Insert",
-                !self.can_redo_recording_insert(),
+                scoped || !self.can_redo_recording_insert(),
                 cx,
                 |view, window, cx| view.redo_recording_insert(window, cx),
             ))
+            .child(record)
             .into_any_element()
     }
 
@@ -2978,6 +2984,7 @@ impl Render for Manager {
             .as_deref()
             .is_some_and(|status| status.starts_with("Command failed:"));
         let unsaved = self.dirty(cx);
+        let (record, recording_strip) = self.recording_controls.toolbar(self, cx);
         let danger = cx.theme().danger;
         let warning = cx.theme().warning;
         let mount = self.mount.clone();
@@ -3065,12 +3072,13 @@ impl Render for Manager {
                     cx.stop_propagation();
                 }
             }))
-            .child(self.toolbar(cx))
+            .child(self.toolbar(record, cx))
             .children(unsaved.then(|| {
                 Label::new("Unsaved changes")
                     .id("mkmacro-unsaved-status")
                     .text_color(warning)
             }))
+            .children(recording_strip)
             .children(notice.map(|notice| {
                 let label = Label::new(notice);
                 let label = if command_failed {

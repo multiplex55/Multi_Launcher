@@ -1,4 +1,9 @@
 use super::*;
+use multi_launcher::gui::mkmacro_dialog::recorder_controller::{
+    RecordingControlState, decide_recording_controls,
+};
+
+mod annotation;
 use multi_launcher::mkmacro::{
     NormalizationConfig, PlaybackRecorderPair, RecorderRuntimeState, RecordingTarget, RuntimeState,
 };
@@ -9,6 +14,7 @@ use std::time::Duration;
 #[derive(Default)]
 pub(super) struct State {
     active: Option<ActiveRecording>,
+    annotation: Option<annotation::Session>,
     polling: bool,
     transition: Option<PendingTransition>,
     stop_request: Option<Arc<()>>,
@@ -25,6 +31,9 @@ enum TransitionKind {
     Starting,
     Pausing,
     Resuming,
+    Marking,
+    OpeningAnnotation,
+    FinishingAnnotation,
 }
 
 impl State {
@@ -53,14 +62,6 @@ struct StartReceipt {
     target: RecordingTarget,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Availability {
-    record: bool,
-    pause: bool,
-    resume: bool,
-    stop: bool,
-}
-
 fn availability(
     playback: RuntimeState,
     recorder: RecorderRuntimeState,
@@ -69,23 +70,17 @@ fn availability(
     modal_open: bool,
     stop_pending: bool,
     has_recording_id: bool,
-) -> Availability {
-    let playback_idle = !matches!(
+) -> RecordingControlState {
+    let mut controls = decide_recording_controls(
         playback,
-        RuntimeState::Running | RuntimeState::Paused | RuntimeState::Stopping
+        recorder,
+        has_target,
+        has_review,
+        modal_open,
     );
-    let active = matches!(recorder, RecorderRuntimeState::Recording | RecorderRuntimeState::Paused);
-    Availability {
-        record: playback_idle
-            && recorder == RecorderRuntimeState::Idle
-            && has_target
-            && !has_review
-            && !modal_open
-            && !stop_pending,
-        pause: recorder == RecorderRuntimeState::Recording && !modal_open,
-        resume: recorder == RecorderRuntimeState::Paused && !modal_open,
-        stop: active && has_recording_id && !stop_pending,
-    }
+    controls.record &= !stop_pending;
+    controls.stop &= has_recording_id && !stop_pending;
+    controls
 }
 
 fn recorder_pair(manager: &Manager) -> Option<Arc<PlaybackRecorderPair>> {
@@ -112,7 +107,8 @@ fn current_target(manager: &Manager) -> Option<RecordingTarget> {
 }
 
 fn modal_open(manager: &Manager, cx: &App) -> bool {
-    manager.action_editor.is_some()
+    manager.recording_controls.annotation.is_some()
+        || manager.action_editor.is_some()
         || manager.close_prompt
         || manager.authoring_confirmation.is_some()
         || manager.folder_operation.is_some()
@@ -128,7 +124,7 @@ fn review_pending(manager: &Manager) -> bool {
 
 fn stop_waits_for_control_ack(state: &State) -> bool {
     state.transition.as_ref().is_some_and(|transition| {
-        matches!(transition.kind, TransitionKind::Pausing | TransitionKind::Resuming)
+        !matches!(transition.kind, TransitionKind::Starting)
     })
 }
 
@@ -181,7 +177,11 @@ fn interaction_current(
 }
 
 impl State {
-    pub(super) fn toolbar(&self, manager: &Manager, cx: &mut Context<Manager>) -> AnyElement {
+    pub(super) fn toolbar(
+        &self,
+        manager: &Manager,
+        cx: &mut Context<Manager>,
+    ) -> (AnyElement, Option<AnyElement>) {
         let target = current_target(manager);
         let store = manager.store.clone();
         let (pair, snapshot, snapshot_current) = state_snapshot(manager);
@@ -229,6 +229,36 @@ impl State {
         let host = manager.host;
         let field_host = manager.field_host;
 
+        let metrics = appearance::current(cx).metrics;
+        let button = |id: &'static str, label: &'static str| {
+            Button::new(id)
+                .label(label)
+                .small()
+                .h(px(28.))
+                .tab_stop(true)
+        };
+        let mut record = button("mkmacro-record", "Record").disabled(!availability.record
+            || manager.busy()
+            || manager.fenced());
+        if let (Some(target), Some(store)) = (target, store) {
+            let receipt = StartReceipt {
+                mount: mount.clone(),
+                host,
+                field_host,
+                store,
+                selected: target.macro_id,
+                draft_revision: manager.draft.revision().clone(),
+                selection_epoch: manager.step_selection_epoch.clone(),
+                target,
+            };
+            record = record.on_click(cx.listener(move |view, _, window, cx| {
+                view.start_recording(receipt.clone(), window, cx);
+            }));
+        }
+        let status = multi_launcher::mkmacro::runtime::recording_status();
+        if recorder_state == RecorderRuntimeState::Idle && self.transition.is_none() && status.is_none() {
+            return (record.into_any_element(), None);
+        }
         let mut controls = div()
             .id("mkmacro-recording-controls")
             .role(Role::Group)
@@ -236,105 +266,36 @@ impl State {
             .flex()
             .items_center()
             .flex_wrap()
-            .gap_1();
+            .gap(px(metrics.item_spacing_x))
+            .text_size(px(metrics.body_text_size));
 
-        if recorder_state == RecorderRuntimeState::Idle || self.transition.is_some() {
-            if let (Some(target), Some(store)) = (target, store) {
-                let receipt = StartReceipt {
-                    mount: mount.clone(),
-                    host,
-                    field_host,
-                    store,
-                    selected: target.macro_id,
-                    draft_revision: manager.draft.revision().clone(),
-                    selection_epoch: manager.step_selection_epoch.clone(),
-                    target,
-                };
-                let command = receipt.clone();
-                controls = controls.child(
-                    Button::new("mkmacro-record")
-                        .label("Record")
-                        .small()
-                        .tab_stop(true)
-                        .disabled(
-                            !availability.record
-                                || manager.busy()
-                                || manager.fenced()
-                                || manager.authoring_confirmation.is_some()
-                                || manager.folder_operation.is_some(),
-                        )
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.start_recording(command.clone(), window, cx);
-                        })),
-                );
-            } else {
-                controls = controls.child(
-                    Button::new("mkmacro-record")
-                        .label("Record")
-                        .small()
-                        .tab_stop(true)
-                        .disabled(true),
-                );
-            }
-        }
-
-        if matches!(
-            recorder_state,
-            RecorderRuntimeState::Recording
-                | RecorderRuntimeState::Paused
-                | RecorderRuntimeState::Stopping
-        ) || stop_pending || self.transition.is_some()
-        {
-            if let Some(snapshot) = snapshot.as_ref() {
-                let state_label = if let Some(transition) = self.transition.as_ref() {
-                    match transition.kind {
-                        TransitionKind::Starting => "Starting recording…",
-                        TransitionKind::Pausing => "Pausing recording…",
-                        TransitionKind::Resuming => "Resuming recording…",
-                    }
-                } else if stop_pending || recorder_state == RecorderRuntimeState::Stopping {
-                    "Stopping for Review"
-                } else if recorder_state == RecorderRuntimeState::Paused {
-                    "Paused"
-                } else {
-                    "Recording"
-                };
+        if recorder_state != RecorderRuntimeState::Idle || self.transition.is_some() {
+            let state_label = match self.transition.as_ref().map(|pending| pending.kind) {
+                Some(TransitionKind::Starting) => "Starting recording…",
+                Some(TransitionKind::Pausing | TransitionKind::OpeningAnnotation) => "Pausing recording…",
+                Some(TransitionKind::Resuming) => "Resuming recording…",
+                _ if recorder_state == RecorderRuntimeState::Stopping => "Stopping",
+                _ if recorder_state == RecorderRuntimeState::Paused => "Paused",
+                _ => "Recording",
+            };
+            let label = snapshot.as_ref().map_or_else(|| state_label.to_owned(), |snapshot| {
                 let elapsed = snapshot.elapsed.as_secs();
+                format!(
+                    "{state_label}: {:02}:{:02} — {} raw events — ~{} actions",
+                    elapsed / 60,
+                    elapsed % 60,
+                    snapshot.raw_event_count,
+                    snapshot.estimated_action_count,
+                )
+            });
+            controls = controls
+                .child(div().size(px(7.)).rounded_full().bg(cx.theme().foreground))
+                .child(Label::new(label).id("mkmacro-recording-status").text_size(px(metrics.body_text_size)));
+            if let Some(snapshot) = snapshot.as_ref().filter(|snapshot| snapshot.dropped_event_count > 0) {
                 controls = controls.child(
-                    Label::new(format!(
-                        "{state_label} · {:02}:{:02} · {} events · ~{} actions",
-                        elapsed / 60,
-                        elapsed % 60,
-                        snapshot.raw_event_count,
-                        snapshot.estimated_action_count,
-                    ))
-                    .id("mkmacro-recording-status"),
-                );
-                if snapshot.dropped_event_count > 0 {
-                    controls = controls.child(
-                        Label::new(format!(
-                            "{} events dropped",
-                            snapshot.dropped_event_count
-                        ))
-                        .id("mkmacro-recording-dropped"),
-                    );
-                }
-            } else {
-                let state_label = if let Some(transition) = self.transition.as_ref() {
-                    match transition.kind {
-                        TransitionKind::Starting => "Starting recording…",
-                        TransitionKind::Pausing => "Pausing recording…",
-                        TransitionKind::Resuming => "Resuming recording…",
-                    }
-                } else if stop_pending || recorder_state == RecorderRuntimeState::Stopping {
-                    "Stopping for Review"
-                } else if recorder_state == RecorderRuntimeState::Paused {
-                    "Paused"
-                } else {
-                    "Recording"
-                };
-                controls = controls.child(
-                    Label::new(state_label).id("mkmacro-recording-status"),
+                    Label::new(format!("{} events dropped", snapshot.dropped_event_count))
+                        .id("mkmacro-recording-dropped")
+                        .text_color(cx.theme().warning),
                 );
             }
 
@@ -356,14 +317,13 @@ impl State {
             if let (Some(pair), Some((recording_id, captured_pause))) =
                 (pair.clone(), current_recording)
             {
-                if availability.pause && !manager.busy() && !manager.fenced() {
+                let blocked = manager.busy() || manager.fenced();
+                if recorder_state == RecorderRuntimeState::Recording {
                     let action_pair = pair.clone();
                     let action_mount = mount.clone();
                     controls = controls.child(
-                        Button::new("mkmacro-record-pause")
-                            .label("Pause Recording")
-                            .small()
-                            .tab_stop(true)
+                        button("mkmacro-record-pause", "Pause Recording")
+                            .disabled(!availability.pause || blocked)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.pause_recording(
                                     &action_pair,
@@ -382,19 +342,14 @@ impl State {
                 } else {
                     captured_pause
                 };
-                if availability.resume
-                    && !manager.busy()
-                    && !manager.fenced()
-                    && expected_pause.is_some()
+                if recorder_state == RecorderRuntimeState::Paused
                     && let Some(pause_id) = expected_pause
                 {
                     let action_pair = pair.clone();
                     let action_mount = mount.clone();
                     controls = controls.child(
-                        Button::new("mkmacro-record-resume")
-                            .label("Resume Recording")
-                            .small()
-                            .tab_stop(true)
+                        button("mkmacro-record-resume", "Resume Recording")
+                            .disabled(!availability.resume || blocked)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.resume_recording(
                                     &action_pair,
@@ -409,13 +364,35 @@ impl State {
                             })),
                     );
                 }
+                let source = annotation::Source {
+                    pair: pair.clone(),
+                    recording_id,
+                    pause_id: expected_pause,
+                    mount: mount.clone(),
+                    host,
+                    field_host,
+                };
+                let marker = source.clone();
+                let can_reveal = self.annotation.is_some() && availability.stop;
+                controls = controls
+                    .child(
+                        button("mkmacro-record-marker", "Marker")
+                            .disabled(!availability.marker || blocked)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.request_recording_note(&marker, annotation::Action::Marker, window, cx);
+                            })),
+                    )
+                    .child(
+                        button("mkmacro-record-annotate", "Annotate")
+                            .disabled((!availability.annotate && !can_reveal) || blocked)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.request_recording_note(&source, annotation::Action::Annotate, window, cx);
+                            })),
+                    );
                 if availability.stop {
                     let action_pair = pair;
                     controls = controls.child(
-                        Button::new("mkmacro-record-stop")
-                            .label("Stop Recording")
-                            .small()
-                            .tab_stop(true)
+                        button("mkmacro-record-stop", "Stop Recording")
                             .disabled(stop_waits_for_control_ack(self))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.stop_recording_for_review(
@@ -431,17 +408,14 @@ impl State {
                     );
                 } else if stop_pending || recorder_state == RecorderRuntimeState::Stopping {
                     controls = controls.child(
-                        Button::new("mkmacro-record-stop")
-                            .label("Stopping…")
-                            .small()
-                            .tab_stop(true)
+                        button("mkmacro-record-stop", "Stop Recording")
                             .disabled(true),
                     );
                 }
             }
         }
 
-        if let Some(status) = multi_launcher::mkmacro::runtime::recording_status() {
+        if let Some(status) = status {
             controls = controls.child(
                 div()
                     .id("mkmacro-recording-error")
@@ -450,7 +424,7 @@ impl State {
             );
         }
 
-        controls.into_any_element()
+        (record.into_any_element(), Some(controls.into_any_element()))
     }
 }
 
@@ -799,6 +773,7 @@ impl Manager {
                 if view.open && owns_request {
                     match result {
                         Ok(true) => {
+                            view.retire_recording_annotation(cx);
                             view.remember_recording(&pair, recording_id, pause_id, target);
                             view.status = None;
                             view.start_recording_poll(pair.clone(), cx);
@@ -864,6 +839,11 @@ impl Manager {
                         let stop_pending =
                             multi_launcher::mkmacro::runtime::record_stop_pending();
                         let pending_local = view.recording_controls.busy();
+                        if view.recording_controls.annotation.as_ref().is_some_and(|editor| {
+                            !editor.matches_snapshot(&snapshot)
+                        }) {
+                            view.retire_recording_annotation(cx);
+                        }
                         if snapshot.state == RecorderRuntimeState::Idle
                             && !stop_pending
                             && !pending_local
@@ -957,6 +937,20 @@ mod tests {
         );
         assert!(!active.record && !active.pause && !active.resume);
         assert!(active.stop);
+    }
+
+    #[::core::prelude::v1::test]
+    fn recording_notes_require_an_active_nonmodal_recorder() {
+        for state in [RecorderRuntimeState::Recording, RecorderRuntimeState::Paused] {
+            let controls = availability(RuntimeState::Idle, state, false, false, false, false, true);
+            assert!(controls.marker && controls.annotate && controls.stop);
+            let modal = availability(RuntimeState::Idle, state, false, false, true, false, true);
+            assert!(!modal.marker && !modal.annotate && modal.stop);
+        }
+        for state in [RecorderRuntimeState::Idle, RecorderRuntimeState::Stopping] {
+            let controls = availability(RuntimeState::Idle, state, true, false, false, false, true);
+            assert!(!controls.marker && !controls.annotate && !controls.stop);
+        }
     }
 
     #[::core::prelude::v1::test]

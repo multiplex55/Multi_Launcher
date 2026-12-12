@@ -628,3 +628,15 @@ The GPUI launcher-attached title Close also [advanced to the next review](gpui/r
 | Applied with unsaved edits | [Capture](g19-live-egui-applied.jpg) | [Capture](g19-live-gpui-applied.jpg) |
 
 [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-live-recording-controls)
+
+## Live Marker and Annotate
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Recording strip | [Capture](g19-notes-egui-recording.jpg) | [Capture](g19-notes-gpui-recording.jpg) |
+| Manual pause | [Capture](g19-notes-egui-paused.jpg) | [Capture](g19-notes-gpui-paused.jpg) |
+| Typed note in native child | [Capture](g19-notes-egui-native.jpg) | [Capture](g19-notes-gpui-native.jpg) |
+| Same note attached to the launcher | [Capture](g19-notes-egui-docked.jpg) | [Capture](g19-notes-gpui-docked.jpg) |
+| Review with the ordered notes | [Capture](g19-notes-egui-review.jpg) | [Capture](g19-notes-gpui-review.jpg) |
+
+The [attached GPUI Manager and annotation](g19-notes-gpui-attached-modal.jpg) show the disabled authoring controls and enabled Stop in the same host. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-marker-and-annotate-paired-replay)

@@ -481,7 +481,16 @@ impl RecorderRuntime {
     /// Adds an instantaneous review marker without synthesizing a macro action.
     /// Markers remain valid while manually paused.
     pub fn marker(&self) -> Result<()> {
+        self.marker_at(None)
+    }
+
+    pub(crate) fn marker_at(&self, position: Option<(u64, Option<u64>)>) -> Result<()> {
         let s = self.state.lock().unwrap();
+        if let Some((recording_id, pause_id)) = position
+            && (s.recording_id != Some(recording_id) || s.pause_id != pause_id)
+        {
+            bail!("recording or pause has changed")
+        }
         if !matches!(
             s.mode,
             RecorderRuntimeState::Recording | RecorderRuntimeState::Paused
@@ -496,9 +505,21 @@ impl RecorderRuntime {
         self.annotation_for_recording(None, text)
     }
     pub(crate) fn annotation_for_recording(&self, recording_id: Option<u64>, text: String) -> Result<()> {
+        self.annotation_at(recording_id, None, text)
+    }
+
+    pub(crate) fn annotation_at(
+        &self,
+        recording_id: Option<u64>,
+        pause_id: Option<u64>,
+        text: String,
+    ) -> Result<()> {
         let s = self.state.lock().unwrap();
         if recording_id.is_some() && s.recording_id != recording_id {
             bail!("recording has changed")
+        }
+        if pause_id.is_some() && (s.pause_id != pause_id || s.mode != RecorderRuntimeState::Paused) {
+            bail!("recording pause has changed")
         }
         if !matches!(
             s.mode,

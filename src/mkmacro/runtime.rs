@@ -2566,6 +2566,56 @@ pub struct PlaybackRecorderPair {
     shutdown_receipt: super::checked_shutdown::CheckedShutdown,
 }
 
+/// A single editor's pause and shortcut ownership. Finishing consumes the
+/// editor so that a delayed close cannot submit its text a second time.
+pub struct RecordingAnnotation {
+    recorder: Arc<RecorderRuntime>,
+    recording_id: u64,
+    pause_id: u64,
+    owns_pause: bool,
+}
+
+impl RecordingAnnotation {
+    pub fn recording_id(&self) -> u64 {
+        self.recording_id
+    }
+
+    pub fn pause_id(&self) -> u64 {
+        self.pause_id
+    }
+
+    /// Run on a worker. A manually paused recorder stays paused on both Add
+    /// and Cancel. The recorder checks both identities under its lifecycle lock.
+    pub fn finish(self, note: Option<String>) -> Result<()> {
+        let added = match note {
+            Some(text) => self.recorder.annotation_at(
+                Some(self.recording_id),
+                Some(self.pause_id),
+                text.trim().to_owned(),
+            ),
+            None => Ok(()),
+        };
+        let resumed = if self.owns_pause {
+            self.recorder.resume_for_recording(
+                Some(self.recording_id),
+                Some(self.pause_id),
+                Vec::new(),
+            )
+        } else {
+            Ok(())
+        };
+        added.and(resumed)
+    }
+}
+
+impl Drop for RecordingAnnotation {
+    fn drop(&mut self) {
+        // Stop or retirement can discard the editor without resuming capture.
+        // Clearing a retired recording must never release its replacement.
+        clear_recording_annotation(self.recording_id);
+    }
+}
+
 impl PlaybackRecorderPair {
     /// Creates an owned pair using the supplied playback backend policy.
     /// Recorder hooks are transported by a worker immediately, but native
@@ -2666,6 +2716,50 @@ impl PlaybackRecorderPair {
     ) -> Result<()> {
         self.recorder
             .resume_for_recording(Some(recording_id), Some(pause_id), held_keys)
+    }
+
+    pub fn mark_recording(&self, recording_id: u64, pause_id: Option<u64>) -> Result<()> {
+        self.recorder.marker_at(Some((recording_id, pause_id)))
+    }
+
+    /// Run on a worker. Block recorder shortcuts before waiting for the pause
+    /// acknowledgement, then allow the frontend to focus its text field.
+    pub fn begin_recording_annotation(
+        &self,
+        recording_id: u64,
+        pause_id: Option<u64>,
+    ) -> Result<RecordingAnnotation> {
+        self.recorder.with_active_recording(recording_id, || {
+            RECORDING_ANNOTATION_ACTIVE
+                .compare_exchange(0, recording_id, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| anyhow!("a recording annotation is already open"))
+        })??;
+        let pause = match pause_id {
+            Some(id) => {
+                let snapshot = self.recorder.snapshot();
+                if snapshot.recording_id == Some(recording_id)
+                    && snapshot.state == super::RecorderRuntimeState::Paused
+                    && snapshot.pause_id == Some(id)
+                {
+                    Ok(id)
+                } else {
+                    Err(anyhow!("recording pause has changed"))
+                }
+            }
+            None => self.pause_recording_for_review(recording_id, Vec::new()),
+        };
+        match pause {
+            Ok(id) => Ok(RecordingAnnotation {
+                recorder: self.recorder.clone(),
+                recording_id,
+                pause_id: id,
+                owns_pause: pause_id.is_none(),
+            }),
+            Err(error) => {
+                clear_recording_annotation(recording_id);
+                Err(error)
+            }
+        }
     }
 
     /// Queue an asynchronous stop for this exact recorder. The normal shared
@@ -3548,11 +3642,12 @@ fn enqueue_record_stop_job(
         return Ok(false);
     };
     *pending = true;
-    RECORDING_ANNOTATION_ACTIVE.store(0, Ordering::Release);
+    let recording_id = job.recording_id;
     if RECORD_STOP_WORKER.send(job).is_err() {
         *pending = false;
         return Err(anyhow!("recording stop worker is unavailable"));
     }
+    clear_recording_annotation(recording_id);
     Ok(true)
 }
 
@@ -3646,14 +3741,17 @@ pub(crate) fn set_recording_annotation_active(recording_id: u64, active: bool) -
             RECORDING_ANNOTATION_ACTIVE.store(recording_id, Ordering::Release)
         })?;
     } else {
-        let _ = RECORDING_ANNOTATION_ACTIVE.compare_exchange(
-            recording_id,
-            0,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        clear_recording_annotation(recording_id);
     }
     Ok(())
+}
+fn clear_recording_annotation(recording_id: u64) {
+    let _ = RECORDING_ANNOTATION_ACTIVE.compare_exchange(
+        recording_id,
+        0,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
 }
 #[cfg(test)]
 pub(crate) fn recording_annotation_owner_for_test() -> u64 {
@@ -4468,6 +4566,63 @@ mod run_mode_tests {
         assert!(!reservation.is_current());
         pair.shutdown_checked().unwrap();
         pair.shutdown_for_frontend_restart(&reservation).unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn owned_recording_notes_preserve_pause_and_reject_stale_commands() {
+        use crate::mkmacro::{RecorderRuntimeState, RecordingNote};
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+        let pair = playback_recorder_pair_with_test_components(
+            Arc::new(store),
+            Arc::new(FakeBackend::default()).backends(),
+        );
+        let start = || {
+            pair.recorder.start(23, NormalizationConfig::default()).unwrap();
+            pair.recorder.snapshot().recording_id.unwrap()
+        };
+        let id = start();
+        pair.mark_recording(id, None).unwrap();
+        let annotation = pair.begin_recording_annotation(id, None).unwrap();
+        assert_eq!(recording_annotation_owner_for_test(), id);
+        assert_eq!(pair.recorder.snapshot().pause_id, Some(annotation.pause_id()));
+        assert!(pair.mark_recording(id, None).is_err());
+        annotation.finish(Some("  first note  ".into())).unwrap();
+        assert_eq!(pair.recorder.snapshot().state, RecorderRuntimeState::Recording);
+        assert_eq!(recording_annotation_owner_for_test(), 0);
+        pair.begin_recording_annotation(id, None).unwrap().finish(None).unwrap();
+        assert_eq!(pair.recorder.snapshot().state, RecorderRuntimeState::Recording);
+
+        let manual = pair.pause_recording_for_review(id, Vec::new()).unwrap();
+        pair.mark_recording(id, Some(manual)).unwrap();
+        let edit = pair.begin_recording_annotation(id, Some(manual)).unwrap();
+        assert!(pair.begin_recording_annotation(id, Some(manual)).is_err());
+        edit.finish(Some("second note".into())).unwrap();
+        assert_eq!(pair.recorder.snapshot().pause_id, Some(manual));
+        let stale = pair.begin_recording_annotation(id, Some(manual)).unwrap();
+        pair.resume_recording_for_review(id, manual, Vec::new()).unwrap();
+        let replacement = pair.pause_recording_for_review(id, Vec::new()).unwrap();
+        assert!(stale.finish(Some("stale".into())).is_err());
+        assert!(pair.mark_recording(id, Some(manual)).is_err());
+        assert_eq!(pair.recorder.snapshot().pause_id, Some(replacement));
+        let result = pair.recorder.stop().unwrap();
+        assert!(matches!(
+            result.notes.as_slice(),
+            [
+                RecordingNote::Marker { .. },
+                RecordingNote::Annotation { text: first, .. },
+                RecordingNote::Marker { .. },
+                RecordingNote::Annotation { text: second, .. },
+            ] if first == "first note" && second == "second note"
+        ));
+        assert!(result.literal_steps.is_empty());
+        let next = start();
+        assert!(pair.begin_recording_annotation(id, None).is_err());
+        assert!(pair.mark_recording(id, None).is_err());
+        assert_eq!(pair.recorder.snapshot().recording_id, Some(next));
+        assert!(pair.recorder.stop().unwrap().notes.is_empty());
+        pair.shutdown_checked().unwrap();
     }
 
     #[test]

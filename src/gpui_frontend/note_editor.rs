@@ -4466,6 +4466,7 @@ impl Render for NoteEditor {
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
             | floating_workspace::FloatingWindowKey::MkMacroWindowPicker
+            | floating_workspace::FloatingWindowKey::MkMacroRecordingAnnotation
             | floating_workspace::FloatingWindowKey::MkMacroStepSearch
             | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::SnippetFill
@@ -6005,6 +6006,7 @@ impl RootWindow {
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
             | floating_workspace::FloatingWindowKey::MkMacroWindowPicker
+            | floating_workspace::FloatingWindowKey::MkMacroRecordingAnnotation
             | floating_workspace::FloatingWindowKey::MkMacroStepSearch
             | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::SnippetFill

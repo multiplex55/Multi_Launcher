@@ -55,6 +55,7 @@ pub(super) enum FloatingWindowKey {
     MkMacroActionEditor,
     MkMacroRecordingReview,
     MkMacroWindowPicker,
+    MkMacroRecordingAnnotation,
     MkMacroStepSearch,
     FileSearch,
     FolderSize,
@@ -215,6 +216,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::MultiManagerPaths
                 | FloatingWindowKey::FileSearch
                 | FloatingWindowKey::MkMacroWindowPicker
+                | FloatingWindowKey::MkMacroRecordingAnnotation
                 | FloatingWindowKey::MkMacroStepSearch
                 | FloatingWindowKey::MkMacroRecordingReview
                 | FloatingWindowKey::CalculationPad
@@ -291,7 +293,7 @@ impl FloatingWorkspace {
                     (available.width - preferred.width).max(0.0),
                     (available.height - preferred.height).max(0.0),
                 ),
-                FloatingWindowKey::MkMacroStepSearch => {
+                FloatingWindowKey::MkMacroRecordingAnnotation | FloatingWindowKey::MkMacroStepSearch => {
                     let beside_manager = self.windows.iter().any(|window| {
                         window.key == FloatingWindowKey::MkMacro && window.mount.is_some()
                     });
