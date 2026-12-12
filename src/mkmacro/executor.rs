@@ -323,6 +323,8 @@ pub trait UiAutomationInspector: Send + Sync {
     fn inspect_at(&self, point: MkPoint) -> ExecResult<super::UiElementInfo>;
 }
 pub trait LauncherBackend: Send + Sync {
+    /// Checked explicit runs require an installed, frontend-owned query consumer.
+    fn supports_checked_queries(&self) -> bool { false }
     fn launch_process(&self, p: &MkProcessPayload) -> ExecResult;
     /// Submits raw text to the Launcher query/search pipeline.
     fn command(&self, query: &str, control: &RunControl) -> ExecResult;
@@ -575,6 +577,37 @@ fn uia_unavailable<T>(action: &'static str) -> ExecResult<T> {
     .context("action", action))
 }
 
+/// The checked frontend installs only this query boundary. In particular, it
+/// does not obtain native process, URL, folder or migrated action authority.
+impl LauncherBackend for super::LauncherCommandBroker {
+    fn supports_checked_queries(&self) -> bool { self.has_consumer() }
+    fn launch_process(&self, _: &MkProcessPayload) -> ExecResult { unsupported() }
+    fn resolved_legacy(&self, _: &crate::actions::Action, _: &RunControl) -> ExecResult { unsupported() }
+    fn open_folder(&self, _: &OpenFolderTarget, _: &RunControl) -> ExecResult { unsupported() }
+    fn open_url(&self, _: &OpenUrlTarget, _: &RunControl) -> ExecResult { unsupported() }
+
+    fn command(&self, query: &str, control: &RunControl) -> ExecResult {
+        let response = self
+            .submit_query(query, control)
+            .map_err(|error| error.context("backend", "launcher").context("query", query))?;
+        match response {
+            super::LauncherCommandResponse::Activated
+            | super::LauncherCommandResponse::PresentedForSelection { .. } => Ok(()),
+            super::LauncherCommandResponse::NoResults => Err(ExecutionDiagnostic::new(
+                DiagnosticKind::Backend,
+                "Launcher command produced no results",
+            )
+            .context("backend", "launcher")
+            .context("query", query)),
+            super::LauncherCommandResponse::Failed(message) => {
+                Err(ExecutionDiagnostic::new(DiagnosticKind::Backend, message)
+                    .context("backend", "launcher")
+                    .context("query", query))
+            }
+        }
+    }
+}
+
 #[cfg(any(windows, test))]
 struct ProductionLauncher {
     command_broker: Arc<super::LauncherCommandBroker>,
@@ -603,25 +636,7 @@ impl LauncherBackend for ProductionLauncher {
         })
     }
     fn command(&self, query: &str, control: &RunControl) -> ExecResult {
-        let response = self
-            .command_broker
-            .submit_query(query, control)
-            .map_err(|error| error.context("backend", "launcher").context("query", query))?;
-        match response {
-            super::LauncherCommandResponse::Activated
-            | super::LauncherCommandResponse::PresentedForSelection { .. } => Ok(()),
-            super::LauncherCommandResponse::NoResults => Err(ExecutionDiagnostic::new(
-                DiagnosticKind::Backend,
-                "Launcher command produced no results",
-            )
-            .context("backend", "launcher")
-            .context("query", query)),
-            super::LauncherCommandResponse::Failed(message) => {
-                Err(ExecutionDiagnostic::new(DiagnosticKind::Backend, message)
-                    .context("backend", "launcher")
-                    .context("query", query))
-            }
-        }
+        self.command_broker.command(query, control)
     }
 
     fn resolved_legacy(&self, action: &crate::actions::Action, control: &RunControl) -> ExecResult {
@@ -1206,6 +1221,7 @@ impl Drop for ClipboardTransaction {
 const PASTE_SETTLE_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Default)]
 struct ControlState {
+    launcher_lifetime: Arc<()>,
     paused: bool,
     stopped: bool,
     active: bool,
@@ -1219,6 +1235,10 @@ pub struct RunControl {
     wake: Condvar,
 }
 impl RunControl {
+    pub(crate) fn launcher_lifetime(&self) -> std::sync::Weak<()> {
+        let state = self.state.lock().unwrap();
+        if state.stopped { std::sync::Weak::new() } else { Arc::downgrade(&state.launcher_lifetime) }
+    }
     pub fn reset(&self) {
         self.reset_with_clock(Arc::new(SystemMonotonicClock::new()));
     }
@@ -1233,6 +1253,7 @@ impl RunControl {
     }
     pub(crate) fn finish(&self) {
         let mut s = self.state.lock().unwrap();
+        s.launcher_lifetime = Arc::new(());
         close_pause_interval(&mut s);
         s.active = false;
         self.wake.notify_all();
@@ -1257,6 +1278,7 @@ impl RunControl {
     }
     pub fn stop(&self) {
         let mut s = self.state.lock().unwrap();
+        s.launcher_lifetime = Arc::new(());
         close_pause_interval(&mut s);
         s.stopped = true;
         self.wake.notify_all()

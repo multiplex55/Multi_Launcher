@@ -9,6 +9,7 @@ use multi_launcher::mkmacro::{
 #[derive(Default)]
 pub(in crate::gpui_frontend) struct Services {
     pair: std::sync::OnceLock<Arc<PlaybackRecorderPair>>,
+    launcher: Arc<multi_launcher::mkmacro::LauncherCommandBroker>,
     pub(super) shortcuts: recording_controls::Shortcuts,
 }
 
@@ -17,8 +18,14 @@ impl Services {
         self.pair.get()
     }
 
-    pub(in crate::gpui_frontend) fn bind_recorder_wake(&self, wake: std::sync::mpsc::Sender<()>) {
-        self.shortcuts.bind(wake);
+    pub(in crate::gpui_frontend) fn bind_wake(&self, wake: std::sync::mpsc::Sender<()>) {
+        self.shortcuts.bind(wake.clone());
+        self.launcher.set_repaint(Arc::new(move || { let _ = wake.send(()); }));
+    }
+
+    #[cfg(windows)]
+    pub(in crate::gpui_frontend) fn take_launcher_command(&self) -> Option<multi_launcher::mkmacro::PendingLauncherCommand> {
+        self.launcher.take_pending()
     }
 }
 
@@ -31,10 +38,13 @@ pub(in crate::gpui_frontend) fn runtime_for_store(
     store: Arc<MkMacroStore>,
 ) -> Arc<PlaybackRecorderPair> {
     // Only the runtime worker can install production CheckedKeyboardInput,
-    // scoped to an admitted Run or Review target. Keep the untargeted base
-    // inert: GPUI has no launcher-command, query or prompt broker consumers.
+    // scoped to an admitted Run or Review target. The only untargeted effect
+    // installed here is the root's query-only launcher broker.
     lifetime.pair
-        .get_or_init(|| PlaybackRecorderPair::new(store, Backends::unsupported()))
+        .get_or_init(|| PlaybackRecorderPair::new(store, Backends {
+            launcher: lifetime.launcher.clone(),
+            ..Backends::unsupported()
+        }))
         .clone()
 }
 
@@ -188,6 +198,7 @@ pub(super) fn start_review(
     let prepared = PreparedRecordingPreview::compile(document, macro_id)?;
     let keyboard = match prepared.kind() {
         ExplicitRunKind::NoInput => None,
+        ExplicitRunKind::LauncherQuery => anyhow::bail!("Launcher Command requires a saved macro."),
         ExplicitRunKind::Keyboard => {
             let receipt = acquire_keyboard()?;
             anyhow::ensure!(receipt.hand_back(), "The original macro keyboard target changed.");
@@ -211,6 +222,9 @@ pub(in crate::gpui_frontend) fn shutdown(lifetime: &Lifetime) -> Result<(), Stri
 pub(in crate::gpui_frontend) struct Owner {
     pub(in crate::gpui_frontend) lifetime: Lifetime,
     active: Option<ExplicitRun>,
+    pub(super) launcher_mount: Option<utility_mount::MountReceipt>,
+    #[cfg(windows)]
+    pub(super) launcher_search_echo: Option<super::launcher_command::SearchEcho>,
     status: Option<String>,
 }
 
@@ -523,6 +537,9 @@ impl Owner {
         Self {
             lifetime,
             active: None,
+            launcher_mount: None,
+            #[cfg(windows)]
+            launcher_search_echo: None,
             status: None,
         }
     }
@@ -617,6 +634,7 @@ impl Owner {
             Err(_) => "Macro completion could not be confirmed.".into(),
         });
         self.active = None;
+        self.launcher_mount = None;
         false
     }
 }
@@ -1403,7 +1421,9 @@ impl Manager {
                     if let Some(reason) = manager.read(cx).recording_review_block_reason() {
                         anyhow::bail!(reason);
                     }
+                    let launcher = ready.kind() == ExplicitRunKind::LauncherQuery;
                     let run = root.mkmacro_playback.start(ready, keyboard)?;
+                    root.mkmacro_playback.launcher_mount = launcher.then(|| mount.clone());
                     if !debug
                         && let Some(manager) = view.upgrade()
                     {

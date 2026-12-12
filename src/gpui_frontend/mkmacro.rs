@@ -18,6 +18,8 @@ pub(super) mod recording_review;
 mod floating;
 mod folders;
 pub(super) mod playback;
+#[cfg(windows)]
+mod launcher_command;
 mod playback_properties;
 mod recording_controls;
 #[cfg(windows)]

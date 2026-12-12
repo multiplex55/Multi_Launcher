@@ -10931,6 +10931,27 @@ impl RootWindow {
         self.refresh_launcher_results_inner(query, true, false, cx)
     }
 
+    /// Publish one editor change through the same retained Search owner for
+    /// interactive edits and synchronously claimed macro commands.
+    fn apply_launcher_query_change(&mut self, query: String, cx: &mut Context<Self>) -> bool {
+        self.note_remove.revoke_if_query_changed(&query);
+        self.external_launch.retire_timer_before_effect();
+        self.tempfile_clear.retire();
+        self.invalidate_dashboard_actions();
+        if self.calendar_results.accept_change(&query, self.launcher_results.generation) {
+            self.query_history.synchronize(&query);
+            cx.notify();
+            return false;
+        }
+        self.calendar_results.retire();
+        self.launcher_search_error = None;
+        self.query_history.synchronize(&query);
+        self.search_completion.apply_change(&self.search_catalog, &query);
+        let terminal = self.refresh_launcher_results(query, cx);
+        cx.notify();
+        terminal
+    }
+
     fn renew_plugin_membership_projection(&mut self, cx: &mut Context<Self>) {
         self.sync_playback_shortcut_scope();
         self.dismiss_revoked_cold_preparation(cx);
@@ -12910,22 +12931,10 @@ impl RootWindow {
         };
         let InstalledSearchInvocation { invocation, route } = installed_invocation;
         match route {
-            InstalledSearchRoute::HashOpen => {
-                let outcome = dispatch_hash_open(invocation, || {
-                    self.open_hash_generator_window(HashOpenIntent::Default, operation, window, cx)
-                });
-                if outcome.is_ok() {
-                    self.query_history.reset();
-                }
-                self.hash_open_error = outcome
-                    .err()
-                    .map(|error| format!("Could not open Hash Generator: {error}"));
-            }
-            InstalledSearchRoute::QuerySet(outcome) => {
-                if let Err(error) = self.apply_query_set_outcome(outcome, operation, window, cx) {
-                    self.launcher_search_error =
-                        Some(format!("Could not apply saved query: {error}"));
-                }
+            InstalledSearchRoute::HashOpen | InstalledSearchRoute::QuerySet(_) | InstalledSearchRoute::Help => {
+                let _ = self.dispatch_search_utility(
+                    InstalledSearchInvocation { invocation, route }, operation, window, cx,
+                );
             }
             InstalledSearchRoute::Settings => {
                 drop(operation);
@@ -12952,10 +12961,6 @@ impl RootWindow {
                         cx,
                     );
                 }
-            }
-            InstalledSearchRoute::Help => {
-                drop(operation);
-                self.open_command_help(window, cx, CommandHelpOpenOrigin::Search, None);
             }
             InstalledSearchRoute::Activity => {
                 drop(operation);
@@ -13027,6 +13032,38 @@ impl RootWindow {
         // Hash Open and Settings preserve the launcher query and results.
         // Query Set uses the real editor Change path to refresh transient rows.
         cx.notify();
+    }
+
+    /// Common acknowledged Search routes for ordinary activation and MkMacro.
+    fn dispatch_search_utility(
+        &mut self,
+        installed: InstalledSearchInvocation,
+        operation: EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        match installed.route {
+            InstalledSearchRoute::HashOpen => {
+                let result = dispatch_hash_open(installed.invocation, || {
+                    self.open_hash_generator_window(HashOpenIntent::Default, operation, window, cx)
+                }).map(|_| ()).map_err(|error| format!("Could not open Hash Generator: {error}"));
+                if result.is_ok() { self.query_history.reset(); }
+                self.hash_open_error = result.as_ref().err().cloned();
+                result
+            }
+            InstalledSearchRoute::QuerySet(outcome) => {
+                let result = self.apply_query_set_outcome(outcome, operation, window, cx)
+                    .map_err(|error| format!("Could not apply saved query: {error}"));
+                if let Err(error) = &result { self.launcher_search_error = Some(error.clone()); }
+                result
+            }
+            InstalledSearchRoute::Help => {
+                drop(operation);
+                self.open_command_help(window, cx, CommandHelpOpenOrigin::Search, None);
+                self.command_help.open.then_some(()).ok_or_else(|| "Command Help could not be opened.".into())
+            }
+            _ => Err("This launcher action cannot be opened by a macro.".into()),
+        }
     }
 
     fn quick_notes_template_query_source_is_current(
@@ -19839,7 +19876,9 @@ pub(crate) fn run_foundation_window(
     #[cfg(windows)]
     let (event_tx, event_rx) = channel();
     #[cfg(windows)]
-    mkmacro_runtime_lifetime.bind_recorder_wake(event_tx.clone());
+    mkmacro_runtime_lifetime.bind_wake(event_tx.clone());
+    #[cfg(windows)]
+    let mkmacro_commands = mkmacro_runtime_lifetime.clone();
     #[cfg(windows)]
     if let Err(error) = invocation.start_passive(passive_invocation, event_tx.clone()) {
         tracing::warn!(%error, "GPUI passive invocation observer unavailable");
@@ -20515,28 +20554,14 @@ pub(crate) fn run_foundation_window(
                             InputEvent::Change => {
                                 let query_text = query.read(cx).value().to_string();
                                 #[cfg(windows)]
+                                if root.consume_mkmacro_search_echo(&query_text) { return; }
+                                #[cfg(windows)]
                                 let gesture = root.take_gesture_query_execution(&query_text);
-                                root.note_remove
-                                    .revoke_if_query_changed(&query_text);
-                                root.external_launch.retire_timer_before_effect();
-                                root.tempfile_clear.retire();
-                                root.invalidate_dashboard_actions();
-                                if root.calendar_results.accept_change(&query_text, root.launcher_results.generation) {
-                                    root.query_history.synchronize(&query_text);
-                                    cx.notify();
-                                    return;
-                                }
-                                root.calendar_results.retire();
-                                root.launcher_search_error = None;
-                                root.query_history.synchronize(&query_text);
-                                root.search_completion
-                                    .apply_change(&root.search_catalog, &query_text);
-                                let _terminal = root.refresh_launcher_results(query_text, cx);
+                                let _terminal = root.apply_launcher_query_change(query_text, cx);
                                 #[cfg(windows)]
                                 if let Some(gesture) = gesture {
                                     root.schedule_gesture_query_execution(gesture, _terminal, cx);
                                 }
-                                cx.notify();
                             }
                             InputEvent::PressEnter { secondary, shift } => {
                                 let marker = root.fresh_search_enter.take();
@@ -21189,6 +21214,11 @@ pub(crate) fn run_foundation_window(
                         break;
                     };
                     mkmacro::drain_recorder_shortcuts(&root_view, cx);
+                    if let Some(pending) = mkmacro_commands.take_launcher_command() {
+                        let _ = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
+                            root.begin_mkmacro_search(pending, window, cx);
+                        });
+                    }
                     if passive_changed {
                         let _ = root_view.update(&mut *cx, |root, cx| {
                             root.sync_playback_shortcut_scope();

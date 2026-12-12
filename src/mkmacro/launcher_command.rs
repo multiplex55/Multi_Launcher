@@ -28,10 +28,26 @@ pub enum LauncherCommandResponse {
 
 pub struct PendingLauncherCommand {
     pub request: LauncherCommandRequest,
+    lifetime: std::sync::Weak<()>,
+    claimed: bool,
     response: Option<mpsc::Sender<(u64, LauncherCommandResponse)>>,
 }
 
 impl PendingLauncherCommand {
+    /// Stop, finish and reset retire the exact run even after the UI has
+    /// taken this request out of the broker. Never extend the run lifetime.
+    pub fn is_live(&self) -> bool {
+        !self.claimed && self.lifetime.strong_count() != 0
+    }
+
+    /// The pending request has one owner. This final liveness read orders
+    /// the irreversible effect against cancellation of its originating run.
+    pub fn claim_effect(&mut self) -> bool {
+        if !self.is_live() { return false; }
+        self.claimed = true;
+        true
+    }
+
     pub fn respond(mut self, response: LauncherCommandResponse) -> bool {
         self.response
             .take()
@@ -56,6 +72,10 @@ impl Default for LauncherCommandBroker {
 }
 
 impl LauncherCommandBroker {
+    pub(crate) fn has_consumer(&self) -> bool {
+        self.repaint.lock().is_ok_and(|wake| wake.is_some())
+    }
+
     pub fn set_repaint(&self, callback: Arc<dyn Fn() + Send + Sync>) {
         *self.repaint.lock().unwrap() = Some(callback);
     }
@@ -103,6 +123,7 @@ impl LauncherCommandBroker {
             LauncherCommandKind::ResolvedLegacy(action) => ("action", action.action.clone()),
         };
         let (tx, rx) = mpsc::channel();
+        let lifetime = control.launcher_lifetime();
         let request_id;
         {
             let mut pending = self.pending.lock().unwrap();
@@ -114,6 +135,8 @@ impl LauncherCommandBroker {
             }
             request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
             *pending = Some(PendingLauncherCommand {
+                lifetime: lifetime.clone(),
+                claimed: false,
                 request: LauncherCommandRequest {
                     id: request_id,
                     kind,
@@ -128,9 +151,8 @@ impl LauncherCommandBroker {
         }
 
         loop {
-            if control.is_stopped() {
-                // Withdrawal prevents execution only until the GUI takes ownership.
-                // Once taken, dropping `rx` makes the eventual response harmless.
+            if lifetime.strong_count() == 0 {
+                // A checked consumer also verifies a taken request at effect claim.
                 self.withdraw_pending(request_id);
                 return Err(ExecutionDiagnostic::new(
                     DiagnosticKind::Cancelled,
@@ -285,6 +307,30 @@ mod tests {
             LauncherCommandResponse::Activated
         );
         assert!(broker.take_pending().is_none());
+    }
+
+    #[test]
+    fn taken_launcher_command_cannot_claim_after_stop_or_reset() {
+        let broker = Arc::new(LauncherCommandBroker::default());
+        let control = Arc::new(RunControl::default());
+        control.reset();
+        let (result, worker) = submit_with_control(&broker, "old", control.clone());
+        let mut stale = wait_for_pending(&broker);
+        assert!(stale.is_live());
+        control.stop();
+        control.reset();
+        assert!(!stale.claim_effect());
+        assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err().kind, DiagnosticKind::Cancelled);
+        worker.join().unwrap();
+        let (result, worker) = submit_with_control(&broker, "replacement", control);
+        let mut current = wait_for_pending(&broker);
+        assert_ne!(stale.request.id, current.request.id);
+        assert!(current.claim_effect());
+        assert!(!current.claim_effect());
+        assert!(!stale.respond(LauncherCommandResponse::Activated));
+        assert!(current.respond(LauncherCommandResponse::NoResults));
+        assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(), LauncherCommandResponse::NoResults);
+        worker.join().unwrap();
     }
 
     #[test]

@@ -71,6 +71,7 @@ pub(in crate::gpui_frontend) struct Pane {
     geometry_error: Option<String>,
     reconfigure_confirmation: bool,
     notes_expanded: bool,
+    details_expanded: bool,
     preview_owner: Option<PreviewOwner>,
     _manager_subscription: Option<Subscription>,
 }
@@ -129,6 +130,7 @@ impl Pane {
             geometry_error: None,
             reconfigure_confirmation: false,
             notes_expanded: false,
+            details_expanded: false,
             preview_owner: None,
             _manager_subscription: manager_subscription,
         }
@@ -192,6 +194,7 @@ impl Pane {
         if self.session_epoch() != session.as_ref().map(RecordingReviewSession::epoch) {
             self.stop_current_preview();
             self.notes_expanded = false;
+            self.details_expanded = false;
         }
         self.session = session;
         self.reconfigure_confirmation = false;
@@ -1126,6 +1129,7 @@ impl Pane {
             RecordingNote::Annotation { timestamp_us, text } => format!("Annotation at {:.3}s: {text}", *timestamp_us as f64 / 1_000_000.0),
         }).collect::<Vec<_>>();
         let view = session.view();
+        let palette = appearance::current(cx).palette;
         let rows = match view {
             RecordingReviewView::Literal => session.literal_steps().iter().enumerate().map(|(index, step)| {
                 div().id(("mkmacro-review-literal", index as u64)).flex().items_center().gap_2().min_h(px(24.))
@@ -1152,7 +1156,11 @@ impl Pane {
                     .min_h(px(24.))
                     .px_1()
                     .rounded_sm()
-                    .when(selected, |row| row.border_1().border_color(cx.theme().ring))
+                    .when(selected, |row| {
+                        row.bg(appearance::to_hsla(palette.selection_fill))
+                            .border_1()
+                            .border_color(appearance::to_hsla(palette.selection_border))
+                    })
                     .role(Role::Button)
                     .aria_label(format!("Action {}: {action} — {details}", index + 1))
                     .tab_index(0)
@@ -1182,7 +1190,9 @@ impl Pane {
             .gap_2()
             .w_full()
             .min_w(px(0.))
-            .p_2()
+            .px_2()
+            .pt(px(4.))
+            .pb_2()
             .child(header)
             .children(status)
             .child(self.view_tabs(expected_mount.clone(), epoch, cx))
@@ -1192,8 +1202,27 @@ impl Pane {
                 .child(Label::new("Smart transformations").text_color(cx.theme().muted_foreground))
                 .children(suggestions);
         }
-        if let Some(details) = selected_details {
-            body = body.child(details);
+        if selected_details.is_some() {
+            let details_mount = expected_mount.clone();
+            let disclosure = Button::new("mkmacro-review-selected-details-disclosure")
+                .label(if self.details_expanded {
+                    "▾ Selected action details"
+                } else {
+                    "▸ Selected action details"
+                })
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    if pane.can_interact(&details_mount, epoch, window) {
+                        pane.details_expanded = !pane.details_expanded;
+                        cx.notify();
+                    }
+                }));
+            body = body.child(div().flex().w_full().justify_start().child(disclosure));
+            if self.details_expanded {
+                body = body.children(selected_details);
+            }
         }
         if !notes.is_empty() {
             let disclosure_mount = expected_mount.clone();

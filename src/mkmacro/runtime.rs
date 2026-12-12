@@ -374,13 +374,13 @@ pub(crate) struct OwnedMacroRun {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExplicitRunKind { NoInput, Keyboard }
+pub enum ExplicitRunKind { NoInput, Keyboard, LauncherQuery }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExplicitRunMode { Run, Debug }
 
-/// The checked frontend has no launcher, prompt or unrestricted input consumer.
-/// Classify every effective step before handing foreground to another window.
+/// Shared Review and explicit-run subset. The saved-macro launcher capability
+/// is admitted separately and can never share an exact keyboard destination.
 fn checked_step_kind(step: &super::MkStep, mode: ExplicitRunMode) -> ExecResult<ExplicitRunKind> {
     let keyboard = match (&mode, &step.action) {
         (_, super::MkAction::Delay(_) | super::MkAction::SetVariable { .. }) =>
@@ -550,8 +550,26 @@ impl PreparedExplicitRun {
                 // The shared root-subset compiler owns the established structured-plan refusal.
                 continue;
             }
-            let required = checked_step_kind(step, mode)?;
-            if step.enabled && required == ExplicitRunKind::Keyboard { kind = required; }
+            let required = match (&step.action, mode) {
+                (super::MkAction::LauncherCommand(command), ExplicitRunMode::Run) => {
+                    if command.legacy_resolved_action.is_some() || command.query.trim().is_empty()
+                        || command.query.contains(['\r', '\n'])
+                        || !matches!(step.on_error, super::MkErrorPolicy::Stop)
+                    {
+                        return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                            "Launcher Command requires a single-line query and Stop on error."));
+                    }
+                    ExplicitRunKind::LauncherQuery
+                }
+                _ => checked_step_kind(step, mode)?,
+            };
+            if step.enabled && required != ExplicitRunKind::NoInput {
+                if kind != ExplicitRunKind::NoInput && kind != required {
+                    return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                        "Launcher Command cannot share a run with targeted keyboard input."));
+                }
+                kind = required;
+            }
         }
         Ok((item, kind, subset))
     }
@@ -687,7 +705,7 @@ impl ExplicitKeyboardRun {
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> ExecResult<Option<Self>> {
         match (kind, target) {
-            (ExplicitRunKind::NoInput, None) => Ok(None),
+            (ExplicitRunKind::NoInput | ExplicitRunKind::LauncherQuery, None) => Ok(None),
             (ExplicitRunKind::Keyboard, Some(target)) if current() && target.is_current() =>
                 Ok(Some(Self { target, current: Arc::new(current) })),
             _ => Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget,
@@ -832,6 +850,7 @@ struct WorkerMessage {
 static RUNTIME_GENERATIONS: AtomicU64 = AtomicU64::new(1);
 static NEXT_PREVIEW_TICKET: AtomicU64 = AtomicU64::new(1);
 pub struct MacroRuntime {
+    checked_launcher_queries: bool,
     tx: mpsc::Sender<WorkerMessage>,
     store: Arc<MkMacroStore>,
     generation: u64,
@@ -918,6 +937,10 @@ impl MacroRuntime {
         target: Option<crate::active_window::ExternalKeyboardTarget>,
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> ExecResult<ExplicitRun> {
+        if prepared.kind() == ExplicitRunKind::LauncherQuery && !self.checked_launcher_queries {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                "The launcher query consumer is unavailable."));
+        }
         let keyboard = ExplicitKeyboardRun::admit(prepared.kind(), target, current)?;
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let start_gate = OwnedRunStartGate::new();
@@ -1179,12 +1202,14 @@ impl MacroRuntime {
             test_breakpoint_observer: Mutex::new(None),
         });
         let s = shared.clone();
+        let checked_launcher_queries = backends.launcher.supports_checked_queries();
         let worker_store = store.clone();
         let worker = thread::Builder::new()
             .name("mkmacro-runtime".into())
             .spawn(move || worker_loop(worker_store, backends, rx, s))
             .expect("spawn macro runtime");
         Self {
+            checked_launcher_queries,
             tx,
             store,
             generation: RUNTIME_GENERATIONS.fetch_add(1, Ordering::Relaxed),
@@ -7633,6 +7658,62 @@ mod run_mode_tests {
             )
             .unwrap();
         assert_eq!(recorder.stop().unwrap().target.macro_id, 1);
+    }
+
+    #[test]
+    fn checked_launcher_run_requires_an_installed_consumer_and_cancels_taken_queries() {
+        use crate::mkmacro::{LauncherCommandBroker, LauncherCommandKind, MkLauncherCommandPayload};
+        let command = MkAction::LauncherCommand(MkLauncherCommandPayload {
+            query: "  help  ".into(),
+            ..Default::default()
+        });
+        let item = test_macro(701, true, vec![
+            step(1, MkAction::Delay(MkDelayPayload { fixed_ms: 0, ..Default::default() })),
+            step(2, command),
+        ]);
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![item.clone()]);
+        let runtime = Arc::new(runtime);
+        let baseline = runtime.store.authoring_baseline().unwrap();
+        let prepared = PreparedExplicitRun::compile(&baseline, 701).unwrap();
+        assert_eq!(prepared.kind(), ExplicitRunKind::LauncherQuery);
+        assert!(runtime.start_explicit(prepared, None, || true).is_err());
+        assert!(runtime.test_commands.lock().unwrap().is_empty());
+        assert!(backend.events().is_empty());
+        let mut mixed = baseline.document().as_ref().clone();
+        mixed.macros[0].steps.push(step(3, MkAction::KeyPress(MkKey::Enter)));
+        assert!(PreparedExplicitRun::required_kind(&mixed, 701).is_err());
+        mixed.macros[0].steps.reverse();
+        assert!(PreparedExplicitRun::required_kind(&mixed, 701).is_err());
+        assert!(PreparedExplicitRun::required_debug_kind(baseline.document(), 701).is_err());
+        assert!(PreparedRecordingPreview::compile(baseline.document(), 701).is_err());
+
+        let broker = Arc::new(LauncherCommandBroker::default());
+        let (wake, events) = mpsc::channel();
+        broker.set_repaint(Arc::new(move || { let _ = wake.send(()); }));
+        let backends = Backends { launcher: broker.clone(), ..Backends::unsupported() };
+        let (_live_dir, runtime, _guard) = runtime_with_backends(vec![item], backends);
+        let runtime = Arc::new(runtime);
+        let baseline = runtime.store.authoring_baseline().unwrap();
+        let start = || runtime.start_explicit(
+            PreparedExplicitRun::compile(&baseline, 701).unwrap(), None, || true,
+        ).unwrap();
+        let run = start();
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut pending = broker.take_pending().unwrap();
+        assert_eq!(pending.request.kind, LauncherCommandKind::Query("  help  ".into()));
+        assert!(run.stop());
+        assert!(!pending.claim_effect());
+        let stopped = wait_for_terminal(&runtime);
+        assert_eq!(stopped.state, RuntimeState::Stopped);
+        wait_for_admission_release(&runtime);
+        let replacement = start();
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut current = broker.take_pending().unwrap();
+        assert!(!run.stop());
+        assert!(current.claim_effect());
+        assert!(current.respond(crate::mkmacro::LauncherCommandResponse::Activated));
+        assert_eq!(wait_for_terminal_after(&runtime, stopped.run_id).state, RuntimeState::Completed);
+        assert_ne!(run.id(), replacement.id());
     }
 
     #[test]
