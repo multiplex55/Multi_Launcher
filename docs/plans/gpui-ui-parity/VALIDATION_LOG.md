@@ -2793,3 +2793,11 @@ Stock opened the first proposal directly in a native child. GPUI opened the firs
 ### MkMacro Recording Review Apply stock reference
 
 The stock frontend on stable QA artifact `5B5BBD007C048692060654ABCFBC92FCF10A96F3D2D5D162C2C277B976E2358D` applied the first inert proposal on a separate disposable copy. With no captured insertion step, stock appended the 401 ms Delay after the original three steps. The 602 ms review opened next and was cancelled independently. Apply exposed Unsaved changes and Undo Recording Insert. The file still matched seed SHA-256 `B73BBBCEDB0D12105F9E76B4C32A515C2CE6957F171A3747B80CD2F8574520CB`. Undo removed exactly the fourth row and Redo restored it. Explicit Save wrote the appended fourth row with ID 904104 and final SHA-256 `6574B6512901E3458D34DA98E0FD494307AE583C1D74C22E979123F8A7E3759F`. A matching GPUI seed remains untouched. No recording or playback ran. [Screenshots](evidence/visual/mkmacro/README.md#stock-recording-review-apply-reference)
+
+### MkMacro Recording Review minimum native size reference
+
+QA artifact `5B5BBD007C048692060654ABCFBC92FCF10A96F3D2D5D162C2C277B976E2358D` rendered the selected 401 ms proposal in both frontends after native keyboard resize to 322 × 272. Stock retained the view selector and made Cancel visible on a second footer row. Native activation advanced to the 602 ms proposal. GPUI's pinned editing controls took four lines, clipping Cancel and partially obscuring the view selector. Both replay processes were retired. No proposal was applied or played. [Paired captures](evidence/visual/mkmacro/README.md#recording-review-minimum-size-reference)
+
+### MkMacro shared checked Apply and compact review reconciliation
+
+Locked QA-feature Windows Nextest run `84bdfd88-2d86-4681-bde7-3e6fabf03817` passed all 28 selected library tests. This includes stock review behavior after moving to the shared Apply/Undo implementation, exact generations for missing/reused anchors, stale Undo and Redo rejection, explicit no-save application, and the guarded fixed-anchor fixture. The stable launcher build in the same batch is still pending. GPUI Apply remains a dependent integration and is not covered by these library tests.

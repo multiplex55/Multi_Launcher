@@ -488,11 +488,9 @@ pub struct MkMacroDialog {
     #[cfg(test)]
     last_outline_closed_button_geometry: Option<(eframe::egui::Rect, eframe::egui::Rect)>,
     queued_recording_reviews: VecDeque<recording_review::RecordingReviewSession>,
-    recording_insert_undo: Vec<RecordingInsertTransaction>,
-    recording_insert_redo: Vec<RecordingInsertTransaction>,
+    recording_insert_history: crate::mkmacro::RecordingInsertHistory,
     recording_target_cache: std::cell::RefCell<Option<RecordingTargetCache>>,
-    step_instance_generations: HashMap<(u64, u64), u64>,
-    next_step_instance_generation: u64,
+    step_instance_generations: crate::mkmacro::StepInstanceGenerations,
     /// Process-local read-only runtime presentation state. None of these fields
     /// participate in draft dirty tracking, persistence, or save conflicts.
     pub runtime_inspector_open: bool,
@@ -548,10 +546,8 @@ struct MkMacroDraftCheckpoint {
     conflict: bool,
     selected_macro_id: Option<u64>,
     selection: Selection,
-    step_instance_generations: HashMap<(u64, u64), u64>,
-    next_step_instance_generation: u64,
-    recording_insert_undo: Vec<RecordingInsertTransaction>,
-    recording_insert_redo: Vec<RecordingInsertTransaction>,
+    step_instance_generations: crate::mkmacro::StepInstanceGenerations,
+    recording_insert_history: crate::mkmacro::RecordingInsertHistory,
     preferences: crate::settings::MkMacroPropertiesPreferences,
     pending_preferences: Option<crate::settings::MkMacroPropertiesPreferences>,
     pending_recording_target_publish: bool,
@@ -573,9 +569,7 @@ impl MkMacroDraftCheckpoint {
             selected_macro_id: dialog.selected_macro_id,
             selection: dialog.selection.clone(),
             step_instance_generations: dialog.step_instance_generations.clone(),
-            next_step_instance_generation: dialog.next_step_instance_generation,
-            recording_insert_undo: dialog.recording_insert_undo.clone(),
-            recording_insert_redo: dialog.recording_insert_redo.clone(),
+            recording_insert_history: dialog.recording_insert_history.clone(),
             preferences: dialog.mkmacro_properties_preferences.clone(),
             pending_preferences: dialog.pending_mkmacro_properties_preferences.clone(),
             pending_recording_target_publish: dialog.pending_recording_target_publish,
@@ -596,9 +590,7 @@ impl MkMacroDraftCheckpoint {
         dialog.selected_macro_id = self.selected_macro_id;
         dialog.selection = self.selection;
         dialog.step_instance_generations = self.step_instance_generations;
-        dialog.next_step_instance_generation = self.next_step_instance_generation;
-        dialog.recording_insert_undo = self.recording_insert_undo;
-        dialog.recording_insert_redo = self.recording_insert_redo;
+        dialog.recording_insert_history = self.recording_insert_history;
         dialog.mkmacro_properties_preferences = self.preferences;
         dialog.pending_mkmacro_properties_preferences = self.pending_preferences;
         dialog.pending_recording_target_publish = self.pending_recording_target_publish;
@@ -719,13 +711,6 @@ pub(crate) struct MkMacroDialogQaObservation {
 struct RecordingPreviewTestFacade {
     runtime: Arc<crate::mkmacro::MacroRuntime>,
     recorder_state: crate::mkmacro::RecorderRuntimeState,
-}
-
-#[derive(Debug, Clone)]
-struct RecordingInsertTransaction {
-    macro_id: u64,
-    before: Vec<crate::mkmacro::MkStep>,
-    after: Vec<crate::mkmacro::MkStep>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -7435,8 +7420,7 @@ mod tests {
             insertion_anchor_step_id: Some(anchor.id),
             insertion_anchor_generation: dialog
                 .step_instance_generations
-                .get(&(macro_id, anchor.id))
-                .copied(),
+                .generation(macro_id, anchor.id),
         };
         dialog.create_macro();
         let other_macro_id = dialog.selected_macro_id.unwrap();
@@ -7662,8 +7646,7 @@ mod tests {
         dialog.mark_dirty();
         let generation = dialog
             .step_instance_generations
-            .get(&(macro_id, 1))
-            .copied();
+            .generation(macro_id, 1);
         dialog
             .open_recording_review(review_result(
                 crate::mkmacro::RecordingTarget {
@@ -7900,8 +7883,7 @@ mod tests {
             insertion_anchor_step_id: Some(8),
             insertion_anchor_generation: dialog
                 .step_instance_generations
-                .get(&(macro_id, 8))
-                .copied(),
+                .generation(macro_id, 8),
         };
         dialog
             .open_recording_review(review_result(
@@ -8139,15 +8121,8 @@ impl MkMacroDialog {
         // The dialog is the sole production ownership boundary for the native
         // visual-overlay worker; every authoring surface receives a clone.
         let visual_overlay = SharedVisualOverlayController::new_dialog_owner();
-        let mut next_step_instance_generation = 1;
-        let mut step_instance_generations = HashMap::new();
-        for macro_item in &baseline.macros {
-            for step in &macro_item.steps {
-                step_instance_generations
-                    .insert((macro_item.id, step.id), next_step_instance_generation);
-                next_step_instance_generation += 1;
-            }
-        }
+        let step_instance_generations =
+            crate::mkmacro::StepInstanceGenerations::for_document(&baseline);
         Self {
             open: false,
             host_state: UtilityHostState::docked(),
@@ -8263,11 +8238,9 @@ impl MkMacroDialog {
             #[cfg(test)]
             last_outline_closed_button_geometry: None,
             queued_recording_reviews: VecDeque::new(),
-            recording_insert_undo: Vec::new(),
-            recording_insert_redo: Vec::new(),
+            recording_insert_history: Default::default(),
             recording_target_cache: Default::default(),
             step_instance_generations,
-            next_step_instance_generation,
             runtime_inspector_open: false,
             runtime_inspector_show_internal: false,
             runtime_inspector_builtins_open: false,
@@ -10307,7 +10280,9 @@ impl MkMacroDialog {
             return;
         }
         if self.defer_host_effects {
-            let generation = self.selected_macro_id.and_then(|id| self.step_instance_generations.get(&(id, step.id)).copied());
+            let generation = self
+                .selected_macro_id
+                .and_then(|id| self.step_instance_generations.generation(id, step.id));
             self.stage_host_action(MkMacroHostActionKind::EditStep { step, generation });
         } else {
             self.action_editor.begin_edit_in_macro(self.selected_macro_id, &step);
@@ -10435,7 +10410,7 @@ impl MkMacroDialog {
                     && action.macro_id == self.selected_macro_id
                     && generation.is_some()
                     && self.selected_macro_id.is_some_and(|id| {
-                        self.step_instance_generations.get(&(id, step.id)).copied() == *generation
+                        self.step_instance_generations.generation(id, step.id) == *generation
                             && self.selected_macro().is_some_and(|m| m.steps.iter().any(|current| current == step))
                     })
             }
@@ -10792,8 +10767,7 @@ impl MkMacroDialog {
                 self.conflict = true;
             } else {
                 self.draft = (*current).clone();
-                self.recording_insert_undo.clear();
-                self.recording_insert_redo.clear();
+                self.recording_insert_history = Default::default();
                 self.record_draft_revision();
                 self.baseline = current;
                 self.cancel_folder_operations();
@@ -10823,29 +10797,7 @@ impl MkMacroDialog {
         if self.revision_document == self.draft {
             return false;
         }
-        let current_steps: HashSet<_> = self
-            .draft
-            .macros
-            .iter()
-            .flat_map(|macro_item| {
-                macro_item
-                    .steps
-                    .iter()
-                    .map(move |step| (macro_item.id, step.id))
-            })
-            .collect();
-        self.step_instance_generations
-            .retain(|identity, _| current_steps.contains(identity));
-        for identity in current_steps {
-            self.step_instance_generations
-                .entry(identity)
-                .or_insert_with(|| {
-                    let generation = self.next_step_instance_generation;
-                    self.next_step_instance_generation =
-                        self.next_step_instance_generation.wrapping_add(1).max(1);
-                    generation
-                });
-        }
+        self.step_instance_generations.reconcile(&self.draft);
         self.draft_revision = self.draft_revision.wrapping_add(1);
         self.revision_document = self.draft.clone();
         self.editor_state.folds.retain_document(&self.draft);
@@ -11170,8 +11122,7 @@ impl MkMacroDialog {
         if self.dirty {
             let current = self.store.snapshot();
             self.draft = (*current).clone();
-            self.recording_insert_undo.clear();
-            self.recording_insert_redo.clear();
+            self.recording_insert_history = Default::default();
             self.record_draft_revision();
             self.baseline = current;
             self.dirty = false;
@@ -11192,8 +11143,7 @@ impl MkMacroDialog {
         }
         let current = self.store.snapshot();
         self.draft = (*current).clone();
-        self.recording_insert_undo.clear();
-        self.recording_insert_redo.clear();
+        self.recording_insert_history = Default::default();
         self.record_draft_revision();
         self.baseline = current;
         self.dirty = false;
@@ -11453,35 +11403,13 @@ impl MkMacroDialog {
     /// The captured target, not current macro/row selection, owns placement.
     pub fn recording_review_apply_blocker(&self) -> Option<String> {
         let review = self.recording_review.as_ref()?;
-        let target = review.effective_target();
-        let Some(macro_item) = self
-            .draft
-            .macros
-            .iter()
-            .find(|item| item.id == target.macro_id)
-        else {
-            return Some(
-                "The recording target macro no longer exists. Choose a target macro or cancel."
-                    .to_owned(),
-            );
-        };
-        if let Some(anchor) = target.insertion_anchor_step_id
-            && !macro_item.steps.iter().any(|step| {
-                step.id == anchor
-                    && target.insertion_anchor_generation.is_none_or(|generation| {
-                        self.step_instance_generations
-                            .get(&(target.macro_id, step.id))
-                            .copied()
-                            == Some(generation)
-                    })
-            })
-        {
-            return Some(
-                "The original insertion step no longer exists. Choose Append to end or cancel."
-                    .to_owned(),
-            );
-        }
-        None
+        crate::mkmacro::validate_recording_target(
+            &self.draft,
+            review.effective_target(),
+            &self.step_instance_generations,
+        )
+        .err()
+        .map(|error| error.to_string())
     }
 
     pub fn apply_recording_review(&mut self) -> Result<Vec<u64>, String> {
@@ -11495,38 +11423,19 @@ impl MkMacroDialog {
             .ok_or("No recording is awaiting review")?;
         let target = review.effective_target();
         let plan = review.proposal_plan();
-        let macro_index = self
-            .draft
-            .macros
-            .iter()
-            .position(|item| item.id == target.macro_id)
-            .ok_or(
-                "The recording target macro no longer exists. Choose a target macro or cancel.",
-            )?;
-        let fragment = crate::mkmacro::materialize_plan(&plan, 0);
-        let before = self.draft.macros[macro_index].steps.clone();
-        let anchor = target.insertion_anchor_step_id.map_or(
-            crate::mkmacro::editor_mutation::InsertionAnchor::End,
-            crate::mkmacro::editor_mutation::InsertionAnchor::After,
-        );
-        let inserted = crate::mkmacro::editor_mutation::insert_fragment(
-            &mut self.draft.macros[macro_index].steps,
-            &fragment,
-            anchor,
-        )
-        .map_err(|error| error.to_string())?;
-        let ids = inserted.inserted_ids;
-        let after = self.draft.macros[macro_index].steps.clone();
+        let ids = self
+            .recording_insert_history
+            .apply(
+                &mut self.draft,
+                target,
+                &plan,
+                &self.step_instance_generations,
+            )
+            .map_err(|error| error.to_string())?;
         if self.selected_macro_id == Some(target.macro_id) {
             self.selection.replace(ids.iter().copied());
         }
         self.mark_dirty();
-        self.recording_insert_undo.push(RecordingInsertTransaction {
-            macro_id: target.macro_id,
-            before,
-            after,
-        });
-        self.recording_insert_redo.clear();
         if self.action_editor.review_editing_id().is_some() {
             self.action_editor.cancel();
         }
@@ -11565,79 +11474,28 @@ impl MkMacroDialog {
     }
 
     pub fn can_undo_recording_insert(&self) -> bool {
-        self.recording_insert_undo
-            .last()
-            .is_some_and(|transaction| {
-                self.draft
-                    .macros
-                    .iter()
-                    .any(|item| item.id == transaction.macro_id && item.steps == transaction.after)
-            })
+        self.recording_insert_history.can_undo(&self.draft)
     }
 
     pub fn can_redo_recording_insert(&self) -> bool {
-        self.recording_insert_redo
-            .last()
-            .is_some_and(|transaction| {
-                self.draft
-                    .macros
-                    .iter()
-                    .any(|item| item.id == transaction.macro_id && item.steps == transaction.before)
-            })
+        self.recording_insert_history.can_redo(&self.draft)
     }
 
     pub fn undo_last_recording_insert(&mut self) -> Result<(), String> {
-        let transaction = self
-            .recording_insert_undo
-            .pop()
-            .ok_or("No recording insertion is available to undo")?;
-        let Some(target) = self
-            .draft
-            .macros
-            .iter()
-            .position(|item| item.id == transaction.macro_id)
-        else {
-            self.recording_insert_undo.push(transaction);
-            return Err("The recording target macro no longer exists".into());
-        };
-        if self.draft.macros[target].steps != transaction.after {
-            self.recording_insert_undo.push(transaction);
-            return Err(
-                "The inserted recording changed and cannot be undone as one transaction".into(),
-            );
-        }
-        self.draft.macros[target].steps = transaction.before.clone();
+        self.recording_insert_history
+            .undo(&mut self.draft)
+            .map_err(|error| error.to_string())?;
         self.selection.clear();
         self.mark_dirty();
-        self.recording_insert_redo.push(transaction);
         Ok(())
     }
 
     pub fn redo_last_recording_insert(&mut self) -> Result<(), String> {
-        let transaction = self
-            .recording_insert_redo
-            .pop()
-            .ok_or("No recording insertion is available to redo")?;
-        let Some(target) = self
-            .draft
-            .macros
-            .iter()
-            .position(|item| item.id == transaction.macro_id)
-        else {
-            self.recording_insert_redo.push(transaction);
-            return Err("The recording target macro no longer exists".into());
-        };
-        if self.draft.macros[target].steps != transaction.before {
-            self.recording_insert_redo.push(transaction);
-            return Err(
-                "The macro changed after undo; the recording transaction cannot be redone safely"
-                    .into(),
-            );
-        }
-        self.draft.macros[target].steps = transaction.after.clone();
+        self.recording_insert_history
+            .redo(&mut self.draft)
+            .map_err(|error| error.to_string())?;
         self.selection.clear();
         self.mark_dirty();
-        self.recording_insert_undo.push(transaction);
         Ok(())
     }
     pub fn selected_macro(&self) -> Option<&MkMacro> {
@@ -11675,11 +11533,8 @@ impl MkMacroDialog {
         let target = crate::mkmacro::RecordingTarget {
             macro_id,
             insertion_anchor_step_id,
-            insertion_anchor_generation: insertion_anchor_step_id.and_then(|step_id| {
-                self.step_instance_generations
-                    .get(&(macro_id, step_id))
-                    .copied()
-            }),
+            insertion_anchor_generation: insertion_anchor_step_id
+                .and_then(|step_id| self.step_instance_generations.generation(macro_id, step_id)),
         };
         *self.recording_target_cache.borrow_mut() = Some(RecordingTargetCache {
             macro_id,

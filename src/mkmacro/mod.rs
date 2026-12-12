@@ -72,8 +72,9 @@ pub use recorder_semantics::*;
 pub use recorder_suggestions::*;
 pub use recorder_windows::*;
 pub use recording_review::{
-    RecordingReviewError, RecordingReviewMode, RecordingReviewSession, RecordingReviewStatistics,
-    RecordingReviewView,
+    RecordingInsertError, RecordingInsertHistory, RecordingReviewError, RecordingReviewMode,
+    RecordingReviewSession, RecordingReviewStatistics, RecordingReviewView,
+    StepInstanceGenerations, validate_recording_target,
 };
 pub use runtime::{
     BreakpointOccurrence, CommandResult, CompletedStep, CompletedStepOutcome, DebugSnapshot,
