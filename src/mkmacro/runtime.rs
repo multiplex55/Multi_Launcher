@@ -379,6 +379,68 @@ pub enum ExplicitRunKind { NoInput, Keyboard }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExplicitRunMode { Run, Debug }
 
+/// The checked frontend has no launcher, prompt or unrestricted input consumer.
+/// Classify every effective step before handing foreground to another window.
+fn checked_step_kind(step: &super::MkStep, mode: ExplicitRunMode) -> ExecResult<ExplicitRunKind> {
+    let keyboard = match (&mode, &step.action) {
+        (_, super::MkAction::Delay(_) | super::MkAction::SetVariable { .. }) =>
+            return Ok(ExplicitRunKind::NoInput),
+        (ExplicitRunMode::Run, super::MkAction::KeyPress(key)) =>
+            super::input::checked_tap_key(key).is_some(),
+        (ExplicitRunMode::Run, super::MkAction::Text(text)) => text.mode == super::MkTextMode::Type,
+        _ => false,
+    };
+    if keyboard && matches!(step.on_error, super::MkErrorPolicy::Stop) {
+        return Ok(ExplicitRunKind::Keyboard);
+    }
+    let message = match mode {
+        ExplicitRunMode::Run => "Run supports Delay, Set Variable, editing key taps and Text Type. Keyboard steps must stop on error.",
+        ExplicitRunMode::Debug => "Debug supports flat Delay and Set Variable steps.",
+    };
+    Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, message))
+}
+
+fn compile_preview_program(
+    document: &super::MkMacroDocument,
+    macro_id: u64,
+) -> ExecResult<super::MkCompiledProgram> {
+    super::compile_program(document, macro_id).map_err(|diagnostics| {
+        let message = diagnostics.iter().map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>().join("; ");
+        ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, message)
+    })
+}
+
+/// A frozen, ephemeral Review program. It is never reloaded from the store or
+/// given the authority of an acknowledged authoring save.
+pub struct PreparedRecordingPreview {
+    program: super::MkCompiledProgram,
+    kind: ExplicitRunKind,
+}
+
+impl PreparedRecordingPreview {
+    pub fn compile(document: &super::MkMacroDocument, macro_id: u64) -> ExecResult<Self> {
+        let program = compile_preview_program(document, macro_id)?;
+        let plan = program.plan(macro_id).ok_or_else(|| {
+            ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Recording preview root is missing.")
+        })?;
+        if !plan.signature.parameters().is_empty() || !plan.signature.outputs().is_empty() {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                "Recording preview cannot accept parameters or outputs."));
+        }
+        let mut kind = ExplicitRunKind::NoInput;
+        for instruction in plan.instructions.iter().filter(|row| row.step.enabled) {
+            // Calls and control flow are refused here, so only this root can execute.
+            if checked_step_kind(&instruction.step, ExplicitRunMode::Run)? == ExplicitRunKind::Keyboard {
+                kind = ExplicitRunKind::Keyboard;
+            }
+        }
+        Ok(Self { program, kind })
+    }
+
+    pub fn kind(&self) -> ExplicitRunKind { self.kind }
+}
+
 /// Frozen, validated whole macro from the editor's acknowledged save.
 pub struct PreparedExplicitRun {
     expected: super::MkMacro,
@@ -488,27 +550,8 @@ impl PreparedExplicitRun {
                 // The shared root-subset compiler owns the established structured-plan refusal.
                 continue;
             }
-            let (supported, keyboard, require_stop) = match (&mode, &step.action) {
-                (_, super::MkAction::Delay(_))
-                | (_, super::MkAction::SetVariable { .. }) => (true, false, false),
-                (ExplicitRunMode::Run, super::MkAction::KeyPress(key)) => {
-                    (super::input::checked_tap_key(key).is_some(), true, true)
-                }
-                (ExplicitRunMode::Run, super::MkAction::Text(text)) => {
-                    (text.mode == super::MkTextMode::Type, true, true)
-                }
-                _ => (false, false, true),
-            };
-            if !supported
-                || require_stop && !matches!(step.on_error, super::MkErrorPolicy::Stop)
-            {
-                let message = match mode {
-                    ExplicitRunMode::Run => "Run supports Delay, Set Variable, editing key taps and Text Type. Keyboard steps must stop on error.",
-                    ExplicitRunMode::Debug => "Debug supports flat Delay and Set Variable steps.",
-                };
-                return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, message));
-            }
-            if step.enabled && keyboard { kind = ExplicitRunKind::Keyboard; }
+            let required = checked_step_kind(step, mode)?;
+            if step.enabled && required == ExplicitRunKind::Keyboard { kind = required; }
         }
         Ok((item, kind, subset))
     }
@@ -635,6 +678,22 @@ impl ExplicitRun {
 struct ExplicitKeyboardRun {
     target: crate::active_window::ExternalKeyboardTarget,
     current: super::input::KeyboardRunGuard,
+}
+
+impl ExplicitKeyboardRun {
+    fn admit(
+        kind: ExplicitRunKind,
+        target: Option<crate::active_window::ExternalKeyboardTarget>,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> ExecResult<Option<Self>> {
+        match (kind, target) {
+            (ExplicitRunKind::NoInput, None) => Ok(None),
+            (ExplicitRunKind::Keyboard, Some(target)) if current() && target.is_current() =>
+                Ok(Some(Self { target, current: Arc::new(current) })),
+            _ => Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget,
+                "The macro keyboard target changed before Run.")),
+        }
+    }
 }
 
 impl OwnedMacroRun {
@@ -859,13 +918,7 @@ impl MacroRuntime {
         target: Option<crate::active_window::ExternalKeyboardTarget>,
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> ExecResult<ExplicitRun> {
-        let keyboard = match (prepared.kind(), target) {
-            (ExplicitRunKind::NoInput, None) => None,
-            (ExplicitRunKind::Keyboard, Some(target)) if current() && target.is_current() => {
-                Some(ExplicitKeyboardRun { target, current: Arc::new(current) })
-            }
-            _ => return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "The macro keyboard target changed before Run.")),
-        };
+        let keyboard = ExplicitKeyboardRun::admit(prepared.kind(), target, current)?;
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let start_gate = OwnedRunStartGate::new();
         let command = match (prepared.mode, &prepared.subset) {
@@ -1153,20 +1206,34 @@ impl MacroRuntime {
         ticket: u64,
     ) -> ExecResult {
         self.ensure_available()?;
-        let program = super::compile_program(document, macro_id).map_err(|diagnostics| {
-            let message = diagnostics
-                .iter()
-                .map(|diagnostic| diagnostic.message.as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
-            ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, message)
-        })?;
+        let program = compile_preview_program(document, macro_id)?;
         command_result(self.submit_command_with_source(
             RuntimeCommand::RecordingPreview { macro_id, ticket },
             Some(program),
             InvocationSource::RecordingPreview,
         ))
     }
+    /// Admit the exact checked proposal through the same worker, operation
+    /// guard and ticket namespace as ordinary recording previews.
+    pub fn start_checked_preview(
+        &self,
+        prepared: PreparedRecordingPreview,
+        target: Option<crate::active_window::ExternalKeyboardTarget>,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> ExecResult<u64> {
+        self.ensure_available()?;
+        let keyboard = ExplicitKeyboardRun::admit(prepared.kind, target, current)?;
+        let macro_id = prepared.program.root_macro_id;
+        let ticket = NEXT_PREVIEW_TICKET.fetch_add(1, Ordering::Relaxed);
+        let (result, _) = self.submit_command_with_owner(
+            RuntimeCommand::RecordingPreview { macro_id, ticket },
+            Some(prepared.program), None, None, None, None, keyboard,
+            InvocationSource::RecordingPreview,
+        );
+        command_result(result)?;
+        Ok(ticket)
+    }
+
     /// Compile and submit an ephemeral preview using this runtime instance.
     /// The ticket namespace is shared with the process-level recording preview
     /// API so callers can safely retain and stop the exact admission.
@@ -4488,12 +4555,15 @@ mod run_mode_tests {
                 Vec::new(),
             )
             .unwrap();
-        let recording_active = pair.playback.preview(&document, 23, 2301).unwrap_err();
+        let preview = || PreparedRecordingPreview::compile(&document, 23).unwrap();
+        let recording_active = pair.playback.start_checked_preview(preview(), None, || true).unwrap_err();
         assert_eq!(recording_active.kind, DiagnosticKind::InvalidTarget);
         assert_eq!(recording_active.message, "recording is active");
 
         pair.recorder.stop().unwrap();
-        pair.playback.preview(&document, 23, 2302).unwrap();
+        let ticket = pair.playback.start_checked_preview(preview(), None, || true).unwrap();
+        assert!(pair.reserve_frontend_restart().is_err());
+        assert!(pair.shutdown_checked().is_err());
         let playback_active = pair
             .recorder
             .start_target(
@@ -4508,7 +4578,8 @@ mod run_mode_tests {
             )
             .unwrap_err();
         assert!(playback_active.to_string().contains("playback is active"));
-        assert!(pair.playback.stop_recording_preview(2302));
+        assert!(!pair.playback.stop_recording_preview(ticket.wrapping_add(1)));
+        assert!(pair.playback.stop_recording_preview(ticket));
         assert_eq!(wait_for_terminal(pair.playback()).state, RuntimeState::Stopped);
         wait_for_admission_release(pair.playback());
 
@@ -7580,6 +7651,76 @@ mod run_mode_tests {
         assert!(PreparedExplicitRun::compile(&replacement, 701).is_err());
         assert!(runtime.start_explicit(prepared, None, || true).is_err());
         assert!(runtime.shared.admission.lock().unwrap().is_none());
+        assert!(backend.events().is_empty());
+    }
+
+    #[test]
+    fn checked_preview_rejects_unsupported_suffix_before_any_input_or_admission() {
+        use crate::mkmacro::MkLauncherCommandPayload;
+        let text = MkAction::Text(MkTextPayload { text: "prefix".into(), mode: MkTextMode::Type });
+        let mut document = MkMacroDocument {
+            macros: vec![test_macro(701, true, vec![
+                step(1, text.clone()),
+                step(2, MkAction::KeyPress(MkKey::Character("a".into()))),
+            ])],
+            ..Default::default()
+        };
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(document.macros.clone());
+        let prepare = |doc: &MkMacroDocument| PreparedRecordingPreview::compile(doc, 701);
+        let prepared = prepare(&document).unwrap();
+        assert_eq!(prepared.kind(), ExplicitRunKind::Keyboard);
+        let error = runtime.start_checked_preview(prepared, None, || true).unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::InvalidTarget);
+        for action in [
+            MkAction::KeyDown(MkKey::LeftControl),
+            MkAction::MouseDown(MkMouseButton::Left),
+            MkAction::Text(MkTextPayload { text: "paste".into(), mode: MkTextMode::Paste }),
+            MkAction::LauncherCommand(MkLauncherCommandPayload { query: "help".into(), ..Default::default() }),
+            MkAction::PromptInput(Default::default()),
+        ] {
+            document.macros[0].steps[1] = step(2, action);
+            let error = prepare(&document).err().unwrap();
+            assert_eq!(error.kind, DiagnosticKind::InvalidPlan);
+            document.macros[0].steps[1].enabled = false;
+            assert_eq!(prepare(&document).unwrap().kind(), ExplicitRunKind::Keyboard);
+        }
+        document.macros[0].steps[1] = step(2, text);
+        document.macros[0].steps[1].on_error = crate::mkmacro::MkErrorPolicy::Continue;
+        assert!(prepare(&document).is_err());
+        assert!(runtime.test_commands.lock().unwrap().is_empty());
+        assert!(runtime.shared.admission.lock().unwrap().is_none());
+        assert!(backend.events().is_empty());
+    }
+
+    #[test]
+    fn checked_preview_uses_frozen_range_and_stale_stop_cannot_cancel_replacement() {
+        let stored = test_macro(701, true, vec![step(1, MkAction::Text(MkTextPayload {
+            text: "stored".into(), mode: MkTextMode::Type,
+        }))]);
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![stored]);
+        let mut document = MkMacroDocument {
+            macros: vec![test_macro(701, true, vec![step(1, MkAction::Delay(MkDelayPayload {
+                fixed_ms: 60_000, ..Default::default()
+            }))])],
+            ..Default::default()
+        };
+        let first = PreparedRecordingPreview::compile(&document, 701).unwrap();
+        let second = PreparedRecordingPreview::compile(&document, 701).unwrap();
+        document.macros.clear();
+        assert_eq!(first.kind(), ExplicitRunKind::NoInput);
+        let old = runtime.start_checked_preview(first, None, || true).unwrap();
+        assert!(runtime.stop_recording_preview(old));
+        let stopped = wait_for_terminal(&runtime);
+        assert_eq!(stopped.state, RuntimeState::Stopped);
+        wait_for_admission_release(&runtime);
+        let current = runtime.start_checked_preview(second, None, || true).unwrap();
+        assert_ne!(old, current);
+        assert!(!runtime.stop_recording_preview(old));
+        assert!(runtime.recording_preview_status(current).0);
+        assert!(runtime.stop_recording_preview(current));
+        let replacement = wait_for_terminal_after(&runtime, stopped.run_id);
+        assert_eq!(replacement.origin, RuntimeOrigin::RecordingPreview { ticket: current });
+        assert_eq!(replacement.state, RuntimeState::Stopped);
         assert!(backend.events().is_empty());
     }
 

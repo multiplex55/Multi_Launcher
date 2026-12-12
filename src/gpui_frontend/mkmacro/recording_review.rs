@@ -79,6 +79,7 @@ struct PreviewOwner {
     pane_id: EntityId,
     mount: utility_mount::MountReceipt,
     epoch: u64,
+    run: playback::ReviewRun,
     pair: Arc<multi_launcher::mkmacro::PlaybackRecorderPair>,
 }
 
@@ -225,7 +226,7 @@ impl Pane {
         let session_ticket = self.session.as_ref().and_then(RecordingReviewSession::preview_ticket);
         if let Some(preview) = self.preview_owner.as_mut()
             && session_epoch == Some(preview.epoch)
-            && session_ticket.is_some()
+            && session_ticket == Some(preview.run.ticket)
         {
             preview.mount = self.mount.clone();
         }
@@ -241,14 +242,7 @@ impl Pane {
         let Some(owner) = self.preview_owner.take() else {
             return;
         };
-        if let Some(ticket) = self
-            .session
-            .as_ref()
-            .filter(|session| session.epoch() == owner.epoch)
-            .and_then(RecordingReviewSession::preview_ticket)
-        {
-            owner.pair.playback().stop_recording_preview(ticket);
-        }
+        owner.pair.playback().stop_recording_preview(owner.run.ticket);
     }
 
     fn current_preview_ticket(
@@ -260,7 +254,7 @@ impl Pane {
         let ticket = session.preview_ticket()?;
         self.preview_owner
             .as_ref()
-            .filter(|owner| owner.matches(pane_id, &self.mount, epoch))
+            .filter(|owner| owner.matches(pane_id, &self.mount, epoch) && owner.run.ticket == ticket)
             .map(|_| ticket)
     }
 
@@ -486,21 +480,41 @@ impl Pane {
             return;
         }
 
-        let ticket = match source.pair.playback().preview_document(
+        let run = match playback::start_review(
+            &source.pair,
             &source.document,
             target.macro_id,
+            || {
+                anyhow::ensure!(self.can_interact(expected_mount, epoch, window)
+                    && self.host == window.window_handle() && window.is_window_active()
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    && !self.reconfigure_confirmation,
+                    "Recording Review is not the current window.");
+                let root = self.root.upgrade()
+                    .ok_or_else(|| anyhow::anyhow!("The launcher is unavailable."))?;
+                self.focus.focus(window, cx);
+                let root = root.read(cx);
+                anyhow::ensure!(root.mkmacro_recording_review.view.as_ref()
+                    .is_some_and(|view| view.entity_id() == pane_id)
+                    && root.mkmacro.as_ref().is_some_and(|view| view.entity_id() == manager.entity_id())
+                    && root.mkmacro_playback.lifetime.get().is_some_and(|pair| Arc::ptr_eq(pair, &source.pair)),
+                    "The MkMacro Manager or Recording Review changed before trial playback.");
+                playback::KeyboardRun::capture(root, &pane_mount, self.native, &self.focus, window)
+            },
         ) {
-            Ok(ticket) => ticket,
+            Ok(run) => run,
             Err(error) => {
                 self.presentation_error = Some(error.to_string());
                 cx.notify();
                 return;
             }
         };
+        let ticket = run.ticket;
         self.preview_owner = Some(PreviewOwner {
             pane_id,
             mount: pane_mount,
             epoch,
+            run,
             pair: source.pair,
         });
         if let Some(session) = self.session.as_mut() {

@@ -1,7 +1,7 @@
 use super::*;
 use multi_launcher::mkmacro::{
     executor::Backends,
-    runtime::{ExplicitRun, ExplicitRunKind, PreparedExplicitRun, RuntimeSnapshot, RuntimeState},
+    runtime::{ExplicitRun, ExplicitRunKind, PreparedExplicitRun, PreparedRecordingPreview, RuntimeSnapshot, RuntimeState},
     PlaybackRecorderPair, PlaybackRecorderRestartReservation,
     MkInvocationSubset,
 };
@@ -30,6 +30,9 @@ pub(in crate::gpui_frontend) fn runtime_for_store(
     lifetime: &Lifetime,
     store: Arc<MkMacroStore>,
 ) -> Arc<PlaybackRecorderPair> {
+    // Only the runtime worker can install production CheckedKeyboardInput,
+    // scoped to an admitted Run or Review target. Keep the untargeted base
+    // inert: GPUI has no launcher-command, query or prompt broker consumers.
     lifetime.pair
         .get_or_init(|| PlaybackRecorderPair::new(store, Backends::unsupported()))
         .clone()
@@ -102,7 +105,7 @@ pub(in crate::gpui_frontend) fn pair_recorder_blocks_playback(
 }
 
 #[derive(Clone)]
-struct KeyboardRun {
+pub(super) struct KeyboardRun {
     reveal: MacroKeyboardReveal,
     visibility: RootVisibility,
     admission: Arc<RestartAdmission>,
@@ -113,13 +116,42 @@ struct KeyboardRun {
 }
 
 impl KeyboardRun {
-    fn current(&self) -> bool {
+    pub(super) fn capture(
+        root: &RootWindow,
+        mount: &utility_mount::MountReceipt,
+        native: Option<NativeWindow>,
+        focus: &FocusHandle,
+        window: &Window,
+    ) -> anyhow::Result<Self> {
+        let native = native.filter(|native| native_window_is_valid(*native)
+            && current_foreground_identity() == Some(native.identity)
+            && checked_native_window(window) == Ok(Some(*native)))
+            .ok_or_else(|| anyhow::anyhow!("The macro editor is not the current window."))?;
+        anyhow::ensure!(mount.is_current() && window.is_window_active() && focus.is_focused(window)
+            && !root.restart_admission.is_fenced(), "The macro keyboard target changed before Run.");
+        let visibility = root.root_visibility.clone();
+        let reveal = visibility.mkmacro_keyboard_origin.lock().ok()
+            .and_then(|mut origin| origin.take())
+            .filter(|origin| visibility.is_current(origin.revision, true))
+            .ok_or_else(|| anyhow::anyhow!("Open the launcher from a supported external text field before running keyboard actions."))?;
+        let receipt = Self {
+            reveal, visibility, admission: root.restart_admission.clone(), invocation: root.invocation.clone(),
+            mount: mount.clone(), host: window.window_handle(), native,
+        };
+        anyhow::ensure!(receipt.current(), "The macro keyboard target changed before Run.");
+        Ok(receipt)
+    }
+
+    fn origin_current(&self) -> bool {
         #[cfg(windows)]
         if self.visibility.has_current_visibility_request() { return false; }
         self.visibility.is_current(self.reveal.revision, true)
-            && !self.admission.is_fenced() && self.mount.is_current()
-            && native_window_is_valid(self.native)
+            && !self.admission.is_fenced()
             && !self.invocation.turn().is_some_and(|turn| turn.pending() || turn.help_pending())
+    }
+
+    fn current(&self) -> bool {
+        self.origin_current() && self.mount.is_current() && native_window_is_valid(self.native)
     }
 
     fn host_current(&self, view: &Manager, window: &Window) -> bool {
@@ -138,6 +170,37 @@ impl KeyboardRun {
             && native_window_is_valid(target) && activate_native_window(target).is_ok()
             && self.current() && self.reveal.target.is_current()
     }
+}
+
+/// This lease follows one preview through Dock/Pop Out. Its worker must not
+/// retain the lease or depend on the original Review host after handback.
+pub(super) struct ReviewRun {
+    pub(super) ticket: u64,
+    _lease: Arc<()>,
+}
+
+pub(super) fn start_review(
+    pair: &PlaybackRecorderPair,
+    document: &MkMacroDocument,
+    macro_id: u64,
+    acquire_keyboard: impl FnOnce() -> anyhow::Result<KeyboardRun>,
+) -> anyhow::Result<ReviewRun> {
+    let prepared = PreparedRecordingPreview::compile(document, macro_id)?;
+    let keyboard = match prepared.kind() {
+        ExplicitRunKind::NoInput => None,
+        ExplicitRunKind::Keyboard => {
+            let receipt = acquire_keyboard()?;
+            anyhow::ensure!(receipt.hand_back(), "The original macro keyboard target changed.");
+            Some(receipt)
+        }
+    };
+    let target = keyboard.as_ref().map(|run| run.reveal.target);
+    let lease = Arc::new(());
+    let active = Arc::downgrade(&lease);
+    let ticket = pair.playback().start_checked_preview(prepared, target, move || {
+        active.upgrade().is_some() && keyboard.as_ref().is_none_or(KeyboardRun::origin_current)
+    })?;
+    Ok(ReviewRun { ticket, _lease: lease })
 }
 
 pub(in crate::gpui_frontend) fn shutdown(lifetime: &Lifetime) -> Result<(), String> {
@@ -1226,29 +1289,19 @@ impl Manager {
             Err(error) => { self.status = Some(error.to_string()); cx.notify(); return; }
         };
         let keyboard = if kind == ExplicitRunKind::Keyboard {
-            let state = root.read(cx);
-            let visibility = state.root_visibility.clone();
-            let invocation = state.invocation.clone();
-            let Some(native) = self.native.filter(|native| native_window_is_valid(*native)
-                && current_foreground_identity() == Some(native.identity)) else {
-                self.status = Some("The macro editor is not the current window.".into());
-                cx.notify();
-                return;
-            };
-            if !self.live(&self.mount, window) || !window.is_window_active() || window.has_active_dialog(cx)
-                || checked_native_window(window) != Ok(Some(native))
-            { return; }
+            if !self.live(&self.mount, window) || !window.is_window_active()
+                || window.has_active_dialog(cx) || window.has_active_prompt() { return; }
             self.run_focus.focus(window, cx);
-            let reveal = visibility.mkmacro_keyboard_origin.lock().ok()
-                .and_then(|mut origin| origin.take())
-                .filter(|origin| visibility.is_current(origin.revision, true));
-            let Some(reveal) = reveal else {
-                self.status = Some("Open the launcher from a supported external text field before running keyboard actions.".into());
-                cx.notify();
-                return;
+            let receipt = match KeyboardRun::capture(
+                root.read(cx), &self.mount, self.native, &self.run_focus, window,
+            ) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    self.status = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
             };
-            let receipt = KeyboardRun { reveal, visibility, admission: self.admission.clone(), invocation,
-                mount: self.mount.clone(), host: window.window_handle(), native };
             if !receipt.host_current(self, window) {
                 self.status = Some("The macro keyboard target changed before Run.".into());
                 cx.notify();
@@ -1476,6 +1529,68 @@ mod marker_preflight_tests {
             on_error: Default::default(),
             action,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_checked_review_preflights_the_effective_range_before_taking_focus() {
+        use multi_launcher::mkmacro::{
+            MkKey, MkMouseButton, PlannedStep, RecordingProvenance, RecordingResult,
+            RecordingReviewSession, RecordingSourceSpan, ReviewStepId,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let lifetime = Lifetime::default();
+        let pair = runtime_for_store(&lifetime, Arc::new(store));
+        let mut document = MkMacroDocument::default();
+        let macro_id = add_macro(&mut document).unwrap();
+        let mut draft = diagnostics::Draft::default();
+        draft.replace(document.clone());
+        let target = draft.recording_target(macro_id, None).unwrap();
+        let row = |action| PlannedStep {
+            review_id: ReviewStepId(0),
+            source: RecordingSourceSpan { first: 0, last: 0 },
+            association_source: 0,
+            provenance: RecordingProvenance::Literal,
+            action,
+            enabled: true,
+            breakpoint: false,
+            delay_after_ms: 0,
+            repeat: 1,
+            on_error: Default::default(),
+            metadata: Default::default(),
+        };
+        let mut review = RecordingReviewSession::new(RecordingResult {
+            target,
+            literal_steps: Vec::new(),
+            plan: RecordingPlan { steps: vec![
+                row(MkAction::KeyPress(MkKey::Character("a".into()))),
+                row(MkAction::MouseDown(MkMouseButton::Left)),
+                row(MkAction::Delay(Default::default())),
+            ] },
+            suggestions: Vec::new(),
+            clipboard_observations: Vec::new(),
+            click_inspections: Vec::new(),
+            window_observations: Vec::new(),
+            notes: Vec::new(),
+            dropped_event_count: 0,
+            capture_duration: Duration::ZERO,
+            raw_event_count: 0,
+        });
+        let attempt = |review: &RecordingReviewSession, selected| {
+            let plan = review.preview_plan(selected).unwrap();
+            let preview = draft.recording_preview_document(target, &plan).unwrap();
+            start_review(&pair, &preview, macro_id, || anyhow::bail!("no keyboard origin"))
+                .err().unwrap().to_string()
+        };
+        assert!(attempt(&review, false).contains("Run supports"));
+        review.select(ReviewStepId(1), false, false);
+        assert_eq!(attempt(&review, true), "no keyboard origin");
+        review.select(ReviewStepId(3), true, false);
+        assert!(attempt(&review, true).contains("Run supports"));
+        assert_eq!(pair.playback().snapshot().state, RuntimeState::Idle);
+        assert_eq!(*draft, document);
+        shutdown(&lifetime).unwrap();
     }
 
     #[::core::prelude::v1::test]
