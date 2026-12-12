@@ -1,13 +1,21 @@
 use super::*;
+use gpui_kit::component::{
+    input::InputEvent,
+    popover::Popover,
+    slider::{SliderState, SliderValue},
+};
 use multi_launcher::gui::mkmacro_dialog::recorder_controller::{
     RecordingControlState, decide_recording_controls,
 };
 
 mod annotation;
+mod options;
 use multi_launcher::mkmacro::{
-    NormalizationConfig, PlaybackRecorderPair, RecorderRuntimeState, RecordingTarget, RuntimeState,
+    MkHotkey, MkRecorderSettings, NormalizationConfig, PlaybackRecorderPair,
+    RecorderRuntimeState, RecordingTarget, RuntimeState,
 };
 use multi_launcher::mkmacro::recorder_runtime::RecorderSnapshot;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +27,39 @@ pub(super) struct State {
     transition: Option<PendingTransition>,
     stop_request: Option<Arc<()>>,
     last_snapshot: Option<(Arc<PlaybackRecorderPair>, Arc<RecorderSnapshot>)>,
+    options: RecordOptions,
+}
+
+struct RecordOptions {
+    open: bool,
+    needs_sync: bool,
+    epoch: Arc<()>,
+    mount: Option<utility_mount::MountReceipt>,
+    host: Option<AnyWindowHandle>,
+    field_host: Option<WindowId>,
+    sections: options::Sections,
+    controls: Option<options::NumericControls>,
+    focus: Option<FocusHandle>,
+    scroll: gpui::ScrollHandle,
+    subscriptions: Vec<Subscription>,
+}
+
+impl Default for RecordOptions {
+    fn default() -> Self {
+        Self {
+            open: false,
+            needs_sync: false,
+            epoch: Arc::new(()),
+            mount: None,
+            host: None,
+            field_host: None,
+            sections: options::Sections::default(),
+            controls: None,
+            focus: None,
+            scroll: gpui::ScrollHandle::new(),
+            subscriptions: Vec::new(),
+        }
+    }
 }
 
 struct PendingTransition {
@@ -40,6 +81,12 @@ impl State {
     pub(super) fn busy(&self) -> bool {
         self.transition.is_some() || self.stop_request.is_some()
     }
+
+    pub(super) fn retire_record_options(&mut self) {
+        self.options.open = false;
+        self.options.epoch = Arc::new(());
+        self.options.subscriptions.clear();
+    }
 }
 
 #[derive(Clone)]
@@ -60,6 +107,75 @@ struct StartReceipt {
     draft_revision: Arc<()>,
     selection_epoch: Arc<()>,
     target: RecordingTarget,
+}
+
+#[derive(Clone)]
+struct OptionsReceipt {
+    mount: utility_mount::MountReceipt,
+    host: AnyWindowHandle,
+    field_host: WindowId,
+    epoch: Arc<()>,
+}
+
+impl OptionsReceipt {
+    fn current(&self, manager: &Manager, window: &Window) -> bool {
+        self.is_current_open_or_closed(manager, window, true)
+    }
+
+    fn is_current_open_or_closed(
+        &self,
+        manager: &Manager,
+        window: &Window,
+        open: bool,
+    ) -> bool {
+        interaction_current(manager, &self.mount, self.host, self.field_host, window)
+            && manager.recording_controls.options.matches_state(self, open)
+    }
+}
+
+impl RecordOptions {
+    fn receipt(&self) -> Option<OptionsReceipt> {
+        Some(OptionsReceipt {
+            mount: self.mount.clone()?,
+            host: self.host?,
+            field_host: self.field_host?,
+            epoch: self.epoch.clone(),
+        })
+    }
+
+    fn matches_state(&self, receipt: &OptionsReceipt, open: bool) -> bool {
+        self.open == open
+            && self
+                .mount
+                .as_ref()
+                .is_some_and(|mount| receipt.mount.matches(mount))
+            && self.host == Some(receipt.host)
+            && self.field_host == Some(receipt.field_host)
+            && Arc::ptr_eq(&self.epoch, &receipt.epoch)
+    }
+
+    fn matches_manager(&self, manager: &Manager) -> bool {
+        self.mount
+            .as_ref()
+            .is_some_and(|mount| mount.matches(&manager.mount))
+            && self.host == Some(manager.host)
+            && self.field_host == Some(manager.field_host)
+    }
+
+    fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.open
+            || self
+                .focus
+                .as_ref()
+                .is_some_and(|focus| focus.is_focused(window))
+            || self.controls.as_ref().is_some_and(|controls| {
+                options::NumericField::ALL.into_iter().any(|field| {
+                    let binding = controls.binding(field);
+                    binding.focus.is_focused(window)
+                        || binding.input.read(cx).focus_handle(cx).is_focused(window)
+                })
+            })
+    }
 }
 
 fn availability(
@@ -176,6 +292,576 @@ fn interaction_current(
         && window.window_handle().window_id() == field_host
 }
 
+fn record_options_capture_status(manager: &Manager) -> (bool, bool) {
+    let state = &manager.recording_controls;
+    let (_, snapshot, snapshot_current) = state_snapshot(manager);
+    let recording_active = state.active.is_some()
+        || state.transition.is_some()
+        || (snapshot_current
+            && snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.state != RecorderRuntimeState::Idle));
+    let stop_pending = state.stop_request.is_some()
+        || multi_launcher::mkmacro::runtime::record_stop_pending();
+    (recording_active, stop_pending)
+}
+
+fn record_options_edit_admitted(
+    exact_popup_current: bool,
+    manager_unblocked: bool,
+    recording_active: bool,
+    stop_pending: bool,
+) -> bool {
+    exact_popup_current && manager_unblocked && !recording_active && !stop_pending
+}
+
+fn apply_record_options_edit_to_draft(
+    draft: &mut super::diagnostics::Draft,
+    edit: options::Edit,
+) -> bool {
+    let mut settings = draft.settings.recorder.clone();
+    if !edit.apply(&mut settings) {
+        return false;
+    }
+    draft.settings.recorder = settings;
+    true
+}
+
+fn numeric_binding(
+    field: options::NumericField,
+    settings: &MkRecorderSettings,
+    window: &mut Window,
+    cx: &mut Context<Manager>,
+) -> options::SliderBinding {
+    let range = field.range();
+    let min = *range.start();
+    let max = *range.end();
+    let value = field.current(settings);
+    let state = cx.new(|_| {
+        SliderState::new()
+            .min(min)
+            .max(max)
+            .step(1.0)
+            .default_value(value)
+    });
+    let input = cx.new(|cx| InputState::new(window, cx));
+    input.update(cx, |input, cx| {
+        input.set_value(format!("{value:.0}"), window, cx)
+    });
+    options::SliderBinding {
+        state,
+        focus: cx.focus_handle(),
+        input,
+    }
+}
+
+impl Manager {
+    pub(super) fn ensure_record_options_host(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recording_controls.options.controls.is_some()
+            && self.recording_controls.options.matches_manager(self)
+        {
+            if self.recording_controls.options.needs_sync {
+                self.sync_record_options_from_draft(window, cx);
+            }
+            return;
+        }
+
+        let settings = self.draft.settings.recorder.clone();
+        let controls = options::NumericControls {
+            movement_distance: numeric_binding(
+                options::NumericField::MovementDistance,
+                &settings,
+                window,
+                cx,
+            ),
+            movement_interval: numeric_binding(
+                options::NumericField::MovementInterval,
+                &settings,
+                window,
+                cx,
+            ),
+            click_max: numeric_binding(
+                options::NumericField::ClickMax,
+                &settings,
+                window,
+                cx,
+            ),
+            click_distance: numeric_binding(
+                options::NumericField::ClickDistance,
+                &settings,
+                window,
+                cx,
+            ),
+            multi_click: numeric_binding(
+                options::NumericField::MultiClick,
+                &settings,
+                window,
+                cx,
+            ),
+            minimum_idle_delay: numeric_binding(
+                options::NumericField::MinimumIdleDelay,
+                &settings,
+                window,
+                cx,
+            ),
+            delay_rounding: numeric_binding(
+                options::NumericField::DelayRounding,
+                &settings,
+                window,
+                cx,
+            ),
+            key_tap_max: numeric_binding(
+                options::NumericField::KeyTapMax,
+                &settings,
+                window,
+                cx,
+            ),
+            text_run_gap: numeric_binding(
+                options::NumericField::TextRunGap,
+                &settings,
+                window,
+                cx,
+            ),
+            repeated_click_minimum: numeric_binding(
+                options::NumericField::RepeatedClickMinimum,
+                &settings,
+                window,
+                cx,
+            ),
+            repeated_click_tolerance: numeric_binding(
+                options::NumericField::RepeatedClickTolerance,
+                &settings,
+                window,
+                cx,
+            ),
+        };
+        let options = &mut self.recording_controls.options;
+        options.subscriptions.clear();
+        options.open = false;
+        options.needs_sync = false;
+        options.epoch = Arc::new(());
+        options.mount = Some(self.mount.clone());
+        options.host = Some(self.host);
+        options.field_host = Some(self.field_host);
+        options.controls = Some(controls);
+        options.focus = Some(cx.focus_handle());
+        options.scroll = gpui::ScrollHandle::new();
+        self.sync_record_options_from_draft(window, cx);
+    }
+
+    pub(super) fn sync_record_options_from_draft(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self.draft.settings.recorder.clone();
+        self.sync_record_options_controls(&settings, None, true, window, cx);
+        self.recording_controls.options.needs_sync = false;
+    }
+
+    pub(super) fn mark_record_options_sync(&mut self) {
+        self.recording_controls.options.needs_sync = true;
+    }
+
+    fn sync_record_options_controls(
+        &mut self,
+        settings: &MkRecorderSettings,
+        field: Option<options::NumericField>,
+        normalize_text: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(controls) = self.recording_controls.options.controls.clone() else {
+            return;
+        };
+        for field in options::NumericField::ALL.into_iter().filter(|candidate| {
+            field.is_none_or(|selected| selected == *candidate)
+        }) {
+            let value = field.current(settings);
+            let text = format!("{value:.0}");
+            let binding = controls.binding(field);
+            if binding.state.read(cx).value() != SliderValue::Single(value) {
+                binding.state.update(cx, |slider, cx| {
+                    slider.set_value(value, window, cx)
+                });
+            }
+            if normalize_text && binding.input.read(cx).value().as_str() != text.as_str() {
+                binding.input.update(cx, |input, cx| {
+                    input.set_value(text, window, cx)
+                });
+            }
+        }
+    }
+
+    fn subscribe_record_options(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(receipt) = self.recording_controls.options.receipt() else {
+            return;
+        };
+        let Some(controls) = self.recording_controls.options.controls.clone() else {
+            return;
+        };
+        self.recording_controls.options.subscriptions.clear();
+        for field in options::NumericField::ALL {
+            let binding = controls.binding(field).clone();
+            let issued = receipt.clone();
+            let slider = binding.state.clone();
+            let input_for_slider = binding.input.clone();
+            self.recording_controls.options.subscriptions.push(cx.subscribe_in(
+                &slider,
+                window,
+                move |view, state, event, window, cx| {
+                    let exact = issued.current(view, window)
+                        && view
+                            .recording_controls
+                            .options
+                            .controls
+                            .as_ref()
+                            .is_some_and(|controls| &controls.binding(field).state == state);
+                    let manager_unblocked = !view.busy() && !view.fenced();
+                    let (recording_active, stop_pending) = record_options_capture_status(view);
+                    if !record_options_edit_admitted(
+                        exact,
+                        manager_unblocked,
+                        recording_active,
+                        stop_pending,
+                    )
+                        || input_for_slider.read(cx).has_active_composition()
+                    {
+                        return;
+                    }
+                    if let Some(edit) = options::slider_edit(field, &event) {
+                        view.apply_record_options_edit(
+                            &issued,
+                            edit,
+                            Some(field),
+                            true,
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            ));
+
+            let issued = receipt.clone();
+            let input = binding.input.clone();
+            self.recording_controls.options.subscriptions.push(cx.subscribe_in(
+                &input,
+                window,
+                move |view, state, event, window, cx| {
+                    let exact = issued.current(view, window)
+                        && view
+                            .recording_controls
+                            .options
+                            .controls
+                            .as_ref()
+                            .is_some_and(|controls| &controls.binding(field).input == state);
+                    let manager_unblocked = !view.busy() && !view.fenced();
+                    let (recording_active, stop_pending) = record_options_capture_status(view);
+                    if !record_options_edit_admitted(
+                        exact,
+                        manager_unblocked,
+                        recording_active,
+                        stop_pending,
+                    )
+                        || state.read(cx).has_active_composition()
+                    {
+                        return;
+                    }
+                    let normalize = matches!(
+                        event,
+                        InputEvent::Blur
+                            | InputEvent::PressEnter {
+                                secondary: false,
+                                shift: false
+                            }
+                    );
+                    if !normalize && !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let raw = state.read(cx).value().to_string();
+                    if let Some(edit) = field.parse(&raw) {
+                        view.apply_record_options_edit(
+                            &issued,
+                            edit,
+                            Some(field),
+                            normalize,
+                            window,
+                            cx,
+                        );
+                    } else if normalize {
+                        let settings = view.draft.settings.recorder.clone();
+                        view.sync_record_options_controls(
+                            &settings,
+                            Some(field),
+                            true,
+                            window,
+                            cx,
+                        );
+                    }
+                    if matches!(
+                        event,
+                        InputEvent::PressEnter {
+                            secondary: false,
+                            shift: false
+                        }
+                    ) && let Some(focus) = &view.recording_controls.options.focus
+                    {
+                        focus.focus(window, cx);
+                    }
+                },
+            ));
+        }
+    }
+
+    fn apply_record_options_edit(
+        &mut self,
+        receipt: &OptionsReceipt,
+        edit: options::Edit,
+        field: Option<options::NumericField>,
+        normalize_text: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let exact = receipt.current(self, window);
+        let manager_unblocked = !self.busy() && !self.fenced();
+        let (recording_active, stop_pending) = record_options_capture_status(self);
+        if !record_options_edit_admitted(
+            exact,
+            manager_unblocked,
+            recording_active,
+            stop_pending,
+        ) {
+            return false;
+        }
+        if field.is_some_and(|field| field.disabled_when(&self.draft.settings.recorder)) {
+            return false;
+        }
+
+        let changed = apply_record_options_edit_to_draft(&mut self.draft, edit);
+        let settings = self.draft.settings.recorder.clone();
+        if let Some(field) = field {
+            self.sync_record_options_controls(
+                &settings,
+                Some(field),
+                normalize_text,
+                window,
+                cx,
+            );
+        }
+        if changed {
+            cx.notify();
+        }
+        true
+    }
+
+    fn apply_record_options_section(
+        &mut self,
+        receipt: &OptionsReceipt,
+        section: options::Section,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let exact = receipt.current(self, window);
+        let manager_unblocked = !self.busy() && !self.fenced();
+        let (recording_active, stop_pending) = record_options_capture_status(self);
+        if !record_options_edit_admitted(
+            exact,
+            manager_unblocked,
+            recording_active,
+            stop_pending,
+        )
+            || self.recording_controls.options.sections.is_open(section) == open
+        {
+            return;
+        }
+
+        self.recording_controls.options.sections = self
+            .recording_controls
+            .options
+            .sections
+            .with_open(section, open);
+        self.close_record_options(receipt, window, cx);
+    }
+
+    fn close_record_options(
+        &mut self,
+        receipt: &OptionsReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !receipt.is_current_open_or_closed(self, window, true) {
+            return;
+        }
+        self.recording_controls.options.open = false;
+        self.recording_controls.options.epoch = Arc::new(());
+        self.recording_controls.options.subscriptions.clear();
+        cx.notify();
+    }
+
+    fn set_record_options_open(
+        &mut self,
+        receipt: &OptionsReceipt,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !receipt.is_current_open_or_closed(self, window, !open) {
+            return;
+        }
+        if open {
+            self.sync_record_options_from_draft(window, cx);
+            self.recording_controls.options.open = true;
+            self.recording_controls.options.epoch = Arc::new(());
+            self.subscribe_record_options(window, cx);
+        } else {
+            self.recording_controls.options.open = false;
+            self.recording_controls.options.epoch = Arc::new(());
+            self.recording_controls.options.subscriptions.clear();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn record_options_owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.recording_controls.options.owns_focus(window, cx)
+    }
+
+    fn record_options_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let panel = &self.recording_controls.options;
+        let (Some(receipt), Some(controls), Some(focus)) = (
+            panel.receipt(),
+            panel.controls.clone(),
+            panel.focus.clone(),
+        ) else {
+            return Button::new("mkmacro-record-options")
+                .label("Record Options")
+                .small()
+                .h(px(28.0))
+                .disabled(true)
+                .into_any_element();
+        };
+
+        let disabled = {
+            let (recording_active, stop_pending) = record_options_capture_status(self);
+            self.busy() || self.fenced() || recording_active || stop_pending
+        };
+        let settings = self.draft.settings.recorder.clone();
+        let sections = panel.sections;
+        let scroll = panel.scroll.clone();
+        let toggle = hotkey_label(Some(&self.draft.settings.record_toggle_hotkey));
+        let pause = hotkey_label(settings.pause_resume_hotkey.as_ref());
+        let marker = hotkey_label(settings.marker_hotkey.as_ref());
+        let hotkeys: options::HotkeyRows = Rc::new(move |_, _| {
+            [
+                record_hotkey_row("record-toggle", "Record Toggle", toggle.clone()),
+                record_hotkey_row("pause-resume", "Pause/Resume", pause.clone()),
+                record_hotkey_row("marker", "Marker", marker.clone()),
+            ]
+        });
+
+        let edit_owner = cx.entity().downgrade();
+        let edit_receipt = receipt.clone();
+        let on_edit: options::EditHandler = Rc::new(move |edit, window, cx| {
+            let _ = edit_owner.update(cx, |view, cx| {
+                if view.apply_record_options_edit(
+                    &edit_receipt,
+                    edit,
+                    None,
+                    true,
+                    window,
+                    cx,
+                ) {
+                    view.close_record_options(&edit_receipt, window, cx);
+                }
+            });
+        });
+
+        let section_owner = cx.entity().downgrade();
+        let section_receipt = receipt.clone();
+        let on_section: options::SectionHandler = Rc::new(move |section, open, window, cx| {
+            let _ = section_owner.update(cx, |view, cx| {
+                view.apply_record_options_section(
+                    &section_receipt,
+                    section,
+                    open,
+                    window,
+                    cx,
+                );
+            });
+        });
+
+        let open_owner = cx.entity().downgrade();
+        let open_receipt = receipt.clone();
+        Popover::new("mkmacro-record-options-popover")
+            .anchor(gpui::Anchor::TopLeft)
+            .overlay_closable(true)
+            .trigger(
+                Button::new("mkmacro-record-options")
+                    .label("Record Options")
+                    .accessibility_label("Record Options")
+                    .small()
+                    .h(px(28.0))
+                    .tab_stop(true)
+                    .disabled(self.rehosting || self.baseline.is_none()),
+            )
+            .track_focus(&focus)
+            .open(panel.open)
+            .content(move |_, _, cx| {
+                options::render(
+                    &settings,
+                    sections,
+                    &controls,
+                    &focus,
+                    &scroll,
+                    hotkeys.clone(),
+                    disabled,
+                    on_edit.clone(),
+                    on_section.clone(),
+                    cx,
+                )
+            })
+            .on_open_change(move |open, window, cx| {
+                let _ = open_owner.update(cx, |view, cx| {
+                    view.set_record_options_open(&open_receipt, *open, window, cx);
+                });
+            })
+            .into_any_element()
+    }
+}
+
+fn hotkey_label(hotkey: Option<&MkHotkey>) -> String {
+    hotkey.map_or_else(|| "Not set".into(), |hotkey| {
+        hotkey
+            .modifiers
+            .iter()
+            .chain(std::iter::once(&hotkey.key))
+            .map(multi_launcher::mkmacro::display_name)
+            .collect::<Vec<_>>()
+            .join(" + ")
+    })
+}
+
+fn record_hotkey_row(id: &'static str, label: &'static str, value: String) -> AnyElement {
+    div()
+        .id(format!("mkmacro-recorder-hotkey-row-{id}"))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .min_h(px(28.0))
+        .child(Label::new(format!("{label}:")).id(format!("mkmacro-recorder-hotkey-label-{id}")))
+        .child(Label::new(value).id(format!("mkmacro-recorder-hotkey-value-{id}")))
+        .into_any_element()
+}
+
 impl State {
     pub(super) fn toolbar(
         &self,
@@ -255,9 +941,17 @@ impl State {
                 view.start_recording(receipt.clone(), window, cx);
             }));
         }
+        let record = div()
+            .id("mkmacro-recording-actions")
+            .flex()
+            .items_center()
+            .gap(px(metrics.item_spacing_x))
+            .child(record)
+            .child(manager.record_options_popover(cx))
+            .into_any_element();
         let status = multi_launcher::mkmacro::runtime::recording_status();
         if recorder_state == RecorderRuntimeState::Idle && self.transition.is_none() && status.is_none() {
-            return (record.into_any_element(), None);
+            return (record, None);
         }
         let mut controls = div()
             .id("mkmacro-recording-controls")
@@ -424,7 +1118,7 @@ impl State {
             );
         }
 
-        (record.into_any_element(), Some(controls.into_any_element()))
+        (record, Some(controls.into_any_element()))
     }
 }
 
@@ -991,5 +1685,44 @@ mod tests {
 
         state.transition.as_mut().unwrap().kind = TransitionKind::Starting;
         assert!(!stop_waits_for_control_ack(&state));
+    }
+
+    #[::core::prelude::v1::test]
+    fn record_options_edits_require_the_live_popup_and_idle_recorder() {
+        assert!(record_options_edit_admitted(true, true, false, false));
+        assert!(!record_options_edit_admitted(false, true, false, false));
+        assert!(!record_options_edit_admitted(true, false, false, false));
+        assert!(!record_options_edit_admitted(true, true, true, false));
+        assert!(!record_options_edit_admitted(true, true, false, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn record_options_disclosure_state_survives_popup_close_and_reopen() {
+        let mut panel = RecordOptions::default();
+        panel.sections = panel
+            .sections
+            .with_open(options::Section::Timing, true);
+
+        panel.open = true;
+        panel.open = false;
+        panel.open = true;
+
+        assert!(panel.sections.is_open(options::Section::Timing));
+    }
+
+    #[::core::prelude::v1::test]
+    fn record_options_edit_updates_the_canonical_document_and_revision() {
+        let mut draft = super::super::diagnostics::Draft::default();
+        let revision = draft.revision().clone();
+
+        assert!(apply_record_options_edit_to_draft(
+            &mut draft,
+            options::Edit::MinimumIdleDelayMs(0),
+        ));
+        assert_eq!(draft.settings.recorder.minimum_idle_delay_ms, 0);
+        assert!(!Arc::ptr_eq(&revision, draft.revision()));
+
+        let document = std::ops::Deref::deref(&draft).clone();
+        assert_eq!(document.settings.recorder.minimum_idle_delay_ms, 0);
     }
 }

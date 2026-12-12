@@ -70,6 +70,7 @@ pub(in crate::gpui_frontend) struct Pane {
     presentation_error: Option<String>,
     geometry_error: Option<String>,
     reconfigure_confirmation: bool,
+    notes_expanded: bool,
     preview_owner: Option<PreviewOwner>,
     _manager_subscription: Option<Subscription>,
 }
@@ -126,6 +127,7 @@ impl Pane {
             presentation_error: None,
             geometry_error: None,
             reconfigure_confirmation: false,
+            notes_expanded: false,
             preview_owner: None,
             _manager_subscription: manager_subscription,
         }
@@ -188,6 +190,7 @@ impl Pane {
     pub(super) fn set_session(&mut self, session: Option<RecordingReviewSession>, cx: &mut Context<Self>) {
         if self.session_epoch() != session.as_ref().map(RecordingReviewSession::epoch) {
             self.stop_current_preview();
+            self.notes_expanded = false;
         }
         self.session = session;
         self.reconfigure_confirmation = false;
@@ -1055,12 +1058,12 @@ impl Pane {
                 stats.literal_action_count,
                 stats.cleaned_action_count,
                 stats.generated_action_count
-            )).font_weight(FontWeight::SEMIBOLD))
+            )).text_size(px(14.)))
             .child(Label::new(format!(
                 "{:.1}% reduction · {:.2}s",
                 stats.reduction_percent,
                 stats.duration.as_secs_f32()
-            )).text_color(cx.theme().muted_foreground));
+            )).text_size(px(14.)));
         let status = if session.dropped_event_count() > 0 {
             Some(Label::new(format!("{} input events were dropped", session.dropped_event_count()))
                 .text_color(cx.theme().warning))
@@ -1111,13 +1114,13 @@ impl Pane {
         let view = session.view();
         let rows = match view {
             RecordingReviewView::Literal => session.literal_steps().iter().enumerate().map(|(index, step)| {
-                div().id(("mkmacro-review-literal", index as u64)).flex().items_center().gap_2().min_h(px(28.))
-                    .child(Label::new(format!("{}. {:?} · +{} ms", index + 1, step.action, step.delay_after_ms)))
+                div().id(("mkmacro-review-literal", index as u64)).flex().items_center().gap_2().min_h(px(24.))
+                    .child(Label::new(format!("{}. {:?} · +{} ms", index + 1, step.action, step.delay_after_ms)).text_size(px(14.)))
                     .into_any_element()
             }).collect::<Vec<_>>(),
             RecordingReviewView::Cleaned => session.cleaned_plan().steps.iter().enumerate().map(|(index, step)| {
-                div().id(("mkmacro-review-cleaned", index as u64)).flex().items_center().gap_2().min_h(px(28.))
-                    .child(Label::new(format!("{}. {} — {:?}", index + 1, multi_launcher::gui::mkmacro_dialog::action_catalog::action_name(&step.action), step.provenance)))
+                div().id(("mkmacro-review-cleaned", index as u64)).flex().items_center().gap_2().min_h(px(24.))
+                    .child(Label::new(format!("{}. {} — {:?}", index + 1, multi_launcher::gui::mkmacro_dialog::action_catalog::action_name(&step.action), step.provenance)).text_size(px(14.)))
                     .into_any_element()
             }).collect::<Vec<_>>(),
             RecordingReviewView::Actions => session.proposed_steps().iter().enumerate().map(|(index, step)| {
@@ -1132,7 +1135,7 @@ impl Pane {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .min_h(px(28.))
+                    .min_h(px(24.))
                     .px_1()
                     .rounded_sm()
                     .when(selected, |row| row.border_1().border_color(cx.theme().ring))
@@ -1154,7 +1157,7 @@ impl Pane {
                             cx.stop_propagation();
                         }
                     }))
-                    .child(Label::new(format!("{}. {action} — {details}", index + 1)))
+                    .child(Label::new(format!("{}. {action} — {details}", index + 1)).text_size(px(14.)))
                     .into_any_element()
             }).collect::<Vec<_>>(),
         };
@@ -1179,23 +1182,58 @@ impl Pane {
             body = body.child(details);
         }
         if !notes.is_empty() {
-            body = body
-                .child(Label::new("Markers and annotations").text_color(cx.theme().muted_foreground))
-                .children(notes.into_iter().enumerate().map(|(index, note)| {
-                    Label::new(note).id(("mkmacro-review-note", index as u64)).into_any_element()
+            let disclosure_mount = expected_mount.clone();
+            let disclosure = Button::new("mkmacro-review-notes-disclosure")
+                .label(if self.notes_expanded {
+                    "▾ Markers and annotations"
+                } else {
+                    "▸ Markers and annotations"
+                })
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    if pane.can_interact(&disclosure_mount, epoch, window) {
+                        pane.notes_expanded = !pane.notes_expanded;
+                        cx.notify();
+                    }
                 }));
+            body = body.child(
+                div()
+                    .flex()
+                    .w_full()
+                    .justify_start()
+                    .child(disclosure),
+            );
+            if self.notes_expanded {
+                body = body.child(
+                    div()
+                        .id("mkmacro-review-notes")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .ml_2()
+                        .pl_2()
+                        .border_l_1()
+                        .border_color(cx.theme().border)
+                        .children(notes.into_iter().enumerate().map(|(index, note)| {
+                            Label::new(note)
+                                .id(("mkmacro-review-note", index as u64))
+                                .text_size(px(14.))
+                                .into_any_element()
+                        })),
+                );
+            }
         }
         if !session.clipboard_observations().is_empty() {
             body = body.child(Label::new(format!("{} clipboard observations retained for this review", session.clipboard_observations().len()))
                 .text_color(cx.theme().muted_foreground));
         }
-        if !session.window_observations().is_empty() {
-            body = body.child(Label::new(format!("{} window observations · {} control inspections", session.window_observations().len(), session.click_inspections().len()))
-                .text_color(cx.theme().muted_foreground));
+        body = body.child(div().h(px(1.)).w_full().bg(cx.theme().border));
+        if !rows.is_empty() {
+            body = body.children(rows);
+            body = body.child(div().h(px(1.)).w_full().bg(cx.theme().border));
         }
-        body = body.child(div().h(px(1.)).w_full().bg(cx.theme().border));
-        body = body.children(rows);
-        body = body.child(div().h(px(1.)).w_full().bg(cx.theme().border));
         body = body.child(self.editing_controls(expected_mount.clone(), epoch, cx));
         if let Some(controls) = self.target_recovery_controls(
             expected_mount.clone(),
@@ -1341,7 +1379,8 @@ impl Pane {
             .flex_wrap()
             .justify_between()
             .gap_1()
-            .p_2()
+            .px_2()
+            .py_3()
             .border_t_1()
             .border_color(cx.theme().border);
         if let Some(epoch) = epoch {

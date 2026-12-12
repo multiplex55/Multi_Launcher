@@ -1072,6 +1072,7 @@ impl Manager {
         self.authoring_confirmation = None;
         self.folder_operation = None;
         self.marker_menu.dismiss();
+        self.recording_controls.retire_record_options();
         self.owner.retire();
     }
 
@@ -1196,6 +1197,7 @@ impl Manager {
                         view.store = Some(store.clone());
                         view.observed = Some(store.snapshot());
                         view.draft.replace(baseline.document().as_ref().clone());
+                        view.mark_record_options_sync();
                         view.step_table_epoch = Arc::new(());
                         view.baseline = Some(baseline);
                         view.status = None;
@@ -1313,6 +1315,7 @@ impl Manager {
                         }
                         Ok(fresh) => {
                             view.draft.replace(fresh.document().as_ref().clone());
+                            view.mark_record_options_sync();
                             view.step_table_epoch = Arc::new(());
                             view.baseline = Some(fresh);
                             view.select(view.selected, window, cx);
@@ -1433,6 +1436,7 @@ impl Manager {
                             view.draft
                                 .replace_preserving_step_instances(saved.document().as_ref().clone());
                         }
+                        view.mark_record_options_sync();
                         view.step_table_epoch = Arc::new(());
                         view.observed = Some(saved.document().clone());
                         view.baseline = Some(saved);
@@ -1801,6 +1805,9 @@ impl Manager {
     }
 
     pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.record_options_owns_focus(window, cx) {
+            return false;
+        }
         if !self.live(&self.mount, window) || !self.focus_is_exact(window, cx) {
             return false;
         }
@@ -2952,6 +2959,7 @@ impl Render for Manager {
         }
         if !self.rehosting {
             self.ensure_playback_host(window, cx);
+            self.ensure_record_options_host(window, cx);
             if self.step_table_focus.is_focused(window) {
                 self.prior_focus = Some(ManagerFocus::StepTable);
             } else if self.description.focus_handle(cx).is_focused(window) {

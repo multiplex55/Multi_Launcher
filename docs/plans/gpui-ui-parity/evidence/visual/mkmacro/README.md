@@ -640,3 +640,16 @@ The GPUI launcher-attached title Close also [advanced to the next review](gpui/r
 | Review with the ordered notes | [Capture](g19-notes-egui-review.jpg) | [Capture](g19-notes-gpui-review.jpg) |
 
 The [attached GPUI Manager and annotation](g19-notes-gpui-attached-modal.jpg) show the disabled authoring controls and enabled Stop in the same host. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-marker-and-annotate-paired-replay)
+
+## Record Options and Review comparison
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Collapsed Record Options | [Capture](g19-options-egui-collapsed.jpg) | [Capture](g19-options-gpui-collapsed.jpg) |
+| Disabled options during recording | [Capture](g19-options-egui-disabled.jpg) | [Capture](g19-options-gpui-disabled.jpg) |
+| Review at 782 × 652 | [Capture](g19-options-egui-review.jpg) | [Capture](g19-options-gpui-review.jpg) |
+| Review at 322 × 272 | [Capture](g19-options-egui-review-compact.jpg) | [Capture](g19-options-gpui-review-compact.jpg) |
+
+The replay verified persisted options and compact Review behavior. These captures preserve the identified placement, clipping and density differences for the presentation correction. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-record-options-and-review-behavior)
+
+The follow-up shows [complete compact Options labels](g19-options-gpui-collapsed-final.jpg), [compact Keyboard-only expansion](g19-options-gpui-keyboard-refined.jpg), the [left-aligned native Review](g19-options-gpui-review-refined.jpg), and [wrapped Cancel at 322 × 272](g19-options-gpui-review-compact-refined.jpg). [Follow-up receipt](../../../VALIDATION_LOG.md#refined-options-and-review-layout-follow-up)
