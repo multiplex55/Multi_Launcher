@@ -58,6 +58,95 @@ pub(in crate::gpui_frontend) struct Owner {
     status: Option<String>,
 }
 
+#[derive(Clone)]
+struct DebugRunMenuReceipt {
+    owner: WeakEntity<Manager>,
+    mount: utility_mount::MountReceipt,
+    host: AnyWindowHandle,
+    field_host: WindowId,
+    selected: Option<u64>,
+    revision: Arc<()>,
+    eligible_when_rendered: bool,
+    menu_epoch: Rc<Cell<u64>>,
+}
+
+impl DebugRunMenuReceipt {
+    fn current(
+        &self,
+        view: &Manager,
+        window: &mut Window,
+        cx: &mut App,
+        opening: Option<u64>,
+    ) -> bool {
+        self.eligible_when_rendered
+            && opening.is_none_or(|opening| self.menu_epoch.get() == opening)
+            && view.live(&self.mount, window)
+            && view.host == self.host
+            && view.field_host == self.field_host
+            && window.window_handle() == self.host
+            && window.is_window_active()
+            && !window.has_active_dialog(cx)
+            && !window.has_active_prompt()
+            && !view.close_prompt
+            && view.authoring_confirmation.is_none()
+            && view.folder_operation.is_none()
+            && view.selected == self.selected
+            && Arc::ptr_eq(view.draft.revision(), &self.revision)
+            && view.authoring_unblocked(cx)
+            && view.baseline.is_some()
+            && view.rows_valid(cx)
+            && view.selected().is_some_and(|item| item.enabled)
+            && self.selected.is_some_and(|id| {
+                PreparedExplicitRun::required_debug_kind(&view.draft, id).is_ok()
+            })
+            && view.active_run(cx).is_none()
+    }
+}
+
+struct DebugRunMenuCommand {
+    receipt: DebugRunMenuReceipt,
+    menu_focus: FocusHandle,
+    opening: u64,
+}
+
+impl DebugRunMenuCommand {
+    fn deliver(
+        self,
+        retries: u8,
+        window: &mut Window,
+        app: &mut App,
+    ) {
+        let waiting = self
+            .receipt
+            .owner
+            .update(app, |view, cx| {
+                if !self.receipt.current(view, window, cx, Some(self.opening)) {
+                    return false;
+                }
+                let contexts = window.context_stack();
+                if context_stack_has_primary(&contexts, "PopupMenu") {
+                    return self.menu_focus.contains_focused(window, cx);
+                }
+                if context_stack_has_primary(&contexts, "Dialog")
+                    || context_stack_has_primary(&contexts, "AlertDialog")
+                    || !view.focus.contains_focused(window, cx)
+                {
+                    return false;
+                }
+                if self.receipt.current(view, window, cx, Some(self.opening)) {
+                    view.start_debug_run(window, cx);
+                }
+                false
+            })
+            .unwrap_or(false);
+        if waiting && retries > 0 {
+            window.on_next_frame(move |window, app| {
+                self.deliver(retries - 1, window, app)
+            });
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MarkerRunFrom {
     Run,
@@ -208,6 +297,13 @@ impl Owner {
         self.lifetime.get().map(|runtime| runtime.snapshot())
     }
 
+    pub(super) fn active_state(&self) -> Option<RuntimeState> {
+        let run = self.active.as_ref()?;
+        self.snapshot()
+            .filter(|snapshot| snapshot.run_id == run.id())
+            .map(|snapshot| snapshot.state)
+    }
+
     fn start(&mut self, prepared: PreparedExplicitRun, keyboard: Option<KeyboardRun>) -> anyhow::Result<u64> {
         anyhow::ensure!(self.active.is_none(), "A macro is already running.");
         let runtime = self
@@ -232,24 +328,41 @@ impl Owner {
         }
     }
 
+    fn pause(&mut self, id: u64) -> bool {
+        self.active
+            .as_ref()
+            .filter(|run| run.id() == id)
+            .is_some_and(ExplicitRun::pause)
+    }
+
+    fn resume(&mut self, id: u64) -> bool {
+        self.active
+            .as_ref()
+            .filter(|run| run.id() == id)
+            .is_some_and(ExplicitRun::resume)
+    }
+
     fn poll(&mut self, id: u64) -> bool {
         let Some(run) = self.active.as_ref().filter(|run| run.id() == id) else {
             return false;
         };
         self.status = Some(match run.poll() {
             Ok(None) => {
-                if let Some(snapshot) = self.snapshot().filter(|snapshot| {
-                    snapshot.run_id == id && snapshot.state == RuntimeState::Running
-                }) && let Some(name) = snapshot.root_macro_name.as_deref()
-                {
-                    let step = snapshot
-                        .completed_steps
-                        .saturating_add(1)
-                        .min(snapshot.total_steps);
-                    self.status = Some(format!(
-                        "Running: {name} — step {step}/{}",
-                        snapshot.total_steps
-                    ));
+                if let Some(snapshot) = self.snapshot().filter(|snapshot| snapshot.run_id == id) {
+                    if let Some(name) = snapshot.root_macro_name.as_deref() {
+                        self.status = Some(match snapshot.state {
+                            RuntimeState::Running => {
+                                let step = snapshot
+                                    .completed_steps
+                                    .saturating_add(1)
+                                    .min(snapshot.total_steps);
+                                format!("Running: {name} — step {step}/{}", snapshot.total_steps)
+                            }
+                            RuntimeState::Paused => format!("Paused: {name}"),
+                            RuntimeState::Stopping => format!("Stopping: {name}"),
+                            _ => "Macro running.".into(),
+                        });
+                    }
                 }
                 return true;
             }
@@ -272,6 +385,12 @@ impl Manager {
         self.root
             .upgrade()
             .and_then(|root| root.read(cx).mkmacro_playback.active_id())
+    }
+
+    pub(super) fn active_run_state(&self, cx: &App) -> Option<RuntimeState> {
+        self.root
+            .upgrade()
+            .and_then(|root| root.read(cx).mkmacro_playback.active_state())
     }
 
     pub(super) fn begin_marker_preflight(
@@ -533,6 +652,50 @@ impl Manager {
             }))
     }
 
+    pub(super) fn pause_button(
+        &self,
+        active: Option<u64>,
+        active_state: Option<RuntimeState>,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let mount = self.mount.clone();
+        Button::new("mkmacro-pause")
+            .label("Pause")
+            .tab_stop(active.is_some() && active_state == Some(RuntimeState::Running))
+            .disabled(active.is_none() || active_state != Some(RuntimeState::Running))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if let Some(id) = active
+                    && view.live(&mount, window)
+                    && view.active_run(cx) == Some(id)
+                    && view.active_run_state(cx) == Some(RuntimeState::Running)
+                {
+                    view.pause_run(id, cx);
+                }
+            }))
+    }
+
+    pub(super) fn resume_button(
+        &self,
+        active: Option<u64>,
+        active_state: Option<RuntimeState>,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let mount = self.mount.clone();
+        Button::new("mkmacro-resume")
+            .label("Resume")
+            .tab_stop(active.is_some() && active_state == Some(RuntimeState::Paused))
+            .disabled(active.is_none() || active_state != Some(RuntimeState::Paused))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if let Some(id) = active
+                    && view.live(&mount, window)
+                    && view.active_run(cx) == Some(id)
+                    && view.active_run_state(cx) == Some(RuntimeState::Paused)
+                {
+                    view.resume_run(id, cx);
+                }
+            }))
+    }
+
     pub(super) fn stop_run(&mut self, id: u64, cx: &mut Context<Self>) {
         let _ = self.root.update(cx, |root, cx| {
             root.mkmacro_playback.stop(id);
@@ -541,7 +704,93 @@ impl Manager {
         cx.notify();
     }
 
+    pub(super) fn pause_run(&mut self, id: u64, cx: &mut Context<Self>) {
+        let _ = self.root.update(cx, |root, cx| {
+            if root.mkmacro_playback.pause(id) {
+                cx.notify();
+            }
+        });
+        cx.notify();
+    }
+
+    pub(super) fn resume_run(&mut self, id: u64, cx: &mut Context<Self>) {
+        let _ = self.root.update(cx, |root, cx| {
+            if root.mkmacro_playback.resume(id) {
+                cx.notify();
+            }
+        });
+        cx.notify();
+    }
+
     pub(super) fn start_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_run_mode(false, window, cx);
+    }
+
+    pub(super) fn start_debug_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_run_mode(true, window, cx);
+    }
+
+    pub(super) fn debug_menu_button(
+        &self,
+        trigger_disabled: bool,
+        debug_supported: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let receipt = DebugRunMenuReceipt {
+            owner: cx.weak_entity(),
+            mount: self.mount.clone(),
+            host: self.host,
+            field_host: self.field_host,
+            selected: self.selected,
+            revision: self.draft.revision().clone(),
+            eligible_when_rendered: debug_supported
+                && self.authoring_unblocked(cx)
+                && self.baseline.is_some()
+                && self.rows_valid(cx)
+                && self.selected().is_some_and(|item| item.enabled)
+                && self.active_run(cx).is_none(),
+            menu_epoch: self.debug_menu_epoch.clone(),
+        };
+        let menu_epoch = self.debug_menu_epoch.clone();
+        let disabled = trigger_disabled
+            || self.busy()
+            || self.fenced()
+            || self.authoring_confirmation.is_some()
+            || self.folder_operation.is_some();
+        Button::new("mkmacro-debug")
+            .label("Debug")
+            .tab_stop(true)
+            .disabled(disabled)
+            .dropdown_menu(move |mut menu, window, app| {
+                let opening = menu_epoch.get().wrapping_add(1);
+                menu_epoch.set(opening);
+                let menu_focus = menu.focus_handle(app);
+                let debug_run_enabled = receipt
+                    .owner
+                    .upgrade()
+                    .is_some_and(|owner| owner.update(app, |view, cx| {
+                        receipt.current(view, window, cx, None)
+                    }));
+                let debug_receipt = receipt.clone();
+                let debug_menu_focus = menu_focus.clone();
+                menu = menu.item(PopupMenuItem::new("Debug Run")
+                    .disabled(!debug_run_enabled)
+                    .on_click(move |_, window, app| {
+                        let command = DebugRunMenuCommand {
+                            receipt: debug_receipt.clone(),
+                            menu_focus: debug_menu_focus.clone(),
+                            opening,
+                        };
+                        window.defer(app, move |window, app| command.deliver(2, window, app));
+                    }));
+                menu = menu.separator();
+                menu = menu.item(PopupMenuItem::new("Debug From Here").disabled(true));
+                menu.item(PopupMenuItem::new("Debug Selected").disabled(true))
+            })
+            .into_any_element()
+    }
+
+    fn start_run_mode(&mut self, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.authoring_unblocked(cx)
             || !self.rows_valid(cx)
             || self.selected().is_none_or(|item| !item.enabled)
@@ -563,7 +812,11 @@ impl Manager {
             return;
         }
         self.sync_description_draft(cx);
-        let kind = match PreparedExplicitRun::required_kind(&self.draft, id) {
+        let kind = match if debug {
+            PreparedExplicitRun::required_debug_kind(&self.draft, id)
+        } else {
+            PreparedExplicitRun::required_kind(&self.draft, id)
+        } {
             Ok(kind) => kind,
             Err(error) => { self.status = Some(error.to_string()); cx.notify(); return; }
         };
@@ -617,7 +870,12 @@ impl Manager {
                 let mut saved = false;
                 let result = (|| -> anyhow::Result<PreparedExplicitRun> {
                     if dirty {
-                        anyhow::ensure!(PreparedExplicitRun::check_draft(&draft, id)? == kind,
+                        let checked_kind = if debug {
+                            PreparedExplicitRun::check_debug_draft(&draft, id)?
+                        } else {
+                            PreparedExplicitRun::check_draft(&draft, id)?
+                        };
+                        anyhow::ensure!(checked_kind == kind,
                             "The macro action profile changed before Run.");
                         anyhow::ensure!(worker_keyboard.as_ref().is_none_or(|keyboard| keyboard.current()
                             && current_foreground_identity() == Some(keyboard.native.identity)),
@@ -627,7 +885,11 @@ impl Manager {
                     } else {
                         anyhow::ensure!(store.authoring_baseline_is_current(&baseline)?, "The saved macro document changed before Run. Review it and try again.");
                     }
-                    let prepared = PreparedExplicitRun::compile(&baseline, id)?;
+                    let prepared = if debug {
+                        PreparedExplicitRun::compile_debug(&baseline, id)?
+                    } else {
+                        PreparedExplicitRun::compile(&baseline, id)?
+                    };
                     anyhow::ensure!(prepared.kind() == kind, "The saved macro action profile changed before Run.");
                     lifetime.get_or_init(|| Arc::new(MacroRuntime::new(store.clone(), Backends::unsupported())));
                     Ok(prepared)
@@ -671,6 +933,14 @@ impl Manager {
                     let entity_current = view.upgrade().is_some_and(|view| root.mkmacro.as_ref().is_some_and(|current| current.entity_id() == view.entity_id()));
                     anyhow::ensure!(entity_current && mount.is_current() && !root.restart_admission.is_fenced(), "The macro editor changed before Run.");
                     let run = root.mkmacro_playback.start(ready, keyboard)?;
+                    if !debug
+                        && let Some(manager) = view.upgrade()
+                    {
+                        let _ = manager.update(cx, |manager, cx| {
+                            manager.runtime_inspector_open = false;
+                            cx.notify();
+                        });
+                    }
                     root.poll_mkmacro_run(run, cx);
                     Ok::<_, anyhow::Error>(())
                 });
@@ -687,6 +957,9 @@ impl Manager {
 impl RootWindow {
     fn poll_mkmacro_run(&mut self, id: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |root, cx| {
+            let mut observed_revision = None;
+            let mut pending_breakpoint = None;
+            let mut last_opened_breakpoint = None;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(50))
@@ -696,10 +969,65 @@ impl RootWindow {
                         let current = root.mkmacro_playback.active_id() == Some(id);
                         let prior = root.mkmacro_playback.status.clone();
                         let alive = root.mkmacro_playback.poll(id);
-                        if current && (!alive || root.mkmacro_playback.status != prior) {
-                            if let Some(view) = &root.mkmacro {
-                                view.update(cx, |_, cx| cx.notify());
+                        let snapshot = root
+                            .mkmacro_playback
+                            .snapshot()
+                            .filter(|snapshot| snapshot.run_id == id);
+                        let snapshot_changed = snapshot.as_ref().is_some_and(|snapshot| {
+                            let changed = observed_revision != Some(snapshot.revision);
+                            observed_revision = Some(snapshot.revision);
+                            changed
+                        });
+                        let breakpoint = snapshot.as_ref().and_then(|snapshot| {
+                            (snapshot.run_mode == multi_launcher::mkmacro::RuntimeRunMode::Debug)
+                                .then(|| snapshot.breakpoint_occurrence())
+                                .flatten()
+                        });
+                        pending_breakpoint = match breakpoint {
+                            Some(occurrence) if Some(occurrence) != last_opened_breakpoint => {
+                                Some(occurrence)
                             }
+                            _ => None,
+                        };
+                        let view_changed = current
+                            && (!alive
+                                || root.mkmacro_playback.status != prior
+                                || snapshot_changed);
+                        if let Some(view) = &root.mkmacro
+                        {
+                            let manager = view.clone();
+                            let host = manager.read(cx).host;
+                            let opened = if let (Some(occurrence), Some(snapshot)) =
+                                (pending_breakpoint, snapshot.as_ref())
+                                && snapshot.run_id == occurrence.run_id
+                                && snapshot.breakpoint_occurrence() == Some(occurrence)
+                            {
+                                update_kit_window_content(host, &manager, cx, |view, window, cx| {
+                                    if view.open
+                                        && view.live(&view.mount, window)
+                                        && view.host == host
+                                        && view.field_host == window.window_handle().window_id()
+                                        && snapshot.run_id == occurrence.run_id
+                                        && snapshot.breakpoint_occurrence() == Some(occurrence)
+                                    {
+                                        view.runtime_inspector_open = true;
+                                        cx.notify();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false)
+                            } else {
+                                false
+                            };
+                            if opened {
+                                last_opened_breakpoint = pending_breakpoint.take();
+                            } else if view_changed {
+                                let _ = manager.update(cx, |_, cx| cx.notify());
+                            }
+                        }
+                        if view_changed {
                             cx.notify();
                         }
                         alive

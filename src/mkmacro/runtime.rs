@@ -374,7 +374,10 @@ pub(crate) struct OwnedMacroRun {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExplicitRunKind { Delay, Keyboard }
+pub enum ExplicitRunKind { NoInput, Keyboard }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplicitRunMode { Run, Debug }
 
 /// Frozen, validated whole macro from the editor's acknowledged save.
 pub struct PreparedExplicitRun {
@@ -382,14 +385,23 @@ pub struct PreparedExplicitRun {
     program: super::MkCompiledProgram,
     baseline: super::MkMacroAuthoringBaseline,
     kind: ExplicitRunKind,
+    mode: ExplicitRunMode,
 }
 
 impl PreparedExplicitRun {
     pub fn required_kind(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
-        Self::classify(document, id).map(|(_, kind)| kind)
+        Self::classify(document, id, ExplicitRunMode::Run).map(|(_, kind)| kind)
     }
 
-    fn classify(document: &super::MkMacroDocument, id: u64) -> ExecResult<(&super::MkMacro, ExplicitRunKind)> {
+    pub fn required_debug_kind(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
+        Self::classify(document, id, ExplicitRunMode::Debug).map(|(_, kind)| kind)
+    }
+
+    fn classify(
+        document: &super::MkMacroDocument,
+        id: u64,
+        mode: ExplicitRunMode,
+    ) -> ExecResult<(&super::MkMacro, ExplicitRunKind)> {
         let mut matches = document.macros.iter().filter(|item| item.id == id);
         let Some(item) = matches.next().filter(|item| item.enabled) else {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "Select an enabled macro."));
@@ -399,33 +411,67 @@ impl PreparedExplicitRun {
         {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run requires an enabled step and no parameters or outputs."));
         }
-        let mut kind = ExplicitRunKind::Delay;
+        let mut kind = ExplicitRunKind::NoInput;
         for step in &item.steps {
-            let supported = match &step.action {
-                super::MkAction::Delay(_) => continue,
-                super::MkAction::KeyPress(key) => super::input::checked_tap_key(key).is_some(),
-                super::MkAction::Text(text) => text.mode == super::MkTextMode::Type,
-                _ => false,
+            let (supported, keyboard, require_stop) = match (&mode, &step.action) {
+                (_, super::MkAction::Delay(_))
+                | (_, super::MkAction::SetVariable { .. }) => (true, false, false),
+                (ExplicitRunMode::Run, super::MkAction::KeyPress(key)) => {
+                    (super::input::checked_tap_key(key).is_some(), true, true)
+                }
+                (ExplicitRunMode::Run, super::MkAction::Text(text)) => {
+                    (text.mode == super::MkTextMode::Type, true, true)
+                }
+                _ => (false, false, true),
             };
-            if !supported || !matches!(step.on_error, super::MkErrorPolicy::Stop) {
-                return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
-                    "Run supports Delay, editing key taps and Text Type. Keyboard steps must stop on error."));
+            if !supported
+                || require_stop && !matches!(step.on_error, super::MkErrorPolicy::Stop)
+            {
+                let message = match mode {
+                    ExplicitRunMode::Run => "Run supports Delay, Set Variable, editing key taps and Text Type. Keyboard steps must stop on error.",
+                    ExplicitRunMode::Debug => "Debug supports flat Delay and Set Variable steps.",
+                };
+                return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, message));
             }
-            if step.enabled { kind = ExplicitRunKind::Keyboard; }
+            if step.enabled && keyboard { kind = ExplicitRunKind::Keyboard; }
         }
         Ok((item, kind))
     }
 
     pub fn check_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
-        let (_, kind) = Self::classify(document, id)?;
+        Self::check_draft_for_mode(document, id, ExplicitRunMode::Run)
+    }
+
+    pub fn check_debug_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
+        Self::check_draft_for_mode(document, id, ExplicitRunMode::Debug)
+    }
+
+    fn check_draft_for_mode(
+        document: &super::MkMacroDocument,
+        id: u64,
+        mode: ExplicitRunMode,
+    ) -> ExecResult<ExplicitRunKind> {
+        let (_, kind) = Self::classify(document, id, mode)?;
         super::invocation::compile_invocation_program(document, &MkInvocation::new(id)).map(|_| kind)
     }
 
     pub fn compile(baseline: &super::MkMacroAuthoringBaseline, id: u64) -> ExecResult<Self> {
+        Self::compile_for_mode(baseline, id, ExplicitRunMode::Run)
+    }
+
+    pub fn compile_debug(baseline: &super::MkMacroAuthoringBaseline, id: u64) -> ExecResult<Self> {
+        Self::compile_for_mode(baseline, id, ExplicitRunMode::Debug)
+    }
+
+    fn compile_for_mode(
+        baseline: &super::MkMacroAuthoringBaseline,
+        id: u64,
+        mode: ExplicitRunMode,
+    ) -> ExecResult<Self> {
         let document = baseline.document();
-        let (expected, kind) = Self::classify(document, id)?;
+        let (expected, kind) = Self::classify(document, id, mode)?;
         let program = super::invocation::compile_invocation_program(document, &MkInvocation::new(id))?;
-        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), kind })
+        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), kind, mode })
     }
 
     pub fn kind(&self) -> ExplicitRunKind { self.kind }
@@ -437,6 +483,8 @@ pub struct ExplicitRun(OwnedMacroRun);
 impl ExplicitRun {
     pub fn id(&self) -> u64 { self.0.run_id() }
     pub fn stop(&self) -> bool { self.0.stop_if_current() }
+    pub fn pause(&self) -> bool { self.0.runtime.control_explicit_run_if_current(self.id(), false) }
+    pub fn resume(&self) -> bool { self.0.runtime.control_explicit_run_if_current(self.id(), true) }
     pub fn poll(&self) -> Result<Option<RuntimeState>, mpsc::TryRecvError> {
         self.0.try_completion().map(|completion| completion.map(|completion| completion.state))
     }
@@ -670,7 +718,7 @@ impl MacroRuntime {
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> ExecResult<ExplicitRun> {
         let keyboard = match (prepared.kind(), target) {
-            (ExplicitRunKind::Delay, None) => None,
+            (ExplicitRunKind::NoInput, None) => None,
             (ExplicitRunKind::Keyboard, Some(target)) if current() && target.is_current() => {
                 Some(ExplicitKeyboardRun { target, current: Arc::new(current) })
             }
@@ -678,8 +726,12 @@ impl MacroRuntime {
         };
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let start_gate = OwnedRunStartGate::new();
+        let command = match prepared.mode {
+            ExplicitRunMode::Run => RuntimeCommand::Run(prepared.expected.id),
+            ExplicitRunMode::Debug => RuntimeCommand::DebugRun(prepared.expected.id),
+        };
         let (result, run_id) = self.submit_command_with_owner(
-            RuntimeCommand::Run(prepared.expected.id), Some(prepared.program), Some(vec![prepared.expected]),
+            command, Some(prepared.program), Some(vec![prepared.expected]),
             Some(completion_tx), Some(start_gate.clone()), Some(prepared.baseline), keyboard, InvocationSource::MacroDialog,
         );
         command_result(result)?;
@@ -1269,6 +1321,47 @@ impl MacroRuntime {
     /// Stop latch are atomic with respect to admission of another run.
     fn stop_if_current(&self, run_id: u64) -> bool {
         stop_shared_run_if_current(&self.shared, run_id)
+    }
+
+    fn control_explicit_run_if_current(&self, run_id: u64, resume: bool) -> bool {
+        let admission = self.shared.admission.lock().unwrap();
+        if !admission
+            .as_ref()
+            .is_some_and(|active| active.run_id == run_id)
+        {
+            return false;
+        }
+        let snapshot = self.shared.snapshot.read().unwrap();
+        let expected = if resume {
+            RuntimeState::Paused
+        } else {
+            RuntimeState::Running
+        };
+        if snapshot.run_id != run_id
+            || snapshot.state != expected
+            || self.shared.control.is_stopped()
+        {
+            return false;
+        }
+        if resume {
+            self.shared.control.resume();
+        } else {
+            self.shared.control.pause();
+        }
+        drop(snapshot);
+        publish(&self.shared, |snapshot| {
+            snapshot.state = if resume {
+                RuntimeState::Running
+            } else {
+                RuntimeState::Paused
+            };
+            snapshot.pause_reason = if resume {
+                None
+            } else {
+                Some(RuntimePauseReason::User)
+            };
+        });
+        true
     }
 
     fn activate_owned_if_current(
@@ -6387,6 +6480,180 @@ mod run_mode_tests {
         assert_eq!(second.0.wait_completion(Duration::from_secs(2)).unwrap().state, RuntimeState::Stopped);
         assert!(backend.events().is_empty());
         assert!(!second.stop());
+    }
+
+    #[test]
+    fn explicit_debug_run_pauses_retains_values_and_normal_run_clears_debug_state() {
+        let target = test_macro(
+            701,
+            true,
+            vec![
+                step(
+                    1,
+                    MkAction::SetVariable {
+                        name: "score".into(),
+                        value: MkValue::Number(42.0),
+                    },
+                ),
+                {
+                    let mut breakpoint =
+                        step(2, MkAction::Delay(MkDelayPayload::default()));
+                    breakpoint.breakpoint = true;
+                    breakpoint
+                },
+                step(
+                    3,
+                    MkAction::SetVariable {
+                        name: "score".into(),
+                        value: MkValue::Number(43.0),
+                    },
+                ),
+            ],
+        );
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![target]);
+        let runtime = Arc::new(runtime);
+        let baseline = runtime.store.authoring_baseline().unwrap();
+        assert_eq!(
+            PreparedExplicitRun::required_kind(baseline.document(), 701).unwrap(),
+            ExplicitRunKind::NoInput
+        );
+        assert_eq!(
+            PreparedExplicitRun::required_debug_kind(baseline.document(), 701).unwrap(),
+            ExplicitRunKind::NoInput
+        );
+        let unsafe_debug = test_macro(
+            702,
+            true,
+            vec![step(
+                1,
+                MkAction::KeyPress(crate::mkmacro::MkKey::Character("x".into())),
+            )],
+        );
+        let mut unsafe_document = baseline.document().as_ref().clone();
+        unsafe_document.macros.push(unsafe_debug);
+        assert!(PreparedExplicitRun::required_debug_kind(&unsafe_document, 702).is_err());
+        let mut continue_delay = test_macro(
+            703,
+            true,
+            vec![step(1, MkAction::Delay(MkDelayPayload::default()))],
+        );
+        continue_delay.steps[0].on_error = super::super::MkErrorPolicy::Continue;
+        unsafe_document.macros.push(continue_delay);
+        assert_eq!(
+            PreparedExplicitRun::required_kind(&unsafe_document, 703).unwrap(),
+            ExplicitRunKind::NoInput
+        );
+
+        let debug = runtime
+            .start_explicit(
+                PreparedExplicitRun::compile_debug(&baseline, 701).unwrap(),
+                None,
+                || true,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let paused = loop {
+            let snapshot = runtime.snapshot();
+            if snapshot.state == RuntimeState::Paused {
+                break snapshot;
+            }
+            assert!(Instant::now() < deadline, "debug run did not reach its breakpoint: {snapshot:?}");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(paused.run_id, debug.id());
+        assert_eq!(paused.run_mode, RuntimeRunMode::Debug);
+        assert_eq!(paused.breakpoint_occurrence().unwrap().step.step_id, 2);
+        assert_eq!(paused.debug_variables.get("score"), Some(&MkValue::Number(42.0)));
+        assert!(debug.resume());
+        assert_eq!(
+            debug.0.wait_completion(Duration::from_secs(2)).unwrap().state,
+            RuntimeState::Completed
+        );
+        let debug_finished = runtime.snapshot();
+        assert_eq!(debug_finished.debug_variables.get("score"), Some(&MkValue::Number(43.0)));
+        assert!(!debug.resume());
+
+        let normal = runtime
+            .start_explicit(
+                PreparedExplicitRun::compile(&baseline, 701).unwrap(),
+                None,
+                || true,
+            )
+            .unwrap();
+        let completion = normal.0.wait_completion(Duration::from_secs(2)).unwrap();
+        assert_eq!(completion.state, RuntimeState::Completed);
+        let normal_finished = runtime.snapshot();
+        assert_eq!(normal_finished.run_mode, RuntimeRunMode::Normal);
+        assert!(normal_finished.debug_snapshot.is_none());
+        assert!(normal_finished.debug_variables.is_empty());
+        assert!(backend.events().is_empty());
+    }
+
+    #[test]
+    fn explicit_run_controls_only_pause_or_resume_the_owned_current_run() {
+        let quick = test_macro(
+            701,
+            true,
+            vec![step(
+                1,
+                MkAction::Delay(MkDelayPayload {
+                    fixed_ms: 0,
+                    ..Default::default()
+                }),
+            )],
+        );
+        let long = test_macro(
+            702,
+            true,
+            vec![step(
+                2,
+                MkAction::Delay(MkDelayPayload {
+                    fixed_ms: 60_000,
+                    ..Default::default()
+                }),
+            )],
+        );
+        let (_dir, runtime, _guard, _backend) = runtime_with_effects(vec![quick, long]);
+        let runtime = Arc::new(runtime);
+        let baseline = runtime.store.authoring_baseline().unwrap();
+        let first = runtime
+            .start_explicit(
+                PreparedExplicitRun::compile(&baseline, 701).unwrap(),
+                None,
+                || true,
+            )
+            .unwrap();
+        assert_eq!(
+            first.0.wait_completion(Duration::from_secs(2)).unwrap().state,
+            RuntimeState::Completed
+        );
+        let second = runtime
+            .start_explicit(
+                PreparedExplicitRun::compile(&baseline, 702).unwrap(),
+                None,
+                || true,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot = runtime.snapshot();
+            if snapshot.run_id == second.id() && snapshot.state == RuntimeState::Running {
+                break;
+            }
+            assert!(Instant::now() < deadline, "replacement run did not start: {snapshot:?}");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(second.pause());
+        assert_eq!(runtime.snapshot().state, RuntimeState::Paused);
+        assert!(!first.resume());
+        assert_eq!(runtime.snapshot().state, RuntimeState::Paused);
+        assert!(second.resume());
+        assert_eq!(runtime.snapshot().state, RuntimeState::Running);
+        assert!(second.stop());
+        assert_eq!(
+            second.0.wait_completion(Duration::from_secs(2)).unwrap().state,
+            RuntimeState::Stopped
+        );
     }
 
     #[test]

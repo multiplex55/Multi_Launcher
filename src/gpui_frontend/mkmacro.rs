@@ -261,6 +261,10 @@ pub(super) struct Manager {
     description_subscription: Option<Subscription>,
     property_presentation: properties_presentation::Presentation,
     runtime_inspector_open: bool,
+    runtime_inspector_show_internal: bool,
+    runtime_inspector_builtins_open: bool,
+    runtime_inspector_scroll: ScrollHandle,
+    debug_menu_epoch: Rc<Cell<u64>>,
     playback_properties: playback_properties::Properties,
     child: Child,
     close_prompt: bool,
@@ -339,6 +343,10 @@ impl Manager {
             description_subscription: None,
             property_presentation,
             runtime_inspector_open: false,
+            runtime_inspector_show_internal: false,
+            runtime_inspector_builtins_open: false,
+            runtime_inspector_scroll: ScrollHandle::new(),
+            debug_menu_epoch: Rc::new(Cell::new(0)),
             playback_properties: Default::default(),
             child: Child::None,
             close_prompt: false,
@@ -2305,6 +2313,14 @@ impl Manager {
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let scoped = self.child_blocks_manager(cx) || self.close_prompt;
         let active = self.active_run(cx);
+        let active_state = self.active_run_state(cx);
+        let debug_supported = self.selected.is_some_and(|id| {
+            multi_launcher::mkmacro::runtime::PreparedExplicitRun::required_debug_kind(
+                &self.draft,
+                id,
+            )
+            .is_ok()
+        });
         div()
             .flex()
             .items_center()
@@ -2347,6 +2363,9 @@ impl Manager {
                 )
                 .track_focus(&self.run_focus),
             )
+            .child(self.debug_menu_button(scoped, debug_supported, cx))
+            .child(self.pause_button(active, active_state, cx))
+            .child(self.resume_button(active, active_state, cx))
             .child(self.stop_button(active, cx))
             .into_any_element()
     }

@@ -83,6 +83,9 @@ mod markdown_preview;
 mod markdown_outline;
 mod markdown_studio;
 pub mod mkmacro_dialog;
+pub use mkmacro_dialog::runtime_inspector::{
+    RuntimeInspectorViewModel, VariableEntry, VariableGroupKind,
+};
 mod mouse_gesture_settings_dialog;
 mod mouse_gestures_dialog;
 mod mouse_settings_dialog;

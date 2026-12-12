@@ -492,3 +492,14 @@ On the next pointer interaction, stock removed the Diagnostics count while keepi
 ## Live Runtime Inspector reference
 
 Stock shows a [Debug menu](egui/debug-menu.jpg), opens the inspector at the [breakpoint pause](egui/debug-paused.jpg), and shows [score Number 42](egui/debug-paused-vars.jpg) beneath the scrollable summary. Resume produces a [retained completion](egui/debug-retained.jpg). A subsequent [Normal Run](egui/debug-normal.jpg) clears that snapshot and collapses the inspector. The [GPUI baseline](gpui/debug-baseline.jpg) shows only No Debug Data and lacks the toolbar Debug action. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-live-runtime-inspector-stock-reference)
+
+### Checked Debug Run paired replay
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Debug menu | [Capture](egui/debug-menu.jpg) | [Capture](gpui/debug-menu.jpg) |
+| Breakpoint and score | [Capture](egui/debug-paused-vars.jpg) | [Capture](gpui/debug-paused.jpg) |
+| Retained completion | [Capture](egui/debug-retained.jpg) | [Capture](gpui/debug-retained.jpg) |
+| Normal reset | [Capture](egui/debug-normal.jpg) | [Capture](gpui/debug-normal.jpg) |
+
+GPUI retained the completed snapshot through [Dock](gpui/debug-docked.jpg) and [Pop Out](gpui/debug-rehost.jpg). The stock layout, variable table headings and alignment, pre-execution callout, step indicators and full toolbar still differ. Debug From Here and Debug Selected remain open. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-checked-live-debug-scoped-tests)
