@@ -488,3 +488,7 @@ Stock retains the Diagnostics count in the immediate post-Cut draft while GPUI r
 | After Refresh checks | [Capture](egui/if-cut-refresh.jpg) | [Capture](gpui/if-cut-refresh.jpg) |
 
 On the next pointer interaction, stock removed the Diagnostics count while keeping the stale-check hint, matching the settled GPUI draft. Refresh checks removed the hint in both modes while preserving the dirty draft and exact selection.
+
+## Live Runtime Inspector reference
+
+Stock shows a [Debug menu](egui/debug-menu.jpg), opens the inspector at the [breakpoint pause](egui/debug-paused.jpg), and shows [score Number 42](egui/debug-paused-vars.jpg) beneath the scrollable summary. Resume produces a [retained completion](egui/debug-retained.jpg). A subsequent [Normal Run](egui/debug-normal.jpg) clears that snapshot and collapses the inspector. The [GPUI baseline](gpui/debug-baseline.jpg) shows only No Debug Data and lacks the toolbar Debug action. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-live-runtime-inspector-stock-reference)

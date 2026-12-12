@@ -3824,3 +3824,7 @@ Insert Above and Below on Else have paired native screenshots and byte-identical
 ## G19 If marker Cut and restore replay
 
 The paired Windows Cut/Paste round trip kept the outside witnesses, selected the exact restored block and saved byte-identical results. The immediate Diagnostics difference and Delete Block replay remain open. [Windows verification](VALIDATION_LOG.md#mkmacro-if-marker-cut-and-restore)
+
+## G19 live Runtime Inspector reference
+
+Actual stock and GPUI Windows comparison established the gap in checked Debug Run, breakpoint Resume and live and retained inspection. A configured planner returned the bounded shared-runtime and GPUI handoff. The configured Astra 6.3 Medium assignment returned an unsupported-model error for this ChatGPT account. A fresh configured Luna Max implementer received the bounded package. Effective worker effort and measured allowance were unverified at assignment. No new capability is accepted at this baseline. [Windows reference](VALIDATION_LOG.md#mkmacro-live-runtime-inspector-stock-reference) · [Windowing](DAILY_DRIVER_WINDOWING.md)
