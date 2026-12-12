@@ -1846,6 +1846,7 @@ impl Editor {
             "quick_tools" => quick_tools_properties::Properties { editor, disabled }.into_any_element(),
             "todo" => todo_properties::Properties { editor, disabled }.into_any_element(),
             "recent_commands" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
+            "frequent_commands" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "timers" => timers_properties::Properties { editor, disabled }.into_any_element(),
             "clipboard_snippets" => clipboard_snippets_properties::Properties { editor, disabled }.into_any_element(),
             "pinned_commands" => pinned_commands_properties::Properties { editor, disabled }.into_any_element(),

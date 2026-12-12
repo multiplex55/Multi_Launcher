@@ -5,7 +5,7 @@ use super::placement::{
     clamp_placement, compact_plan, nearest_fit, normalization_rejection, split_plan,
 };
 use super::widgets::{
-    NoteOpenMode, PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig,
+    FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig,
     QuickToolEntry, QuickToolsConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetRegistry,
 };
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
@@ -256,6 +256,11 @@ pub enum RecentCommandsProperty {
     Reset,
 }
 
+pub enum FrequentCommandsProperty {
+    Count(usize),
+    Reset,
+}
+
 #[derive(Clone)]
 pub enum QuickToolsProperty {
     PreferredColumns(usize),
@@ -494,6 +499,42 @@ impl DashboardDraft {
                 anyhow::ensure!((1..=50).contains(&count), "Show between 1 and 50 recent commands.");
                 if !slot.slot.settings.is_null() {
                     serde_json::from_value::<RecentCommandsConfig>(slot.slot.settings.clone())?;
+                }
+                let mut settings = match slot.raw.get("settings", 6) {
+                    None => RawObject::new(),
+                    Some(value) if value.get().trim() == "null" => RawObject::new(),
+                    Some(value) => unique_object(value.get().as_bytes())?,
+                };
+                let count = to_raw_value(&count)?;
+                if settings.get("count").is_some_and(|current| current.get() == count.get()) {
+                    return Ok(false);
+                }
+                settings.insert("count".into(), count);
+                to_raw_value(&settings)?
+            }
+        };
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings {
+            return Ok(false);
+        }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_frequent_commands_property(
+        &mut self, token: SlotToken, property: FrequentCommandsProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "frequent_commands", "Frequent Commands slot changed");
+        let updated = match property {
+            FrequentCommandsProperty::Reset => to_raw_value(&FrequentCommandsConfig::default())?,
+            FrequentCommandsProperty::Count(count) => {
+                anyhow::ensure!((1..=50).contains(&count), "Show between 1 and 50 frequent commands.");
+                if !slot.slot.settings.is_null() {
+                    serde_json::from_value::<FrequentCommandsConfig>(slot.slot.settings.clone())?;
                 }
                 let mut settings = match slot.raw.get("settings", 6) {
                     None => RawObject::new(),
@@ -1466,7 +1507,7 @@ impl DashboardDraft {
 
 #[cfg(test)]
 mod tests {
-    use super::{DashboardDraft, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
+    use super::{DashboardDraft, FrequentCommandsProperty, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
     use super::DashboardPlacementProblem;
     use super::{ClipboardSnippetsProperty, QuickToolsProperty, TimersProperty};
 
@@ -1976,6 +2017,66 @@ mod tests {
         let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["slots"][0][6]["count"], 2);
         assert_eq!(saved["slots"][1]["settings"]["count"], 5);
+    }
+
+    #[test]
+    fn frequent_commands_properties_preserve_unknown_data_validate_and_reset_exact_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let initial = r#"{"slots":[["frequent-a","frequent_commands",0,0,1,1,{"count":5,"opaque":{"keep":[1,2]}}],{"widget":"frequent_commands","row":1,"col":0,"settings":{"count":7,"sibling":true}},{"widget":"recent_commands","row":2,"col":0,"settings":{"count":4}}]}"#;
+        std::fs::write(&path, initial).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let selected = draft.slots()[0].token;
+        let sibling = draft.slots()[1].token;
+        let other_widget = draft.slots()[2].token;
+
+        assert!(draft.set_frequent_commands_property(other_widget, FrequentCommandsProperty::Count(2)).is_err());
+        for invalid in [0, 51] {
+            assert!(draft.set_frequent_commands_property(selected, FrequentCommandsProperty::Count(invalid)).is_err());
+        }
+        for count in [1, 50] {
+            assert!(draft.set_frequent_commands_property(selected, FrequentCommandsProperty::Count(count)).unwrap());
+            draft.save(|| true).unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&saved).unwrap();
+            assert_eq!(value["slots"][0][6]["count"], count);
+            assert_eq!(value["slots"][0][6]["opaque"], serde_json::json!({"keep":[1,2]}));
+            assert_eq!(value["slots"][1]["settings"], serde_json::json!({"count":7,"sibling":true}));
+            assert_eq!(value["slots"][2]["settings"]["count"], 4);
+        }
+
+        assert!(draft.set_frequent_commands_property(sibling, FrequentCommandsProperty::Reset).unwrap());
+        draft.save(|| true).unwrap();
+        let reset: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reset["slots"][0][6], serde_json::json!({"count":50,"opaque":{"keep":[1,2]}}));
+        assert_eq!(reset["slots"][1]["settings"], serde_json::json!({"count":5}));
+        assert_eq!(reset["slots"][2]["settings"]["count"], 4);
+
+        for (index, settings, changed) in [
+            (0, None, true),
+            (1, Some("null"), true),
+            (2, Some("{}"), true),
+            (3, Some(r#"{"count":5}"#), false),
+        ] {
+            let one = dir.path().join(format!("reset-{index}.json"));
+            let source = match settings {
+                None => r#"{"slots":[{"widget":"frequent_commands","row":0,"col":0}]}"#.to_owned(),
+                Some(settings) => format!(r#"{{"slots":[{{"widget":"frequent_commands","row":0,"col":0,"settings":{settings}}}]}}"#),
+            };
+            std::fs::write(&one, source).unwrap();
+            let mut candidate = DashboardDraft::load(&one).unwrap();
+            let token = candidate.slots()[0].token;
+            assert_eq!(candidate.set_frequent_commands_property(token, FrequentCommandsProperty::Reset).unwrap(), changed);
+            assert_eq!(candidate.slots()[0].slot.settings, serde_json::json!({"count":5}));
+        }
+
+        let stale_path = dir.path().join("stale.json");
+        std::fs::write(&stale_path, r#"{"slots":[{"widget":"frequent_commands","row":0,"col":0}]}"#).unwrap();
+        let mut stale = DashboardDraft::load(&stale_path).unwrap();
+        let removed = stale.slots()[0].token;
+        stale.remove(removed).unwrap();
+        stale.add_default_slot().unwrap();
+        assert!(stale.set_frequent_commands_property(removed, FrequentCommandsProperty::Count(2)).is_err());
     }
 
     #[test]
