@@ -224,7 +224,7 @@ struct Transfer {
 
 pub(super) struct RecordingPreviewSource {
     document: MkMacroDocument,
-    runtime: Arc<multi_launcher::mkmacro::runtime::MacroRuntime>,
+    pair: Arc<multi_launcher::mkmacro::PlaybackRecorderPair>,
     manager_mount: utility_mount::MountReceipt,
     draft_revision: Arc<()>,
     target: RecordingTarget,
@@ -776,7 +776,7 @@ impl Manager {
         pane: EntityId,
         epoch: u64,
         pane_mount: &utility_mount::MountReceipt,
-    ) -> Option<Arc<multi_launcher::mkmacro::runtime::MacroRuntime>> {
+    ) -> Option<Arc<multi_launcher::mkmacro::PlaybackRecorderPair>> {
         (self.recording_review_owner_current(pane, epoch)
             && self.mount.is_current()
             && pane_mount.is_current())
@@ -802,7 +802,7 @@ impl Manager {
         Some(self.draft.recording_preview_document(target, plan).map(|document| {
             RecordingPreviewSource {
                 document,
-                runtime: playback::runtime_for_store(&self.playback_lifetime, store),
+                pair: playback::runtime_for_store(&self.playback_lifetime, store),
                 manager_mount: self.mount.clone(),
                 draft_revision: self.draft.revision().clone(),
                 target,
@@ -825,8 +825,8 @@ impl Manager {
             && Arc::ptr_eq(self.draft.revision(), &source.draft_revision)
             && self.draft.macro_generation(source.target.macro_id) == source.target_generation
             && source.target.macro_generation == source.target_generation
-            && self.playback_lifetime.get().is_some_and(|runtime| {
-                Arc::ptr_eq(runtime, &source.runtime)
+            && self.playback_lifetime.get().is_some_and(|pair| {
+                Arc::ptr_eq(pair, &source.pair)
             })
     }
 
@@ -946,6 +946,7 @@ impl Manager {
         self.open
             && (self.has_recording_review_pane()
                 || self.busy()
+                || playback::playback_blocks_shutdown(&self.playback_lifetime)
                 || self.dirty(cx)
                 || self.preserves_numeric_text(cx)
                 || self.authoring_confirmation.is_some()
@@ -1081,10 +1082,28 @@ impl Manager {
             cx.notify();
             return false;
         }
-        if !matches!(multi_launcher::mkmacro::runtime::recording_review_pending(), Ok(false)) {
-            self.status = Some("A completed recording is waiting. Open Recording Review and cancel it explicitly before closing.".into());
+        if playback::recorder_blocks_playback(&self.playback_lifetime) {
+            self.status = Some("Stop recording and resolve its Review session before closing Mouse/Keyboard Macros.".into());
             cx.notify();
             return false;
+        }
+        if playback::playback_blocks_shutdown(&self.playback_lifetime) {
+            self.status = Some("Stop macro playback before closing Mouse/Keyboard Macros.".into());
+            cx.notify();
+            return false;
+        }
+        match multi_launcher::mkmacro::runtime::frontend_restart_review_blocker() {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                self.status = Some(format!("Resolve the Recording Review state before closing: {reason}."));
+                cx.notify();
+                return false;
+            }
+            Err(error) => {
+                self.status = Some(format!("Could not check Recording Review before closing: {error}"));
+                cx.notify();
+                return false;
+            }
         }
         if self.dirty(cx)
             || self.preserves_numeric_text(cx)
@@ -3184,10 +3203,10 @@ impl RootWindow {
     }
 
     pub(super) fn block_mkmacro_close(&mut self, cx: &mut Context<Self>) {
-        self.restart_status = Some(match multi_launcher::mkmacro::runtime::recording_review_pending() {
-            Ok(true) => "A completed recording is waiting. Open Mouse/Keyboard Macros, then open Recording Review and Cancel it explicitly before closing.".into(),
-            Err(error) => format!("Could not check queued Recording Review state: {error}"),
-            Ok(false) => "Finish closing Mouse/Keyboard Macros before continuing.".into(),
+        self.restart_status = Some(match playback::shutdown_block_reason(&self.mkmacro_playback.lifetime) {
+            Ok(Some(reason)) => format!("Resolve MkMacro before closing: {reason}."),
+            Err(error) => format!("Could not check MkMacro state before closing: {error}"),
+            Ok(None) => "Finish closing Mouse/Keyboard Macros before continuing.".into(),
         });
         if let Some(view) = self.mkmacro.clone() {
             view.update(cx, |view, cx| {

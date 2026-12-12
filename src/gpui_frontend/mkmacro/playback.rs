@@ -1,19 +1,80 @@
 use super::*;
 use multi_launcher::mkmacro::{
     executor::Backends,
-    runtime::{ExplicitRun, ExplicitRunKind, MacroRuntime, PreparedExplicitRun, RuntimeSnapshot, RuntimeState},
+    runtime::{ExplicitRun, ExplicitRunKind, PreparedExplicitRun, RuntimeSnapshot, RuntimeState},
+    PlaybackRecorderPair, PlaybackRecorderRestartReservation,
     MkInvocationSubset,
 };
 
-pub(in crate::gpui_frontend) type Lifetime = Arc<std::sync::OnceLock<Arc<MacroRuntime>>>;
+pub(in crate::gpui_frontend) type Lifetime = Arc<std::sync::OnceLock<Arc<PlaybackRecorderPair>>>;
+pub(in crate::gpui_frontend) type RestartReservation =
+    (Arc<PlaybackRecorderPair>, PlaybackRecorderRestartReservation);
 
 pub(in crate::gpui_frontend) fn runtime_for_store(
     lifetime: &Lifetime,
     store: Arc<MkMacroStore>,
-) -> Arc<MacroRuntime> {
+) -> Arc<PlaybackRecorderPair> {
     lifetime
-        .get_or_init(|| Arc::new(MacroRuntime::new(store, Backends::unsupported())))
+        .get_or_init(|| PlaybackRecorderPair::new(store, Backends::unsupported()))
         .clone()
+}
+
+pub(in crate::gpui_frontend) fn reserve_for_restart(
+    lifetime: &Lifetime,
+) -> Result<Option<RestartReservation>, String> {
+    let Some(pair) = lifetime.get().cloned() else {
+        return Ok(None);
+    };
+    let reservation = pair.reserve_frontend_restart()?;
+    Ok(Some((pair, reservation)))
+}
+
+pub(in crate::gpui_frontend) fn shutdown_for_restart(
+    reservation: Option<RestartReservation>,
+) -> Result<(), String> {
+    match reservation {
+        Some((pair, reservation)) => pair.shutdown_for_frontend_restart(&reservation),
+        None => Ok(()),
+    }
+}
+
+pub(in crate::gpui_frontend) fn recorder_blocks_playback(
+    lifetime: &Lifetime,
+) -> bool {
+    multi_launcher::mkmacro::runtime::record_stop_pending()
+        || lifetime.get().is_some_and(|pair| {
+            pair.recorder().snapshot().state != multi_launcher::mkmacro::RecorderRuntimeState::Idle
+        })
+}
+
+pub(in crate::gpui_frontend) fn playback_blocks_shutdown(lifetime: &Lifetime) -> bool {
+    lifetime.get().is_some_and(|pair| {
+        matches!(
+            pair.playback().snapshot().state,
+            RuntimeState::Running | RuntimeState::Paused | RuntimeState::Stopping
+        )
+    })
+}
+
+pub(in crate::gpui_frontend) fn shutdown_block_reason(
+    lifetime: &Lifetime,
+) -> Result<Option<String>, String> {
+    if recorder_blocks_playback(lifetime) {
+        return Ok(Some(
+            "the GPUI MkMacro recorder is active or still stopping for review".to_owned(),
+        ));
+    }
+    if playback_blocks_shutdown(lifetime) {
+        return Ok(Some("GPUI MkMacro playback is active".to_owned()));
+    }
+    multi_launcher::mkmacro::runtime::frontend_restart_review_blocker()
+}
+
+pub(in crate::gpui_frontend) fn pair_recorder_blocks_playback(
+    pair: &PlaybackRecorderPair,
+) -> bool {
+    multi_launcher::mkmacro::runtime::record_stop_pending()
+        || pair.recorder().snapshot().state != multi_launcher::mkmacro::RecorderRuntimeState::Idle
 }
 
 #[derive(Clone)]
@@ -58,7 +119,7 @@ impl KeyboardRun {
 pub(in crate::gpui_frontend) fn shutdown(lifetime: &Lifetime) -> Result<(), String> {
     lifetime
         .get()
-        .map_or(Ok(()), |runtime| runtime.shutdown_checked())
+        .map_or(Ok(()), |pair| pair.shutdown_checked())
 }
 
 pub(in crate::gpui_frontend) struct Owner {
@@ -388,7 +449,7 @@ impl Owner {
         self.status.as_deref()
     }
     pub(super) fn snapshot(&self) -> Option<Arc<RuntimeSnapshot>> {
-        self.lifetime.get().map(|runtime| runtime.snapshot())
+        self.lifetime.get().map(|pair| pair.playback().snapshot())
     }
 
     pub(super) fn active_state(&self) -> Option<RuntimeState> {
@@ -400,12 +461,12 @@ impl Owner {
 
     fn start(&mut self, prepared: PreparedExplicitRun, keyboard: Option<KeyboardRun>) -> anyhow::Result<u64> {
         anyhow::ensure!(self.active.is_none(), "A macro is already running.");
-        let runtime = self
+        let pair = self
             .lifetime
             .get()
             .ok_or_else(|| anyhow::anyhow!("The macro runtime is unavailable."))?;
         let target = keyboard.as_ref().map(|run| run.reveal.target);
-        let admitted = runtime.start_explicit(prepared, target, move || keyboard.as_ref().is_none_or(KeyboardRun::current))?;
+        let admitted = pair.playback().start_explicit(prepared, target, move || keyboard.as_ref().is_none_or(KeyboardRun::current))?;
         let id = admitted.id();
         self.active = Some(admitted);
         self.status = Some("Macro running.".into());
@@ -479,9 +540,12 @@ impl Manager {
         if self.has_recording_review() {
             return Some("Close Recording Review before running a saved macro".into());
         }
-        match multi_launcher::mkmacro::runtime::recording_review_pending() {
-            Ok(false) => None,
-            Ok(true) => Some("Close Recording Review before running a saved macro".into()),
+        if recorder_blocks_playback(&self.playback_lifetime) {
+            return Some("Stop recording before running a saved macro".into());
+        }
+        match multi_launcher::mkmacro::runtime::frontend_restart_review_blocker() {
+            Ok(None) => None,
+            Ok(Some(reason)) => Some(format!("Resolve Recording Review before running a saved macro: {reason}")),
             Err(reason) => Some(format!("Could not check Recording Review before running a saved macro: {reason}")),
         }
     }
@@ -726,12 +790,6 @@ impl Manager {
         if let Some(reason) = self.recording_review_block_reason() {
             return Some(reason);
         }
-        if multi_launcher::mkmacro::runtime::recorder_snapshot()
-            .is_some_and(|snapshot| snapshot.state != multi_launcher::mkmacro::RecorderRuntimeState::Idle)
-            || multi_launcher::mkmacro::runtime::record_stop_pending()
-        {
-            return Some("Recording is active".into());
-        }
         if self.active_run(cx).is_some() {
             return Some("Another playback operation is active".into());
         }
@@ -871,7 +929,7 @@ impl Manager {
         let store = request.store.clone();
         let outcome = root.update(cx, move |root, cx| {
             let lifetime = root.mkmacro_playback.lifetime.clone();
-            lifetime.get_or_init(|| Arc::new(MacroRuntime::new(store, Backends::unsupported())));
+            runtime_for_store(&lifetime, store);
             let run = root.mkmacro_playback.start(prepared, None)?;
             root.poll_mkmacro_run(run, cx);
             Ok::<_, anyhow::Error>(())
@@ -1218,7 +1276,7 @@ impl Manager {
                         PreparedExplicitRun::compile(&baseline, id)?
                     };
                     anyhow::ensure!(prepared.kind() == kind, "The saved macro action profile changed before Run.");
-                    lifetime.get_or_init(|| Arc::new(MacroRuntime::new(store.clone(), Backends::unsupported())));
+                    runtime_for_store(&lifetime, store.clone());
                     Ok(prepared)
                 })();
                 (baseline, saved, result)

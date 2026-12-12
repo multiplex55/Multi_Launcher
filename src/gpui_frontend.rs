@@ -5353,7 +5353,7 @@ struct AcceptedRestart {
     restart_failure: Rc<RefCell<Option<String>>>,
     timer_session: Option<Arc<multi_launcher::plugins::timer_session::TimerSession>>,
     gesture_owner: Option<Arc<multi_launcher::plugins::mouse_gestures::GpuiGestureOwner>>,
-    mkmacro_runtime: mkmacro::playback::Lifetime,
+    mkmacro_restart_reservation: Option<mkmacro::playback::RestartReservation>,
 }
 
 async fn wait_for_native_retirement(cx: &mut AsyncApp, windows: &[NativeWindow]) -> bool {
@@ -9216,9 +9216,16 @@ impl RootWindow {
             else if cfg!(windows) { return Err("Paste Sequences has no checked native handle.".to_owned()); }
         }
         if self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("File Search is changing presentation. Wait for it to finish before restarting.".to_owned()); }
-        if !matches!(multi_launcher::mkmacro::runtime::recording_review_pending(), Ok(false)) {
-            self.block_mkmacro_close(cx);
-            return Err("A completed recording is waiting in Recording Review; cancel it explicitly before restarting.".into());
+        match mkmacro::playback::shutdown_block_reason(&self.mkmacro_playback.lifetime) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                self.block_mkmacro_close(cx);
+                return Err(format!("Resolve MkMacro before restarting: {reason}."));
+            }
+            Err(error) => {
+                self.block_mkmacro_close(cx);
+                return Err(format!("Could not verify MkMacro before restarting: {error}."));
+            }
         }
         if self.mkmacro.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx)) {
             self.block_mkmacro_close(cx);
@@ -9621,6 +9628,19 @@ impl RootWindow {
         })?;
         let gesture_reservation = multi_launcher::plugins::mouse_gestures::reserve_frontend_restart()
             .map_err(|error| format!("Mouse Gestures prevents restart: {error}. Disable gestures and stop click observation, or quit and reopen."))?;
+        let mkmacro_restart_reservation = mkmacro::playback::reserve_for_restart(
+            &self.mkmacro_playback.lifetime,
+        )
+        .map_err(|error| format!("MkMacro prevents restart: {error}. Stop playback or recording and resolve Recording Review before retrying."))?;
+        match mkmacro::playback::shutdown_block_reason(&self.mkmacro_playback.lifetime) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                return Err(format!("Resolve MkMacro before restarting: {reason}."));
+            }
+            Err(error) => {
+                return Err(format!("Could not verify MkMacro before restarting: {error}."));
+            }
+        }
         self.restart_admission
             .try_accept(snapshot.hash_work)
             .map_err(restart_blocker_message)?;
@@ -9744,13 +9764,13 @@ impl RootWindow {
             restart_failure: Rc::clone(&self.restart_failure),
             timer_session,
             gesture_owner: self.gesture_owner.clone(),
-            mkmacro_runtime: self.mkmacro_playback.lifetime.clone(),
+            mkmacro_restart_reservation,
         })
     }
 
     async fn complete_restart(
         root: WeakEntity<Self>,
-        accepted: AcceptedRestart,
+        mut accepted: AcceptedRestart,
         cx: &mut AsyncApp,
     ) {
         let recovery = root.update(cx, |root, cx| {
@@ -9789,12 +9809,12 @@ impl RootWindow {
         let coordinate_controller = Arc::clone(&accepted.coordinate_controller);
         let coordinate_shutdown_complete = Arc::clone(&accepted.coordinate_shutdown_complete);
         let gesture_owner = accepted.gesture_owner.clone();
-        let mkmacro_runtime = accepted.mkmacro_runtime.clone();
+        let mkmacro_restart_reservation = accepted.mkmacro_restart_reservation.take();
         let teardown = cx
             .background_executor()
             .spawn(async move {
                 invocation.stop_checked()?;
-                mkmacro::playback::shutdown(&mkmacro_runtime)?;
+                mkmacro::playback::shutdown_for_restart(mkmacro_restart_reservation)?;
                 coordinate_controller
                     .lock()
                     .map_err(|_| "the Coordinate HUD controller lock was poisoned".to_owned())?
@@ -15393,16 +15413,10 @@ impl RootWindow {
         if self.start_multi_manager_exit_binding_save(cx) {
             return true;
         }
-        match multi_launcher::mkmacro::runtime::recording_review_pending() {
-            Ok(false) => {}
-            Ok(true) => {
-                self.restart_status = Some("A completed recording is waiting. Open Recording Review and Cancel it explicitly before closing Multi Launcher.".into());
-                cx.notify();
-                return true;
-            }
-            Err(error) => {
-                self.restart_status = Some(format!("Could not check queued Recording Review state: {error}"));
-                cx.notify();
+        match mkmacro::playback::shutdown_block_reason(&self.mkmacro_playback.lifetime) {
+            Ok(None) => {}
+            Ok(Some(_reason)) | Err(_reason) => {
+                self.block_mkmacro_close(cx);
                 return true;
             }
         }
@@ -15466,11 +15480,46 @@ impl RootWindow {
         {
             return;
         }
+        let mkmacro_restart_reservation = match mkmacro::playback::reserve_for_restart(
+            &self.mkmacro_playback.lifetime,
+        ) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                self.block_mkmacro_close(cx);
+                self.restart_status = Some(format!(
+                    "MkMacro prevents closing Multi Launcher: {error}. Stop playback or recording and resolve Recording Review before retrying."
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        if !matches!(
+            mkmacro::playback::shutdown_block_reason(&self.mkmacro_playback.lifetime),
+            Ok(None)
+        ) {
+            drop(mkmacro_restart_reservation);
+            self.block_mkmacro_close(cx);
+            return;
+        }
+        if !self.restart_admission.begin_confirmation() {
+            drop(mkmacro_restart_reservation);
+            self.restart_status = Some(
+                "A restart or shutdown is already awaiting completion or cancellation.".to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Err(blocker) = self.restart_admission.try_accept(HashWork::Idle) {
+            self.restart_admission.cancel_confirmation();
+            drop(mkmacro_restart_reservation);
+            self.restart_status = Some(restart_blocker_message(blocker));
+            cx.notify();
+            return;
+        }
         self.xml_terminal_quit = true;
         self.snippets_search.wake.close();
         self.gesture_wake.close();
         if let Some(owner) = &self.gesture_owner { owner.fence(); }
-        self.restart_admission.fence();
         self.root_visibility.deactivate();
         let mut retiring_calculation_pad = std::mem::take(&mut self.calculation_pad_retiring_windows);
         if let Some(receipt) = self
@@ -15634,14 +15683,13 @@ impl RootWindow {
         self.timer_wake.close();
         let timer = self.timer_session.clone();
         let gesture = self.gesture_owner.clone();
-        let mkmacro_runtime = self.mkmacro_playback.lifetime.clone();
         let coordinate = self.coordinate_hud_probe_controller.clone();
         let coordinate_done = self.coordinate_shutdown_complete.clone();
         if let Some(view) = &view { view.update(cx, |view, cx| view.shutdown(cx)); }
         cx.spawn(async move |_, cx| {
             if let Some(timer) = timer { let _ = cx.background_executor().spawn(async move { timer.shutdown() }).await; }
             let stopped = cx.background_executor().spawn(async move {
-                let macro_shutdown = mkmacro::playback::shutdown(&mkmacro_runtime);
+                let macro_shutdown = mkmacro::playback::shutdown_for_restart(mkmacro_restart_reservation);
                 coordinate.lock().map_err(|_| "Coordinate controller unavailable".to_owned())?.shutdown()?;
                 coordinate_done.store(true, Ordering::Release);
                 if let Some(gesture) = gesture { gesture.shutdown_checked()?; }
@@ -15735,7 +15783,10 @@ impl RootWindow {
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FolderSize); }
         if self.paste_playback.busy() || self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).busy()) { return Some(RootCloseBlocker::PasteSequences); }
         if self.legacy_macros.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::LegacyMacrosWrite); }
-        if !matches!(multi_launcher::mkmacro::runtime::recording_review_pending(), Ok(false))
+        if !matches!(
+            mkmacro::playback::shutdown_block_reason(&self.mkmacro_playback.lifetime),
+            Ok(None)
+        )
             || self.mkmacro_child_rehosting(cx)
             || self.mkmacro.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx))
         {

@@ -608,3 +608,12 @@ The GPUI launcher-attached title Close also [advanced to the next review](gpui/r
 | Review 2 active after Apply during Review 1 | [Capture](g19-trial-egui-after-apply.jpg) | [Capture](g19-trial-gpui-after-apply.jpg) |
 
 [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-recording-review-trial-playback)
+
+## Shared playback and recorder ownership
+
+- [GPUI preview active](g19-owned-pair-gpui-playing.jpg) and [completed](g19-owned-pair-gpui-completed.jpg)
+- [Restart blocked while playback is active](g19-owned-pair-gpui-restart-block.jpg)
+- [Restart confirmation after the Review queue closes](g19-owned-pair-gpui-confirm.jpg)
+- [egui fallback after restart](g19-owned-pair-egui-handoff.jpg) and [stock preview active](g19-owned-pair-egui-playing.jpg)
+
+[Replay receipt](../../../VALIDATION_LOG.md#mkmacro-owned-playback-recorder-and-checked-exit)

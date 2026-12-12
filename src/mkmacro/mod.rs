@@ -80,7 +80,8 @@ pub use runtime::{
     BreakpointOccurrence, CommandResult, CompletedStep, CompletedStepOutcome, DebugSnapshot,
     DiagnosticKey, InvocationSource, MacroDiagnosticKey, MacroRunSummary, MacroRuntime,
     MacroStepKey, RuntimeCommand, RuntimeOrigin, RuntimePauseReason, RuntimeRunMode,
-    RuntimeSnapshot, RuntimeState, SafeFailureLocation, StepState, SummaryActionCategory,
+    RuntimeSnapshot, RuntimeState, SafeFailureLocation, StepState, PlaybackRecorderPair,
+    PlaybackRecorderRestartReservation, SummaryActionCategory,
     SummaryOutcome, SummaryStepAggregate, SummarySubset, SummaryVisitTotals,
 };
 pub use screen::*;

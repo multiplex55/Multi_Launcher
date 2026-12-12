@@ -27,18 +27,13 @@ pub(super) fn next_epoch() -> u64 {
 }
 
 fn recording_preview_block_reason(
-    runtime: Option<&multi_launcher::mkmacro::runtime::MacroRuntime>,
+    pair: Option<&multi_launcher::mkmacro::PlaybackRecorderPair>,
 ) -> Option<&'static str> {
-    if multi_launcher::mkmacro::runtime::record_stop_pending()
-        || multi_launcher::mkmacro::runtime::recorder_snapshot()
-            .is_some_and(|snapshot| {
-                snapshot.state != multi_launcher::mkmacro::RecorderRuntimeState::Idle
-            })
-    {
+    if pair.is_some_and(playback::pair_recorder_blocks_playback) {
         return Some("Stop recording before previewing.");
     }
-    runtime
-        .map(|runtime| runtime.snapshot())
+    pair
+        .map(|pair| pair.playback().snapshot())
         .filter(|snapshot| {
             matches!(
                 snapshot.state,
@@ -83,7 +78,7 @@ struct PreviewOwner {
     pane_id: EntityId,
     mount: utility_mount::MountReceipt,
     epoch: u64,
-    runtime: Arc<multi_launcher::mkmacro::runtime::MacroRuntime>,
+    pair: Arc<multi_launcher::mkmacro::PlaybackRecorderPair>,
 }
 
 impl PreviewOwner {
@@ -249,7 +244,7 @@ impl Pane {
             .filter(|session| session.epoch() == owner.epoch)
             .and_then(RecordingReviewSession::preview_ticket)
         {
-            owner.runtime.stop_recording_preview(ticket);
+            owner.pair.playback().stop_recording_preview(ticket);
         }
     }
 
@@ -266,16 +261,16 @@ impl Pane {
             .map(|_| ticket)
     }
 
-    fn current_preview_runtime(
+    fn current_preview_pair(
         &self,
         pane_id: EntityId,
         epoch: u64,
-    ) -> Option<Arc<multi_launcher::mkmacro::runtime::MacroRuntime>> {
+    ) -> Option<Arc<multi_launcher::mkmacro::PlaybackRecorderPair>> {
         self.current_preview_ticket(pane_id, epoch)?;
         self.preview_owner
             .as_ref()
             .filter(|owner| owner.matches(pane_id, &self.mount, epoch))
-            .map(|owner| owner.runtime.clone())
+            .map(|owner| owner.pair.clone())
     }
 
     fn observe_preview_status(
@@ -299,8 +294,8 @@ impl Pane {
                     .map(|diagnostic| diagnostic.message.clone()),
             )
         });
-        let runtime = self.current_preview_runtime(pane_id, epoch)?;
-        let (active, snapshot) = runtime.recording_preview_status(ticket);
+        let pair = self.current_preview_pair(pane_id, epoch)?;
+        let (active, snapshot) = pair.playback().recording_preview_status(ticket);
         if let Some(snapshot) = snapshot.filter(|snapshot| {
             snapshot.origin
                 == (multi_launcher::mkmacro::RuntimeOrigin::RecordingPreview { ticket })
@@ -378,8 +373,8 @@ impl Pane {
         if !manager.recording_preview_available(pane_id, epoch, &self.mount, target, cx) {
             return false;
         }
-        let runtime = manager.recording_preview_runtime(pane_id, epoch, &self.mount);
-        recording_preview_block_reason(runtime.as_deref()).is_none()
+        let pair = manager.recording_preview_runtime(pane_id, epoch, &self.mount);
+        recording_preview_block_reason(pair.as_deref()).is_none()
     }
 
     fn play_preview(
@@ -393,22 +388,25 @@ impl Pane {
         if !self.can_interact(expected_mount, epoch, window) {
             return;
         }
+        let Some(_admission) = self.admission.admit() else {
+            return;
+        };
         let pane_id = cx.entity().entity_id();
         if self.session.as_ref().is_none_or(|session| session.epoch() != epoch) {
             return;
         }
         if self.current_preview_ticket(pane_id, epoch).is_some_and(|ticket| {
-            self.current_preview_runtime(pane_id, epoch)
-                .is_some_and(|runtime| runtime.recording_preview_status(ticket).0)
+            self.current_preview_pair(pane_id, epoch)
+                .is_some_and(|pair| pair.playback().recording_preview_status(ticket).0)
         }) {
             return;
         }
-        let manager_runtime = self.manager.upgrade().and_then(|manager| {
+        let manager_pair = self.manager.upgrade().and_then(|manager| {
             manager
                 .read(cx)
                 .recording_preview_runtime(pane_id, epoch, &self.mount)
         });
-        if let Some(reason) = recording_preview_block_reason(manager_runtime.as_deref()) {
+        if let Some(reason) = recording_preview_block_reason(manager_pair.as_deref()) {
             self.presentation_error = Some(reason.to_owned());
             cx.notify();
             return;
@@ -479,13 +477,13 @@ impl Pane {
             cx.notify();
             return;
         }
-        if let Some(reason) = recording_preview_block_reason(Some(&source.runtime)) {
+        if let Some(reason) = recording_preview_block_reason(Some(&source.pair)) {
             self.presentation_error = Some(reason.to_owned());
             cx.notify();
             return;
         }
 
-        let ticket = match source.runtime.preview_document(
+        let ticket = match source.pair.playback().preview_document(
             &source.document,
             target.macro_id,
         ) {
@@ -500,7 +498,7 @@ impl Pane {
             pane_id,
             mount: pane_mount,
             epoch,
-            runtime: source.runtime,
+            pair: source.pair,
         });
         if let Some(session) = self.session.as_mut() {
             session.preview_ticket = Some(ticket);
@@ -528,10 +526,10 @@ impl Pane {
         if self.current_preview_ticket(pane_id, epoch) != Some(ticket) {
             return;
         }
-        let Some(runtime) = self.current_preview_runtime(pane_id, epoch) else {
+        let Some(pair) = self.current_preview_pair(pane_id, epoch) else {
             return;
         };
-        if runtime.stop_recording_preview(ticket) {
+        if pair.playback().stop_recording_preview(ticket) {
             if let Some(session) = self.session.as_mut()
                 && session.epoch() == epoch
                 && session.preview_ticket() == Some(ticket)

@@ -61,6 +61,11 @@ pub struct RecordingResult {
     pub dropped_event_count: u64,
 }
 
+enum StopOutcome {
+    Stale,
+    Completed(RecordingResult),
+}
+
 pub trait RecorderClock: Send + Sync + 'static {
     fn now_us(&self) -> u64;
 }
@@ -153,8 +158,21 @@ impl RecorderRuntime {
         Arc::ptr_eq(&self.guard, expected)
     }
 
+    pub(crate) fn uses_store(&self, expected: &Arc<MkMacroStore>) -> bool {
+        Arc::ptr_eq(&self.store, expected)
+    }
+
     pub(crate) fn document_snapshot(&self) -> Option<Arc<super::MkMacroDocument>> {
         Some(self.store.snapshot())
+    }
+
+    pub(crate) fn with_recording_identity<R>(
+        &self,
+        recording_id: u64,
+        operation: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let state = self.state.lock().unwrap();
+        (state.recording_id == Some(recording_id)).then(operation)
     }
     pub fn new(
         store: Arc<MkMacroStore>,
@@ -476,13 +494,29 @@ impl RecorderRuntime {
         self.stop_with_control(Vec::new())
     }
     pub fn stop_with_control(&self, occurrence: Vec<u32>) -> Result<RecordingResult> {
-        self.stop_with_control_inner(occurrence, true)
+        match self.stop_with_control_inner(occurrence, true, None)? {
+            StopOutcome::Completed(result) => Ok(result),
+            StopOutcome::Stale => Err(anyhow!("recorder stop request became stale")),
+        }
     }
     pub(crate) fn stop_for_review_with_control(
         &self,
         occurrence: Vec<u32>,
     ) -> Result<RecordingResult> {
-        self.stop_with_control_inner(occurrence, false)
+        match self.stop_with_control_inner(occurrence, false, None)? {
+            StopOutcome::Completed(result) => Ok(result),
+            StopOutcome::Stale => Err(anyhow!("recorder stop request became stale")),
+        }
+    }
+    pub(crate) fn stop_for_review_with_control_for_recording(
+        &self,
+        recording_id: u64,
+        occurrence: Vec<u32>,
+    ) -> Result<Option<RecordingResult>> {
+        match self.stop_with_control_inner(occurrence, false, Some(recording_id))? {
+            StopOutcome::Completed(result) => Ok(Some(result)),
+            StopOutcome::Stale => Ok(None),
+        }
     }
     pub(crate) fn complete_review_transfer(&self) {
         self.state.lock().unwrap().review_transfer_pending = false;
@@ -493,8 +527,18 @@ impl RecorderRuntime {
         &self,
         occurrence: Vec<u32>,
         release_operation: bool,
-    ) -> Result<RecordingResult> {
+        expected_recording_id: Option<u64>,
+    ) -> Result<StopOutcome> {
         let mut s = self.state.lock().unwrap();
+        if let Some(expected_recording_id) = expected_recording_id
+            && (s.recording_id != Some(expected_recording_id)
+                || !matches!(
+                    s.mode,
+                    RecorderRuntimeState::Recording | RecorderRuntimeState::Paused
+                ))
+        {
+            return Ok(StopOutcome::Stale);
+        }
         if !matches!(
             s.mode,
             RecorderRuntimeState::Recording | RecorderRuntimeState::Paused
@@ -537,7 +581,7 @@ impl RecorderRuntime {
             self.state.lock().unwrap().review_transfer_pending = true;
         }
         stop_guard.completed = true;
-        Ok(RecordingResult {
+        Ok(StopOutcome::Completed(RecordingResult {
             target: p.target,
             literal_steps: p.literal_steps,
             plan: p.plan,
@@ -549,7 +593,7 @@ impl RecorderRuntime {
             capture_duration,
             raw_event_count: p.raw_event_count,
             dropped_event_count: dropped,
-        })
+        }))
     }
     pub fn shutdown(&self) {
         let mode = self.state.lock().unwrap().mode;
@@ -572,6 +616,21 @@ impl RecorderRuntime {
         }
         self.shutdown_services_if_ready_checked()
     }
+
+    pub(crate) fn checked_shutdown_blocker(&self) -> Result<(), String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "MkMacro recorder state is unavailable".to_owned())?;
+        if state.mode != RecorderRuntimeState::Idle || state.review_transfer_pending {
+            return Err(format!(
+                "MkMacro recorder was not idle at shutdown (state: {:?}, review pending: {})",
+                state.mode, state.review_transfer_pending
+            ));
+        }
+        Ok(())
+    }
+
     fn shutdown_after_observing(&self, _observed_mode: RecorderRuntimeState) {
         let mode = {
             let mut state = self.state.lock().unwrap();

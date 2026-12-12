@@ -15,6 +15,20 @@ pub(crate) struct CheckedShutdown {
 }
 
 impl CheckedShutdown {
+    pub(crate) fn completed_result(&self) -> Option<Result<(), String>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while state.running && state.result.is_none() {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        state.result.clone()
+    }
+
     pub(crate) fn run(
         &self,
         panic_message: &'static str,

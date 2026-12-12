@@ -2555,6 +2555,226 @@ static DOCUMENT_PUBLICATION_OBSERVER: Lazy<
 static RECORDER_HOTKEYS: Lazy<RwLock<Option<Arc<super::recorder_hotkeys::RecorderHotkeyService>>>> =
     Lazy::new(|| RwLock::new(None));
 
+/// An owned playback and recording runtime over one store and one operation
+/// guard. Frontends that need instance-scoped ownership can use this pair
+/// without registering or replacing the stock process-wide services.
+pub struct PlaybackRecorderPair {
+    store: Arc<MkMacroStore>,
+    playback: Arc<MacroRuntime>,
+    recorder: Arc<RecorderRuntime>,
+    operations: Arc<SharedOperationGuard>,
+    shutdown_receipt: super::checked_shutdown::CheckedShutdown,
+}
+
+impl PlaybackRecorderPair {
+    /// Creates an owned pair using the supplied playback backend policy.
+    /// Recorder hooks are transported by a worker immediately, but native
+    /// hooks are installed only after the recorder accepts a Start command.
+    pub fn new(store: Arc<MkMacroStore>, backends: Backends) -> Arc<Self> {
+        Self::with_recorder_components(store, backends, production_hook_service(8192), None)
+    }
+
+    fn with_recorder_components(
+        store: Arc<MkMacroStore>,
+        backends: Backends,
+        recorder_hooks: super::HookService,
+        recorder_components: Option<(
+            Box<dyn KeyboardTranslator>,
+            Arc<dyn Fn() -> RecorderObserverSession + Send + Sync>,
+            Box<dyn EventEnricher>,
+        )>,
+    ) -> Arc<Self> {
+        let operations = Arc::new(SharedOperationGuard::default());
+        let playback = Arc::new(MacroRuntime::with_guard(
+            store.clone(),
+            backends,
+            operations.clone(),
+        ));
+        let recorder = match recorder_components {
+            Some((translator, observer_factory, enricher)) => {
+                RecorderRuntime::with_guard_and_components(
+                    store.clone(),
+                    recorder_hooks,
+                    Arc::new(SystemRecorderClock),
+                    operations.clone(),
+                    translator,
+                    observer_factory,
+                    enricher,
+                )
+            }
+            None => RecorderRuntime::with_guard(
+                store.clone(),
+                recorder_hooks,
+                Arc::new(SystemRecorderClock),
+                operations.clone(),
+            ),
+        };
+        Arc::new(Self {
+            store,
+            playback,
+            recorder: Arc::new(recorder),
+            operations,
+            shutdown_receipt: super::checked_shutdown::CheckedShutdown::default(),
+        })
+    }
+
+    pub fn store(&self) -> &Arc<MkMacroStore> {
+        &self.store
+    }
+
+    pub fn playback(&self) -> &Arc<MacroRuntime> {
+        &self.playback
+    }
+
+    pub fn recorder(&self) -> &Arc<RecorderRuntime> {
+        &self.recorder
+    }
+
+    /// Queue an asynchronous stop for this exact recorder. The normal shared
+    /// stop coordinator retains ownership through Review transfer.
+    pub fn request_record_stop_for_review(&self, occurrence: Vec<u32>) -> Result<bool> {
+        request_record_stop_for_review_on(self.recorder.clone(), occurrence)
+    }
+
+    /// Reserve the shared operation guard before the frontend begins closing
+    /// or restarting. The reservation blocks playback and recording admission
+    /// until it is dropped.
+    pub fn reserve_frontend_restart(
+        self: &Arc<Self>,
+    ) -> Result<PlaybackRecorderRestartReservation, String> {
+        if !self.playback.available.load(Ordering::Acquire) {
+            return Err("the MkMacro runtime is retiring".to_owned());
+        }
+        if !Arc::ptr_eq(&self.playback.shared.operations, &self.operations)
+            || !self.recorder.uses_operation_guard(&self.operations)
+            || !self.recorder.uses_store(&self.store)
+            || !Arc::ptr_eq(&self.playback.store, &self.store)
+        {
+            return Err("the MkMacro playback and recorder owners do not share one store and admission owner".to_owned());
+        }
+        if !self.operations.claim(Operation::FrontendRestart) {
+            let reason = if self.operations.active(Operation::Recording) {
+                "MkMacro recording is active"
+            } else if self.operations.active(Operation::Playback) {
+                "MkMacro playback is active"
+            } else {
+                "another MkMacro operation is active"
+            };
+            return Err(reason.to_owned());
+        }
+        let reservation = PlaybackRecorderRestartReservation {
+            owner: self.clone(),
+        };
+        if !reservation.is_current() {
+            drop(reservation);
+            return Err("the MkMacro playback and recorder pair changed during restart admission".to_owned());
+        }
+        Ok(reservation)
+    }
+
+    /// Checked shutdown for an ordinary quit path. Restart paths that already
+    /// hold a reservation should call `shutdown_for_frontend_restart` instead.
+    pub fn shutdown_checked(self: &Arc<Self>) -> Result<(), String> {
+        if let Some(result) = self.shutdown_receipt.completed_result() {
+            return result;
+        }
+        match self.reserve_frontend_restart() {
+            Ok(reservation) => self.shutdown_for_frontend_restart(&reservation),
+            Err(error) => self
+                .shutdown_receipt
+                .completed_result()
+                .unwrap_or(Err(error)),
+        }
+    }
+
+    /// Shut down both owned workers while the exact pair's restart reservation
+    /// remains held. Pending asynchronous Stop/Review transfers block shutdown.
+    pub fn shutdown_for_frontend_restart(
+        &self,
+        reservation: &PlaybackRecorderRestartReservation,
+    ) -> Result<(), String> {
+        if let Some(result) = self.shutdown_receipt.completed_result() {
+            return result;
+        }
+        if !reservation.is_current() || !Arc::ptr_eq(&reservation.owner.playback, &self.playback)
+        {
+            return Err("the reserved MkMacro playback and recorder pair changed before shutdown".to_owned());
+        }
+
+        // Keep new stop jobs out while checking the review queue and retiring
+        // both workers, preserving an already accepted transfer for its UI.
+        let stop_pending = RECORD_STOP_COORDINATOR
+            .0
+            .lock()
+            .map_err(|_| "the recording stop coordinator is unavailable".to_owned())?;
+        if *stop_pending {
+            return Err("a recording is still stopping for review".to_owned());
+        }
+        if !PENDING_RECORDINGS
+            .lock()
+            .map_err(|_| "the recording review queue is unavailable".to_owned())?
+            .is_empty()
+        {
+            return Err("a recording review is still queued".to_owned());
+        }
+        if RECORDING_STATUS
+            .read()
+            .map_err(|_| "the recording status owner is unavailable".to_owned())?
+            .as_deref()
+            .is_some_and(|status| status != "Select a macro before starting recording")
+        {
+            return Err("a recording finalization error remains unresolved".to_owned());
+        }
+        self.recorder.checked_shutdown_blocker()?;
+
+        self.shutdown_receipt.run(
+            "MkMacro paired runtime shutdown panicked",
+            || {
+                let mut failures = Vec::new();
+                if let Err(error) = self.playback.shutdown_checked() {
+                    failures.push(error);
+                }
+                if let Err(error) = self.recorder.shutdown_checked() {
+                    failures.push(error);
+                }
+                if failures.is_empty() {
+                    Ok(())
+                } else {
+                    Err(failures.join("; "))
+                }
+            },
+        )
+    }
+}
+
+/// Reversible admission fence for one owned playback-recorder pair.
+pub struct PlaybackRecorderRestartReservation {
+    owner: Arc<PlaybackRecorderPair>,
+}
+
+impl PlaybackRecorderRestartReservation {
+    pub fn is_current(&self) -> bool {
+        self.owner.playback.available.load(Ordering::Acquire)
+            && Arc::ptr_eq(
+                &self.owner.playback.shared.operations,
+                &self.owner.operations,
+            )
+            && self
+                .owner
+                .recorder
+                .uses_operation_guard(&self.owner.operations)
+            && self.owner.recorder.uses_store(&self.owner.store)
+            && Arc::ptr_eq(&self.owner.playback.store, &self.owner.store)
+            && self.owner.operations.active(Operation::FrontendRestart)
+    }
+}
+
+impl Drop for PlaybackRecorderRestartReservation {
+    fn drop(&mut self) {
+        self.owner.operations.release(Operation::FrontendRestart);
+    }
+}
+
 /// A reversible reservation against the process-wide playback/recording
 /// admission guard. Dropping it restores ordinary MkMacro admission.
 pub struct FrontendRestartReservation {
@@ -2781,6 +3001,7 @@ static RECORD_STOP_COORDINATOR: Lazy<(Mutex<bool>, Condvar)> =
     Lazy::new(|| (Mutex::new(false), Condvar::new()));
 struct RecordStopJob {
     recorder: Arc<RecorderRuntime>,
+    recording_id: u64,
     occurrence: Vec<u32>,
 }
 struct RecordStopCompletion;
@@ -2797,28 +3018,38 @@ static RECORD_STOP_WORKER: Lazy<mpsc::Sender<RecordStopJob>> = Lazy::new(|| {
         .name("mkmacro-record-stop".into())
         .spawn(move || {
             while let Ok(job) = rx.recv() {
-                let _completion = RecordStopCompletion;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    job.recorder.stop_for_review_with_control(job.occurrence)
-                }))
-                .unwrap_or_else(|_| Err(anyhow!("recording finalization panicked")));
-                match result {
-                    Ok(result) => {
-                        PENDING_RECORDINGS.lock().unwrap().push(result);
-                        *RECORDING_STATUS.write().unwrap() = None;
-                    }
-                    Err(error) => {
-                        *RECORDING_STATUS.write().unwrap() = Some(error.to_string());
-                    }
-                }
-                if job.recorder.snapshot().state == super::RecorderRuntimeState::Idle {
-                    job.recorder.complete_review_transfer();
-                }
+                process_record_stop_job(job);
             }
         })
         .expect("spawn recorder stop worker");
     tx
 });
+
+fn process_record_stop_job(job: RecordStopJob) {
+    let _completion = RecordStopCompletion;
+    let recorder = job.recorder;
+    let recording_id = job.recording_id;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        recorder.stop_for_review_with_control_for_recording(recording_id, job.occurrence)
+    }))
+    .unwrap_or_else(|_| Err(anyhow!("recording finalization panicked")));
+    match result {
+        Ok(Some(result)) => {
+            PENDING_RECORDINGS.lock().unwrap().push(result);
+            *RECORDING_STATUS.write().unwrap() = None;
+            recorder.complete_review_transfer();
+        }
+        // A Stop accepted for an older recording may reach the worker after a
+        // direct stop or a new Start. The exact owner rejects it without
+        // changing the newer session or its status.
+        Ok(None) => {}
+        Err(error) => {
+            recorder.with_recording_identity(recording_id, || {
+                *RECORDING_STATUS.write().unwrap() = Some(error.to_string());
+            });
+        }
+    }
+}
 pub fn set_shared_store(store: Arc<MkMacroStore>) {
     set_shared_store_with_backends_and_reserved(
         store.clone(),
@@ -2928,30 +3159,14 @@ fn set_shared_store_components(
     if let Some(old) = RECORDER.write().unwrap().take() {
         old.shutdown()
     }
-    let guard = Arc::new(SharedOperationGuard::default());
-    *RUNTIME.write().unwrap() = Some(Arc::new(MacroRuntime::with_guard(
+    let pair = PlaybackRecorderPair::with_recorder_components(
         store.clone(),
         backends,
-        guard.clone(),
-    )));
-    let recorder = match recorder_components {
-        Some((translator, factory, enricher)) => RecorderRuntime::with_guard_and_components(
-            store.clone(),
-            recorder_hooks,
-            Arc::new(SystemRecorderClock),
-            guard,
-            translator,
-            factory,
-            enricher,
-        ),
-        None => RecorderRuntime::with_guard(
-            store.clone(),
-            recorder_hooks,
-            Arc::new(SystemRecorderClock),
-            guard,
-        ),
-    };
-    *RECORDER.write().unwrap() = Some(Arc::new(recorder));
+        recorder_hooks,
+        recorder_components,
+    );
+    *RUNTIME.write().unwrap() = Some(pair.playback().clone());
+    *RECORDER.write().unwrap() = Some(pair.recorder().clone());
     if start_hotkey_services {
         *HOTKEYS.write().unwrap() = Some(Arc::new(
             super::hotkeys::MkMacroHotkeyService::new_with_reserved(store.clone(), reserved),
@@ -3252,24 +3467,36 @@ fn enqueue_record_stop_for_review(
     if *pending {
         return Ok(false);
     }
-    match recorder.snapshot().state {
-        super::RecorderRuntimeState::Recording | super::RecorderRuntimeState::Paused => {}
-        super::RecorderRuntimeState::Stopping => return Ok(false),
-        super::RecorderRuntimeState::Idle => return Err(anyhow!("recorder is not active")),
-    }
+    let Some(job) = record_stop_job_for_active_recording(recorder, occurrence)? else {
+        return Ok(false);
+    };
     *pending = true;
     RECORDING_ANNOTATION_ACTIVE.store(0, Ordering::Release);
-    if RECORD_STOP_WORKER
-        .send(RecordStopJob {
-            recorder,
-            occurrence,
-        })
-        .is_err()
-    {
+    if RECORD_STOP_WORKER.send(job).is_err() {
         *pending = false;
         return Err(anyhow!("recording stop worker is unavailable"));
     }
     Ok(true)
+}
+
+fn record_stop_job_for_active_recording(
+    recorder: Arc<RecorderRuntime>,
+    occurrence: Vec<u32>,
+) -> Result<Option<RecordStopJob>> {
+    let snapshot = recorder.snapshot();
+    match snapshot.state {
+        super::RecorderRuntimeState::Recording | super::RecorderRuntimeState::Paused => {}
+        super::RecorderRuntimeState::Stopping => return Ok(None),
+        super::RecorderRuntimeState::Idle => return Err(anyhow!("recorder is not active")),
+    }
+    let recording_id = snapshot
+        .recording_id
+        .ok_or_else(|| anyhow!("active recorder has no recording identity"))?;
+    Ok(Some(RecordStopJob {
+        recorder,
+        recording_id,
+        occurrence,
+    }))
 }
 pub fn recorder_snapshot() -> Option<Arc<RecorderSnapshot>> {
     RECORDER.read().unwrap().as_ref().map(|r| r.snapshot())
@@ -3841,6 +4068,23 @@ mod run_mode_tests {
         }
     }
 
+    struct RefuseHookShutdown;
+    impl crate::mkmacro::HookLoopAdapter for RefuseHookShutdown {
+        fn run(
+            self,
+            commands: std::sync::mpsc::Receiver<crate::mkmacro::HookCommandRequest>,
+            _callback: crate::mkmacro::CallbackSender,
+        ) {
+            while let Ok(request) = commands.recv() {
+                let shutdown = request.command == crate::mkmacro::HookCommand::Shutdown;
+                request.acknowledge(!shutdown);
+                if shutdown {
+                    break;
+                }
+            }
+        }
+    }
+
     struct NoTextTranslator;
     impl crate::mkmacro::KeyboardTranslator for NoTextTranslator {
         fn translate(
@@ -3976,6 +4220,232 @@ mod run_mode_tests {
         let guard = Arc::new(SharedOperationGuard::default());
         let runtime = MacroRuntime::with_guard(Arc::new(store), backends, guard.clone());
         (dir, runtime, guard)
+    }
+
+    fn playback_recorder_pair_with_test_components(
+        store: Arc<MkMacroStore>,
+        backends: Backends,
+    ) -> Arc<PlaybackRecorderPair> {
+        PlaybackRecorderPair::with_recorder_components(
+            store,
+            backends,
+            crate::mkmacro::HookService::with_adapter(AckHookLoop, 8),
+            Some((
+                Box::new(NoTextTranslator),
+                Arc::new(empty_recorder_observer),
+                Box::new(NoContextEnricher),
+            )),
+        )
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn owned_pair_shares_admission_and_stops_its_exact_recorder_for_review() {
+        take_pending_recordings();
+        *RECORDING_STATUS.write().unwrap() = None;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+        let store = Arc::new(store);
+        let pair = playback_recorder_pair_with_test_components(
+            store.clone(),
+            Arc::new(FakeBackend::default()).backends(),
+        );
+        assert!(Arc::ptr_eq(pair.store(), &store));
+        assert!(Arc::ptr_eq(&pair.playback.store, &store));
+        assert!(pair.recorder.uses_store(&store));
+        assert!(Arc::ptr_eq(
+            &pair.playback.shared.operations,
+            &pair.operations
+        ));
+        assert!(pair.recorder.uses_operation_guard(&pair.operations));
+
+        let document = MkMacroDocument {
+            macros: vec![test_macro(
+                23,
+                true,
+                vec![step(
+                    1,
+                    MkAction::Delay(MkDelayPayload {
+                        fixed_ms: 60_000,
+                        ..Default::default()
+                    }),
+                )],
+            )],
+            ..Default::default()
+        };
+        pair.recorder
+            .start_target(
+                RecordingTarget {
+                    macro_id: 23,
+                    macro_generation: None,
+                    insertion_anchor_step_id: None,
+                    insertion_anchor_generation: None,
+                },
+                NormalizationConfig::default(),
+                Vec::new(),
+            )
+            .unwrap();
+        let recording_active = pair.playback.preview(&document, 23, 2301).unwrap_err();
+        assert_eq!(recording_active.kind, DiagnosticKind::InvalidTarget);
+        assert_eq!(recording_active.message, "recording is active");
+
+        pair.recorder.stop().unwrap();
+        pair.playback.preview(&document, 23, 2302).unwrap();
+        let playback_active = pair
+            .recorder
+            .start_target(
+                RecordingTarget {
+                    macro_id: 23,
+                    macro_generation: None,
+                    insertion_anchor_step_id: None,
+                    insertion_anchor_generation: None,
+                },
+                NormalizationConfig::default(),
+                Vec::new(),
+            )
+            .unwrap_err();
+        assert!(playback_active.to_string().contains("playback is active"));
+        assert!(pair.playback.stop_recording_preview(2302));
+        assert_eq!(wait_for_terminal(pair.playback()).state, RuntimeState::Stopped);
+        wait_for_admission_release(pair.playback());
+
+        pair.recorder
+            .start_target(
+                RecordingTarget {
+                    macro_id: 23,
+                    macro_generation: None,
+                    insertion_anchor_step_id: None,
+                    insertion_anchor_generation: None,
+                },
+                NormalizationConfig::default(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        assert!(pair
+            .request_record_stop_for_review(Vec::new())
+            .unwrap());
+        let (pending_lock, pending_wake) = &*RECORD_STOP_COORDINATOR;
+        let pending = pending_lock.lock().unwrap();
+        let (pending, timeout) = pending_wake
+            .wait_timeout_while(pending, Duration::from_secs(2), |pending| *pending)
+            .unwrap();
+        assert!(!timeout.timed_out(), "owned recorder stop did not complete");
+        assert!(!*pending);
+        drop(pending);
+
+        let reservation = pair.reserve_frontend_restart().unwrap();
+        assert!(pair
+            .shutdown_for_frontend_restart(&reservation)
+            .unwrap_err()
+            .contains("review is still queued"));
+        let results = take_pending_recordings();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].target.macro_id, 23);
+        pair.shutdown_for_frontend_restart(&reservation).unwrap();
+        assert!(!reservation.is_current());
+        pair.shutdown_checked().unwrap();
+        pair.shutdown_for_frontend_restart(&reservation).unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stale_record_stop_cannot_stop_or_change_status_of_a_new_recording() {
+        take_pending_recordings();
+        *RECORDING_STATUS.write().unwrap() = Some("keep current status".to_owned());
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+        let pair = playback_recorder_pair_with_test_components(
+            Arc::new(store),
+            Arc::new(FakeBackend::default()).backends(),
+        );
+        let target = RecordingTarget {
+            macro_id: 31,
+            macro_generation: None,
+            insertion_anchor_step_id: None,
+            insertion_anchor_generation: None,
+        };
+        pair.recorder
+            .start_target(
+                target.clone(),
+                NormalizationConfig::default(),
+                Vec::new(),
+            )
+            .unwrap();
+        let recording_a = pair.recorder.snapshot().recording_id.unwrap();
+        let stale_job = record_stop_job_for_active_recording(
+            pair.recorder.clone(),
+            Vec::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stale_job.recording_id, recording_a);
+
+        pair.recorder.stop().unwrap();
+        pair.recorder
+            .start_target(target, NormalizationConfig::default(), Vec::new())
+            .unwrap();
+        let recording_b = pair.recorder.snapshot().recording_id.unwrap();
+        assert_ne!(recording_a, recording_b);
+
+        *RECORD_STOP_COORDINATOR.0.lock().unwrap() = true;
+        process_record_stop_job(stale_job);
+
+        assert!(!record_stop_pending());
+        assert_eq!(
+            pair.recorder.snapshot().recording_id,
+            Some(recording_b)
+        );
+        assert_eq!(
+            pair.recorder.snapshot().state,
+            super::super::RecorderRuntimeState::Recording
+        );
+        assert!(pair.operations.active(Operation::Recording));
+        assert_eq!(recording_status().as_deref(), Some("keep current status"));
+        assert!(take_pending_recordings().is_empty());
+
+        pair.recorder.stop().unwrap();
+        *RECORDING_STATUS.write().unwrap() = None;
+        pair.shutdown_checked().unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn owned_pair_checked_shutdown_closes_both_members() {
+        *RECORDING_STATUS.write().unwrap() = None;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+        let pair = playback_recorder_pair_with_test_components(
+            Arc::new(store),
+            Arc::new(FakeBackend::default()).backends(),
+        );
+
+        pair.shutdown_checked().unwrap();
+        pair.shutdown_checked().unwrap();
+        assert!(pair.reserve_frontend_restart().is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn owned_pair_repeats_the_original_checked_shutdown_failure() {
+        *RECORDING_STATUS.write().unwrap() = None;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+        let pair = PlaybackRecorderPair::with_recorder_components(
+            Arc::new(store),
+            Arc::new(FakeBackend::default()).backends(),
+            crate::mkmacro::HookService::with_adapter(RefuseHookShutdown, 8),
+            Some((
+                Box::new(NoTextTranslator),
+                Arc::new(empty_recorder_observer),
+                Box::new(NoContextEnricher),
+            )),
+        );
+
+        let first = pair.shutdown_checked().unwrap_err();
+        assert!(first.contains("did not acknowledge shutdown"));
+        assert_eq!(pair.shutdown_checked().unwrap_err(), first);
     }
 
     fn wait_for_terminal(runtime: &MacroRuntime) -> Arc<RuntimeSnapshot> {
