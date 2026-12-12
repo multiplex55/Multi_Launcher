@@ -2801,3 +2801,7 @@ QA artifact `5B5BBD007C048692060654ABCFBC92FCF10A96F3D2D5D162C2C277B976E2358D` r
 ### MkMacro shared checked Apply and compact review reconciliation
 
 Locked QA-feature Windows Nextest run `84bdfd88-2d86-4681-bde7-3e6fabf03817` passed all 28 selected library tests. This includes stock review behavior after moving to the shared Apply/Undo implementation, exact generations for missing/reused anchors, stale Undo and Redo rejection, explicit no-save application, and the guarded fixed-anchor fixture. The stable launcher build in the same batch is still pending. GPUI Apply remains a dependent integration and is not covered by these library tests.
+
+### MkMacro fixed-anchor stock replay
+
+QA launcher SHA-256 `09473662EE3921774CB595DC14DA36C12841605ACF81CE693FEA7D4A2C98465A` used the exact guarded `anchor-v1` fixture with captured macro 904019 and row 904102, generation 2. Stock Apply inserted the 401 ms proposal between original rows 2 and 3 and queued the 602 ms proposal, which was cancelled. The saved file remained `B73BBBCEDB0D12105F9E76B4C32A515C2CE6957F171A3747B80CD2F8574520CB` after Apply. Undo removed the insertion, Redo restored it and explicit Save produced row ID 904104 in order `904101, 904102, 904104, 904103`, hash `8155814F2C80454B35FA8197F4CE02E2F54A80CCFBC4CB2EC7239665F99558DA`. GPUI Apply is still unwired. The GPUI fixture store was preserved for comparison. [Stock screenshots](evidence/visual/mkmacro/README.md#stock-fixed-anchor-apply-reference)

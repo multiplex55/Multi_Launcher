@@ -3357,6 +3357,17 @@ pub fn take_pending_recordings() -> Vec<RecordingResult> {
 /// fixture in the application startup path.
 #[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
 pub const QA_RECORDING_REVIEW_MACRO_ID: u64 = 904_019;
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+pub const QA_RECORDING_REVIEW_ANCHOR_STEP_ID: u64 = 904_102;
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+pub const QA_RECORDING_REVIEW_ANCHOR_GENERATION: u64 = 2;
+
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+#[derive(Clone, Copy)]
+enum QaRecordingReviewFixtureMode {
+    SeedV1,
+    AnchorV1,
+}
 
 /// Queue two compiled-in, side-effect-free review proposals for the paired
 /// native replay. The caller must first admit the exact disposable profile.
@@ -3364,6 +3375,20 @@ pub const QA_RECORDING_REVIEW_MACRO_ID: u64 = 904_019;
 /// recorder, plays a proposal, or writes the macro store.
 #[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
 pub fn seed_qa_recording_review_fixtures() -> Result<(), String> {
+    seed_qa_recording_review_fixtures_for_mode(QaRecordingReviewFixtureMode::SeedV1)
+}
+
+/// Queue the same fixtures, with the first proposal anchored to the fixed
+/// second row in the admitted QA profile for exact-Apply verification.
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+pub fn seed_qa_recording_review_anchor_fixtures() -> Result<(), String> {
+    seed_qa_recording_review_fixtures_for_mode(QaRecordingReviewFixtureMode::AnchorV1)
+}
+
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+fn seed_qa_recording_review_fixtures_for_mode(
+    mode: QaRecordingReviewFixtureMode,
+) -> Result<(), String> {
     let mut pending = PENDING_RECORDINGS
         .lock()
         .map_err(|_| "the recording review queue is unavailable".to_owned())?;
@@ -3376,11 +3401,24 @@ pub fn seed_qa_recording_review_fixtures() -> Result<(), String> {
     {
         return Err("QA recording review fixtures were already seeded in this process".to_owned());
     }
-    pending.extend([
-        qa_recording_review_fixture("QA review one · 401 ms delay", 4, 401),
-        qa_recording_review_fixture("QA review two · 602 ms delay", 6, 602),
-    ]);
+    pending.extend(qa_recording_review_fixtures(mode));
     Ok(())
+}
+
+#[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+fn qa_recording_review_fixtures(
+    mode: QaRecordingReviewFixtureMode,
+) -> [RecordingResult; 2] {
+    let mut first = qa_recording_review_fixture("QA review one · 401 ms delay", 4, 401);
+    if matches!(mode, QaRecordingReviewFixtureMode::AnchorV1) {
+        first.target.insertion_anchor_step_id = Some(QA_RECORDING_REVIEW_ANCHOR_STEP_ID);
+        first.target.insertion_anchor_generation =
+            Some(QA_RECORDING_REVIEW_ANCHOR_GENERATION);
+    }
+    [
+        first,
+        qa_recording_review_fixture("QA review two · 602 ms delay", 6, 602),
+    ]
 }
 
 #[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
@@ -7657,6 +7695,30 @@ mod recording_controller_tests {
             assert!(result.window_observations.is_empty());
         }
         assert!(seed_qa_recording_review_fixtures().is_err());
+    }
+
+    #[cfg(all(windows, feature = "qa-mkmacro-recording-review"))]
+    #[test]
+    fn qa_recording_review_anchor_fixture_has_fixed_target_without_seeding() {
+        // Exercise the constructor directly so this case does not consume or
+        // reset the process-wide single-seed guard used by the FIFO test.
+        let [first, second] =
+            qa_recording_review_fixtures(QaRecordingReviewFixtureMode::AnchorV1);
+
+        assert_eq!(first.target.macro_id, QA_RECORDING_REVIEW_MACRO_ID);
+        assert_eq!(
+            first.target.insertion_anchor_step_id,
+            Some(QA_RECORDING_REVIEW_ANCHOR_STEP_ID)
+        );
+        assert_eq!(
+            first.target.insertion_anchor_generation,
+            Some(QA_RECORDING_REVIEW_ANCHOR_GENERATION)
+        );
+        assert_eq!(first.plan.steps[0].metadata.label, "QA review one · 401 ms delay");
+        assert_eq!(second.target.macro_id, QA_RECORDING_REVIEW_MACRO_ID);
+        assert_eq!(second.target.insertion_anchor_step_id, None);
+        assert_eq!(second.target.insertion_anchor_generation, None);
+        assert_eq!(second.plan.steps[0].metadata.label, "QA review two · 602 ms delay");
     }
 }
 

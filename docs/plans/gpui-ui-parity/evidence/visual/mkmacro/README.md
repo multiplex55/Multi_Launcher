@@ -542,3 +542,11 @@ GPUI initially revealed the review in the [launcher host](gpui/recording-review-
 ### Stock Recording Review Apply reference
 
 Apply on the unanchored 401 ms proposal [adds the fourth draft row](egui/recording-review-applied-visible.jpg). One [Undo Recording Insert](egui/recording-review-undone.jpg) removes that row, and one [Redo](egui/recording-review-redone.jpg) restores it. Only explicit [Save](egui/recording-review-saved.jpg) writes the resulting document. The second queued proposal is cancelled independently. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-recording-review-apply-stock-reference)
+
+### Recording Review minimum-size reference
+
+Both native windows reached 322 × 272 through Windows keyboard resize. [Stock](egui/recording-review-compact.jpg) kept the view tabs and wrapped Cancel onto its own footer row. [GPUI before reconciliation](gpui/recording-review-compact-baseline.jpg) pinned edit controls in four lines, obscured the view tabs and clipped Cancel. The stock compact Cancel advanced to the second proposal. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-recording-review-minimum-native-size-reference)
+
+### Stock fixed-anchor Apply reference
+
+Apply inserted the 401 ms proposal after the captured second row even with no selected macro. The [applied draft](egui/recording-review-anchor-applied.jpg), [Undo](egui/recording-review-anchor-undone.jpg) and [Redo](egui/recording-review-anchor-redone.jpg) left the store alone until [explicit Save](egui/recording-review-anchor-saved.jpg). [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-fixed-anchor-stock-replay)

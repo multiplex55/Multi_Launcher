@@ -4698,10 +4698,11 @@ fn maybe_seed_qa_mkmacro_recording_review(
     use std::ffi::OsStr;
 
     const OPT_IN_ENV: &str = "ML_QA_MKMACRO_RECORDING_REVIEW";
-    const OPT_IN_TOKEN: &str = "seed-v1";
-    if std::env::var_os(OPT_IN_ENV).as_deref() != Some(OsStr::new(OPT_IN_TOKEN)) {
-        return Ok(());
-    }
+    let anchor_v1 = match std::env::var_os(OPT_IN_ENV).as_deref() {
+        Some(token) if token == OsStr::new("seed-v1") => false,
+        Some(token) if token == OsStr::new("anchor-v1") => true,
+        _ => return Ok(()),
+    };
 
     anyhow::ensure!(
         settings_admitted,
@@ -4742,7 +4743,11 @@ fn maybe_seed_qa_mkmacro_recording_review(
     );
     let expected_steps = [
         (904_101, "QA target delay 1", 401),
-        (904_102, "QA target delay 2", 602),
+        (
+            multi_launcher::mkmacro::runtime::QA_RECORDING_REVIEW_ANCHOR_STEP_ID,
+            "QA target delay 2",
+            602,
+        ),
         (904_103, "QA target delay 3", 803),
     ];
     anyhow::ensure!(
@@ -4773,8 +4778,12 @@ fn maybe_seed_qa_mkmacro_recording_review(
         );
     }
 
-    multi_launcher::mkmacro::runtime::seed_qa_recording_review_fixtures()
-        .map_err(anyhow::Error::msg)
+    let seed = if anchor_v1 {
+        multi_launcher::mkmacro::runtime::seed_qa_recording_review_anchor_fixtures()
+    } else {
+        multi_launcher::mkmacro::runtime::seed_qa_recording_review_fixtures()
+    };
+    seed.map_err(anyhow::Error::msg)
 }
 
 fn main() -> anyhow::Result<()> {
