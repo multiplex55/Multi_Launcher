@@ -29,6 +29,7 @@ const ATTACHED_UNNAMED_SLOT_WIDTH: f32 = 417.0;
 const ATTACHED_POPULATED_WIDTH: f32 = 508.0;
 const ATTACHED_DIRECT_SWAP_ALLOWANCE: f32 = 112.0;
 const ATTACHED_LABEL_MIN_WIDTH: f32 = 88.0;
+const ATTACHED_SLOT_ROW_IDENTITY_MIN_WIDTH: f32 = 300.0;
 const EDITOR_CONTENT_MAX_WIDTH: f32 = 900.0;
 const EDITOR_BODY_PADDING: f32 = 8.0;
 const ATTACHED_TITLE_HEIGHT: f32 = 43.0;
@@ -1606,7 +1607,7 @@ impl Editor {
             let ordinal = self.preview_ordinals.get(&token).copied().unwrap_or(index + 1);
             let marker = format!("{}S{ordinal}{}", if selected { "* " } else { "" }, if conflict { " !" } else { "" });
             let identity = div().flex().items_center().flex_1()
-                .min_w(px(if self.popout { 142.0 } else { 182.0 })).gap(px(4.0))
+                .min_w(px(if self.popout { 142.0 } else { ATTACHED_SLOT_ROW_IDENTITY_MIN_WIDTH })).gap(px(4.0))
                 .child(Button::new(SharedString::from(format!("dashboard-editor-disclosure-{token:?}")))
                     .label(if expanded { "▼" } else { "▶" })
                     .accessibility_label(format!("{} slot {} {label}", if expanded { "Collapse" } else { "Expand" }, index + 1))
