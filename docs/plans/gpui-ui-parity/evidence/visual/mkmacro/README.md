@@ -653,3 +653,7 @@ The [attached GPUI Manager and annotation](g19-notes-gpui-attached-modal.jpg) sh
 The replay verified persisted options and compact Review behavior. These captures preserve the identified placement, clipping and density differences for the presentation correction. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-record-options-and-review-behavior)
 
 The follow-up shows [complete compact Options labels](g19-options-gpui-collapsed-final.jpg), [compact Keyboard-only expansion](g19-options-gpui-keyboard-refined.jpg), the [left-aligned native Review](g19-options-gpui-review-refined.jpg), and [wrapped Cancel at 322 × 272](g19-options-gpui-review-compact-refined.jpg). [Follow-up receipt](../../../VALIDATION_LOG.md#refined-options-and-review-layout-follow-up)
+
+## Recorder shortcut conflict
+
+The stock [reference](g19-shortcuts-egui-conflict-reference.jpg) established the duplicate-binding authoring path. The [same-artifact stock](g19-shortcuts-egui-conflict.jpg) and [GPUI](g19-shortcuts-gpui-conflict.jpg) captures show the saved duplicate F9 and Clear action. Both frontends saved the same bytes after Clear and after authoring distinct bindings. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-recorder-shortcut-paired-authoring)

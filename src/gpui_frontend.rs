@@ -19839,6 +19839,8 @@ pub(crate) fn run_foundation_window(
     #[cfg(windows)]
     let (event_tx, event_rx) = channel();
     #[cfg(windows)]
+    mkmacro_runtime_lifetime.bind_recorder_wake(event_tx.clone());
+    #[cfg(windows)]
     if let Err(error) = invocation.start_passive(passive_invocation, event_tx.clone()) {
         tracing::warn!(%error, "GPUI passive invocation observer unavailable");
     }
@@ -21186,6 +21188,7 @@ pub(crate) fn run_foundation_window(
                         turn.clear_quick_help();
                         break;
                     };
+                    mkmacro::drain_recorder_shortcuts(&root_view, cx);
                     if passive_changed {
                         let _ = root_view.update(&mut *cx, |root, cx| {
                             root.sync_playback_shortcut_scope();

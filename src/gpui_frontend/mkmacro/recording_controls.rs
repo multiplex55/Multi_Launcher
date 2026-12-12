@@ -10,6 +10,10 @@ use multi_launcher::gui::mkmacro_dialog::recorder_controller::{
 
 mod annotation;
 mod options;
+mod shortcuts;
+pub(in crate::gpui_frontend::mkmacro) use shortcuts::Shortcuts;
+#[cfg(windows)]
+pub(in crate::gpui_frontend) use shortcuts::drain_recorder_shortcuts;
 use multi_launcher::mkmacro::{
     MkHotkey, MkRecorderSettings, NormalizationConfig, PlaybackRecorderPair,
     RecorderRuntimeState, RecordingTarget, RuntimeState,
@@ -28,6 +32,8 @@ pub(super) struct State {
     stop_request: Option<Arc<()>>,
     last_snapshot: Option<(Arc<PlaybackRecorderPair>, Arc<RecorderSnapshot>)>,
     options: RecordOptions,
+    capture: Option<shortcuts::Capture>,
+    capture_activation: Option<Subscription>,
 }
 
 struct RecordOptions {
@@ -83,6 +89,8 @@ impl State {
     }
 
     pub(super) fn retire_record_options(&mut self) {
+        self.capture = None;
+        self.capture_activation = None;
         self.options.open = false;
         self.options.epoch = Arc::new(());
         self.options.subscriptions.clear();
@@ -439,6 +447,7 @@ impl Manager {
                 cx,
             ),
         };
+        self.install_shortcut_capture_host(window, cx);
         let options = &mut self.recording_controls.options;
         options.subscriptions.clear();
         options.open = false;
@@ -756,16 +765,7 @@ impl Manager {
         let settings = self.draft.settings.recorder.clone();
         let sections = panel.sections;
         let scroll = panel.scroll.clone();
-        let toggle = hotkey_label(Some(&self.draft.settings.record_toggle_hotkey));
-        let pause = hotkey_label(settings.pause_resume_hotkey.as_ref());
-        let marker = hotkey_label(settings.marker_hotkey.as_ref());
-        let hotkeys: options::HotkeyRows = Rc::new(move |_, _| {
-            [
-                record_hotkey_row("record-toggle", "Record Toggle", toggle.clone()),
-                record_hotkey_row("pause-resume", "Pause/Resume", pause.clone()),
-                record_hotkey_row("marker", "Marker", marker.clone()),
-            ]
-        });
+        let hotkeys = self.recorder_hotkey_rows(receipt.clone(), cx);
 
         let edit_owner = cx.entity().downgrade();
         let edit_receipt = receipt.clone();
@@ -849,18 +849,7 @@ fn hotkey_label(hotkey: Option<&MkHotkey>) -> String {
     })
 }
 
-fn record_hotkey_row(id: &'static str, label: &'static str, value: String) -> AnyElement {
-    div()
-        .id(format!("mkmacro-recorder-hotkey-row-{id}"))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .min_h(px(28.0))
-        .child(Label::new(format!("{label}:")).id(format!("mkmacro-recorder-hotkey-label-{id}")))
-        .child(Label::new(value).id(format!("mkmacro-recorder-hotkey-value-{id}")))
-        .into_any_element()
-}
+
 
 impl State {
     pub(super) fn toolbar(
@@ -938,7 +927,7 @@ impl State {
                 target,
             };
             record = record.on_click(cx.listener(move |view, _, window, cx| {
-                view.start_recording(receipt.clone(), window, cx);
+                view.start_recording(receipt.clone(), Vec::new(), window, cx);
             }));
         }
         let record = div()
@@ -1022,6 +1011,7 @@ impl State {
                                 view.pause_recording(
                                     &action_pair,
                                     recording_id,
+                                    Vec::new(),
                                     &action_mount,
                                     host,
                                     field_host,
@@ -1049,6 +1039,7 @@ impl State {
                                     &action_pair,
                                     recording_id,
                                     pause_id,
+                                    Vec::new(),
                                     &action_mount,
                                     host,
                                     field_host,
@@ -1073,14 +1064,14 @@ impl State {
                         button("mkmacro-record-marker", "Marker")
                             .disabled(!availability.marker || blocked)
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.request_recording_note(&marker, annotation::Action::Marker, window, cx);
+                                view.request_recording_note(&marker, annotation::Action::Marker, Vec::new(), window, cx);
                             })),
                     )
                     .child(
                         button("mkmacro-record-annotate", "Annotate")
                             .disabled((!availability.annotate && !can_reveal) || blocked)
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.request_recording_note(&source, annotation::Action::Annotate, window, cx);
+                                view.request_recording_note(&source, annotation::Action::Annotate, Vec::new(), window, cx);
                             })),
                     );
                 if availability.stop {
@@ -1092,6 +1083,7 @@ impl State {
                                 view.stop_recording_for_review(
                                     &action_pair,
                                     recording_id,
+                                    Vec::new(),
                                     &mount,
                                     host,
                                     field_host,
@@ -1126,6 +1118,7 @@ impl Manager {
     fn start_recording(
         &mut self,
         receipt: StartReceipt,
+        occurrence: Vec<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1180,7 +1173,7 @@ impl Manager {
         let config = NormalizationConfig::from(&self.draft.settings.recorder);
         let worker_pair = pair.clone();
         let worker = cx.background_executor().spawn(async move {
-            worker_pair.start_recording_target(receipt.target, config, Vec::new())
+            worker_pair.start_recording_target(receipt.target, config, occurrence)
         });
         let owner = cx.weak_entity();
         cx.spawn(async move |_, cx| {
@@ -1236,6 +1229,7 @@ impl Manager {
         &mut self,
         pair: &Arc<PlaybackRecorderPair>,
         recording_id: u64,
+        occurrence: Vec<u32>,
         mount: &utility_mount::MountReceipt,
         host: AnyWindowHandle,
         field_host: WindowId,
@@ -1269,7 +1263,7 @@ impl Manager {
         self.status = Some("Pausing recording…".into());
         let worker_pair = pair.clone();
         let worker = cx.background_executor().spawn(async move {
-            worker_pair.pause_recording_for_review(recording_id, Vec::new())
+            worker_pair.pause_recording_for_review(recording_id, occurrence)
         });
         let owner = cx.weak_entity();
         let pair = pair.clone();
@@ -1326,6 +1320,7 @@ impl Manager {
         pair: &Arc<PlaybackRecorderPair>,
         recording_id: u64,
         pause_id: u64,
+        occurrence: Vec<u32>,
         mount: &utility_mount::MountReceipt,
         host: AnyWindowHandle,
         field_host: WindowId,
@@ -1359,7 +1354,7 @@ impl Manager {
         self.status = Some("Resuming recording…".into());
         let worker_pair = pair.clone();
         let worker = cx.background_executor().spawn(async move {
-            worker_pair.resume_recording_for_review(recording_id, pause_id, Vec::new())
+            worker_pair.resume_recording_for_review(recording_id, pause_id, occurrence)
         });
         let owner = cx.weak_entity();
         let pair = pair.clone();
@@ -1413,6 +1408,7 @@ impl Manager {
         &mut self,
         pair: &Arc<PlaybackRecorderPair>,
         recording_id: u64,
+        occurrence: Vec<u32>,
         mount: &utility_mount::MountReceipt,
         host: AnyWindowHandle,
         field_host: WindowId,
@@ -1449,7 +1445,7 @@ impl Manager {
             .and_then(|active| active.target);
         let worker_pair = pair.clone();
         let worker = cx.background_executor().spawn(async move {
-            worker_pair.request_record_stop_for_review_for(recording_id, Vec::new())
+            worker_pair.request_record_stop_for_review_for(recording_id, occurrence)
         });
         let owner = cx.weak_entity();
         let pair = pair.clone();

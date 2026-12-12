@@ -20,6 +20,8 @@ mod folders;
 pub(super) mod playback;
 mod playback_properties;
 mod recording_controls;
+#[cfg(windows)]
+pub(super) use recording_controls::drain_recorder_shortcuts;
 mod properties_presentation;
 mod runtime_inspector;
 mod repeat_authoring;
@@ -1068,6 +1070,7 @@ impl Manager {
     }
 
     pub(super) fn retire(&mut self) {
+        self.playback_lifetime.shortcuts.disarm(&self.mount);
         self.open = false;
         self.authoring_confirmation = None;
         self.folder_operation = None;
@@ -1170,7 +1173,22 @@ impl Manager {
                 .spawn(async move {
                     let store = match prior {
                         Some(store) => store,
-                        None => Arc::new(MkMacroStore::open(directory)?.0),
+                        None => {
+                            let store = Arc::new(MkMacroStore::open(directory)?.0);
+                            store.set_publication_observer(Arc::new(
+                                multi_launcher::mkmacro::store::DocumentPublicationObserver {
+                                    before: Arc::new(|| {
+                                        multi_launcher::paste_sequence::admission::physical_paste_bridge()
+                                            .begin_source_publication();
+                                    }),
+                                    after: Arc::new(|| {
+                                        multi_launcher::paste_sequence::admission::physical_paste_bridge()
+                                            .finish_source_publication();
+                                    }),
+                                },
+                            ));
+                            store
+                        }
                     };
                     let baseline = store.authoring_baseline()?;
                     Ok::<_, anyhow::Error>((store, baseline))
@@ -1805,6 +1823,9 @@ impl Manager {
     }
 
     pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.cancel_recorder_shortcut(window, cx) {
+            return true;
+        }
         if self.record_options_owns_focus(window, cx) {
             return false;
         }
@@ -2992,6 +3013,7 @@ impl Render for Manager {
             .as_deref()
             .is_some_and(|status| status.starts_with("Command failed:"));
         let unsaved = self.dirty(cx);
+        self.publish_recorder_shortcuts();
         let (record, recording_strip) = self.recording_controls.toolbar(self, cx);
         let danger = cx.theme().danger;
         let warning = cx.theme().warning;
@@ -3011,6 +3033,11 @@ impl Render for Manager {
                 cx.stop_propagation();
             }))
             .capture_action(cx.listener(move |view, _: &gpui_kit::base::actions::Cancel, window, cx| {
+                if view.live(&cancel_mount, window) && view.cancel_recorder_shortcut(window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if view.marker_menu.owns_focus(window, cx)
                     && view.live(&cancel_mount, window)
                     && !window.has_active_dialog(cx)
@@ -3029,6 +3056,9 @@ impl Render for Manager {
             .min_h(px(0.))
             .p_2()
             .gap_2()
+            .capture_key_up(cx.listener(|view, event: &KeyUpEvent, _, cx| {
+                view.release_recorder_shortcut(&event.keystroke.key, cx);
+            }))
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 if view.find_contains_focus(window, cx)
                     && !view.child_blocks_manager(cx)

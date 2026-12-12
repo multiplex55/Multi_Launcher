@@ -485,6 +485,14 @@ impl RecorderRuntime {
     }
 
     pub(crate) fn marker_at(&self, position: Option<(u64, Option<u64>)>) -> Result<()> {
+        self.marker_with_control_at(position, Vec::new())
+    }
+
+    pub(crate) fn marker_with_control_at(
+        &self,
+        position: Option<(u64, Option<u64>)>,
+        occurrence: Vec<u32>,
+    ) -> Result<()> {
         let s = self.state.lock().unwrap();
         if let Some((recording_id, pause_id)) = position
             && (s.recording_id != Some(recording_id) || s.pause_id != pause_id)
@@ -496,6 +504,11 @@ impl RecorderRuntime {
             RecorderRuntimeState::Recording | RecorderRuntimeState::Paused
         ) {
             bail!("recorder is not active")
+        }
+        if s.mode == RecorderRuntimeState::Recording && !occurrence.is_empty() {
+            let fence = self.hooks.synchronize()
+                .ok_or_else(|| anyhow!("failed to synchronize hook service"))?;
+            self.processor.control_occurrence(fence, occurrence)?;
         }
         self.processor.marker(self.clock.now_us())
     }

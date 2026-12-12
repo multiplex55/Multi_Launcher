@@ -20,6 +20,7 @@ pub enum RecorderControlAction {
     Marker,
 }
 type Callback<'a> = dyn Fn(RecorderControlAction) + Send + Sync + 'a;
+type EdgeCallback<'a> = dyn Fn(RecorderControlAction, &Arc<MkMacroDocument>) + Send + Sync + 'a;
 #[derive(Clone, PartialEq, Eq)]
 struct Binding {
     modifiers: BTreeSet<String>,
@@ -66,6 +67,20 @@ impl RecorderHotkeyService {
         store: Arc<MkMacroStore>,
         backend: Arc<dyn KeyStateBackend>,
         callback: Arc<Callback<'static>>,
+    ) -> Self {
+        Self::with_edges(store, backend, Arc::new(move |action, _| callback(action)))
+    }
+
+    /// A frontend with its own recorder must be able to reject a queued edge
+    /// after settings change. Carry the exact document used by the poller.
+    pub fn system_with_edges(store: Arc<MkMacroStore>, callback: Arc<EdgeCallback<'static>>) -> Self {
+        Self::with_edges(store, Arc::new(super::hotkeys::SystemKeyStateBackend), callback)
+    }
+
+    fn with_edges(
+        store: Arc<MkMacroStore>,
+        backend: Arc<dyn KeyStateBackend>,
+        callback: Arc<EdgeCallback<'static>>,
     ) -> Self {
         let snapshot = store.snapshot();
         let bindings = compile_bindings(&snapshot, backend.as_ref());
@@ -160,7 +175,7 @@ fn tick(
     store: &MkMacroStore,
     state: &Mutex<State>,
     backend: &dyn KeyStateBackend,
-    callback: &Callback<'_>,
+    callback: &EdgeCallback<'_>,
 ) {
     let snapshot = store.snapshot();
     let mut fired = Vec::new();
@@ -177,7 +192,7 @@ fn tick(
                     s.bindings[index] = new;
                 }
             }
-            s.snapshot = snapshot;
+            s.snapshot = snapshot.clone();
         }
         for (index, binding) in s.bindings.iter_mut().enumerate() {
             if let Some(binding) = binding {
@@ -194,7 +209,7 @@ fn tick(
         }
     }
     for action in fired {
-        callback(action)
+        callback(action, &snapshot)
     }
 }
 fn chord_down(
@@ -237,9 +252,12 @@ mod tests {
         });
         let seen = Mutex::new(Vec::new());
         fake.0.write().unwrap().push(MkKey::Function(9));
-        tick(&store, &state, &fake, &|a| seen.lock().unwrap().push(a));
+        tick(&store, &state, &fake, &|a, snapshot| {
+            assert!(Arc::ptr_eq(snapshot, &store.snapshot()));
+            seen.lock().unwrap().push(a)
+        });
         fake.0.write().unwrap().push(MkKey::Function(8));
-        tick(&store, &state, &fake, &|a| seen.lock().unwrap().push(a));
+        tick(&store, &state, &fake, &|a, _| seen.lock().unwrap().push(a));
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
@@ -247,6 +265,20 @@ mod tests {
                 RecorderControlAction::PauseResume
             ]
         );
+    }
+
+    #[test]
+    fn recorder_shortcut_shutdown_joins_the_poller_and_retains_its_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+        let service = RecorderHotkeyService::with_edges(
+            Arc::new(store),
+            Arc::new(Fake(RwLock::new(vec![]))),
+            Arc::new(|_, _| panic!("no key is down")),
+        );
+        service.shutdown_checked().unwrap();
+        assert!(service.worker.lock().unwrap().is_none());
+        service.shutdown_checked().unwrap();
     }
 
     #[test]
@@ -285,20 +317,20 @@ mod tests {
             modifiers: vec![],
         };
         store.save(doc).unwrap();
-        tick(&store, &state, &fake, &|action| {
+        tick(&store, &state, &fake, &|action, _| {
             seen.lock().unwrap().push(action)
         });
         assert!(seen.lock().unwrap().is_empty());
 
         fake.0.write().unwrap().clear();
-        tick(&store, &state, &fake, &|action| {
+        tick(&store, &state, &fake, &|action, _| {
             seen.lock().unwrap().push(action)
         });
         fake.0.write().unwrap().push(MkKey::Function(10));
-        tick(&store, &state, &fake, &|action| {
+        tick(&store, &state, &fake, &|action, _| {
             seen.lock().unwrap().push(action)
         });
-        tick(&store, &state, &fake, &|action| {
+        tick(&store, &state, &fake, &|action, _| {
             seen.lock().unwrap().push(action)
         });
         assert_eq!(*seen.lock().unwrap(), vec![RecorderControlAction::Toggle]);

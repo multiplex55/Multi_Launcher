@@ -6,15 +6,31 @@ use multi_launcher::mkmacro::{
     MkInvocationSubset,
 };
 
-pub(in crate::gpui_frontend) type Lifetime = Arc<std::sync::OnceLock<Arc<PlaybackRecorderPair>>>;
+#[derive(Default)]
+pub(in crate::gpui_frontend) struct Services {
+    pair: std::sync::OnceLock<Arc<PlaybackRecorderPair>>,
+    pub(super) shortcuts: recording_controls::Shortcuts,
+}
+
+impl Services {
+    pub(in crate::gpui_frontend) fn get(&self) -> Option<&Arc<PlaybackRecorderPair>> {
+        self.pair.get()
+    }
+
+    pub(in crate::gpui_frontend) fn bind_recorder_wake(&self, wake: std::sync::mpsc::Sender<()>) {
+        self.shortcuts.bind(wake);
+    }
+}
+
+pub(in crate::gpui_frontend) type Lifetime = Arc<Services>;
 pub(in crate::gpui_frontend) type RestartReservation =
-    (Arc<PlaybackRecorderPair>, PlaybackRecorderRestartReservation);
+    (Lifetime, Arc<PlaybackRecorderPair>, PlaybackRecorderRestartReservation);
 
 pub(in crate::gpui_frontend) fn runtime_for_store(
     lifetime: &Lifetime,
     store: Arc<MkMacroStore>,
 ) -> Arc<PlaybackRecorderPair> {
-    lifetime
+    lifetime.pair
         .get_or_init(|| PlaybackRecorderPair::new(store, Backends::unsupported()))
         .clone()
 }
@@ -26,14 +42,17 @@ pub(in crate::gpui_frontend) fn reserve_for_restart(
         return Ok(None);
     };
     let reservation = pair.reserve_frontend_restart()?;
-    Ok(Some((pair, reservation)))
+    Ok(Some((lifetime.clone(), pair, reservation)))
 }
 
 pub(in crate::gpui_frontend) fn shutdown_for_restart(
     reservation: Option<RestartReservation>,
 ) -> Result<(), String> {
     match reservation {
-        Some((pair, reservation)) => pair.shutdown_for_frontend_restart(&reservation),
+        Some((lifetime, pair, reservation)) => {
+            let poller = lifetime.shortcuts.shutdown();
+            poller.and(pair.shutdown_for_frontend_restart(&reservation))
+        }
         None => Ok(()),
     }
 }
@@ -122,9 +141,8 @@ impl KeyboardRun {
 }
 
 pub(in crate::gpui_frontend) fn shutdown(lifetime: &Lifetime) -> Result<(), String> {
-    lifetime
-        .get()
-        .map_or(Ok(()), |pair| pair.shutdown_checked())
+    let poller = lifetime.shortcuts.shutdown();
+    poller.and(lifetime.get().map_or(Ok(()), |pair| pair.shutdown_checked()))
 }
 
 pub(in crate::gpui_frontend) struct Owner {

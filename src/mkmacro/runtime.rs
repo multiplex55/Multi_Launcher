@@ -2722,6 +2722,16 @@ impl PlaybackRecorderPair {
         self.recorder.marker_at(Some((recording_id, pause_id)))
     }
 
+    /// Suppress only this edge, under the same identity check as the marker.
+    pub fn mark_recording_with_control(
+        &self,
+        recording_id: u64,
+        pause_id: Option<u64>,
+        occurrence: Vec<u32>,
+    ) -> Result<()> {
+        self.recorder.marker_with_control_at(Some((recording_id, pause_id)), occurrence)
+    }
+
     /// Run on a worker. Block recorder shortcuts before waiting for the pause
     /// acknowledgement, then allow the frontend to focus its text field.
     pub fn begin_recording_annotation(
@@ -4011,6 +4021,13 @@ fn control_hotkey(
         }
     }
 }
+pub fn recorder_control_keys(
+    document: &super::MkMacroDocument,
+    action: super::recorder_hotkeys::RecorderControlAction,
+) -> Vec<u32> {
+    control_hotkey(document, action).map(hotkey_keys).unwrap_or_default()
+}
+
 pub(crate) fn recorder_control(action: super::recorder_hotkeys::RecorderControlAction) {
     let Some(recorder) = RECORDER.read().unwrap().clone() else {
         return;
@@ -4025,8 +4042,7 @@ pub(crate) fn recorder_control(action: super::recorder_hotkeys::RecorderControlA
     let document = recorder.document_snapshot();
     let occurrence = document
         .as_deref()
-        .and_then(|doc| control_hotkey(doc, action))
-        .map(hotkey_keys)
+        .map(|doc| recorder_control_keys(doc, action))
         .unwrap_or_default();
     let result: Result<()> = match (action, recorder.snapshot().state) {
         (
@@ -4583,7 +4599,7 @@ mod run_mode_tests {
             pair.recorder.snapshot().recording_id.unwrap()
         };
         let id = start();
-        pair.mark_recording(id, None).unwrap();
+        pair.mark_recording_with_control(id, None, vec![0x78]).unwrap();
         let annotation = pair.begin_recording_annotation(id, None).unwrap();
         assert_eq!(recording_annotation_owner_for_test(), id);
         assert_eq!(pair.recorder.snapshot().pause_id, Some(annotation.pause_id()));
@@ -4605,6 +4621,7 @@ mod run_mode_tests {
         let replacement = pair.pause_recording_for_review(id, Vec::new()).unwrap();
         assert!(stale.finish(Some("stale".into())).is_err());
         assert!(pair.mark_recording(id, Some(manual)).is_err());
+        assert!(pair.mark_recording_with_control(id, Some(manual), vec![0x78]).is_err());
         assert_eq!(pair.recorder.snapshot().pause_id, Some(replacement));
         let result = pair.recorder.stop().unwrap();
         assert!(matches!(
@@ -4620,6 +4637,7 @@ mod run_mode_tests {
         let next = start();
         assert!(pair.begin_recording_annotation(id, None).is_err());
         assert!(pair.mark_recording(id, None).is_err());
+        assert!(pair.mark_recording_with_control(id, None, vec![0x78]).is_err());
         assert_eq!(pair.recorder.snapshot().recording_id, Some(next));
         assert!(pair.recorder.stop().unwrap().notes.is_empty());
         pair.shutdown_checked().unwrap();

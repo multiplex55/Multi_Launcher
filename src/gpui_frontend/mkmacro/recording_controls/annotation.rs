@@ -89,6 +89,7 @@ impl Manager {
         &mut self,
         source: &Source,
         action: Action,
+        occurrence: Vec<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -96,8 +97,7 @@ impl Manager {
             || !pair_is_current(self, &source.pair)
             || self.busy()
             || multi_launcher::mkmacro::runtime::record_stop_pending()
-            || !window.is_window_active()
-            || !window_clear(window, cx)
+            || (occurrence.is_empty() && (!window.is_window_active() || !window_clear(window, cx)))
         {
             return;
         }
@@ -137,7 +137,7 @@ impl Manager {
         let recording_id = source.recording_id;
         let worker = cx.background_executor().spawn(async move {
             match action {
-                Action::Marker => pair.mark_recording(recording_id, pause).map(|_| None),
+                Action::Marker => pair.mark_recording_with_control(recording_id, pause, occurrence).map(|_| None),
                 Action::Annotate => pair
                     .begin_recording_annotation(recording_id, pause)
                     .map(Some),

@@ -82,6 +82,16 @@ fn read_route_reservations(
 fn read_route_reservations_with_bindings(
     root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings, bindings: &[SequenceHotkeyBinding],
 ) -> Result<(multi_launcher::hotkey::validation::ValidatedHotkeyRoutes, Vec<crate::PasteSequenceHotkeyRoute>, Vec<crate::PasteSequenceRouteOmission>), Error> {
+    let radial = read_radial_reservations(root, settings)?;
+    let macros = multi_launcher::mkmacro::read_hotkey_reservation_document(root.path())
+        .map_err(|error| Error::Validation(error.to_string()))?;
+    crate::resolve_hotkey_route_reservations(settings, &radial, macros.as_ref(), Some(bindings))
+}
+
+fn read_radial_reservations(
+    root: &multi_launcher::platform::app_data::AppDataRoot,
+    settings: &Settings,
+) -> Result<Arc<crate::RadialDocument>, Error> {
     use multi_launcher::radial::store::{CandidateState, RadialStore, StoreError};
     let store = RadialStore::new(root).map_err(|error| Error::Validation(error.to_string()))?;
     let radial = if settings.radial.enabled {
@@ -94,9 +104,60 @@ fn read_route_reservations_with_bindings(
     } else {
         store.snapshot().map_err(|error| Error::Validation(error.to_string()))?
     };
-    let macros = multi_launcher::mkmacro::read_hotkey_reservation_document(root.path())
-        .map_err(|error| Error::Validation(error.to_string()))?;
-    crate::resolve_hotkey_route_reservations(settings, &radial, macros.as_ref(), Some(bindings))
+    Ok(radial)
+}
+
+/// Run off the UI and polling threads. Recorder controls are reserved by the
+/// macro validator against macro triggers, but are not launcher registrations.
+pub(super) fn check_recorder_shortcut(
+    root: &multi_launcher::platform::app_data::AppDataRoot,
+    path: &str,
+    document: &multi_launcher::mkmacro::MkMacroDocument,
+    action: multi_launcher::mkmacro::recorder_hotkeys::RecorderControlAction,
+) -> Result<(), String> {
+    Settings::with_current(path, |settings, _| {
+        let bindings = saved_bindings(root.path(), settings).map_err(|error| error.to_string())?;
+        let radial = read_radial_reservations(root, settings).map_err(|error| error.to_string())?;
+        let (_, routes, _) = crate::resolve_hotkey_route_reservations(
+            settings, &radial, Some(document), Some(&bindings),
+        ).map_err(|error| error.to_string())?;
+        let mut reserved = crate::reserved_launcher_hotkeys_with_sequences(settings, &routes);
+        if settings.radial.enabled {
+            reserved.extend(crate::radial_global_hotkey_reservations(settings, &radial));
+        }
+        use multi_launcher::mkmacro::recorder_hotkeys::RecorderControlAction::*;
+        let key = match action {
+            Toggle => Some(&document.settings.record_toggle_hotkey),
+            PauseResume => document.settings.recorder.pause_resume_hotkey.as_ref(),
+            Marker => document.settings.recorder.marker_hotkey.as_ref(),
+        }.ok_or_else(|| "The recorder binding was removed.".to_owned())?;
+        check_recorder_reservations(settings, key, &reserved)
+    })
+}
+
+fn check_recorder_reservations(
+    settings: &Settings,
+    key: &multi_launcher::mkmacro::MkHotkey,
+    reserved: &[(String, String)],
+) -> Result<(), String> {
+    let chord = multi_launcher::mkmacro::hotkeys::canonical_hotkey(key);
+    let Some(trigger) = parse_hotkey(&chord.replace("META+", "WIN+").replace(' ', "")) else {
+        // The recorder supports keys outside the launcher's trigger vocabulary.
+        return Ok(());
+    };
+    if let Some((owner, _)) = reserved.iter().find(|(_, other)| {
+        parse_hotkey(other).is_some_and(|other| crate::hotkeys_can_cofire(trigger, other))
+    }) {
+        return Err(format!("This shortcut can also activate {owner}."));
+    }
+    if settings.experimental_jump_mode_enabled
+        && let Some(conflict) = multi_launcher::hotkey::validation::jump_chord_conflict(
+            settings.jump_mode_activation_chord, [("MkMacro recorder", trigger)],
+        )
+    {
+        return Err(conflict);
+    }
+    Ok(())
 }
 
 pub(super) fn startup_playback_candidates(
@@ -1128,6 +1189,24 @@ mod tests {
                 assert_eq!(stored, desired);
             }
         }
+    }
+
+    #[test]
+    fn recorder_shortcut_respects_launcher_and_saved_sequence_reservations() {
+        use multi_launcher::mkmacro::{MkHotkey, MkKey};
+        let mut settings = Settings::default();
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        let reserved = [
+            ("launcher".to_owned(), "F2".to_owned()),
+            ("Paste Sequence 7".to_owned(), "Ctrl+K".to_owned()),
+        ];
+        let mut chord = MkHotkey { key: MkKey::Function(2), modifiers: vec![MkKey::Shift] };
+        assert!(super::check_recorder_reservations(&settings, &chord, &reserved).unwrap_err().contains("launcher"));
+        chord.key = MkKey::Character("K".into());
+        assert!(super::check_recorder_reservations(&settings, &chord, &reserved).unwrap_err().contains("Paste Sequence"));
+        chord.key = MkKey::Function(9);
+        assert!(super::check_recorder_reservations(&settings, &chord, &reserved).is_ok());
     }
 
     #[test]

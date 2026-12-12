@@ -901,6 +901,13 @@ impl Manager {
         }
     }
 
+    pub(super) fn recorder_shortcut_conflict(&self) -> Option<&str> {
+        let result = self.diagnostics.result.as_ref().filter(|result| result.current(&self.draft))?;
+        result.rows.iter()
+            .find(|entry| entry.diagnostic.code == "duplicate_recorder_control_hotkey")
+            .map(|entry| entry.diagnostic.message.as_str())
+    }
+
     pub(super) fn diagnostics_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let result = self.diagnostics.result.as_ref()?;
         let notice = (result.current(&self.draft) && result.environment_pending).then(|| {
