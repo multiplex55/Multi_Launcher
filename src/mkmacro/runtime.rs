@@ -2630,10 +2630,59 @@ impl PlaybackRecorderPair {
         &self.recorder
     }
 
+    /// Starts capture through this pair and returns the identity of the exact
+    /// recording admitted by its shared operation guard.
+    pub fn start_recording_target(
+        &self,
+        target: RecordingTarget,
+        config: NormalizationConfig,
+        held_keys: Vec<u32>,
+    ) -> Result<u64> {
+        if record_stop_pending() {
+            return Err(anyhow!("recording is stopping for review"));
+        }
+        self.recorder
+            .start_target_with_receipt(target, config, held_keys)
+    }
+
+    /// Pauses only the recording identified by `recording_id` and returns the
+    /// identity of this pause transition for a matching Resume request.
+    pub fn pause_recording_for_review(
+        &self,
+        recording_id: u64,
+        occurrence: Vec<u32>,
+    ) -> Result<u64> {
+        self.recorder
+            .pause_for_recording(Some(recording_id), occurrence)
+    }
+
+    /// Resumes only the exact paused recording and pause transition. Physical
+    /// keys held while the frontend handled the control remain excluded.
+    pub fn resume_recording_for_review(
+        &self,
+        recording_id: u64,
+        pause_id: u64,
+        held_keys: Vec<u32>,
+    ) -> Result<()> {
+        self.recorder
+            .resume_for_recording(Some(recording_id), Some(pause_id), held_keys)
+    }
+
     /// Queue an asynchronous stop for this exact recorder. The normal shared
     /// stop coordinator retains ownership through Review transfer.
     pub fn request_record_stop_for_review(&self, occurrence: Vec<u32>) -> Result<bool> {
         request_record_stop_for_review_on(self.recorder.clone(), occurrence)
+    }
+
+    /// Queues Stop only while the supplied recording is still current. The
+    /// worker repeats the identity check under the recorder lock before it
+    /// transitions the session to Stopping.
+    pub fn request_record_stop_for_review_for(
+        &self,
+        recording_id: u64,
+        occurrence: Vec<u32>,
+    ) -> Result<bool> {
+        request_record_stop_for_recording_on(self.recorder.clone(), recording_id, occurrence)
     }
 
     /// Reserve the shared operation guard before the frontend begins closing
@@ -3459,15 +3508,43 @@ fn request_record_stop_for_review_on(
     enqueue_record_stop_for_review(&mut pending, recorder, occurrence)
 }
 
+fn request_record_stop_for_recording_on(
+    recorder: Arc<RecorderRuntime>,
+    recording_id: u64,
+    occurrence: Vec<u32>,
+) -> Result<bool> {
+    let mut pending = RECORD_STOP_COORDINATOR.0.lock().unwrap();
+    enqueue_record_stop_for_recording(&mut pending, recorder, recording_id, occurrence)
+}
+
 fn enqueue_record_stop_for_review(
     pending: &mut bool,
     recorder: Arc<RecorderRuntime>,
     occurrence: Vec<u32>,
 ) -> Result<bool> {
+    enqueue_record_stop_job(pending, recorder, None, occurrence)
+}
+
+fn enqueue_record_stop_for_recording(
+    pending: &mut bool,
+    recorder: Arc<RecorderRuntime>,
+    recording_id: u64,
+    occurrence: Vec<u32>,
+) -> Result<bool> {
+    enqueue_record_stop_job(pending, recorder, Some(recording_id), occurrence)
+}
+
+fn enqueue_record_stop_job(
+    pending: &mut bool,
+    recorder: Arc<RecorderRuntime>,
+    expected_recording_id: Option<u64>,
+    occurrence: Vec<u32>,
+) -> Result<bool> {
     if *pending {
         return Ok(false);
     }
-    let Some(job) = record_stop_job_for_active_recording(recorder, occurrence)? else {
+    let Some(job) = record_stop_job_for_recording(recorder, expected_recording_id, occurrence)?
+    else {
         return Ok(false);
     };
     *pending = true;
@@ -3483,7 +3560,18 @@ fn record_stop_job_for_active_recording(
     recorder: Arc<RecorderRuntime>,
     occurrence: Vec<u32>,
 ) -> Result<Option<RecordStopJob>> {
+    record_stop_job_for_recording(recorder, None, occurrence)
+}
+
+fn record_stop_job_for_recording(
+    recorder: Arc<RecorderRuntime>,
+    expected_recording_id: Option<u64>,
+    occurrence: Vec<u32>,
+) -> Result<Option<RecordStopJob>> {
     let snapshot = recorder.snapshot();
+    if expected_recording_id.is_some_and(|expected| snapshot.recording_id != Some(expected)) {
+        return Ok(None);
+    }
     match snapshot.state {
         super::RecorderRuntimeState::Recording | super::RecorderRuntimeState::Paused => {}
         super::RecorderRuntimeState::Stopping => return Ok(None),
@@ -4310,8 +4398,8 @@ mod run_mode_tests {
         assert_eq!(wait_for_terminal(pair.playback()).state, RuntimeState::Stopped);
         wait_for_admission_release(pair.playback());
 
-        pair.recorder
-            .start_target(
+        let recording_id = pair
+            .start_recording_target(
                 RecordingTarget {
                     macro_id: 23,
                     macro_generation: None,
@@ -4319,13 +4407,46 @@ mod run_mode_tests {
                     insertion_anchor_generation: None,
                 },
                 NormalizationConfig::default(),
-                Vec::new(),
+                vec![0x41],
             )
             .unwrap();
+        assert_eq!(pair.recorder.snapshot().recording_id, Some(recording_id));
 
-        assert!(pair
-            .request_record_stop_for_review(Vec::new())
-            .unwrap());
+        assert!(
+            pair.pause_recording_for_review(recording_id.wrapping_add(1), Vec::new())
+                .is_err()
+        );
+        assert_eq!(
+            pair.recorder.snapshot().state,
+            super::super::RecorderRuntimeState::Recording
+        );
+        let pause_id = pair
+            .pause_recording_for_review(recording_id, vec![0x10])
+            .unwrap();
+        assert_eq!(
+            pair.recorder.snapshot().state,
+            super::super::RecorderRuntimeState::Paused
+        );
+        assert_eq!(pair.recorder.snapshot().pause_id, Some(pause_id));
+        assert!(
+            pair.resume_recording_for_review(recording_id, pause_id.wrapping_add(1), Vec::new())
+                .is_err()
+        );
+        assert_eq!(
+            pair.recorder.snapshot().state,
+            super::super::RecorderRuntimeState::Paused
+        );
+        pair.resume_recording_for_review(recording_id, pause_id, vec![0x41])
+            .unwrap();
+        assert_eq!(
+            pair.recorder.snapshot().state,
+            super::super::RecorderRuntimeState::Recording
+        );
+
+        assert!(
+            pair.request_record_stop_for_review_for(recording_id, Vec::new())
+                .unwrap()
+        );
         let (pending_lock, pending_wake) = &*RECORD_STOP_COORDINATOR;
         let pending = pending_lock.lock().unwrap();
         let (pending, timeout) = pending_wake
@@ -4388,6 +4509,16 @@ mod run_mode_tests {
             .unwrap();
         let recording_b = pair.recorder.snapshot().recording_id.unwrap();
         assert_ne!(recording_a, recording_b);
+
+        // A stale Stop from the old UI row must be refused before enqueueing
+        // a job for the currently recording session.
+        assert!(
+            !pair
+                .request_record_stop_for_review_for(recording_a, Vec::new())
+                .unwrap()
+        );
+        assert!(!record_stop_pending());
+        assert_eq!(recording_status().as_deref(), Some("keep current status"));
 
         *RECORD_STOP_COORDINATOR.0.lock().unwrap() = true;
         process_record_stop_job(stale_job);

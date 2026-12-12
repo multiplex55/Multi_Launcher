@@ -617,3 +617,14 @@ The GPUI launcher-attached title Close also [advanced to the next review](gpui/r
 - [egui fallback after restart](g19-owned-pair-egui-handoff.jpg) and [stock preview active](g19-owned-pair-egui-playing.jpg)
 
 [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-owned-playback-recorder-and-checked-exit)
+
+## Live recording controls
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Recording | [Capture](g19-live-egui-recording.jpg) | [Capture](g19-live-gpui-recording.jpg) |
+| Paused | [Capture](g19-live-egui-paused.jpg) | [Capture](g19-live-gpui-paused.jpg) |
+| Automatic Review | [Capture](g19-live-egui-review.jpg) | [Capture](g19-live-gpui-review.jpg) |
+| Applied with unsaved edits | [Capture](g19-live-egui-applied.jpg) | [Capture](g19-live-gpui-applied.jpg) |
+
+[Replay receipt](../../../VALIDATION_LOG.md#mkmacro-live-recording-controls)

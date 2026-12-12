@@ -292,6 +292,16 @@ impl RecorderRuntime {
         self.publish(&s);
         self.snapshot.read().unwrap().clone()
     }
+
+    /// Refreshes and returns the current snapshot without waiting for a
+    /// recorder lifecycle transition that may be awaiting a worker ACK.
+    /// Returns `None` while another operation owns the recorder state lock.
+    pub fn try_snapshot(&self) -> Option<Arc<RecorderSnapshot>> {
+        let state = self.state.try_lock().ok()?;
+        self.publish(&state);
+        self.snapshot.try_read().ok().map(|snapshot| snapshot.clone())
+    }
+
     pub(crate) fn with_active_recording<T>(&self, recording_id: u64, f: impl FnOnce() -> T) -> Result<T> {
         let state = self.state.lock().unwrap();
         if state.recording_id != Some(recording_id)
@@ -319,6 +329,16 @@ impl RecorderRuntime {
         config: NormalizationConfig,
         held_keys: Vec<u32>,
     ) -> Result<()> {
+        self.start_target_with_receipt(target, config, held_keys)
+            .map(|_| ())
+    }
+
+    pub(crate) fn start_target_with_receipt(
+        &self,
+        target: RecordingTarget,
+        config: NormalizationConfig,
+        held_keys: Vec<u32>,
+    ) -> Result<u64> {
         let mut s = self.state.lock().unwrap();
         if s.shutting_down {
             bail!("recorder runtime is shutting down")
@@ -345,7 +365,8 @@ impl RecorderRuntime {
             return Err(anyhow!("failed to start hook service"));
         }
         static NEXT_RECORDING_ID: AtomicU64 = AtomicU64::new(1);
-        s.recording_id = Some(NEXT_RECORDING_ID.fetch_add(1, Ordering::Relaxed));
+        let recording_id = NEXT_RECORDING_ID.fetch_add(1, Ordering::Relaxed);
+        s.recording_id = Some(recording_id);
         s.pause_id = None;
         s.mode = RecorderRuntimeState::Recording;
         s.target = Some(target);
@@ -354,7 +375,7 @@ impl RecorderRuntime {
         s.paused_us = 0;
         s.dropped_baseline = dropped_baseline;
         self.publish(&s);
-        Ok(())
+        Ok(recording_id)
     }
     pub fn pause(&self) -> Result<()> {
         self.pause_with_control(Vec::new())
@@ -885,6 +906,21 @@ mod tests {
         test_runtime(path, Arc::new(SharedOperationGuard::default()),
             Arc::new(Mutex::new(VecDeque::new())), Arc::new(Mutex::new(Vec::new())),
             0, Arc::new(empty_observer))
+    }
+
+    #[test]
+    fn try_snapshot_returns_none_while_recorder_state_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = isolated_recorder(dir.path());
+
+        assert_eq!(
+            runtime.try_snapshot().unwrap().state,
+            RecorderRuntimeState::Idle
+        );
+        let state = runtime.state.lock().unwrap();
+        assert!(runtime.try_snapshot().is_none());
+        drop(state);
+        assert!(runtime.try_snapshot().is_some());
     }
 
     #[test]

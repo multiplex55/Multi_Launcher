@@ -32,4 +32,4 @@ G19 now checks the in-memory macro instance for Apply, explicit retarget offers,
 
 ### GPUI Recording Review production input and recorder ownership
 
-Delay-only trial playback passed with the owned GPUI playback and recorder pair, which shares admission and checked shutdown. The GPUI playback runtime still uses unsupported backends for ordinary recorded input. Live recording controls and exact foreground target admission for input-producing trial playback remain open. Separate launcher and prompt broker integration remains a dependency.
+Delay-only trial playback passed with the owned GPUI playback and recorder pair, which shares admission and checked shutdown. The live Record, Pause, Resume and Stop for Review workflow passed a keyboard-only Windows replay. Recorder Options, Marker, Annotate, recorder hotkeys, and matching the visual treatment of recording controls remain open. The GPUI playback runtime still uses unsupported backends for ordinary recorded input. Exact foreground target admission for input-producing trial playback remains open. Separate launcher and prompt broker integration remains a dependency.

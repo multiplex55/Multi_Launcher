@@ -43,7 +43,9 @@ pub(in crate::gpui_frontend) fn recorder_blocks_playback(
 ) -> bool {
     multi_launcher::mkmacro::runtime::record_stop_pending()
         || lifetime.get().is_some_and(|pair| {
-            pair.recorder().snapshot().state != multi_launcher::mkmacro::RecorderRuntimeState::Idle
+            pair.recorder()
+                .try_snapshot()
+                .is_none_or(|snapshot| snapshot.state != multi_launcher::mkmacro::RecorderRuntimeState::Idle)
         })
 }
 
@@ -74,7 +76,10 @@ pub(in crate::gpui_frontend) fn pair_recorder_blocks_playback(
     pair: &PlaybackRecorderPair,
 ) -> bool {
     multi_launcher::mkmacro::runtime::record_stop_pending()
-        || pair.recorder().snapshot().state != multi_launcher::mkmacro::RecorderRuntimeState::Idle
+        || pair
+            .recorder()
+            .try_snapshot()
+            .is_none_or(|snapshot| snapshot.state != multi_launcher::mkmacro::RecorderRuntimeState::Idle)
 }
 
 #[derive(Clone)]

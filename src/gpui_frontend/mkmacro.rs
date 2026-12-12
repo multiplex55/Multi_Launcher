@@ -19,6 +19,7 @@ mod floating;
 mod folders;
 pub(super) mod playback;
 mod playback_properties;
+mod recording_controls;
 mod properties_presentation;
 mod runtime_inspector;
 mod repeat_authoring;
@@ -250,6 +251,7 @@ impl Child {
 pub(super) struct Manager {
     pub(super) root: WeakEntity<RootWindow>,
     playback_lifetime: playback::Lifetime,
+    recording_controls: recording_controls::State,
     admission: Arc<RestartAdmission>,
     pub(super) host: AnyWindowHandle,
     native: Option<NativeWindow>,
@@ -337,6 +339,7 @@ impl Manager {
         let mut view = Self {
             root,
             playback_lifetime,
+            recording_controls: recording_controls::State::default(),
             admission,
             host: window.window_handle(),
             native,
@@ -504,7 +507,7 @@ impl Manager {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.pending.is_some() || self.rehosting
+        self.pending.is_some() || self.rehosting || self.recording_controls.busy()
     }
 
     pub(super) fn has_recording_review(&self) -> bool {
@@ -947,6 +950,7 @@ impl Manager {
             && (self.has_recording_review_pane()
                 || self.busy()
                 || playback::playback_blocks_shutdown(&self.playback_lifetime)
+                || playback::recorder_blocks_playback(&self.playback_lifetime)
                 || self.dirty(cx)
                 || self.preserves_numeric_text(cx)
                 || self.authoring_confirmation.is_some()
@@ -1867,6 +1871,7 @@ impl Manager {
             || !source.matches(&self.mount)
             || !source.is_current()
             || self.pending.is_some()
+            || self.recording_controls.busy()
             || self.transfer.is_some()
             || self.close_prompt
             || self.authoring_confirmation.is_some()
@@ -2889,6 +2894,7 @@ impl Manager {
             .child(self.pause_button(active, active_state, cx))
             .child(self.resume_button(active, active_state, cx))
             .child(self.stop_button(active, cx))
+            .child(self.recording_controls.toolbar(self, cx))
             .child(self.button(
                 "mkmacro-undo-recording-insert",
                 "Undo Recording Insert",

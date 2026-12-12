@@ -53,6 +53,21 @@ impl Draft {
         self.step_generations.macro_generation(macro_id)
     }
 
+    pub(super) fn recording_target(
+        &self,
+        macro_id: u64,
+        anchor_step_id: Option<u64>,
+    ) -> Option<RecordingTarget> {
+        let target = RecordingTarget {
+            macro_id,
+            macro_generation: self.macro_generation(macro_id),
+            insertion_anchor_step_id: anchor_step_id,
+            insertion_anchor_generation: anchor_step_id
+                .and_then(|step_id| self.step_generations.generation(macro_id, step_id)),
+        };
+        self.recording_target_status(target).ok().map(|()| target)
+    }
+
     pub(super) fn recording_target_choices(&self) -> Vec<(u64, u64, String)> {
         let mut occurrences = std::collections::HashMap::new();
         for item in &self.document.macros {
@@ -1196,6 +1211,20 @@ mod tests {
             draft.recording_target_status(target),
             Err(RecordingInsertError::MissingTargetMacro)
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn recording_target_captures_current_macro_and_anchor_generations() {
+        let (document, macro_id) = recording_document();
+        let mut draft = Draft::default();
+        draft.replace(document);
+
+        let target = draft.recording_target(macro_id, Some(41)).unwrap();
+        assert_eq!(target.macro_generation, draft.macro_generation(macro_id));
+        assert_eq!(target.insertion_anchor_step_id, Some(41));
+        assert_eq!(target.insertion_anchor_generation, draft.step_generation(macro_id, 41));
+        assert_eq!(draft.recording_target_status(target), Ok(()));
+        assert!(draft.recording_target(macro_id, Some(u64::MAX)).is_none());
     }
 
     #[::core::prelude::v1::test]
