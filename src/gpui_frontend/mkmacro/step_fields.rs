@@ -931,7 +931,7 @@ Normal Run and macro hotkeys ignore breakpoints."
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let owner = cx.weak_entity();
-        row.context_menu(move |mut menu, window, app| {
+        row.context_menu(move |menu, window, app| {
             let popup_focus = menu.focus_handle(app);
             let Some(admitted) = owner.update(app, |view, cx| {
                 let block = view.marker_block_current(&receipt, window, cx)?;
@@ -964,6 +964,7 @@ Normal Run and macro hotkeys ignore breakpoints."
                 MkBlockKind::While => action_draft::Kind::While,
                 MkBlockKind::If => action_draft::Kind::If,
             };
+            let mut menu = menu.max_w(px(162.));
             for entry in marker_menu_entries(block.kind, !breakpoint_enabled, selection_safe) {
                 if entry.separator_before {
                     menu = menu.separator();
@@ -975,7 +976,14 @@ Normal Run and macro hotkeys ignore breakpoints."
                 let selection = selection.clone();
                 let clipboard_epoch = clipboard_epoch.clone();
                 let block = block.clone();
-                menu = menu.item(PopupMenuItem::new(entry.label).disabled(!entry.enabled).on_click(move |_, window, app| {
+                let label = entry.label;
+                menu = menu.item(PopupMenuItem::element(move |_, _| {
+                    div()
+                        .h(px(31.))
+                        .flex()
+                        .items_center()
+                        .child(gpui::Text::new(label.into(), label.into()))
+                }).disabled(!entry.enabled).on_click(move |_, window, app| {
                     let _ = owner.update(app, |view, cx| {
                         if !popup_focus.contains_focused(window, cx)
                             || !Arc::ptr_eq(&revision, view.draft.revision())
@@ -991,10 +999,22 @@ Normal Run and macro hotkeys ignore breakpoints."
                                 view.prior_focus = Some(ManagerFocus::StepTable);
                                 view.begin_action(Some(block.opener_id), edit_kind, window, cx);
                             }
-                            MarkerMenuCommand::RunFrom | MarkerMenuCommand::DebugFrom => {
-                                view.status = Some("run-from cannot enter a structured control-flow plan".into());
-                                cx.notify();
-                            }
+                            MarkerMenuCommand::RunFrom => view.begin_marker_preflight(
+                                playback::MarkerRunFrom::Run,
+                                receipt.key.1,
+                                revision.clone(),
+                                selection.clone(),
+                                window,
+                                cx,
+                            ),
+                            MarkerMenuCommand::DebugFrom => view.begin_marker_preflight(
+                                playback::MarkerRunFrom::Debug,
+                                receipt.key.1,
+                                revision.clone(),
+                                selection.clone(),
+                                window,
+                                cx,
+                            ),
                             MarkerMenuCommand::ToggleBreakpoint => {
                                 view.toggle_row_breakpoint(&receipt, window, cx);
                             }

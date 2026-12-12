@@ -437,6 +437,10 @@ impl Manager {
         if !self.authoring_unblocked(cx) {
             return;
         }
+        self.sync_description_draft_value(cx);
+    }
+
+    fn sync_description_draft_value(&mut self, cx: &App) {
         let Some(macro_id) = self.selected else {
             return;
         };
@@ -816,33 +820,83 @@ impl Manager {
         .detach();
     }
 
-    fn save(&mut self, closing: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || self.fenced() || (!closing && self.child_blocks_manager(cx)) {
+    fn save(
+        &mut self,
+        closing: bool,
+        mut marker: Option<playback::MarkerPreflight>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let marker_owns_pending = marker.as_ref().is_some_and(|request| {
+            self.pending
+                .as_ref()
+                .is_some_and(|pending| Arc::ptr_eq(pending, &request.operation))
+        });
+        if (self.busy() && !marker_owns_pending)
+            || self.fenced()
+            || (!closing && self.child_blocks_manager(cx))
+        {
+            if let Some(request) = marker.as_ref() {
+                self.fail_marker_preflight(
+                    request,
+                    "The macro editor changed before Save",
+                    cx,
+                );
+            }
             return;
         }
-        self.sync_description_draft(cx);
+        if marker_owns_pending {
+            self.sync_description_draft_value(cx);
+        } else {
+            self.sync_description_draft(cx);
+        }
         if !self.settle_playback_values(window, cx) {
+            if let Some(request) = marker.as_ref() {
+                self.fail_marker_preflight(request, "Finish entering the playback value first", cx);
+            }
             return;
         }
         if !self.rows_valid(cx) {
-            self.status = Some("Correct the invalid step settings before saving.".into());
+            if let Some(request) = marker.as_ref() {
+                self.fail_marker_preflight(
+                    request,
+                    "Correct the invalid step settings before saving",
+                    cx,
+                );
+            } else {
+                self.status = Some("Correct the invalid step settings before saving.".into());
+            }
             cx.notify();
             return;
         }
         let Some(store) = self.store.clone() else {
+            if let Some(request) = marker.as_ref() {
+                self.fail_marker_preflight(request, "The macro store is unavailable", cx);
+            }
             return;
         };
         let Some(permit) = self.admission.admit() else {
+            if let Some(request) = marker.as_ref() {
+                self.fail_marker_preflight(request, "The macro editor is closing", cx);
+            }
             return;
         };
         let Some(baseline) = self.baseline.take() else {
+            if let Some(request) = marker.as_ref() {
+                self.fail_marker_preflight(request, "The saved macro document is unavailable", cx);
+            }
             return;
         };
+        if let Some(request) = marker.as_mut() {
+            request.revision = self.draft.revision().clone();
+        }
         self.refresh_epoch = Arc::new(());
         let document = self.draft.clone();
         let mount = self.mount.clone();
         let host = self.host;
-        let operation = Arc::new(());
+        let operation = marker
+            .as_ref()
+            .map_or_else(|| Arc::new(()), |request| request.operation.clone());
         self.pending = Some(operation.clone());
         cx.spawn(async move |view, cx| {
             let (baseline, result) = cx
@@ -855,36 +909,81 @@ impl Manager {
             let Some(entity) = view.upgrade() else {
                 return;
             };
-            let committed = entity.update(cx, |view, cx| {
+            let (committed, marker) = entity.update(cx, |view, cx| {
                 if !view
                     .pending
                     .as_ref()
                     .is_some_and(|pending| Arc::ptr_eq(&operation, pending))
                 {
-                    return false;
+                    return (false, None);
                 }
-                view.pending = None;
+                let mut marker = marker;
+                let had_marker = marker.is_some();
                 let committed = result.is_ok();
                 match result {
                     Ok(saved) => {
+                        let canonical = saved.document().clone();
                         if saved.document().as_ref() != &*view.draft {
                             view.draft.replace(saved.document().as_ref().clone());
                         }
                         view.step_table_epoch = Arc::new(());
                         view.observed = Some(saved.document().clone());
                         view.baseline = Some(saved);
-                        view.status = Some("Macro document saved.".into());
+                        if let Some(request) = marker.as_mut() {
+                            request.canonical_document = Some(canonical.clone());
+                            request.revision = view.draft.revision().clone();
+                        }
+                        if marker.is_some() {
+                            view.pending = Some(operation.clone());
+                            view.status = None;
+                        } else {
+                            view.pending = None;
+                            if committed && !had_marker {
+                                view.status = Some("Macro document saved.".into());
+                            }
+                        }
                         view.close_prompt = false;
                     }
                     Err(error) => {
+                        view.pending = None;
                         view.baseline = Some(baseline);
-                        view.status = Some(error.to_string());
+                        view.status = Some(if had_marker {
+                            format!("Command failed: {error}")
+                        } else {
+                            error.to_string()
+                        });
                         view.close_prompt = closing;
+                        marker = None;
                     }
                 }
                 cx.notify();
-                committed
+                (committed, marker)
             });
+            if let Some(marker) = marker {
+                let continuation = marker.clone();
+                if let Some(canonical) = marker.canonical_document.clone() {
+                    let delivered = update_kit_window_content(host, &entity, cx, |view, window, cx| {
+                        let _ = view.continue_marker_save(marker, &canonical, window, cx);
+                    });
+                    if delivered.is_err() {
+                        let _ = entity.update(cx, |view, cx| {
+                            view.abandon_marker_preflight(
+                                &continuation.operation,
+                                &continuation.diagnostics_operation,
+                                cx,
+                            );
+                        });
+                    }
+                } else {
+                    let _ = entity.update(cx, |view, cx| {
+                        view.fail_marker_preflight(
+                            &continuation,
+                            "Saved macro document receipt is unavailable",
+                            cx,
+                        );
+                    });
+                }
+            }
             if committed && closing {
                 let _ = update_kit_window_content(host, &entity, cx, |view, window, cx| {
                     if view.live(&mount, window) && !view.busy() && !view.dirty(cx) {
@@ -2146,7 +2245,7 @@ impl Manager {
                                 "Save",
                                 !self.rows_valid(cx),
                                 cx,
-                                |view, window, cx| view.save(true, window, cx),
+                                |view, window, cx| view.save(true, None, window, cx),
                             ))
                             .child(self.button(
                                 "mkmacro-close-discard",
@@ -2218,7 +2317,7 @@ impl Manager {
                 "Save",
                 scoped || self.baseline.is_none() || !self.dirty(cx) || !self.rows_valid(cx),
                 cx,
-                |view, window, cx| view.save(false, window, cx),
+                |view, window, cx| view.save(false, None, window, cx),
             ))
             .child(self.step_search_menu(cx))
             .child(self.button(
@@ -2304,9 +2403,15 @@ impl Render for Manager {
             .or(self.status.as_deref())
             .or(self.presentation_error.as_deref())
             .or(self.geometry_error.as_deref())
-            .or(self.dirty(cx).then_some("Unsaved changes"))
             .or((self.baseline.is_none() && self.busy()).then_some("Loading macro document…"))
             .map(str::to_owned);
+        let command_failed = self
+            .status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("Command failed:"));
+        let unsaved = self.dirty(cx);
+        let danger = cx.theme().danger;
+        let warning = cx.theme().warning;
         let mount = self.mount.clone();
         let playback = self
             .root
@@ -2381,7 +2486,29 @@ impl Render for Manager {
                 }
             }))
             .child(self.toolbar(cx))
-            .children(notice.map(|notice| Label::new(notice).id("mkmacro-status")))
+            .children(unsaved.then(|| {
+                Label::new("Unsaved changes")
+                    .id("mkmacro-unsaved-status")
+                    .text_color(warning)
+            }))
+            .children(notice.map(|notice| {
+                let label = Label::new(notice);
+                let label = if command_failed {
+                    label.text_color(danger)
+                } else {
+                    label
+                };
+                div()
+                    .id("mkmacro-status")
+                    .when(command_failed, |status| status.role(Role::Alert))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(command_failed.then(|| {
+                        div().size(px(7.)).rounded_full().bg(danger)
+                    }))
+                    .child(label)
+            }))
             .children(playback.map(|status| Label::new(status).id("mkmacro-runtime-status")))
             .child(self.editor_body(cx))
             .children(self.native_manager_children(window, cx))

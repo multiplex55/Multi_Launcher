@@ -440,3 +440,14 @@ The 522 × 612 Catalog windows both show the red refusal above Search. GPUI's ta
 | Both branches duplicated from Else | [Capture](egui/if-context-duplicate.jpg) | [Capture](gpui/if-context-duplicate.jpg) |
 
 The If, Else and End If menus had the same 14 commands and separators. The stock Else popup measured approximately 162 × 487 pixels and the GPUI popup 171 × 424. GPUI clamps its top-left anchored menu inside the window. Stock centers the menu vertically at the pointer before clamping. The popup density, anchor, dimming and surrounding editor chrome remain open. [Test and replay receipt](../../../VALIDATION_LOG.md#mkmacro-if-marker-context-menu-actions)
+
+## If marker Run and Debug From preflight
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Dirty End If marker menu | [Stock](egui/if-preflight-menu.jpg) | [First candidate](gpui/if-preflight-menu.jpg) |
+| Run From after autosave | [Stock](egui/if-preflight-run-refused.jpg) | [First candidate](gpui/if-preflight-run-refused.jpg) |
+| Debug From after autosave | [Stock](egui/if-preflight-debug-refused.jpg) | [First candidate](gpui/if-preflight-debug-refused.jpg) |
+| Disabled macro with an unsaved breakpoint | [Stock](egui/if-preflight-disabled.jpg) | [Final candidate](gpui/if-preflight-disabled.jpg) |
+
+The final GPUI menu measures about 162 × 493 pixels compared with stock at about 162 × 487. Windows exposed the custom rows as named menu items. The shared menu host still uses its fixed anchor and leaves the surroundings undimmed. [Final GPUI menu](gpui/if-preflight-final-menu.jpg) · [Test and replay receipt](../../../VALIDATION_LOG.md#mkmacro-if-marker-run-and-debug-from-preflight)

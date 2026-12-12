@@ -70,6 +70,12 @@ struct Environment {
     findings: Vec<MkDiagnostic>,
 }
 
+struct MarkerEnvironmentCheck {
+    result: ResultSet,
+    environment: Arc<Environment>,
+    root_failure: Option<String>,
+}
+
 impl Environment {
     fn check(document: MkMacroDocument, store: &MkMacroStore, semantic: &[MkDiagnostic]) -> Self {
         let monitors = monitor_descriptors();
@@ -200,6 +206,43 @@ impl ResultSet {
 
     fn current(&self, draft: &Draft) -> bool {
         Arc::ptr_eq(&self.revision, &draft.revision)
+    }
+}
+
+fn check_marker_environment(
+    document: MkMacroDocument,
+    revision: Arc<()>,
+    store: &MkMacroStore,
+    root_macro_id: u64,
+) -> MarkerEnvironmentCheck {
+    let analysis = analyze_document(&document);
+    let environment = Arc::new(Environment::check(
+        document.clone(),
+        store,
+        &analysis.diagnostics,
+    ));
+    let mut root_findings = analysis.diagnostics.clone();
+    for finding in environment.visible_in(&document) {
+        if !root_findings.contains(&finding) {
+            root_findings.push(finding);
+        }
+    }
+    let root_failure = analysis
+        .graph
+        .root_diagnostics(root_macro_id, &root_findings)
+        .into_iter()
+        .find(|finding| finding.severity == DiagnosticSeverity::Fatal)
+        .map(|finding| finding.message.clone());
+    let result = ResultSet::assemble(
+        &document,
+        revision,
+        analysis.diagnostics,
+        Some(&environment),
+    );
+    MarkerEnvironmentCheck {
+        result,
+        environment,
+        root_failure,
     }
 }
 
@@ -433,6 +476,100 @@ fn resolve_source(
 }
 
 impl Manager {
+    pub(super) fn launch_marker_preflight(
+        &mut self,
+        mut request: super::playback::MarkerPreflight,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self
+            .store
+            .as_ref()
+            .filter(|store| Arc::ptr_eq(store, &request.store))
+            .cloned()
+        else {
+            self.abandon_marker_preflight(&request.operation, &request.diagnostics_operation, cx);
+            return;
+        };
+        request.diagnostics_operation = Arc::new(());
+        self.diagnostics.refresh = None;
+        self.diagnostics.pending = Some(request.diagnostics_operation.clone());
+        self.diagnostics.refreshing = true;
+        let draft = self.draft.clone();
+        let revision = self.draft.revision().clone();
+        let root_macro_id = request.macro_id;
+        let host = request.host;
+        let operation = request.operation.clone();
+        let diagnostics_operation = request.diagnostics_operation.clone();
+        cx.spawn(async move |manager, cx| {
+            let checked = cx
+                .background_executor()
+                .spawn(async move {
+                    check_marker_environment(draft, revision, &store, root_macro_id)
+                })
+                .await;
+            let Some(entity) = manager.upgrade() else {
+                return;
+            };
+            let completion = update_kit_window_content(host, &entity, cx, |view, window, cx| {
+                let diagnostic_current = view
+                    .diagnostics
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(pending, &diagnostics_operation));
+                if !diagnostic_current || !request.source_current(view, window, cx) {
+                    view.abandon_marker_preflight(
+                        &operation,
+                        &diagnostics_operation,
+                        cx,
+                    );
+                    return;
+                }
+                view.diagnostics.pending = None;
+                view.diagnostics.refreshing = false;
+                view.diagnostics.environment = Some(checked.environment);
+                view.diagnostics.result = Some(checked.result);
+                request.root_failure = checked.root_failure;
+                view.continue_marker_preflight(request, window, cx);
+            });
+            if completion.is_err() {
+                let _ = entity.update(cx, |view, cx| {
+                    view.abandon_marker_preflight(
+                        &operation,
+                        &diagnostics_operation,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn abandon_marker_preflight(
+        &mut self,
+        operation: &Arc<()>,
+        diagnostics_operation: &Arc<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, operation))
+        {
+            self.pending = None;
+        }
+        if self
+            .diagnostics
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, diagnostics_operation))
+        {
+            self.diagnostics.pending = None;
+            self.diagnostics.refreshing = false;
+        }
+        cx.notify();
+    }
+
     pub(super) fn can_refresh_environment(&self, cx: &App) -> bool {
         self.authoring_unblocked(cx)
             && self.store.is_some()
@@ -957,5 +1094,99 @@ mod tests {
         assert!(!result.current(&draft));
         assert_eq!(resolve_source(&draft, 22, None), None);
         assert_eq!(resolve_source(&draft, 0, None), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_marker_preflight_scopes_fatal_findings_to_enabled_root_closure() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let mut document = MkMacroDocument::default();
+        let root = add_macro(&mut document).unwrap();
+        let unrelated = add_macro(&mut document).unwrap();
+        document
+            .macros
+            .iter_mut()
+            .find(|item| item.id == unrelated)
+            .unwrap()
+            .playback
+            .speed_percent = 0;
+        let call = MkStep {
+            id: 81,
+            enabled: false,
+            breakpoint: false,
+            repeat: 1,
+            delay_after_ms: 0,
+            metadata: Default::default(),
+            on_error: Default::default(),
+            action: multi_launcher::mkmacro::MkAction::CallMacro(
+                multi_launcher::mkmacro::MkCallMacroPayload {
+                    macro_id: unrelated,
+                    ..Default::default()
+                },
+            ),
+        };
+        document
+            .macros
+            .iter_mut()
+            .find(|item| item.id == root)
+            .unwrap()
+            .steps
+            .push(call.clone());
+
+        let disabled = check_marker_environment(document.clone(), Arc::new(()), &store, root);
+        assert!(disabled.root_failure.is_none());
+        assert!(disabled.result.rows.iter().any(|row| {
+            row.diagnostic.macro_id == unrelated && row.diagnostic.code == "invalid_speed"
+        }));
+
+        document.macros[0].steps[0].enabled = true;
+        let enabled = check_marker_environment(document, Arc::new(()), &store, root);
+        assert!(enabled
+            .root_failure
+            .as_deref()
+            .is_some_and(|reason| reason.contains("speed")));
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_marker_preflight_includes_fresh_environment_fatal_findings() {
+        use multi_launcher::mkmacro::{MkImagePayload, MkImageRef, MkWaitOptions};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let mut document = MkMacroDocument::default();
+        let root = add_macro(&mut document).unwrap();
+        document.macros[0].steps.push(MkStep {
+            id: 91,
+            enabled: true,
+            breakpoint: false,
+            repeat: 1,
+            delay_after_ms: 0,
+            metadata: Default::default(),
+            on_error: Default::default(),
+            action: multi_launcher::mkmacro::MkAction::ImageFind(MkImagePayload {
+                image: MkImageRef::from_filename("missing-marker-preflight.png"),
+                wait: MkWaitOptions {
+                    timeout_ms: 500,
+                    poll_interval_ms: 20,
+                },
+                region: Default::default(),
+                tolerance: 0,
+                alpha: Default::default(),
+                return_point: Default::default(),
+                not_found_policy: Default::default(),
+                outputs: Default::default(),
+            }),
+        });
+
+        let checked = check_marker_environment(document, Arc::new(()), &store, root);
+        assert!(checked
+            .root_failure
+            .as_deref()
+            .is_some_and(|message| message.contains("missing-marker-preflight.png")));
+        assert!(checked.result.rows.iter().any(|row| {
+            row.diagnostic.macro_id == root
+                && row.diagnostic.step_id == Some(91)
+                && row.diagnostic.code == "reference_image_missing"
+        }));
     }
 }

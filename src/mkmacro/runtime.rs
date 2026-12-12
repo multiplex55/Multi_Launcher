@@ -2946,6 +2946,15 @@ pub fn record_stop_pending() -> bool {
     *RECORD_STOP_COORDINATOR.0.lock().unwrap()
 }
 
+/// Read-only query used by frontends that need to preserve Recording Review
+/// before starting another saved-macro operation.
+pub fn recording_review_pending() -> Result<bool, String> {
+    PENDING_RECORDINGS
+        .lock()
+        .map(|recordings| !recordings.is_empty())
+        .map_err(|_| "the recording review queue is unavailable".to_owned())
+}
+
 /// Read-only, fail-closed check for transient recording state that a frontend
 /// restart must not discard. Unlike `take_pending_recordings`, this leaves
 /// retained reviews with their GUI owner.
@@ -6866,6 +6875,7 @@ mod recording_controller_tests {
             )),
         );
         take_pending_recordings();
+        assert!(!recording_review_pending().unwrap());
 
         arm_recording(None, NormalizationConfig::default());
         toggle_recording();
@@ -6936,10 +6946,12 @@ mod recording_controller_tests {
             recorder_snapshot().unwrap().state,
             super::super::RecorderRuntimeState::Idle
         );
+        assert!(recording_review_pending().unwrap());
         let results = take_pending_recordings();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].target.macro_id, 2);
         assert!(results[0].plan.steps.is_empty());
+        assert!(!recording_review_pending().unwrap());
         assert_eq!(*unchanged, *store.snapshot());
         assert!(request_record_stop_for_review().is_err());
         assert!(take_pending_recordings().is_empty());
@@ -6958,6 +6970,33 @@ mod recording_controller_tests {
         ));
         *RECORDER.write().unwrap() = Some(current_recorder);
         drop(mismatched_recorder);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn recording_review_pending_tracks_only_queued_reviews() {
+        take_pending_recordings();
+        assert!(!recording_review_pending().unwrap());
+        PENDING_RECORDINGS.lock().unwrap().push(RecordingResult {
+            target: RecordingTarget {
+                macro_id: 1,
+                insertion_anchor_step_id: None,
+                insertion_anchor_generation: None,
+            },
+            literal_steps: Vec::new(),
+            plan: crate::mkmacro::RecordingPlan::default(),
+            suggestions: Vec::new(),
+            clipboard_observations: Vec::new(),
+            click_inspections: Vec::new(),
+            window_observations: Vec::new(),
+            notes: Vec::new(),
+            capture_duration: Duration::ZERO,
+            raw_event_count: 0,
+            dropped_event_count: 0,
+        });
+        assert!(recording_review_pending().unwrap());
+        assert_eq!(take_pending_recordings().len(), 1);
+        assert!(!recording_review_pending().unwrap());
     }
 }
 
