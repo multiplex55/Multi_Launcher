@@ -27,7 +27,7 @@ mod system_snapshot;
 pub(super) use clipboard_history::CopyOrigin as ClipboardHistoryCopyOrigin;
 pub(super) use clipboard_snippets::Origin as ClipboardSnippetOrigin;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
-pub(super) use pinned_commands::DocumentOrigin as PinnedDocumentOrigin;
+pub(super) use pinned_commands::DocumentOrigin;
 pub(super) use tempfiles::Origin as TempfilesOrigin;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]

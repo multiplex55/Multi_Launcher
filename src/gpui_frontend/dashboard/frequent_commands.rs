@@ -1,4 +1,4 @@
-//! Stock Frequent Commands projection and exact checked query activation.
+//! Stock Frequent Commands projection and checked query and document activation.
 use super::*;
 use multi_launcher::actions::load_actions;
 use multi_launcher::dashboard::widgets::FrequentCommandsConfig;
@@ -9,11 +9,12 @@ struct FrequentRow {
     index: usize,
     wire: String,
     usage: u32,
+    saved_index: Option<usize>,
     action: Action,
 }
 
 #[derive(Clone)]
-struct Origin {
+pub(super) struct Origin {
     source: Arc<Source>,
     slot: SlotIdentity,
     generation: u64,
@@ -34,15 +35,45 @@ fn project(count: usize, usage: &HashMap<String, u32>, actions: &[Action]) -> Ve
     ranked.sort_unstable_by(|(left_wire, left_usage), (right_wire, right_usage)| {
         right_usage.cmp(left_usage).then_with(|| left_wire.cmp(right_wire))
     });
-    ranked.into_iter().take(count).enumerate().map(|(index, (wire, usage))| FrequentRow {
-        index,
-        wire: wire.clone(),
-        usage: *usage,
-        action: actions.iter().find(|action| action.action == *wire).cloned()
-            .unwrap_or_else(|| Action {
+    ranked.into_iter().take(count).enumerate().map(|(index, (wire, usage))| {
+        let saved_index = actions.iter().position(|action| action.action == *wire);
+        FrequentRow {
+            index,
+            wire: wire.clone(),
+            usage: *usage,
+            saved_index,
+            action: saved_index.map(|i| actions[i].clone()).unwrap_or_else(|| Action {
                 label: wire.clone(), desc: "Command".into(), action: wire.clone(), args: None,
             }),
+        }
     }).collect()
+}
+
+fn saved_document_for_row(row: &FrequentRow) -> Option<multi_launcher::commands::ExternalCommand> {
+    // A synthesized fallback can have exactly the same fields as a saved Action.
+    row.saved_index?;
+    #[cfg(windows)]
+    if !multi_launcher::actions::exec::ordinary_local_path_is_admissible(std::path::Path::new(&row.wire)) {
+        return None;
+    }
+    #[cfg(not(windows))]
+    if matches!(row.wire.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..]) {
+        return None;
+    }
+    external_launch::saved_document(&row.action)
+}
+
+#[cfg(windows)]
+fn check_document_target(
+    row: &FrequentRow,
+    command: &multi_launcher::commands::ExternalCommand,
+    check_local: impl FnOnce(&std::path::Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(saved_document_for_row(row).as_ref() == Some(command), "Frequent document changed.");
+    // A drive-qualified path can still name a mapped network volume. Check it
+    // before the shared association worker attempts any file metadata reads.
+    check_local(std::path::Path::new(&command.target))
+        .map_err(|error| anyhow::anyhow!("Frequent document is unavailable: {error}"))
 }
 
 fn query_for(action: &Action) -> Option<CommandOutcome> {
@@ -65,19 +96,23 @@ impl Origin {
         })
     }
 
-    fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+    pub(super) fn layout_current(&self) -> bool {
+        self.source.claim(|snapshot| {
+            snapshot.generation == self.generation && self.matches_slot(&snapshot.slots)
+        })
+    }
+
+    pub(super) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
         Arc::ptr_eq(&self.source, &root.dashboard_source)
             && root.search_catalog.canonical_revision == self.catalog_revision
             && root.dashboard_action_current(self.generation, &self.slot, self.epoch, self.revision, window, cx)
-            && self.source.claim(|snapshot| {
-                snapshot.generation == self.generation && self.matches_slot(&snapshot.slots)
-            })
+            && self.layout_current()
             && row_current(
                 &self.row, self.count, &root.search_catalog.usage, &root.search_catalog.canonical_saved,
             )
     }
 
-    fn durable_query(&self, expected: &[Action]) -> anyhow::Result<CommandOutcome> {
+    fn check_durable_row(&self, expected: &[Action]) -> anyhow::Result<()> {
         let layout = DashboardLayout::reload(self.source.path(), &WidgetRegistry::with_defaults())?;
         anyhow::ensure!(self.matches_slot(&super::project(&layout)), "Frequent command slot changed.");
         let actions = load_actions(crate::gpui_frontend::add_action::ACTIONS_FILE)?;
@@ -85,8 +120,31 @@ impl Origin {
         anyhow::ensure!(actions.as_slice() == expected
             && row_current(&self.row, self.count, &usage, &actions),
             "Frequent command changed. Choose the current row again.");
+        Ok(())
+    }
+
+    fn durable_query(&self, expected: &[Action]) -> anyhow::Result<CommandOutcome> {
+        self.check_durable_row(expected)?;
         query_for(&self.row.action).ok_or_else(|| anyhow::anyhow!("Frequent command is no longer available."))
     }
+
+    pub(super) fn durable_document(
+        &self, expected: &[Action], command: &multi_launcher::commands::ExternalCommand,
+    ) -> anyhow::Result<()> {
+        self.check_durable_row(expected)?;
+        #[cfg(windows)]
+        { check_document_target(&self.row, command, multi_launcher::actions::exec::checked_local_file) }
+        #[cfg(not(windows))]
+        {
+            anyhow::ensure!(saved_document_for_row(&self.row).as_ref() == Some(command),
+                "Frequent document changed.");
+            Ok(())
+        }
+    }
+
+    pub(super) fn action(&self) -> &Action { &self.row.action }
+    pub(super) fn catalog_revision(&self) -> u64 { self.catalog_revision }
+    pub(super) fn revision(&self) -> u64 { self.revision }
 }
 
 impl RootWindow {
@@ -107,7 +165,7 @@ impl RootWindow {
                 .text_size(px(metrics.body_text_size)));
         for row in rows {
             let label = row.action.label.clone();
-            let supported = query_for(&row.action).is_some();
+            let supported = query_for(&row.action).is_some() || saved_document_for_row(&row).is_some();
             let origin = Origin {
                 source: self.dashboard_source.clone(),
                 slot: slot.identity.clone(),
@@ -133,9 +191,14 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if window.has_active_dialog(cx) || !origin.current(self, window, cx)
-            || query_for(&origin.row.action).is_none()
-        {
+        if window.has_active_dialog(cx) || window.has_active_prompt() || !origin.current(self, window, cx) {
+            return;
+        }
+        if let Some(command) = saved_document_for_row(&origin.row) {
+            self.start_dashboard_document(command, DocumentOrigin::frequent(origin, self), window, cx);
+            return;
+        }
+        if query_for(&origin.row.action).is_none() {
             return;
         }
         let Some(focus) = window.focused(cx) else { return; };
@@ -155,7 +218,7 @@ impl RootWindow {
             let Some(root) = root.upgrade() else { return; };
             let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
                 if !focus_lease.load(Ordering::Acquire) || !focus.is_focused(window)
-                    || window.has_active_dialog(cx) || !origin.current(root, window, cx)
+                    || window.has_active_dialog(cx) || window.has_active_prompt() || !origin.current(root, window, cx)
                 {
                     return;
                 }
@@ -175,7 +238,7 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{configured, project, query_for, row_current};
+    use super::{configured, project, query_for, row_current, saved_document_for_row};
     use multi_launcher::actions::Action;
     use multi_launcher::commands::QueryPolicy;
     use std::collections::HashMap;
@@ -201,6 +264,58 @@ mod tests {
         assert!(project(0, &usage, &actions).is_empty());
         assert_eq!(configured(&serde_json::Value::Null).count, 5);
         assert_eq!(configured(&serde_json::json!({"count": 77})).count, 77);
+    }
+
+    #[test]
+    fn frequent_document_requires_exact_saved_rank_even_when_fallback_looks_identical() {
+        let wire = r"C:\Documents\Ranked witness.txt";
+        let usage = HashMap::from([(wire.into(), 8), ("query:first".into(), 9)]);
+        let fallback = project(2, &usage, &[]).remove(1);
+        assert!(saved_document_for_row(&fallback).is_none());
+        let saved = [fallback.action.clone(), action(wire, Some("wrong duplicate"))];
+        let row = project(2, &usage, &saved).remove(1);
+        assert_eq!(row.action, fallback.action);
+        assert_eq!(saved_document_for_row(&row).unwrap().target, wire);
+        assert!(row_current(&row, 2, &usage, &saved));
+        assert!(!row_current(&row, 2, &usage, &[]));
+        assert!(!row_current(&row, 2, &usage, &saved[1..]));
+        assert!(!row_current(&row, 1, &usage, &saved));
+        let mut updated = usage;
+        updated.insert(wire.into(), 7);
+        assert!(!row_current(&row, 2, &updated, &saved));
+        updated.insert(wire.into(), 10);
+        assert!(!row_current(&row, 2, &updated, &saved));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn frequent_document_rechecks_mapped_drive_policy_on_exact_target() {
+        let wire = r"Z:\Mapped\witness.txt";
+        let usage = HashMap::from([(wire.into(), 1)]);
+        let row = project(1, &usage, &[action(wire, None)]).remove(0);
+        let command = saved_document_for_row(&row).unwrap();
+        let error = super::check_document_target(&row, &command, |target| {
+            assert_eq!(target, std::path::Path::new(wire));
+            anyhow::bail!("not a local volume")
+        }).unwrap_err();
+        assert!(error.to_string().contains("not a local volume"));
+        let mut changed = command;
+        changed.target = r"C:\Other.txt".into();
+        assert!(super::check_document_target(&row, &changed, |_| panic!("checked a substitute")).is_err());
+    }
+
+    #[test]
+    fn frequent_document_never_uses_a_later_duplicate_or_unsupported_target() {
+        for (wire, args) in [
+            (r"C:\Docs\a.txt", Some("arguments")),
+            (r"C:\Docs\a.exe", None),
+            (r"\\server\share\a.txt", None),
+            ("fav:document.txt", None),
+        ] {
+            let usage = HashMap::from([(wire.into(), 1)]);
+            let rows = project(1, &usage, &[action(wire, args), action(wire, None)]);
+            assert!(saved_document_for_row(&rows[0]).is_none(), "{wire}");
+        }
     }
 
     #[test]

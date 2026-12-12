@@ -165,8 +165,14 @@ struct Origin {
 }
 
 #[derive(Clone)]
+enum DocumentRow {
+    Pinned(Origin),
+    Frequent(super::frequent_commands::Origin),
+}
+
+#[derive(Clone)]
 pub(in crate::gpui_frontend) struct DocumentOrigin {
-    pin: Origin,
+    row: DocumentRow,
     canonical: Arc<[Action]>,
     catalog_epoch: Arc<AtomicU64>,
 }
@@ -268,17 +274,45 @@ impl Origin {
 }
 
 impl DocumentOrigin {
+    fn new(row: DocumentRow, root: &RootWindow) -> Self {
+        Self {
+            row,
+            canonical: root.search_catalog.canonical_saved.clone(),
+            catalog_epoch: root.search_catalog.canonical_epoch.clone(),
+        }
+    }
+
+    pub(super) fn frequent(origin: super::frequent_commands::Origin, root: &RootWindow) -> Self {
+        Self::new(DocumentRow::Frequent(origin), root)
+    }
+
+    pub(in crate::gpui_frontend) fn revision(&self) -> u64 {
+        match &self.row {
+            DocumentRow::Pinned(pin) => pin.revision,
+            DocumentRow::Frequent(frequent) => frequent.revision(),
+        }
+    }
+
     pub(in crate::gpui_frontend) fn action(&self) -> &Action {
-        &self.pin.row.action
+        match &self.row {
+            DocumentRow::Pinned(pin) => &pin.row.action,
+            DocumentRow::Frequent(frequent) => frequent.action(),
+        }
     }
 
     pub(in crate::gpui_frontend) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
-        self.pin.current(root, window, cx)
+        match &self.row {
+            DocumentRow::Pinned(pin) => pin.current(root, window, cx),
+            DocumentRow::Frequent(frequent) => frequent.current(root, window, cx),
+        }
     }
 
     pub(in crate::gpui_frontend) fn layout_current(&self) -> bool {
-        self.catalog_epoch.load(Ordering::Acquire) == self.pin.catalog_revision
-            && self.pin.layout_current()
+        let revision = self.catalog_epoch.load(Ordering::Acquire);
+        match &self.row {
+            DocumentRow::Pinned(pin) => revision == pin.catalog_revision && pin.layout_current(),
+            DocumentRow::Frequent(frequent) => revision == frequent.catalog_revision() && frequent.layout_current(),
+        }
     }
 
     pub(in crate::gpui_frontend) fn durable_document(
@@ -286,12 +320,17 @@ impl DocumentOrigin {
         action: &Action,
         command: &multi_launcher::commands::ExternalCommand,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(action == self.action() && self.layout_current(), "Pinned document changed.");
-        let (actions, favorites) = self.pin.durable_catalog(&self.canonical)?;
-        anyhow::ensure!(row_is_current(&self.pin.row, &self.pin.config, &actions, &favorites)
-            && saved_document_for_row(&self.pin.row, &actions).as_ref() == Some(command),
-            "Pinned document changed.");
-        Ok(())
+        anyhow::ensure!(action == self.action() && self.layout_current(), "Dashboard document changed.");
+        match &self.row {
+            DocumentRow::Frequent(frequent) => frequent.durable_document(&self.canonical, command),
+            DocumentRow::Pinned(pin) => {
+                let (actions, favorites) = pin.durable_catalog(&self.canonical)?;
+                anyhow::ensure!(row_is_current(&pin.row, &pin.config, &actions, &favorites)
+                    && saved_document_for_row(&pin.row, &actions).as_ref() == Some(command),
+                    "Pinned document changed.");
+                Ok(())
+            }
+        }
     }
 }
 
@@ -568,22 +607,8 @@ impl RootWindow {
             return;
         }
         if let Some(command) = saved_document_for_row(&origin.row, &self.pinned_actions()) {
-            let Some(native) = self.native_window else { return; };
-            let guard = external_launch::OmniGuard {
-                catalog: Arc::new(AtomicBool::new(true)),
-                lease: Arc::new(AtomicBool::new(true)),
-                effect_gate: Arc::new(external_launch::EffectGate::default()),
-                visibility: self.root_visibility.clone(),
-                revision: origin.revision,
-                native,
-                admission: self.restart_admission.clone(),
-            };
-            let origin = DocumentOrigin {
-                pin: origin,
-                canonical: self.search_catalog.canonical_saved.clone(),
-                catalog_epoch: self.search_catalog.canonical_epoch.clone(),
-            };
-            self.start_dashboard_pinned_document(command, origin, guard, window, cx);
+            let origin = DocumentOrigin::new(DocumentRow::Pinned(origin), self);
+            self.start_dashboard_document(command, origin, window, cx);
             return;
         }
         if query_invocation(&origin.row.action).is_none() {
