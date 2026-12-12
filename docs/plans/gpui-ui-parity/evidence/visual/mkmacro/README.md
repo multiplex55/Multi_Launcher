@@ -451,3 +451,15 @@ The If, Else and End If menus had the same 14 commands and separators. The stock
 | Disabled macro with an unsaved breakpoint | [Stock](egui/if-preflight-disabled.jpg) | [Final candidate](gpui/if-preflight-disabled.jpg) |
 
 The final GPUI menu measures about 162 × 493 pixels compared with stock at about 162 × 487. Windows exposed the custom rows as named menu items. The shared menu host still uses its fixed anchor and leaves the surroundings undimmed. [Final GPUI menu](gpui/if-preflight-final-menu.jpg) · [Test and replay receipt](../../../VALIDATION_LOG.md#mkmacro-if-marker-run-and-debug-from-preflight)
+
+## Retained structural marker popup
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Mid-row pointer and dimmed manager | [Capture](egui/if-host-mid.jpg) | [Capture](gpui/if-host-mid.jpg) |
+| Outside click dismissed without changing selection | [Capture](egui/if-host-outside.jpg) | [Capture](gpui/if-host-outside.jpg) |
+| Copy from Else and Paste after the complete If | [Capture](egui/if-host-pasted.jpg) | [Capture](gpui/if-host-pasted.jpg) |
+| Popup above the pointer near the lower edge | [Capture](egui/if-host-above.jpg) | [Capture](gpui/if-host-above.jpg) |
+| Owning condition editor opened from End If | [Capture](egui/if-host-editor.jpg) | [Capture](gpui/if-host-editor.jpg) |
+
+Both 922 × 652 managers centered a tall menu along the pointer when it fit at the side and placed the menu immediately above the pointer at the lower marker. The marker table starts at different heights, so the equivalent row clicks have different window coordinates. Backdrop dimming is scoped to the content. Escape closes the clean manager and preserves a dirty GPUI draft behind its checked prompt. GPUI Down and Enter activated the named condition action. Stock Down showed no visible highlight during the same probe. [Dirty close prompt](gpui/if-host-escape-dirty.jpg) · [Test and replay receipt](../../../VALIDATION_LOG.md#mkmacro-retained-structural-marker-popup)

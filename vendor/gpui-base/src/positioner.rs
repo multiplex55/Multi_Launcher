@@ -43,6 +43,67 @@ enum Strategy {
         align: Align,
         offset: Pixels,
     },
+    /// Position a menu at a fixed, zero-size pointer anchor. Try the stock
+    /// egui menu alignments in order, then clamp the preferred BottomStart
+    /// alignment when none of them fits.
+    PointerMenu { position: Point<Pixels> },
+}
+
+/// The egui `RectAlign::MENU_ALIGNS` order used after BottomStart and its
+/// symmetries. With a zero-size parent rect, the parent alignment is always
+/// the same point; each variant below identifies the popup edge aligned to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerMenuAlign {
+    BottomStart,
+    BottomEnd,
+    TopStart,
+    TopEnd,
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl PointerMenuAlign {
+    /// Unique popup bounds in the exact order produced by BottomStart, its
+    /// symmetries, and egui's `RectAlign::MENU_ALIGNS` for a zero-size anchor.
+    /// The edge alignments that duplicate one of the first four corners are
+    /// omitted; keeping the first occurrence also preserves its side result.
+    const MENU_ALIGN_CANDIDATES: [Self; 8] = [
+        Self::BottomStart,
+        Self::BottomEnd,
+        Self::TopStart,
+        Self::TopEnd,
+        Self::Top,
+        Self::Right,
+        Self::Bottom,
+        Self::Left,
+    ];
+
+    fn bounds(self, position: Point<Pixels>, size: Size<Pixels>) -> Bounds<Pixels> {
+        let half_width = size.width.half();
+        let half_height = size.height.half();
+        let origin = match self {
+            Self::BottomStart => position,
+            Self::BottomEnd => point(position.x - size.width, position.y),
+            Self::TopStart => point(position.x, position.y - size.height),
+            Self::TopEnd => point(position.x - size.width, position.y - size.height),
+            Self::Top => point(position.x - half_width, position.y - size.height),
+            Self::Right => point(position.x, position.y - half_height),
+            Self::Bottom => point(position.x - half_width, position.y),
+            Self::Left => point(position.x - size.width, position.y - half_height),
+        };
+        Bounds::new(origin, size)
+    }
+
+    const fn placement(self) -> Placement {
+        match self {
+            Self::TopStart | Self::TopEnd | Self::Top => Placement::Top,
+            Self::Right => Placement::Right,
+            Self::BottomStart | Self::BottomEnd | Self::Bottom => Placement::Bottom,
+            Self::Left => Placement::Left,
+        }
+    }
 }
 
 impl Align {
@@ -112,6 +173,26 @@ impl Positioner {
     pub fn corner(anchor: Anchor, position: Point<Pixels>) -> Self {
         Self {
             strategy: Strategy::Corner { anchor, position },
+            corner_position: None,
+            on_position: None,
+            margin: px(4.),
+            occlude: false,
+            children: Vec::new(),
+        }
+    }
+
+    /// Places a menu at a fixed pointer position using stock egui menu
+    /// alignment and viewport-fit behavior.
+    ///
+    /// The point is a zero-size anchor in window coordinates. BottomStart is
+    /// preferred, followed by its horizontal, vertical and combined flips,
+    /// then the remaining `RectAlign::MENU_ALIGNS` positions. The first
+    /// alignment that fits inside the viewport margins is used; when none
+    /// fits, the preferred BottomStart bounds are clamped into the viewport.
+    /// This is opt-in and does not change side or corner positioning.
+    pub fn pointer_menu(position: Point<Pixels>) -> Self {
+        Self {
+            strategy: Strategy::PointerMenu { position },
             corner_position: None,
             on_position: None,
             margin: px(4.),
@@ -275,6 +356,42 @@ fn resolve_in(
                 placement: Some(placement),
             }
         }
+        Strategy::PointerMenu { position } => resolve_pointer_menu(
+            position,
+            popup_size,
+            viewport_size,
+            margin,
+        ),
+    }
+}
+
+fn resolve_pointer_menu(
+    position: Point<Pixels>,
+    popup_size: Size<Pixels>,
+    viewport_size: Size<Pixels>,
+    margin: Edges<Pixels>,
+) -> ResolvedPosition {
+    let preferred = PointerMenuAlign::BottomStart;
+    let right_limit = (viewport_size.width - margin.right).max(margin.left);
+    let bottom_limit = (viewport_size.height - margin.bottom).max(margin.top);
+
+    for align in PointerMenuAlign::MENU_ALIGN_CANDIDATES {
+        let bounds = align.bounds(position, popup_size);
+        if bounds.left() >= margin.left
+            && bounds.top() >= margin.top
+            && bounds.right() <= right_limit
+            && bounds.bottom() <= bottom_limit
+        {
+            return ResolvedPosition {
+                bounds,
+                placement: Some(align.placement()),
+            };
+        }
+    }
+
+    ResolvedPosition {
+        bounds: clamp(preferred.bounds(position, popup_size), viewport_size, margin),
+        placement: Some(Placement::Bottom),
     }
 }
 
@@ -521,6 +638,56 @@ mod tests {
             viewport(),
             Edges::all(MARGIN),
         )
+    }
+
+    fn pointer_menu(position: Point<Pixels>, popup: Size<Pixels>) -> ResolvedPosition {
+        resolve(
+            Strategy::PointerMenu { position },
+            popup,
+            viewport(),
+            Edges::all(MARGIN),
+        )
+    }
+
+    #[test]
+    fn pointer_menu_prefers_bottom_start_when_it_fits() {
+        let position = pointer_menu(point(px(100.), px(80.)), Size::new(px(120.), px(50.)));
+
+        assert_eq!(position.placement, Some(Placement::Bottom));
+        assert_eq!(position.bounds.origin, point(px(100.), px(80.)));
+    }
+
+    #[test]
+    fn pointer_menu_flips_above_when_bottom_does_not_fit() {
+        let position = pointer_menu(point(px(100.), px(390.)), Size::new(px(120.), px(60.)));
+
+        assert_eq!(position.placement, Some(Placement::Top));
+        assert_eq!(position.bounds.origin, point(px(100.), px(330.)));
+    }
+
+    #[test]
+    fn pointer_menu_uses_bottom_end_at_the_right_edge() {
+        let position = pointer_menu(point(px(480.), px(80.)), Size::new(px(120.), px(50.)));
+
+        assert_eq!(position.placement, Some(Placement::Bottom));
+        assert_eq!(position.bounds.origin, point(px(360.), px(80.)));
+    }
+
+    #[test]
+    fn pointer_menu_tries_stock_menu_alignments_after_corner_flips() {
+        let position = pointer_menu(point(px(250.), px(200.)), Size::new(px(300.), px(100.)));
+
+        assert_eq!(position.placement, Some(Placement::Top));
+        assert_eq!(position.bounds.origin, point(px(100.), px(100.)));
+    }
+
+    #[test]
+    fn pointer_menu_clamps_bottom_start_when_no_alignment_fits() {
+        let position = pointer_menu(point(px(480.), px(390.)), Size::new(px(600.), px(500.)));
+
+        assert_eq!(position.placement, Some(Placement::Bottom));
+        assert_eq!(position.bounds.origin, point(MARGIN, MARGIN));
+        assert_eq!(position.bounds.size, Size::new(px(600.), px(500.)));
     }
 
     #[test]

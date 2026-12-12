@@ -9,6 +9,8 @@ use multi_launcher::mkmacro::editor_mutation::{delete_block, unwrap_block};
 use multi_launcher::mkmacro::{MkBlockKind, StructuralBlock, analyze_structure};
 use std::collections::BTreeSet;
 
+pub(super) mod marker_menu;
+
 pub(super) const STEP_EDIT_WIDTH: f32 = 48.;
 pub(super) const STEP_EDIT_GAP: f32 = 8.;
 
@@ -925,146 +927,6 @@ Normal Run and macro hotkeys ignore breakpoints."
         cx.notify();
     }
 
-    fn marker_context_menu(
-        row: Stateful<Div>,
-        receipt: RowReceipt,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let owner = cx.weak_entity();
-        row.context_menu(move |menu, window, app| {
-            let popup_focus = menu.focus_handle(app);
-            let Some(admitted) = owner.update(app, |view, cx| {
-                let block = view.marker_block_current(&receipt, window, cx)?;
-                if !view.step_selection.ids.contains(&receipt.key.1) {
-                    view.step_selection.replace([receipt.key.1]);
-                    view.step_selection_epoch = Arc::new(());
-                    view.step_reveal = None;
-                    cx.notify();
-                }
-                let selection_safe = view.selected().is_some_and(|item| {
-                    multi_launcher::mkmacro::editor_mutation::normalize_selection(
-                        &item.steps,
-                        &view.step_selection.ids,
-                    ).is_ok()
-                });
-                Some((
-                    block,
-                    view.draft.revision().clone(),
-                    view.step_selection_epoch.clone(),
-                    view.step_clipboard.epoch.clone(),
-                    !view.breakpoints_runtime_locked(cx),
-                    selection_safe,
-                ))
-            }).ok().flatten() else {
-                return menu;
-            };
-            let (block, revision, selection, clipboard_epoch, breakpoint_enabled, selection_safe) = admitted;
-            let edit_kind = match block.kind {
-                MkBlockKind::Repeat => action_draft::Kind::Repeat,
-                MkBlockKind::While => action_draft::Kind::While,
-                MkBlockKind::If => action_draft::Kind::If,
-            };
-            let mut menu = menu.max_w(px(162.));
-            for entry in marker_menu_entries(block.kind, !breakpoint_enabled, selection_safe) {
-                if entry.separator_before {
-                    menu = menu.separator();
-                }
-                let receipt = receipt.clone();
-                let owner = owner.clone();
-                let popup_focus = popup_focus.clone();
-                let revision = revision.clone();
-                let selection = selection.clone();
-                let clipboard_epoch = clipboard_epoch.clone();
-                let block = block.clone();
-                let label = entry.label;
-                menu = menu.item(PopupMenuItem::element(move |_, _| {
-                    div()
-                        .h(px(31.))
-                        .flex()
-                        .items_center()
-                        .child(gpui::Text::new(label.into(), label.into()))
-                }).disabled(!entry.enabled).on_click(move |_, window, app| {
-                    let _ = owner.update(app, |view, cx| {
-                        if !popup_focus.contains_focused(window, cx)
-                            || !Arc::ptr_eq(&revision, view.draft.revision())
-                            || !Arc::ptr_eq(&selection, &view.step_selection_epoch)
-                            || view.marker_block_current(&receipt, window, cx).as_ref() != Some(&block)
-                            || (matches!(entry.command, MarkerMenuCommand::Copy | MarkerMenuCommand::Cut | MarkerMenuCommand::Paste)
-                                && !Arc::ptr_eq(&clipboard_epoch, &view.step_clipboard.epoch))
-                        {
-                            return;
-                        }
-                        match entry.command {
-                            MarkerMenuCommand::EditBlock => {
-                                view.prior_focus = Some(ManagerFocus::StepTable);
-                                view.begin_action(Some(block.opener_id), edit_kind, window, cx);
-                            }
-                            MarkerMenuCommand::RunFrom => view.begin_marker_preflight(
-                                playback::MarkerRunFrom::Run,
-                                receipt.key.1,
-                                revision.clone(),
-                                selection.clone(),
-                                window,
-                                cx,
-                            ),
-                            MarkerMenuCommand::DebugFrom => view.begin_marker_preflight(
-                                playback::MarkerRunFrom::Debug,
-                                receipt.key.1,
-                                revision.clone(),
-                                selection.clone(),
-                                window,
-                                cx,
-                            ),
-                            MarkerMenuCommand::ToggleBreakpoint => {
-                                view.toggle_row_breakpoint(&receipt, window, cx);
-                            }
-                            MarkerMenuCommand::InsertAbove => view.apply_marker_row_mutation(
-                                receipt.key, RowCommand::InsertAbove, window, cx,
-                            ),
-                            MarkerMenuCommand::InsertBelow => view.apply_marker_row_mutation(
-                                receipt.key, RowCommand::InsertBelow, window, cx,
-                            ),
-                            MarkerMenuCommand::Delete => view.apply_marker_mutation(
-                                receipt.key, &block, BlockMarkerCommand::Delete, window, cx,
-                            ),
-                            MarkerMenuCommand::Unwrap if block.else_marker.is_some() => {
-                                view.request_if_unwrap(IfUnwrap {
-                                    row: receipt.clone(),
-                                    block: block.clone(),
-                                    revision: revision.clone(),
-                                    selection: selection.clone(),
-                                }, window, cx);
-                            }
-                            MarkerMenuCommand::Unwrap => view.apply_marker_mutation(
-                                receipt.key, &block, BlockMarkerCommand::Unwrap, window, cx,
-                            ),
-                            MarkerMenuCommand::Copy => {
-                                view.run_step_clipboard(step_clipboard::Command::Copy, receipt.key.0, window, cx);
-                            }
-                            MarkerMenuCommand::Cut => {
-                                view.run_step_clipboard(step_clipboard::Command::Cut, receipt.key.0, window, cx);
-                            }
-                            MarkerMenuCommand::Paste => {
-                                view.run_step_clipboard(step_clipboard::Command::Paste, receipt.key.0, window, cx);
-                            }
-                            MarkerMenuCommand::EditAnnotations => {
-                                view.prior_focus = Some(ManagerFocus::StepTable);
-                                view.begin_action_annotations(receipt.key.1, window, cx);
-                            }
-                            MarkerMenuCommand::Duplicate => view.apply_marker_row_mutation(
-                                receipt.key, RowCommand::Duplicate, window, cx,
-                            ),
-                            MarkerMenuCommand::Fold => view.toggle_marker_fold(
-                                &block, window, cx,
-                            ),
-                        }
-                    });
-                }));
-            }
-            menu
-        }).into_any_element()
-    }
-
     pub(super) fn duplicate_step_menu_selection(
         &mut self,
         window: &mut Window,
@@ -1534,7 +1396,7 @@ pub(super) fn finish_step_clipboard_edit(
             MkAction::If(_) | MkAction::Else | MkAction::EndIf
                 | MkAction::RepeatStart { .. } | MkAction::RepeatEnd | MkAction::WhileStart { .. } | MkAction::WhileEnd
         ) {
-            Self::marker_context_menu(row, receipt, cx)
+            marker_menu::attach(row, receipt, cx)
         } else {
             row.into_any_element()
         }

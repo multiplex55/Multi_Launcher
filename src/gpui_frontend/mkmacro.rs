@@ -290,6 +290,7 @@ pub(super) struct Manager {
     step_reveal: Option<step_fields::RowReveal>,
     step_table_epoch: Arc<()>,
     step_table_focus: FocusHandle,
+    marker_menu: step_fields::marker_menu::State,
     subscriptions: Vec<Subscription>,
     focus: FocusHandle,
     resize: FocusHandle,
@@ -370,6 +371,7 @@ impl Manager {
             step_reveal: None,
             step_table_epoch: Arc::new(()),
             step_table_focus: cx.focus_handle(),
+            marker_menu: Default::default(),
             subscriptions: Vec::new(),
             focus: cx.focus_handle(),
             resize: cx.focus_handle(),
@@ -508,6 +510,7 @@ impl Manager {
     fn select(&mut self, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         let selected = id.filter(|id| self.draft.macros.iter().any(|item| item.id == *id));
         if self.selected != selected {
+            self.marker_menu.dismiss();
             self.prior_focus = None;
             self.step_selection.clear();
             self.step_selection_epoch = Arc::new(());
@@ -566,6 +569,7 @@ impl Manager {
     fn focus_is_exact(&self, window: &Window, cx: &App) -> bool {
         self.focus.is_focused(window)
             || self.focus.contains_focused(window, cx)
+            || self.marker_menu.owns_focus(window, cx)
             || self
                 .fields
                 .iter()
@@ -585,6 +589,7 @@ impl Manager {
         native: Option<NativeWindow>,
         _cx: &mut Context<Self>,
     ) {
+        self.marker_menu.dismiss();
         self.host = host;
         self.native = native;
         self.mount = self.owner.attach();
@@ -594,6 +599,7 @@ impl Manager {
         self.open = false;
         self.authoring_confirmation = None;
         self.folder_operation = None;
+        self.marker_menu.dismiss();
         self.owner.retire();
     }
 
@@ -2413,6 +2419,7 @@ impl Render for Manager {
         let danger = cx.theme().danger;
         let warning = cx.theme().warning;
         let mount = self.mount.clone();
+        let cancel_mount = mount.clone();
         let playback = self
             .root
             .upgrade()
@@ -2425,6 +2432,17 @@ impl Render for Manager {
             .capture_action(cx.listener(|view, _: &MkMacroJump, window, cx| {
                 view.open_jump_shortcut(window, cx);
                 cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(move |view, _: &gpui_kit::base::actions::Cancel, window, cx| {
+                if view.marker_menu.owns_focus(window, cx)
+                    && view.live(&cancel_mount, window)
+                    && !window.has_active_dialog(cx)
+                    && view.marker_menu_sources_current(window, cx)
+                {
+                    // Let PopupMenu's Cancel handler dismiss the menu and restore focus after
+                    // the checked manager close has either completed or opened its dirty prompt.
+                    view.close(window, cx);
+                }
             }))
             .track_focus(&self.focus)
             .relative()
@@ -2515,6 +2533,7 @@ impl Render for Manager {
             .children(self.child_panel(cx))
             .children(self.authoring_confirmation_panel(cx))
             .children(self.folder_delete_panel(cx))
+            .children(self.render_marker_menu(window, cx))
             .into_any_element()
     }
 }

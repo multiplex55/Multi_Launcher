@@ -43,3 +43,8 @@ check and a UTF-8 byte edit proposal. Matching replacement proposals use the
 existing atomic history path. Caret-only proposals move the selection without
 publishing a text edit. Textareas without the hook retain their existing input
 path.
+
+The shared Positioner adds opt-in pointer-menu placement matching egui's
+zero-size pointer anchor, BottomStart preference, symmetry and menu-alignment
+search, and preferred-placement viewport clamp fallback. Existing side and
+corner placement behavior is unchanged.
