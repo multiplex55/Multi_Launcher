@@ -1,7 +1,7 @@
 //! Disposable native windows for launcher acceptance tests.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-const USAGE: &str = "multi_launcher_test_fixture [--input-witness] --window TITLE X Y WIDTH HEIGHT [--window TITLE X Y WIDTH HEIGHT ...]";
+const USAGE: &str = "multi_launcher_test_fixture [--input-witness] [--editable-witness] --window TITLE X Y WIDTH HEIGHT [--window TITLE X Y WIDTH HEIGHT ...]";
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
@@ -18,10 +18,16 @@ fn main() -> anyhow::Result<()> {
 
     let mut windows = Vec::new();
     let mut input_witness = false;
+    let mut editable_witness = false;
     while let Some(flag) = args.next() {
         if flag == "--input-witness" {
             ensure!(!input_witness, "Specify --input-witness only once");
             input_witness = true;
+            continue;
+        }
+        if flag == "--editable-witness" {
+            ensure!(!editable_witness, "Specify --editable-witness only once");
+            editable_witness = true;
             continue;
         }
         ensure!(flag == "--window", "{USAGE}");
@@ -45,12 +51,14 @@ fn main() -> anyhow::Result<()> {
             width,
             height,
             input_witness: false,
+            editable_witness: false,
         });
     }
     ensure!(!windows.is_empty(), "{USAGE}");
-    if input_witness {
+    if input_witness || editable_witness {
         for window in &mut windows {
             window.input_witness = true;
+            window.editable_witness = editable_witness;
         }
     }
     native::run(windows)
@@ -65,7 +73,7 @@ fn main() -> anyhow::Result<()> {
 mod native {
     use std::{
         cell::{Cell, RefCell},
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         os::windows::ffi::OsStrExt,
     };
     use windows::{
@@ -76,13 +84,15 @@ mod native {
                 SetTextColor, TRANSPARENT, TextOutW,
             },
             System::LibraryLoader::GetModuleHandleW,
+            UI::Input::KeyboardAndMouse::SetFocus,
             UI::WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IDC_ARROW,
-                LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, ShowWindow,
-                TranslateMessage, WINDOW_EX_STYLE, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
-                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-                WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
-                WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_LEFT,
+                GetMessageW, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW,
+                ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_DESTROY,
+                WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+                WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SYSCHAR,
+                WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW,
+                WS_TABSTOP, WS_VISIBLE,
             },
         },
         core::{Error, PCWSTR, w},
@@ -91,6 +101,8 @@ mod native {
     thread_local! {
         static OPEN_WINDOWS: Cell<usize> = const { Cell::new(0) };
         static INPUT_WITNESSES: RefCell<HashMap<isize, InputWitness>> = RefCell::default();
+        static ROOT_WINDOWS: RefCell<HashSet<isize>> = RefCell::default();
+        static EDIT_WITNESSES: RefCell<HashMap<isize, HWND>> = RefCell::default();
     }
 
     #[derive(Default)]
@@ -108,6 +120,7 @@ mod native {
         pub width: i32,
         pub height: i32,
         pub input_witness: bool,
+        pub editable_witness: bool,
     }
 
     fn draw_text(dc: windows::Win32::Graphics::Gdi::HDC, x: i32, y: i32, text: &str) {
@@ -153,6 +166,14 @@ mod native {
             &last_event
         };
         draw_text(dc, 16, 90, &format!("Last input: {last_event}"));
+        if EDIT_WITNESSES.with(|edits| edits.borrow().contains_key(&(hwnd.0 as isize))) {
+            draw_text(
+                dc,
+                16,
+                114,
+                "Editable witness: type here to confirm the exact focused Edit target",
+            );
+        }
         let _ = unsafe { windows::Win32::Graphics::Gdi::EndPaint(hwnd, &paint) };
     }
 
@@ -162,6 +183,15 @@ mod native {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if message == WM_SETFOCUS
+            && let Some(edit) =
+                EDIT_WITNESSES.with(|edits| edits.borrow().get(&(hwnd.0 as isize)).copied())
+        {
+            unsafe {
+                let _ = SetFocus(edit);
+            }
+        }
+
         let observed = INPUT_WITNESSES.with(|witnesses| {
             let Ok(mut witnesses) = witnesses.try_borrow_mut() else {
                 return false;
@@ -210,8 +240,15 @@ mod native {
         }
 
         if message == WM_DESTROY {
+            let is_root = ROOT_WINDOWS.with(|roots| roots.borrow_mut().remove(&(hwnd.0 as isize)));
+            if !is_root {
+                return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            }
             INPUT_WITNESSES.with(|witnesses| {
                 witnesses.borrow_mut().remove(&(hwnd.0 as isize));
+            });
+            EDIT_WITNESSES.with(|edits| {
+                edits.borrow_mut().remove(&(hwnd.0 as isize));
             });
             if OPEN_WINDOWS.with(|count| {
                 let remaining = count.get().saturating_sub(1);
@@ -263,11 +300,37 @@ mod native {
                     instance,
                     None,
                 )?;
+                ROOT_WINDOWS.with(|roots| {
+                    roots.borrow_mut().insert(hwnd.0 as isize);
+                });
                 if spec.input_witness {
                     INPUT_WITNESSES.with(|witnesses| {
                         witnesses
                             .borrow_mut()
                             .insert(hwnd.0 as isize, InputWitness::default());
+                    });
+                }
+                if spec.editable_witness {
+                    let edit = CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        w!("EDIT"),
+                        w!(""),
+                        WS_CHILD
+                            | WS_VISIBLE
+                            | WS_TABSTOP
+                            | WS_BORDER
+                            | WINDOW_STYLE((ES_AUTOHSCROLL | ES_LEFT) as u32),
+                        16,
+                        132,
+                        spec.width.saturating_sub(40).max(160),
+                        28,
+                        hwnd,
+                        None,
+                        instance,
+                        None,
+                    )?;
+                    EDIT_WITNESSES.with(|edits| {
+                        edits.borrow_mut().insert(hwnd.0 as isize, edit);
                     });
                 }
                 OPEN_WINDOWS.with(|count| count.set(count.get() + 1));
