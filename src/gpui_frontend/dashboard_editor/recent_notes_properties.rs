@@ -51,6 +51,8 @@ pub(super) struct Transfer {
         utility_mount::MountReceipt,
         Vec<(Entity<InputState>, InputTransferReceipt)>,
     )>,
+    quick_tools_rows: Option<Vec<u64>>,
+    quick_tools_next_row_id: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +65,7 @@ enum PropertyKind {
     RecentCommands,
     Timers,
     ClipboardSnippets,
+    QuickTools,
 }
 
 fn new_tag(value: String, window: &mut Window, cx: &mut App) -> Entity<InputState> {
@@ -577,6 +580,12 @@ impl Editor {
             && self.mount_is_current(&fields.mount)
         {
             fields.tag.focus_handle(cx).focus(window, cx);
+        } else if let Some(index) = self.quick_tools_focused.take()
+            && let Some(fields) = self.quick_tools_fields.as_ref()
+            && self.mount_is_current(&fields.mount)
+            && let Some(input) = fields.inputs().into_iter().nth(index)
+        {
+            input.focus_handle(cx).focus(window, cx);
         } else {
             self.focus_host(window, cx);
         }
@@ -592,33 +601,36 @@ impl Editor {
         let recent_commands = self.recent_commands_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
         let timers = self.timers_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
         let clipboard_snippets = self.clipboard_snippets_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
+        let quick_tools = self.quick_tools_fields.as_ref().filter(|fields| Some(fields.token) == self.selected);
         let active_label = self.slot_label_focused.and_then(|token| {
             self.slot_labels.get(&token).map(|field| (token, field))
         });
         let active_placement = self.placement_field_focused.and_then(|(token, index)| {
             self.placement_fields.get(&token).map(|fields| (token, index, fields))
         });
-        let (token, mount, inputs, focused, kind) = if let Some(axis) = self.grid_field_focused
+        let (token, mount, inputs, focused, kind, quick_tools_rows, quick_tools_next_row_id) = if let Some(axis) = self.grid_field_focused
             && let Some(fields) = &self.grid_fields
         {
-            (None, &fields.mount, fields.inputs.to_vec(), Some(axis), PropertyKind::Grid)
+            (None, &fields.mount, fields.inputs.to_vec(), Some(axis), PropertyKind::Grid, None, None)
         } else if let Some((token, index, fields)) = active_placement {
-            (Some(token), &fields.mount, fields.inputs.to_vec(), Some(index), PropertyKind::SlotPlacement)
+            (Some(token), &fields.mount, fields.inputs.to_vec(), Some(index), PropertyKind::SlotPlacement, None, None)
         } else if let Some((token, field)) = active_label {
-            (Some(token), &field.mount, vec![field.input.clone()], Some(0), PropertyKind::SlotLabel)
+            (Some(token), &field.mount, vec![field.input.clone()], Some(0), PropertyKind::SlotLabel, None, None)
         } else if let Some(fields) = todo {
-            (Some(fields.token), &fields.mount, fields.inputs.clone(), self.todo_focused_field, PropertyKind::Todo)
+            (Some(fields.token), &fields.mount, fields.inputs.clone(), self.todo_focused_field, PropertyKind::Todo, None, None)
         } else if let Some(fields) = notes {
             if !self.recent_notes_config(fields.token).is_some_and(|config| config.is_ok()) {
                 return Ok(None);
             }
-            (Some(fields.token), &fields.mount, vec![fields.tag.clone()], self.recent_notes_tag_focused.then_some(0), PropertyKind::RecentNotes)
+            (Some(fields.token), &fields.mount, vec![fields.tag.clone()], self.recent_notes_tag_focused.then_some(0), PropertyKind::RecentNotes, None, None)
         } else if let Some(fields) = recent_commands {
-            (Some(fields.token), &fields.mount, vec![fields.input.clone()], self.recent_commands_count_focused.then_some(0), PropertyKind::RecentCommands)
+            (Some(fields.token), &fields.mount, vec![fields.input.clone()], self.recent_commands_count_focused.then_some(0), PropertyKind::RecentCommands, None, None)
         } else if let Some(fields) = clipboard_snippets {
-            (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.clipboard_snippets_focused, PropertyKind::ClipboardSnippets)
+            (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.clipboard_snippets_focused, PropertyKind::ClipboardSnippets, None, None)
+        } else if let Some(fields) = quick_tools {
+            (Some(fields.token), &fields.mount, fields.inputs(), self.quick_tools_focused, PropertyKind::QuickTools, Some(fields.row_ids()), Some(fields.next_row_id))
         } else if let Some(fields) = timers {
-            (Some(fields.token), &fields.mount, vec![fields.input.clone()], self.timers_count_focused.then_some(0), PropertyKind::Timers)
+            (Some(fields.token), &fields.mount, vec![fields.input.clone()], self.timers_count_focused.then_some(0), PropertyKind::Timers, None, None)
         } else {
             return Ok(None);
         };
@@ -640,6 +652,8 @@ impl Editor {
             source_scroll: self.body_scroll.clone(),
             source_offset: self.body_scroll.offset(),
             prepared: None,
+            quick_tools_rows,
+            quick_tools_next_row_id,
         });
         Ok(Some(ticket))
     }
@@ -701,6 +715,12 @@ impl Editor {
                             .is_some_and(|field| field.mount.matches(source) && transfer.inputs.first() == Some(&field.input)),
                         PropertyKind::SlotPlacement => transfer.token.and_then(|token| self.placement_fields.get(&token))
                             .is_some_and(|fields| fields.mount.matches(source) && fields.inputs.as_slice() == transfer.inputs.as_slice()),
+                        PropertyKind::QuickTools => self.selected == transfer.token && transfer.token
+                            .and_then(|token| self.quick_tools_fields.as_ref().filter(|fields| fields.token == token))
+                            .is_some_and(|fields| fields.mount.matches(source)
+                                && fields.inputs().as_slice() == transfer.inputs.as_slice()
+                                && transfer.quick_tools_rows.as_ref().is_some_and(|rows| rows == &fields.row_ids())
+                                && Some(fields.next_row_id) == transfer.quick_tools_next_row_id),
                         _ => self.selected == transfer.token,
                     }
             })
@@ -709,6 +729,8 @@ impl Editor {
         let source_inputs = transfer.inputs.clone();
         let focused = transfer.focused;
         let kind = transfer.kind;
+        let quick_tools_rows = transfer.quick_tools_rows.clone();
+        let quick_tools_next_row_id = transfer.quick_tools_next_row_id;
         let offset = transfer.source_offset;
         let (_, prepared) = self
             .recent_notes_transfer
@@ -717,7 +739,7 @@ impl Editor {
             .filter(|(mount, _)| mount.matches(destination) && self.mount_is_current(mount))
             .ok_or_else(|| "The prepared Dashboard properties window changed.".to_owned())?;
         let destination_inputs = transfer_fields(&source_inputs, prepared, cx)?;
-        self.install_property_transfer(token, kind, destination_inputs, focused, window, cx)?;
+        self.install_property_transfer(token, kind, destination_inputs, quick_tools_rows, quick_tools_next_row_id, focused, window, cx)?;
         // The interim destination can prepaint before the inputs have been mounted and
         // clamp the source handle against its shorter body. Install a fresh handle
         // only with the settled fields, so prepaint clamps against the full body.
@@ -749,6 +771,8 @@ impl Editor {
         let inputs = transfer.inputs.clone();
         let focused = transfer.focused;
         let kind = transfer.kind;
+        let quick_tools_rows = transfer.quick_tools_rows.clone();
+        let quick_tools_next_row_id = transfer.quick_tools_next_row_id;
         let source_scroll = transfer.source_scroll.clone();
         let source_offset = transfer.source_offset;
         let current = match kind {
@@ -765,6 +789,8 @@ impl Editor {
                 .map(|fields| fields.inputs.to_vec()),
             PropertyKind::Timers => self.timers_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| vec![fields.input.clone()]),
+            PropertyKind::QuickTools => self.quick_tools_fields.as_ref().filter(|fields| Some(fields.token) == token)
+                .map(|fields| fields.inputs()),
         };
         if let Some(current) = current.filter(|current| *current != inputs) {
             let prepared = current.iter().zip(&inputs).map(|(source, target)| {
@@ -773,7 +799,7 @@ impl Editor {
             }).collect::<Result<_, _>>()?;
             transfer_fields(&current, prepared, cx)?;
         }
-        self.install_property_transfer(token, kind, inputs, focused, window, cx)?;
+        self.install_property_transfer(token, kind, inputs, quick_tools_rows, quick_tools_next_row_id, focused, window, cx)?;
         self.body_scroll = source_scroll;
         self.body_scroll.set_offset(source_offset);
         Ok(())
@@ -784,6 +810,8 @@ impl Editor {
         token: Option<SlotToken>,
         kind: PropertyKind,
         fields: Vec<Entity<InputState>>,
+        quick_tools_rows: Option<Vec<u64>>,
+        quick_tools_next_row_id: Option<u64>,
         focused: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -850,6 +878,14 @@ impl Editor {
                     .ok_or_else(|| "The prepared Timers count changed.".to_owned())?;
                 self.install_timers_fields(token, input, window, cx);
             }
+            PropertyKind::QuickTools => {
+                let token = slot()?;
+                self.quick_tools_config(token).and_then(Result::ok)
+                    .ok_or_else(|| "The selected Quick Tools slot changed.".to_owned())?;
+                let row_ids = quick_tools_rows.ok_or_else(|| "The prepared Quick Tools row identities changed.".to_owned())?;
+                let next_row_id = quick_tools_next_row_id.ok_or_else(|| "The prepared Quick Tools row identity changed.".to_owned())?;
+                self.install_quick_tools_transfer(token, row_ids, next_row_id, fields, window, cx)?;
+            }
         }
         if let Some(focus) = focus {
             focus.focus(window, cx);
@@ -891,6 +927,7 @@ impl Editor {
             || self.recent_commands_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.timers_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.clipboard_snippets_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
+            || self.quick_tools_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
         {
             return Ok(true);
         }

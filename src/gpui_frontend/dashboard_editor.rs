@@ -7,6 +7,7 @@ use multi_launcher::dashboard::placement::{Placement, PlacementOutcome, SplitDir
 use multi_launcher::dashboard::widgets::WidgetRegistry;
 use multi_launcher::plugin::Plugin;
 mod recent_notes_properties;
+mod quick_tools_properties;
 mod recent_commands_properties;
 mod pinned_commands_properties;
 mod placement_fields;
@@ -309,6 +310,10 @@ pub(super) struct Editor {
     painted: Option<PaintedDraft>,
     selected: Option<SlotToken>,
     recent_notes_fields: Option<recent_notes_properties::Fields>,
+    quick_tools_fields: Option<quick_tools_properties::Fields>,
+    quick_tools_generation: u64,
+    quick_tools_focused: Option<usize>,
+    quick_tools_pointer_focus: Option<Option<usize>>,
     recent_commands_fields: Option<recent_commands_properties::Fields>,
     pinned_commands: pinned_commands_properties::State,
     recent_commands_count_focused: bool,
@@ -392,6 +397,10 @@ impl Editor {
             painted: None,
             selected: None,
             recent_notes_fields: None,
+            quick_tools_fields: None,
+            quick_tools_generation: 0,
+            quick_tools_focused: None,
+            quick_tools_pointer_focus: None,
             recent_commands_fields: None,
             pinned_commands: pinned_commands_properties::State::default(),
             recent_commands_count_focused: false,
@@ -489,14 +498,15 @@ impl Editor {
     fn effective_dirty(&self, cx: &App) -> bool {
         self.dirty || self.slot_label_pending(cx) || self.placement_fields_pending(cx) || self.todo_query_pending(cx)
             || self.recent_commands_count_pending(cx) || self.timers_count_pending(cx)
-            || self.clipboard_snippets_pending(cx)
+            || self.clipboard_snippets_pending(cx) || self.quick_tools_pending(cx)
     }
 
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
         self.rehosting || self.busy
             || (self.open && (self.effective_dirty(cx) || self.unverified
                 || self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx)
-                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.clipboard_snippets_composing(cx)))
+                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx)
+                || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx)))
     }
     pub(super) fn revoke(&mut self) {
         self.preview_pointer = None;
@@ -587,6 +597,11 @@ impl Editor {
             cx.notify();
             return false;
         }
+        if self.quick_tools_composing(cx) {
+            self.status = Some("Finish composing the Quick Tools query before changing windows.".into());
+            cx.notify();
+            return false;
+        }
         let Some(authority) = self.host_authority(cx) else {
             return false;
         };
@@ -619,6 +634,8 @@ impl Editor {
             .unwrap_or_else(|| self.timers_count_focus(window, cx));
         self.clipboard_snippets_focused = self.clipboard_snippets_pointer_focus.take()
             .unwrap_or_else(|| self.focused_clipboard_snippets_field(window, cx));
+        self.quick_tools_focused = self.quick_tools_pointer_focus.take()
+            .unwrap_or_else(|| self.quick_tools_focused_field(window, cx));
         self.transfer_source = Some(authority);
         self.preview_pointer = None;
         self.rehosting = true;
@@ -773,6 +790,9 @@ impl Editor {
                         view.recent_commands_fields = None;
                         view.timers_fields = None;
                         view.clipboard_snippets_fields = None;
+                        view.quick_tools_fields = None;
+                        view.quick_tools_focused = None;
+                        view.quick_tools_pointer_focus = None;
                         view.pinned_commands.reset_rows();
                         view.swap = None;
                         view.dirty = false;
@@ -799,14 +819,15 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.clipboard_snippets_composing(cx) {
+        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before reloading.".into());
             cx.notify();
             return;
         }
         if !self.effective_dirty(cx) || (self.unverified && !self.todo_query_pending(cx)
             && !self.recent_commands_count_pending(cx) && !self.slot_label_pending(cx)
-            && !self.placement_fields_pending(cx) && !self.timers_count_pending(cx) && !self.clipboard_snippets_pending(cx)) {
+            && !self.placement_fields_pending(cx) && !self.timers_count_pending(cx)
+            && !self.clipboard_snippets_pending(cx) && !self.quick_tools_pending(cx)) {
             self.load(window, cx);
             return;
         }
@@ -816,6 +837,7 @@ impl Editor {
         let count = self.recent_commands_count_receipt(cx);
         let timers = self.timers_count_receipt(cx);
         let clipboard_snippets = self.clipboard_snippets_receipt(cx);
+        let quick_tools = self.quick_tools_receipt(cx);
         let labels = self.slot_label_receipt(cx);
         let placement = self.placement_fields_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
@@ -828,6 +850,7 @@ impl Editor {
             let count = count.clone();
             let timers = timers.clone();
             let clipboard_snippets = clipboard_snippets.clone();
+            let quick_tools = quick_tools.clone();
             let labels = labels.clone();
             let placement = placement.clone();
             alert
@@ -849,6 +872,8 @@ impl Editor {
                             || view.timers_count_receipt(cx) != timers
                             || view.clipboard_snippets_composing(cx)
                             || view.clipboard_snippets_receipt(cx) != clipboard_snippets
+                            || view.quick_tools_composing(cx)
+                            || view.quick_tools_receipt(cx) != quick_tools
                             || view.slot_label_composing(cx)
                             || view.slot_label_receipt(cx) != labels
                             || view.placement_fields_composing(cx)
@@ -1088,7 +1113,7 @@ impl Editor {
                 }) {
                     return;
                 }
-                if view.recent_notes_tag_is_composing(window, cx) {
+                if view.recent_notes_tag_is_composing(window, cx) || view.quick_tools_composing(cx) {
                     view.status = Some("Finish composing the Dashboard property before closing.".into());
                     cx.notify();
                 } else if window.is_window_active() && authority.owns(view, window) {
@@ -1110,7 +1135,7 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.clipboard_snippets_composing(cx) {
+        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before closing.".into());
             cx.notify();
             return;
@@ -1125,6 +1150,7 @@ impl Editor {
         let count = self.recent_commands_count_receipt(cx);
         let timers = self.timers_count_receipt(cx);
         let clipboard_snippets = self.clipboard_snippets_receipt(cx);
+        let quick_tools = self.quick_tools_receipt(cx);
         let labels = self.slot_label_receipt(cx);
         let placement = self.placement_fields_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
@@ -1137,6 +1163,7 @@ impl Editor {
             let count = count.clone();
             let timers = timers.clone();
             let clipboard_snippets = clipboard_snippets.clone();
+            let quick_tools = quick_tools.clone();
             let labels = labels.clone();
             let placement = placement.clone();
             alert
@@ -1156,6 +1183,8 @@ impl Editor {
                             || view.timers_count_receipt(cx) != timers
                             || view.clipboard_snippets_composing(cx)
                             || view.clipboard_snippets_receipt(cx) != clipboard_snippets
+                            || view.quick_tools_composing(cx)
+                            || view.quick_tools_receipt(cx) != quick_tools
                             || view.slot_label_composing(cx)
                             || view.slot_label_receipt(cx) != labels
                             || view.placement_fields_composing(cx)
@@ -1251,7 +1280,7 @@ impl Editor {
     }
 
     fn settle_layout_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.recent_notes_tag_is_composing(window, cx) || self.todo_has_composition(cx) {
+        if self.recent_notes_tag_is_composing(window, cx) || self.todo_has_composition(cx) || self.quick_tools_composing(cx) {
             self.status = Some("Finish composing the Properties field before changing the layout.".into());
             cx.notify();
             return false;
@@ -1265,6 +1294,7 @@ impl Editor {
     fn settle_property_counts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.settle_recent_commands_count(window, cx) && self.settle_timers_count(window, cx)
             && self.settle_clipboard_snippets_fields(window, cx)
+            && self.settle_quick_tools_fields(window, cx)
     }
 
     fn commit_placement(
@@ -1295,7 +1325,8 @@ impl Editor {
         {
             return;
         }
-        if !self.settle_slot_labels(window, cx) || !self.settle_placement_fields(window, cx) {
+        if !self.settle_slot_labels(window, cx) || !self.settle_placement_fields(window, cx)
+            || !self.settle_todo_query(window, cx) || !self.settle_property_counts(window, cx) {
             return;
         }
         let weak = cx.entity().downgrade();
@@ -1350,6 +1381,7 @@ impl Editor {
                                     view.recent_commands_fields = None;
                                     view.timers_fields = None;
                         view.clipboard_snippets_fields = None;
+                                    view.quick_tools_fields = None;
                                     view.pinned_commands.selection_changed();
                                 }
                                 if view.swap == Some(token) { view.swap = None; }
@@ -1571,8 +1603,14 @@ impl Editor {
             self.preview_pointer = None;
             if self.selected != Some(token) {
                 self.pinned_commands.selection_changed();
+                self.recent_notes_tag_focused = false;
+                self.quick_tools_focused = None;
             }
             self.selected = Some(token);
+            if self.quick_tools_fields.as_ref().is_some_and(|fields| fields.token != token) {
+                self.quick_tools_fields = None;
+                self.quick_tools_focused = None;
+            }
             self.schedule_recent_notes_fields(window, cx);
             self.schedule_pinned_commands_activation(window, cx);
             cx.notify();
@@ -1793,6 +1831,8 @@ impl Editor {
             self.recent_commands_fields = None;
             self.timers_fields = None;
             self.clipboard_snippets_fields = None;
+            self.quick_tools_fields = None;
+            self.quick_tools_focused = None;
             self.pinned_commands.selection_changed();
             self.schedule_recent_notes_fields(window, cx);
             self.schedule_pinned_commands_activation(window, cx);
@@ -1803,6 +1843,7 @@ impl Editor {
         let editor = cx.weak_entity();
         Some(match slot.widget.as_str() {
             "recent_notes" => recent_notes_properties::Properties { editor, disabled }.into_any_element(),
+            "quick_tools" => quick_tools_properties::Properties { editor, disabled }.into_any_element(),
             "todo" => todo_properties::Properties { editor, disabled }.into_any_element(),
             "recent_commands" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "timers" => timers_properties::Properties { editor, disabled }.into_any_element(),
@@ -2064,6 +2105,7 @@ impl Editor {
                     view.recent_commands_pointer_focus = Some(view.recent_commands_count_focus(window, cx));
                     view.timers_pointer_focus = Some(view.timers_count_focus(window, cx));
                     view.clipboard_snippets_pointer_focus = Some(view.focused_clipboard_snippets_field(window, cx));
+                    view.quick_tools_pointer_focus = Some(view.quick_tools_focused_field(window, cx));
                 }
             }))
             .child(Button::new("dashboard-editor-host").small().h(px(28.0))
@@ -2080,6 +2122,7 @@ impl Editor {
                         view.recent_commands_pointer_focus = None;
                         view.timers_pointer_focus = None;
                         view.clipboard_snippets_pointer_focus = None;
+                        view.quick_tools_pointer_focus = None;
                     }
                     view.request_rehost(previous_focus, window, cx);
                 })))
@@ -2369,6 +2412,11 @@ impl Render for Editor {
             panel = panel.child(divider())
                 .child(self.slot_list(slots, &draft.problem_tokens(), disabled, cx)
                     .when(attached, |list| list.flex_shrink_0()));
+            if let Some(slot) = slots.iter().find(|slot| Some(slot.token) == self.selected)
+                && slot.widget == "quick_tools"
+            {
+                self.sync_quick_tools_fields(slot.token, window, cx);
+            }
             if let Some(slot) = slots.iter().find(|slot| Some(slot.token) == self.selected)
                 && let Some(properties) = self.selected_properties(slot, disabled, cx)
             {

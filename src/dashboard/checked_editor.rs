@@ -6,7 +6,7 @@ use super::placement::{
 };
 use super::widgets::{
     NoteOpenMode, PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig,
-    TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetRegistry,
+    QuickToolEntry, QuickToolsConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetRegistry,
 };
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
 use serde_json::value::{RawValue, to_raw_value};
@@ -136,6 +136,16 @@ fn unique_object(bytes: &[u8]) -> anyhow::Result<RawObject> {
     Ok(serde_json::from_slice::<Unique>(bytes)?.0)
 }
 
+fn quick_tools_raw_queries(
+    settings: &RawObject,
+    config: &QuickToolsConfig,
+) -> anyhow::Result<Vec<Box<RawValue>>> {
+    match settings.get("queries") {
+        Some(raw) => Ok(serde_json::from_str(raw.get())?),
+        None => Ok(config.queries.iter().map(to_raw_value).collect::<Result<_, _>>()?),
+    }
+}
+
 fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -243,6 +253,19 @@ pub enum RecentNotesProperty {
 
 pub enum RecentCommandsProperty {
     Count(usize),
+    Reset,
+}
+
+#[derive(Clone)]
+pub enum QuickToolsProperty {
+    PreferredColumns(usize),
+    VisibleRows(usize),
+    ReplaceQuery { index: usize, expected: QuickToolEntry, query: String },
+    SetAutoSubmit { index: usize, expected: QuickToolEntry, auto_submit: bool },
+    MoveUp { index: usize, expected: QuickToolEntry },
+    MoveDown { index: usize, expected: QuickToolEntry },
+    Remove { index: usize, expected: QuickToolEntry },
+    Add,
     Reset,
 }
 
@@ -490,6 +513,142 @@ impl DashboardDraft {
             return Ok(false);
         }
         slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    /// Apply a checked Quick Tools edit to the exact selected draft slot.
+    /// Row operations also carry the complete expected entry so duplicate query
+    /// values remain independently addressable and stale reorder callbacks fail.
+    pub fn set_quick_tools_property(
+        &mut self,
+        token: SlotToken,
+        expected: &SlotConfig,
+        property: QuickToolsProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "quick_tools", "Quick Tools slot changed");
+
+        if matches!(&property, QuickToolsProperty::Reset) {
+            let updated = to_raw_value(&QuickToolsConfig::default())?;
+            let settings = serde_json::from_str(updated.get())?;
+            if slot.slot.settings == settings {
+                return Ok(false);
+            }
+            slot.slot.settings = settings;
+            slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+            self.slots_changed = true;
+            return Ok(true);
+        }
+
+        let raw_value = slot.raw.get("settings", 6);
+        let mut settings = match raw_value {
+            None => RawObject::new(),
+            Some(value) if value.get().trim() == "null" => RawObject::new(),
+            Some(value) => unique_object(value.get().as_bytes())?,
+        };
+        let config = if slot.slot.settings.is_null() {
+            QuickToolsConfig::default()
+        } else {
+            serde_json::from_value::<QuickToolsConfig>(slot.slot.settings.clone())?
+        };
+
+        match property {
+            QuickToolsProperty::PreferredColumns(columns) => {
+                anyhow::ensure!((1..=8).contains(&columns), "Preferred columns must be between 1 and 8.");
+                if config.preferred_columns == columns {
+                    return Ok(false);
+                }
+                settings.insert("preferred_columns".into(), to_raw_value(&columns)?);
+            }
+            QuickToolsProperty::VisibleRows(rows) => {
+                anyhow::ensure!((1..=12).contains(&rows), "Visible rows must be between 1 and 12.");
+                if config.visible_rows == rows {
+                    return Ok(false);
+                }
+                settings.insert("visible_rows".into(), to_raw_value(&rows)?);
+            }
+            QuickToolsProperty::ReplaceQuery { index, expected, query } => {
+                let entry = config.queries.get(index)
+                    .filter(|entry| **entry == expected)
+                    .ok_or_else(|| anyhow::anyhow!("Quick Tools row changed"))?;
+                if entry.query == query {
+                    return Ok(false);
+                }
+                let mut queries = quick_tools_raw_queries(&settings, &config)?;
+                anyhow::ensure!(queries.len() == config.queries.len(), "Quick Tools rows changed");
+                let raw = queries.get(index).ok_or_else(|| anyhow::anyhow!("Quick Tools row changed"))?;
+                let updated = if raw.get().trim_start().starts_with('"') {
+                    to_raw_value(&query)?
+                } else {
+                    let mut row = unique_object(raw.get().as_bytes())?;
+                    row.insert("query".into(), to_raw_value(&query)?);
+                    to_raw_value(&row)?
+                };
+                queries[index] = updated;
+                settings.insert("queries".into(), to_raw_value(&queries)?);
+            }
+            QuickToolsProperty::SetAutoSubmit { index, expected, auto_submit } => {
+                let entry = config.queries.get(index)
+                    .filter(|entry| **entry == expected)
+                    .ok_or_else(|| anyhow::anyhow!("Quick Tools row changed"))?;
+                if entry.auto_submit == auto_submit {
+                    return Ok(false);
+                }
+                let mut queries = quick_tools_raw_queries(&settings, &config)?;
+                anyhow::ensure!(queries.len() == config.queries.len(), "Quick Tools rows changed");
+                let raw = queries.get(index).ok_or_else(|| anyhow::anyhow!("Quick Tools row changed"))?;
+                let updated = if raw.get().trim_start().starts_with('"') {
+                    to_raw_value(&QuickToolEntry { query: entry.query.clone(), auto_submit })?
+                } else {
+                    let mut row = unique_object(raw.get().as_bytes())?;
+                    row.insert("auto_submit".into(), to_raw_value(&auto_submit)?);
+                    to_raw_value(&row)?
+                };
+                queries[index] = updated;
+                settings.insert("queries".into(), to_raw_value(&queries)?);
+            }
+            QuickToolsProperty::MoveUp { index, expected } => {
+                anyhow::ensure!(index > 0 && config.queries.get(index) == Some(&expected), "Quick Tools row changed");
+                let mut queries = quick_tools_raw_queries(&settings, &config)?;
+                anyhow::ensure!(queries.len() == config.queries.len(), "Quick Tools rows changed");
+                queries.swap(index, index - 1);
+                settings.insert("queries".into(), to_raw_value(&queries)?);
+            }
+            QuickToolsProperty::MoveDown { index, expected } => {
+                anyhow::ensure!(index + 1 < config.queries.len() && config.queries.get(index) == Some(&expected), "Quick Tools row changed");
+                let mut queries = quick_tools_raw_queries(&settings, &config)?;
+                anyhow::ensure!(queries.len() == config.queries.len(), "Quick Tools rows changed");
+                queries.swap(index, index + 1);
+                settings.insert("queries".into(), to_raw_value(&queries)?);
+            }
+            QuickToolsProperty::Remove { index, expected } => {
+                anyhow::ensure!(config.queries.get(index) == Some(&expected), "Quick Tools row changed");
+                let mut queries = quick_tools_raw_queries(&settings, &config)?;
+                anyhow::ensure!(queries.len() == config.queries.len(), "Quick Tools rows changed");
+                queries.remove(index);
+                settings.insert("queries".into(), to_raw_value(&queries)?);
+            }
+            QuickToolsProperty::Add => {
+                let mut queries = quick_tools_raw_queries(&settings, &config)?;
+                anyhow::ensure!(queries.len() == config.queries.len(), "Quick Tools rows changed");
+                queries.push(to_raw_value(&QuickToolEntry { query: String::new(), auto_submit: false })?);
+                settings.insert("queries".into(), to_raw_value(&queries)?);
+            }
+            QuickToolsProperty::Reset => unreachable!(),
+        }
+
+        let updated = to_raw_value(&settings)?;
+        let parsed = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == parsed {
+            return Ok(false);
+        }
+        slot.slot.settings = parsed;
         slot.raw.set("settings", 6, Some(updated), &slot_defaults());
         self.slots_changed = true;
         Ok(true)
@@ -1309,7 +1468,7 @@ impl DashboardDraft {
 mod tests {
     use super::{DashboardDraft, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
     use super::DashboardPlacementProblem;
-    use super::{ClipboardSnippetsProperty, TimersProperty};
+    use super::{ClipboardSnippetsProperty, QuickToolsProperty, TimersProperty};
 
     #[test]
     fn dashboard_clipboard_snippets_materializes_and_preserves_exact_settings() {
@@ -1392,6 +1551,154 @@ mod tests {
         assert_eq!(draft.slots()[2].slot.settings, serde_json::json!({"count":5,"show_completed_recently":true}));
         assert_eq!(draft.slots()[0].slot, sibling);
         draft.save(|| true).unwrap();
+    }
+
+    #[test]
+    fn dashboard_quick_tools_properties_keep_defaults_legacy_rows_and_opaque_settings() {
+        use QuickToolsProperty as Prop;
+        use crate::dashboard::widgets::{QuickToolEntry, QuickToolsConfig};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let source = br#"{"opaque":{"keep":true},"slots":[{"widget":"quick_tools","row":0,"col":0},{"widget":"quick_tools","row":1,"col":0,"settings":{"queries":["duplicate",{"query":"duplicate","auto_submit":true},""],"preferred_columns":3,"visible_rows":2,"opaque":[1,2]}},{"widget":"timers","row":2,"col":0,"settings":{"count":7,"keep":"sibling"}}]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+
+        let default_token = draft.slots()[0].token;
+        let default_slot = draft.slots()[0].slot.clone();
+        let default_config = QuickToolsConfig::default();
+        assert!(default_slot.settings.is_null());
+        assert!(!draft.set_quick_tools_property(default_token, &default_slot, Prop::PreferredColumns(default_config.preferred_columns)).unwrap());
+        assert!(draft.slots()[0].slot.settings.is_null());
+        assert!(draft.set_quick_tools_property(default_token, &default_slot, Prop::PreferredColumns(0)).is_err());
+        assert!(draft.set_quick_tools_property(default_token, &default_slot, Prop::VisibleRows(13)).is_err());
+        assert!(draft.set_quick_tools_property(default_token, &default_slot, Prop::PreferredColumns(8)).unwrap());
+        assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"preferred_columns":8}));
+        let stale_slot = default_slot;
+        assert!(draft.set_quick_tools_property(default_token, &stale_slot, Prop::VisibleRows(4)).is_err());
+
+        let token = draft.slots()[1].token;
+        let expected = draft.slots()[1].slot.clone();
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::PreferredColumns(4)).unwrap());
+        let expected = draft.slots()[1].slot.clone();
+        assert!(expected.settings["queries"][0].is_string());
+        assert_eq!(expected.settings["queries"][2], "");
+        let config: QuickToolsConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert_eq!(config.queries[0], QuickToolEntry { query: "duplicate".into(), auto_submit: false });
+        assert_eq!(config.queries[1], QuickToolEntry { query: "duplicate".into(), auto_submit: true });
+        assert_eq!(config.queries[2], QuickToolEntry { query: String::new(), auto_submit: false });
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::MoveDown {
+            index: 0,
+            expected: config.queries[1].clone(),
+        }).is_err());
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::MoveDown {
+            index: 0,
+            expected: config.queries[0].clone(),
+        }).unwrap());
+        let expected = draft.slots()[1].slot.clone();
+        let config: QuickToolsConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::ReplaceQuery {
+            index: 0,
+            expected: config.queries[0].clone(),
+            query: "moved duplicate".into(),
+        }).unwrap());
+        let expected = draft.slots()[1].slot.clone();
+        let config: QuickToolsConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert_eq!(config.queries[0].query, "moved duplicate");
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::Remove {
+            index: 1,
+            expected: config.queries[1].clone(),
+        }).unwrap());
+        let expected = draft.slots()[1].slot.clone();
+        let config: QuickToolsConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::SetAutoSubmit {
+            index: 0,
+            expected: config.queries[0].clone(),
+            auto_submit: false,
+        }).unwrap());
+        let expected = draft.slots()[1].slot.clone();
+        let config: QuickToolsConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert_eq!(config.queries[0].auto_submit, false);
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::Add).unwrap());
+        let expected = draft.slots()[1].slot.clone();
+        let config: QuickToolsConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert_eq!(config.queries.last().unwrap(), &QuickToolEntry { query: String::new(), auto_submit: false });
+        assert_eq!(draft.slots()[2].slot.settings["keep"], "sibling");
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::Reset).unwrap());
+        let reset: QuickToolsConfig = serde_json::from_value(draft.slots()[1].slot.settings.clone()).unwrap();
+        assert_eq!(reset, QuickToolsConfig::default());
+        assert_eq!(draft.slots()[1].slot.settings, serde_json::to_value(QuickToolsConfig::default()).unwrap());
+        draft.save(|| true).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["opaque"], serde_json::json!({"keep": true}));
+        assert_eq!(saved["slots"][2]["settings"]["keep"], "sibling");
+    }
+
+    #[test]
+    fn dashboard_quick_tools_reset_recovers_invalid_selected_settings() {
+        use QuickToolsProperty as Prop;
+        use crate::dashboard::widgets::QuickToolsConfig;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let source = br#"{"slots":[{"widget":"quick_tools","row":0,"col":0,"settings":[1,2]},{"widget":"timers","row":1,"col":0,"settings":{"keep":true}}]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let expected = draft.slots()[0].slot.clone();
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::PreferredColumns(4)).is_err());
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::Reset).unwrap());
+        assert_eq!(draft.slots()[0].slot.settings, serde_json::to_value(QuickToolsConfig::default()).unwrap());
+        assert_eq!(draft.slots()[1].slot.settings, serde_json::json!({"keep": true}));
+        draft.save(|| true).unwrap();
+    }
+
+    #[test]
+    fn dashboard_quick_tools_row_edits_preserve_opaque_and_legacy_rows() {
+        use QuickToolsProperty as Prop;
+        use crate::dashboard::widgets::{QuickToolEntry, QuickToolsConfig};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let source = br#"{"slots":[{"widget":"quick_tools","row":0,"col":0,"settings":{"queries":[{"query":"move me","auto_submit":false,"opaque_row":{"keep":[1,2]}},"legacy untouched",{"query":"last","vendor":"kept"}]}}]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let expected = draft.slots()[0].slot.clone();
+        let config: QuickToolsConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::MoveDown {
+            index: 0,
+            expected: config.queries[0].clone(),
+        }).unwrap());
+        let expected = draft.slots()[0].slot.clone();
+        assert_eq!(expected.settings["queries"][0], "legacy untouched");
+        assert_eq!(expected.settings["queries"][1]["opaque_row"], serde_json::json!({"keep": [1, 2]}));
+        assert_eq!(expected.settings["queries"][2]["vendor"], "kept");
+        let config: QuickToolsConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::ReplaceQuery {
+            index: 1,
+            expected: config.queries[1].clone(),
+            query: "edited".into(),
+        }).unwrap());
+        let expected = draft.slots()[0].slot.clone();
+        assert_eq!(expected.settings["queries"][0], "legacy untouched");
+        assert_eq!(expected.settings["queries"][1]["query"], "edited");
+        assert_eq!(expected.settings["queries"][1]["opaque_row"], serde_json::json!({"keep": [1, 2]}));
+        let config: QuickToolsConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::SetAutoSubmit {
+            index: 1,
+            expected: config.queries[1].clone(),
+            auto_submit: true,
+        }).unwrap());
+        let expected = draft.slots()[0].slot.clone();
+        assert_eq!(expected.settings["queries"][0], "legacy untouched");
+        assert_eq!(expected.settings["queries"][1]["auto_submit"], true);
+        assert_eq!(expected.settings["queries"][1]["opaque_row"], serde_json::json!({"keep": [1, 2]}));
+        draft.save(|| true).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["slots"][0]["settings"]["queries"][0], "legacy untouched");
+        assert_eq!(saved["slots"][0]["settings"]["queries"][1]["opaque_row"], serde_json::json!({"keep": [1, 2]}));
     }
 
     #[test]
