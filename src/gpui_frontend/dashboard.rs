@@ -1180,7 +1180,7 @@ impl RootWindow {
                     let viewport = command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_pinned_commands_tile(
                             slot, config, generation, epoch, revision, snapshot.pinned_favorites.as_ref(),
-                            slot_index, jump.clone(), cx,
+                            jump.clone(), cx,
                         ));
                     card = card.child(viewport);
                 }
@@ -1229,7 +1229,7 @@ impl RootWindow {
                             }
                         }));
                     let new_timer = self.wrap_dashboard_jump_new_timer(
-                        new_timer, &slot.identity, slot_index, jump.clone(), cx,
+                        new_timer, &slot.identity, jump.clone(), cx,
                     );
                     card = card.child(div().flex().items_center().gap_2()
                         .child(Label::new(heading).text_size(px(metrics.heading_text_size)))
@@ -1315,7 +1315,7 @@ impl RootWindow {
                         .max_h(px(scroll_height));
                     for (tool_row_index, chunk) in actions.chunks(per_row).enumerate() {
                         let mut tool_row = div().flex().flex_shrink_0().gap_x(px(spacing)).w_full();
-                        for tool in chunk {
+                        for (column, tool) in chunk.iter().enumerate() {
                             let identity = slot.identity.clone();
                             let generation = snapshot.generation;
                             let index = tool.index;
@@ -1358,9 +1358,7 @@ impl RootWindow {
                             self.dashboard_ui.focuses.insert(focus_key, entry);
                             let action = tool.action.action.clone();
                             let label = action.label.clone();
-                            tool_row =
-                                tool_row.child(
-                                    Button::new(SharedString::from(format!(
+                            let button = Button::new(SharedString::from(format!(
                                         "dashboard-tool-{slot_index}-{index}-{occurrence}"
                                     )))
                                     .label(label.clone())
@@ -1396,8 +1394,20 @@ impl RootWindow {
                                                 outcome, permit, window, cx,
                                             );
                                         }
-                                    })),
-                                );
+                                    }));
+                            let button = self.wrap_dashboard_jump_quick_tool(
+                                button,
+                                &slot.identity,
+                                generation,
+                                epoch,
+                                revision,
+                                tool,
+                                tool_row_index * per_row + column,
+                                &focus,
+                                jump.clone(),
+                                cx,
+                            );
+                            tool_row = tool_row.child(button);
                         }
                         tools = tools.child(tool_row);
                     }
@@ -1629,6 +1639,34 @@ mod tests {
             first.index,
             1,
             &first.action.action
+        ));
+        let second = &actions[1];
+        assert!(matching_tool(
+            &snapshot,
+            4,
+            &identity,
+            second.index,
+            second.occurrence,
+            &second.action.action,
+        ));
+        assert!(!matching_tool(
+            &snapshot,
+            5,
+            &identity,
+            second.index,
+            second.occurrence,
+            &second.action.action,
+        ));
+        assert!(!matching_tool(
+            &snapshot,
+            4,
+            &identity,
+            second.index,
+            second.occurrence,
+            &multi_launcher::actions::Action {
+                args: Some("stale occurrence payload".into()),
+                ..second.action.action.clone()
+            },
         ));
         let auto = multi_launcher::dashboard::QuickToolEntry {
             query: "danger".into(),
