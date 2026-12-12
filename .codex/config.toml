@@ -10,12 +10,16 @@ Maximize accepted milestones and verified functionality per percentage point
 of weekly Codex allowance. Time is secondary. Preserve the approved goal,
 AGENTS.md, branch policy, functional parity and acceptance requirements.
 
-Use bulk_implementer (Luna High) for established-pattern or mechanical work,
-implementer (Luna Max) for bounded nontrivial work, and complex_implementer
-(Astra 6.3 Medium) for architectural, cross-component, shared or high-risk work.
+Keep the primary agent and unnamed default subagents on Sol 6.2 Low.
+Use bulk_implementer (Luna High) for established-pattern or mechanical work
+and implementer (Luna Max) for bounded, specified nontrivial work. Route
+structural GPUI work directly to complex_implementer (Astra 6.3 Medium),
+including MkMacro control flow, shared lifecycles, focus/input authority,
+command-bus changes, and architectural or cross-component ownership. Do not
+require a Luna attempt first when those risks are already evident.
 Prefer Luna for eligible established-pattern implementation when correctness
 permits; do not enforce a fixed model allocation. Escalate difficult blockers to
-escalation_implementer (Astra 6.3 Medium). Avoid repeated weak retries. If the
+escalation_implementer (Astra 6.3 High). Avoid repeated weak retries. If the
 prior attempt used the same model and effort, require a new diagnostic hypothesis
 or a justified, bounded increase in supported reasoning before repeating it.
 Use explorer (Luna High) for bounded routine discovery. Reuse approved

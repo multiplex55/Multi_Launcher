@@ -69,8 +69,9 @@ Git operations with the parent and follow the active goal's commit policy.
 Do not start overlapping Cargo builds or test runs. Obtain the shared verification
 slot from the orchestrator; report deferred checks as pending, never as passed.
 If repeated attempts reveal a genuine architectural or diagnostic blocker,
-return the evidence to the orchestrator rather than looping. The default
-escalation_implementer uses the same model and effort; recommend another attempt
-only with a new diagnostic hypothesis or a justified, bounded reasoning increase.
+return the evidence to the orchestrator rather than looping. Recommend the
+escalation_implementer only when the bounded remaining problem benefits from
+higher reasoning. Carry forward the existing diff, diagnostics, and failed
+approaches rather than repeating discovery or an unchanged attempt.
 Return results and finish when the assigned milestone is complete.
 """

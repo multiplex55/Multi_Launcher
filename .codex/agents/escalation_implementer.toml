@@ -1,9 +1,9 @@
 name = "escalation_implementer"
-description = "Astra 6.3 Medium escalation worker for bounded difficult debugging or architectural blockers, using prior evidence to avoid repeated failed work."
+description = "Astra 6.3 High escalation worker for bounded difficult debugging or architectural blockers, using prior evidence to avoid repeated failed work."
 
 
 model = "gpt-6.3-astra"
-model_reasoning_effort = "medium"
+model_reasoning_effort = "high"
 # Previous primary implementation configuration:
 #model = "gpt-6-luna"
 #model_reasoning_effort = "max"
