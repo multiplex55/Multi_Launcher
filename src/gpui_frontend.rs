@@ -2815,7 +2815,6 @@ struct RootWindow {
     legacy_macro_run: legacy_macros::NamedRun,
     legacy_macros_pinned: bool,
     legacy_macros_pin_focus: FocusHandle,
-    mkmacro_store: Option<Arc<multi_launcher::mkmacro::MkMacroStore>>,
     mkmacro_playback: mkmacro::playback::Owner,
     folder_size_view: Option<Entity<folder_size::FolderSizeView>>,
     markdown_studio: Option<Entity<markdown_studio::Studio>>,
@@ -11001,6 +11000,9 @@ impl RootWindow {
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
         self.tempfile_search.retire();
         self.tempfile_clear.retire();
+        if self.prepare_named_mkmacro_search(&query, scroll_to_search, cx) {
+            return false;
+        }
         if query.trim().is_empty() {
             self.publish_launcher_provider_results(query, Vec::new(), scroll_to_search);
             return true;
@@ -11194,7 +11196,7 @@ impl RootWindow {
                 } else if provider == "macros" {
                     self.legacy_macro_row_is_current(&query, action)
                 } else if provider == "mkmacro" {
-                    mkmacro::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                    self.mkmacro_row_is_current(&query, action)
                 } else if provider == "file_search" {
                     is_file_search_opener(&query, action) || file_search::typed_action_matches(&query, action)
                 } else {
@@ -12577,9 +12579,8 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "mkmacro") {
-            if mkmacro::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
-                self.open_mkmacro(window, cx);
-            }
+            self.activate_mkmacro_result(query, result.action, generation, index,
+                search_command_epoch, source, window, cx);
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "file_search") {
@@ -16778,6 +16779,8 @@ impl Render for RootWindow {
             .children(self.legacy_macro_run.status_element(
                 self.search_command_epoch, self.launcher_results.query.as_str(), metrics.small_text_size,
             ).map(|status| inset_dashboard_search_status(status)))
+            .children(self.named_mkmacro_status(metrics.small_text_size, cx)
+                .map(|status| inset_dashboard_search_status(status)))
             .children(self.tempfile_search.diagnostic().map(|error| {
                 inset_dashboard_search_status(
                     Label::new(error.clone())
@@ -19679,6 +19682,7 @@ pub(crate) fn run_foundation_window(
     let mut launcher_search_catalog =
         LauncherSearchCatalog::new(search_startup, enabled_plugins.as_ref());
     launcher_search_catalog.providers.install_legacy_macro_source(&app_data_root.path().join(multi_launcher::plugins::macros::MACROS_FILE));
+    launcher_search_catalog.providers.mkmacro.configure(startup_settings.plugin_settings.get("mkmacro"));
     if let Ok(saved) = multi_launcher::paste_sequence::SequenceStore::new(
         app_data_root.path().join(multi_launcher::paste_sequence::PASTE_SEQUENCES_FILE),
     ).load() {
@@ -20358,7 +20362,6 @@ pub(crate) fn run_foundation_window(
                 legacy_macro_run: legacy_macros::NamedRun::default(),
                 legacy_macros_pinned: saved_pinned_panels.contains(&Panel::MacroDialog),
                 legacy_macros_pin_focus: cx.focus_handle(),
-                mkmacro_store: None,
                 mkmacro_playback: mkmacro::playback::Owner::new(mkmacro_runtime_for_run.clone()),
                 mkmacro_popup: None,
                 mkmacro_retiring: Vec::new(),
@@ -21209,6 +21212,9 @@ pub(crate) fn run_foundation_window(
                     }
                     if mkmacro_commands.take_prompt_wake() {
                         let _ = root_view.update(&mut *cx, |root, cx| root.drain_mkmacro_prompt(cx));
+                    }
+                    if mkmacro_commands.source.take_publication() {
+                        let _ = root_view.update(&mut *cx, |root, cx| root.refresh_named_mkmacro_publication(cx));
                     }
                     let passive_changed = invocation_for_run.drain_passive();
                     let Some(turn) = invocation_for_run.turn() else { break; };

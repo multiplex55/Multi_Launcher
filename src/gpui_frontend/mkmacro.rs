@@ -18,6 +18,7 @@ pub(super) mod recording_review;
 mod floating;
 mod folders;
 pub(super) mod playback;
+pub(super) mod named;
 #[cfg(windows)]
 mod launcher_command;
 #[cfg(windows)]
@@ -1160,7 +1161,6 @@ impl Manager {
     fn load(
         &mut self,
         directory: PathBuf,
-        prior: Option<Arc<MkMacroStore>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1171,29 +1171,12 @@ impl Manager {
         self.pending = Some(operation.clone());
         let mount = self.mount.clone();
         let host = self.host;
+        let source = self.playback_lifetime.source.clone();
         cx.spawn(async move |view, cx| {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
-                    let store = match prior {
-                        Some(store) => store,
-                        None => {
-                            let store = Arc::new(MkMacroStore::open(directory)?.0);
-                            store.set_publication_observer(Arc::new(
-                                multi_launcher::mkmacro::store::DocumentPublicationObserver {
-                                    before: Arc::new(|| {
-                                        multi_launcher::paste_sequence::admission::physical_paste_bridge()
-                                            .begin_source_publication();
-                                    }),
-                                    after: Arc::new(|| {
-                                        multi_launcher::paste_sequence::admission::physical_paste_bridge()
-                                            .finish_source_publication();
-                                    }),
-                                },
-                            ));
-                            store
-                        }
-                    };
+                    let store = source.open(directory)?;
                     let baseline = store.authoring_baseline()?;
                     Ok::<_, anyhow::Error>((store, baseline))
                 })
@@ -1213,9 +1196,6 @@ impl Manager {
                 let ready = loaded.is_ok();
                 match loaded {
                     Ok((store, baseline)) => {
-                        let _ = view
-                            .root
-                            .update(cx, |root, _| root.mkmacro_store = Some(store.clone()));
                         view.store = Some(store.clone());
                         view.observed = Some(store.snapshot());
                         view.draft.replace(baseline.document().as_ref().clone());
@@ -3178,7 +3158,6 @@ impl RootWindow {
         let root = cx.weak_entity();
         let admission = self.restart_admission.clone();
         let directory = self.app_data_root.path().to_path_buf();
-        let store = self.mkmacro_store.clone();
         let prior_selection = self
             .mkmacro
             .as_ref()
@@ -3190,7 +3169,7 @@ impl RootWindow {
         self.mkmacro = Some(view.clone());
         view.update(cx, |view, cx| {
             view.selected = prior_selection;
-            view.load(directory, store, window, cx);
+            view.load(directory, window, cx);
         });
         if let Some(mount) = self.sync_mkmacro_workspace_mount(cx) {
             self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);

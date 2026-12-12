@@ -20,6 +20,7 @@ fn supported_query(query: &str) -> bool {
     // Validate the interpolated value, including text supplied by variables.
     // These providers publish provisional rows or replace them asynchronously.
     !query.trim().is_empty() && !query.contains(['\r', '\n', '\0'])
+        && !super::named::is_named_query(query)
         && !calculator_search::eligible_query(query)
         && !tempfile_search::supported_query(query)
         && !window_search::query_is_windows(query)
@@ -214,10 +215,10 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn mkmacro_launcher_revalidates_expanded_queries_before_search() {
-        for query in ["", "  ", "hash\nhelp", "a\rb", "a\0b", "win test", "fs name", "check missing", "o test"] {
+        for query in ["", "  ", "hash\nhelp", "a\rb", "a\0b", "win test", "fs name", "check missing", "o test", "mkmacro list", "mKmAcRo Compass"] {
             assert!(!supported_query(query), "{query:?}");
         }
-        for query in ["  hash  ", "mkmacro list", "qzjnullwitness3918"] {
+        for query in ["  hash  ", "mkmacro", "qzjnullwitness3918"] {
             assert!(supported_query(query), "{query:?}");
         }
     }

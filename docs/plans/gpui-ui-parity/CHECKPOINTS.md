@@ -3914,3 +3914,7 @@ The configured Astra Medium worker installed a retained native PromptInput windo
 ## G19 adjacent editing key pairs
 
 The configured Astra Medium worker preserved the two source steps while using the existing guarded tap path for matching zero-gap editing pairs. A silently removed Windows LL hook cannot certify ownership of an outstanding held key. Genuine holds stay gated. Sol Low review cleared the source and requested an actual selected-half test, which the worker added. Ten library and four launcher tests passed, and scoped Windows replay verified refusal, unchanged independent fixtures and portable stock readback. Continue the named MkMacro Search gap on the same watched store. [Windows guard](VALIDATION_LOG.md#g19-adjacent-editing-pairs-windows-guard) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## G19 named MkMacro Search
+
+The configured Astra Medium worker used one lazy watched store for Search, Manager and playback and bound named rows to exact query and saved publication. Sol Low review cleared the activation and stale guards. Nine scoped launcher tests passed. Paired Windows confirmed cold list and disabled matching, and GPUI verified exact Delay control, unsaved Manager isolation, recursion refusal and a same-query watcher refresh. Keep named keyboard delivery and broader effects open. Continue the detached Review Action Editor owner. [Native replay](VALIDATION_LOG.md#g19-paired-named-mkmacro-search-and-watch) · [Windowing](DAILY_DRIVER_WINDOWING.md)

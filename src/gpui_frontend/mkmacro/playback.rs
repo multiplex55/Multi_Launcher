@@ -8,6 +8,7 @@ use multi_launcher::mkmacro::{
 
 #[derive(Default)]
 pub(in crate::gpui_frontend) struct Services {
+    pub(in crate::gpui_frontend) source: super::named::StoreSource,
     pair: std::sync::OnceLock<Arc<PlaybackRecorderPair>>,
     launcher: Arc<multi_launcher::mkmacro::LauncherCommandBroker>,
     pub(super) prompts: Arc<multi_launcher::mkmacro::PromptBroker>,
@@ -21,6 +22,7 @@ impl Services {
     }
 
     pub(in crate::gpui_frontend) fn bind_wake(&self, wake: std::sync::mpsc::Sender<()>) {
+        self.source.bind(wake.clone());
         self.shortcuts.bind(wake.clone());
         let prompt_wake = self.prompt_wake.clone();
         let prompt_tx = wake.clone();
@@ -186,7 +188,7 @@ impl KeyboardRun {
             && view.run_focus.is_focused(window)
     }
 
-    fn hand_back(&self) -> bool {
+    pub(super) fn hand_back(&self) -> bool {
         let (hwnd, process_id, thread_id) = self.reveal.target.window();
         let target = NativeWindow { identity: ForegroundIdentity { hwnd, process_id, thread_id } };
         self.current() && native_window_is_valid(self.native)
@@ -237,6 +239,8 @@ pub(in crate::gpui_frontend) fn shutdown(lifetime: &Lifetime) -> Result<(), Stri
 pub(in crate::gpui_frontend) struct Owner {
     pub(in crate::gpui_frontend) lifetime: Lifetime,
     active: Option<ExplicitRun>,
+    pub(super) named_run: Option<(u64, String)>,
+    pub(super) search_mount: utility_mount::MountOwner,
     pub(super) launcher_mount: Option<utility_mount::MountReceipt>,
     #[cfg(windows)]
     pub(super) launcher_search_echo: Option<super::launcher_command::SearchEcho>,
@@ -554,6 +558,8 @@ impl Owner {
         Self {
             lifetime,
             active: None,
+            named_run: None,
+            search_mount: Default::default(),
             launcher_mount: None,
             #[cfg(windows)]
             launcher_search_echo: None,
@@ -581,7 +587,7 @@ impl Owner {
             .map(|snapshot| snapshot.state)
     }
 
-    fn start(&mut self, prepared: PreparedExplicitRun, keyboard: Option<KeyboardRun>) -> anyhow::Result<u64> {
+    pub(super) fn start(&mut self, prepared: PreparedExplicitRun, keyboard: Option<KeyboardRun>) -> anyhow::Result<u64> {
         anyhow::ensure!(self.active.is_none(), "A macro is already running.");
         let pair = self
             .lifetime
@@ -591,11 +597,12 @@ impl Owner {
         let admitted = pair.playback().start_explicit(prepared, target, move || keyboard.as_ref().is_none_or(KeyboardRun::current))?;
         let id = admitted.id();
         self.active = Some(admitted);
+        self.named_run = None;
         self.status = Some("Macro running.".into());
         Ok(id)
     }
 
-    fn stop(&mut self, id: u64) {
+    pub(super) fn stop(&mut self, id: u64) {
         if self
             .active
             .as_ref()
@@ -619,7 +626,7 @@ impl Owner {
             .is_some_and(ExplicitRun::resume)
     }
 
-    fn poll(&mut self, id: u64) -> bool {
+    pub(super) fn poll(&mut self, id: u64) -> bool {
         let Some(run) = self.active.as_ref().filter(|run| run.id() == id) else {
             return false;
         };
@@ -1465,7 +1472,7 @@ impl Manager {
 }
 
 impl RootWindow {
-    fn poll_mkmacro_run(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(super) fn poll_mkmacro_run(&mut self, id: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |root, cx| {
             let mut observed_revision = None;
             let mut pending_breakpoint = None;

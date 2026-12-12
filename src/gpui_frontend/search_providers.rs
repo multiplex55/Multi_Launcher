@@ -362,18 +362,6 @@ impl multi_launcher::plugin::Plugin for LegacyMacroProvider {
     }
 }
 
-struct MkMacroBarePlugin;
-
-impl multi_launcher::plugin::Plugin for MkMacroBarePlugin {
-    fn name(&self) -> &str { "mkmacro" }
-    fn description(&self) -> &str { "Mouse and keyboard automation macros" }
-    fn capabilities(&self) -> &[&str] { &["search"] }
-    fn query_prefixes(&self) -> &[&str] { &["mkmacro"] }
-    fn search(&self, query: &str) -> Vec<Action> {
-        super::mkmacro::opener(query).into_iter().collect()
-    }
-}
-
 struct FileSearchBarePlugin(multi_launcher::plugins::file_search::FileSearchPlugin);
 
 impl multi_launcher::plugin::Plugin for FileSearchBarePlugin {
@@ -637,7 +625,7 @@ pub(super) struct InstalledLauncherProviders {
     clipboard_modify: ClipboardModifyBare,
     paste_sequences: PasteSequenceCatalogProvider,
     file_search: FileSearchBarePlugin,
-    mkmacro: MkMacroBarePlugin,
+    pub(super) mkmacro: super::mkmacro::named::Provider,
     legacy_macros: LegacyMacroProvider,
     folder_size: multi_launcher::plugins::folder_size::FolderSizePlugin,
     diff: super::diff_view::DiffOpener,
@@ -847,7 +835,7 @@ impl InstalledLauncherProviders {
                 projected: std::sync::Mutex::new(None),
             },
             paste_sequences: PasteSequenceCatalogProvider::default(),
-            mkmacro: MkMacroBarePlugin,
+            mkmacro: super::mkmacro::named::Provider::default(),
             legacy_macros: LegacyMacroProvider::default(),
             file_search: FileSearchBarePlugin(
                 multi_launcher::plugins::file_search::FileSearchPlugin::default(),
