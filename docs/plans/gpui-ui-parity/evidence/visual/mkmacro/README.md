@@ -481,3 +481,10 @@ Both frontends kept Else selected and inserted a fixed 1000 ms Delay on each sid
 | Paste after Alpha restores and selects all seven block rows | [Capture](egui/if-cut-paste.jpg) | [Capture](gpui/if-cut-paste.jpg) |
 
 Stock retains the Diagnostics count in the immediate post-Cut draft while GPUI removes the section. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-if-marker-cut-and-restore)
+
+| Diagnostics follow-up | egui | GPUI |
+| --- | --- | --- |
+| Settled after Cut | [Capture](egui/if-cut-settled.jpg) | [Capture](gpui/if-cut-settled.jpg) |
+| After Refresh checks | [Capture](egui/if-cut-refresh.jpg) | [Capture](gpui/if-cut-refresh.jpg) |
+
+On the next pointer interaction, stock removed the Diagnostics count while keeping the stale-check hint, matching the settled GPUI draft. Refresh checks removed the hint in both modes while preserving the dirty draft and exact selection.
