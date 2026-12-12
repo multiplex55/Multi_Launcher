@@ -1,124 +1,22 @@
-//! Transient recorder review state and UI.
-//!
-//! This module deliberately owns no persisted document state. Recorder output is
-//! copied into an immutable literal/cleaned baseline and becomes a document
-//! mutation only when the dialog applies the complete proposal.
+//! Egui presentation and hosting for the shared recording review session.
 
 use super::MkMacroDialog;
 use crate::gui::theme::widgets::{StatusTone, semantic_status};
 use crate::gui::utility_dialog_size::UtilityDialogSizeWindowExt as _;
-use crate::mkmacro::{
-    PlannedStep, RecordedStep, RecordingPlan, RecordingResult, RecordingSourceSpan,
-    RecordingSuggestion, RecordingSuggestionId, RecordingTarget, ReviewStepId,
-    SuggestionApplicationError, apply_suggestions,
+pub use crate::mkmacro::recording_review::{
+    RecordingReviewError, RecordingReviewMode, RecordingReviewSession, RecordingReviewStatistics,
+    RecordingReviewView,
 };
-use std::{
-    collections::{BTreeSet, HashSet},
-    time::Duration,
-    sync::Arc,
-};
+use crate::mkmacro::{PlannedStep, ReviewStepId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecordingReviewMode {
-    Generated,
-    Editable,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecordingReviewView {
-    Literal,
-    Cleaned,
-    Actions,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct ReviewEditSnapshot {
-    steps: Vec<PlannedStep>,
-    selection: BTreeSet<ReviewStepId>,
-    primary: Option<ReviewStepId>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecordingReviewStatistics {
-    pub duration: Duration,
-    pub raw_event_count: u64,
-    pub literal_action_count: usize,
-    pub cleaned_action_count: usize,
-    pub generated_action_count: usize,
-    pub reduction_count: usize,
-    pub reduction_percent: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecordingReviewError {
-    UnknownSuggestion(RecordingSuggestionId),
-    Suggestion(SuggestionApplicationError),
-    NoSelection,
-    MissingReviewStep(ReviewStepId),
-    ManualEditsRequireConfirmation,
-}
-
-impl std::fmt::Display for RecordingReviewError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownSuggestion(id) => write!(f, "Suggestion {} no longer exists", id.0),
-            Self::Suggestion(error) => write!(f, "{error:?}"),
-            Self::NoSelection => f.write_str("Select one or more reviewed actions"),
-            Self::MissingReviewStep(id) => write!(f, "Reviewed action {} no longer exists", id.0),
-            Self::ManualEditsRequireConfirmation => {
-                f.write_str("Reconfiguring cleanup will discard manual review edits")
-            }
-        }
-    }
-}
-
-impl std::error::Error for RecordingReviewError {}
-
-/// One capture's complete, process-local review state.
-///
-/// `literal_steps` and `cleaned_plan` never change. Generated mode rebuilds
-/// `generated_plan` atomically. Editable mode owns a detached working copy and a
-/// deliberately small local history, so review operations cannot dirty the
-/// document draft.
-pub struct RecordingReviewSession {
-    pub(super) epoch: u64,
-    pub target: RecordingTarget,
-    recovery_target: Option<RecordingTarget>,
-    pub literal_steps: Vec<RecordedStep>,
-    pub cleaned_plan: RecordingPlan,
-    pub suggestions: Vec<RecordingSuggestion>,
-    pub enabled_suggestions: HashSet<RecordingSuggestionId>,
-    generated_plan: Arc<RecordingPlan>,
-    editable_steps: Option<Arc<Vec<PlannedStep>>>,
-    pub mode: RecordingReviewMode,
-    pub view: RecordingReviewView,
-    pub selection: BTreeSet<ReviewStepId>,
-    pub primary: Option<ReviewStepId>,
-    undo: Arc<Vec<ReviewEditSnapshot>>,
-    redo: Arc<Vec<ReviewEditSnapshot>>,
-    pub statistics: RecordingReviewStatistics,
-    pub dropped_event_count: u64,
-    pub clipboard_observations: Vec<crate::mkmacro::ClipboardObservation>,
-    pub click_inspections: Vec<crate::mkmacro::ClickInspection>,
-    pub window_observations: Vec<crate::mkmacro::WindowObservation>,
-    pub notes: Vec<crate::mkmacro::RecordingNote>,
-    pub reconfigure_confirmation: bool,
-    pub message: Option<String>,
-    /// Ticket of the last preview submitted from this review. It is used only
-    /// to stop/label that exact run and is never persisted.
-    pub preview_ticket: Option<u64>,
-    pub preview_state: Option<crate::mkmacro::RuntimeState>,
-    pub preview_diagnostic: Option<crate::mkmacro::ExecutionDiagnostic>,
-    #[cfg(test)]
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(in crate::gui) struct RecordingReviewUiTestState {
     test_chrome: Option<ReviewChromeObservation>,
-    #[cfg(test)]
-    pub(super) test_edit: Option<(eframe::egui::Rect, eframe::egui::Rect, bool)>,
-    #[cfg(test)]
-    pub(super) test_host_button: Option<(eframe::egui::Rect, eframe::egui::Rect, bool)>,
-    #[cfg(test)]
-    pub(super) test_cancel: Option<(eframe::egui::Rect, eframe::egui::Rect, bool)>,
+    pub(in crate::gui) test_edit: Option<(eframe::egui::Rect, eframe::egui::Rect, bool)>,
+    pub(in crate::gui) test_host_button: Option<(eframe::egui::Rect, eframe::egui::Rect, bool)>,
+    pub(in crate::gui) test_cancel: Option<(eframe::egui::Rect, eframe::egui::Rect, bool)>,
 }
-
 #[cfg(test)]
 #[derive(Clone)]
 struct ReviewChromeObservation {
@@ -131,429 +29,28 @@ struct ReviewChromeObservation {
     footer_buttons: Vec<(String, eframe::egui::Id, eframe::egui::Rect)>,
 }
 
-impl RecordingReviewSession {
-    pub fn new(result: RecordingResult) -> Self {
-        let RecordingResult {
-            target,
-            literal_steps,
-            plan: cleaned_plan,
-            suggestions,
-            clipboard_observations,
-            click_inspections,
-            window_observations,
-            notes,
-            dropped_event_count,
-            capture_duration,
-            raw_event_count,
-            ..
-        } = result;
-        let mut enabled = HashSet::new();
-        // Accept defaults one at a time. This gives overlapping producer output
-        // deterministic conflict handling without ever losing the review.
-        for suggestion in suggestions.iter().filter(|s| s.enabled_by_default) {
-            let mut candidate = enabled.clone();
-            candidate.insert(suggestion.id);
-            if apply_suggestions(&cleaned_plan, &suggestions, &candidate).is_ok() {
-                enabled = candidate;
-            }
-        }
-        let mut generated_plan = apply_suggestions(&cleaned_plan, &suggestions, &enabled)
-            .unwrap_or_else(|_| cleaned_plan.clone());
-        assign_review_ids(&mut generated_plan.steps);
-        let statistics = statistics(
-            capture_duration,
-            raw_event_count,
-            literal_steps.len(),
-            cleaned_plan.steps.len(),
-            generated_plan.steps.len(),
-        );
-        Self {
-            epoch: 0,
-            target,
-            recovery_target: None,
-            literal_steps,
-            cleaned_plan,
-            suggestions,
-            enabled_suggestions: enabled,
-            generated_plan: Arc::new(generated_plan),
-            editable_steps: None,
-            mode: RecordingReviewMode::Generated,
-            view: RecordingReviewView::Actions,
-            selection: BTreeSet::new(),
-            primary: None,
-            undo: Arc::new(Vec::new()),
-            redo: Arc::new(Vec::new()),
-            statistics,
-            dropped_event_count,
-            clipboard_observations,
-            click_inspections,
-            window_observations,
-            notes,
-            reconfigure_confirmation: false,
-            message: None,
-            preview_ticket: None,
-            preview_state: None,
-            preview_diagnostic: None,
-            #[cfg(test)]
-            test_chrome: None,
-            #[cfg(test)]
-            test_edit: None,
-            #[cfg(test)]
-            test_host_button: None,
-            #[cfg(test)]
-            test_cancel: None,
-        }
-    }
-
-    pub fn effective_target(&self) -> RecordingTarget {
-        self.recovery_target.unwrap_or(self.target)
-    }
-
-    pub fn recover_append_to_original_macro(&mut self) {
-        self.recovery_target = Some(RecordingTarget {
-            macro_id: self.target.macro_id,
-            insertion_anchor_step_id: None,
-            insertion_anchor_generation: None,
-        });
-        self.message = None;
-    }
-
-    pub fn retarget_append(&mut self, macro_id: u64) {
-        self.recovery_target = Some(RecordingTarget {
-            macro_id,
-            insertion_anchor_step_id: None,
-            insertion_anchor_generation: None,
-        });
-        self.message = None;
-    }
-
-    pub fn proposed_steps(&self) -> &[PlannedStep] {
-        self.editable_steps
-            .as_deref()
-            .map(Vec::as_slice)
-            .unwrap_or(&self.generated_plan.steps)
-    }
-
-    pub fn proposal_plan(&self) -> RecordingPlan {
-        RecordingPlan {
-            steps: self.proposed_steps().to_vec(),
-        }
-    }
-
-    /// Preview selection is a contiguous timeline slice from the first to the
-    /// last selected row. Disjoint selections therefore retain intervening
-    /// delays/actions instead of silently changing recorded timing.
-    pub fn preview_plan(
-        &self,
-        selected_range: bool,
-    ) -> Result<RecordingPlan, RecordingReviewError> {
-        if !selected_range {
-            return Ok(self.proposal_plan());
-        }
-        let (first, last) = self.selected_bounds()?;
-        Ok(RecordingPlan {
-            steps: self.proposed_steps()[first..=last].to_vec(),
-        })
-    }
-
-    pub fn observe_preview(&mut self, snapshot: &crate::mkmacro::RuntimeSnapshot) {
-        let Some(ticket) = self.preview_ticket else {
-            return;
-        };
-        if snapshot.origin != (crate::mkmacro::RuntimeOrigin::RecordingPreview { ticket }) {
-            return;
-        }
-        self.preview_state = Some(snapshot.state);
-        if snapshot.state == crate::mkmacro::RuntimeState::Failed {
-            self.preview_diagnostic = snapshot.latest_failure.clone();
-        }
-    }
-
-    pub fn toggle_suggestion(
-        &mut self,
-        id: RecordingSuggestionId,
-        enabled: bool,
-    ) -> Result<(), RecordingReviewError> {
-        if !self
-            .suggestions
-            .iter()
-            .any(|suggestion| suggestion.id == id)
-        {
-            return Err(RecordingReviewError::UnknownSuggestion(id));
-        }
-        if self.mode == RecordingReviewMode::Editable {
-            return Err(RecordingReviewError::ManualEditsRequireConfirmation);
-        }
-        let mut candidate = self.enabled_suggestions.clone();
-        if enabled {
-            candidate.insert(id);
-        } else {
-            candidate.remove(&id);
-        }
-        let mut plan = apply_suggestions(&self.cleaned_plan, &self.suggestions, &candidate)
-            .map_err(RecordingReviewError::Suggestion)?;
-        assign_review_ids(&mut plan.steps);
-        self.enabled_suggestions = candidate;
-        self.generated_plan = Arc::new(plan);
-        self.clear_selection();
-        self.update_generated_statistics();
-        Ok(())
-    }
-
-    pub fn select(&mut self, id: ReviewStepId, toggle: bool, extend: bool) {
-        let Some(clicked_index) = self
-            .proposed_steps()
-            .iter()
-            .position(|step| step.review_id == id)
-        else {
-            return;
-        };
-        if extend
-            && let Some(primary) = self.primary
-            && let Some(primary_index) = self
-                .proposed_steps()
-                .iter()
-                .position(|step| step.review_id == primary)
-        {
-            if !toggle {
-                self.selection.clear();
-            }
-            let (first, last) = if primary_index <= clicked_index {
-                (primary_index, clicked_index)
-            } else {
-                (clicked_index, primary_index)
-            };
-            let range: Vec<_> = self.proposed_steps()[first..=last]
-                .iter()
-                .map(|step| step.review_id)
-                .collect();
-            self.selection.extend(range);
-        } else if toggle {
-            if !self.selection.remove(&id) {
-                self.selection.insert(id);
-            }
-        } else {
-            self.selection.clear();
-            self.selection.insert(id);
-        }
-        self.primary = self.selection.contains(&id).then_some(id);
-    }
-
-    pub fn clear_selection(&mut self) {
-        self.selection.clear();
-        self.primary = None;
-    }
-
-    pub fn delete_selected(&mut self) -> Result<(), RecordingReviewError> {
-        if self.selection.is_empty() {
-            return Err(RecordingReviewError::NoSelection);
-        }
-        self.begin_edit_operation();
-        let selected = self.selection.clone();
-        Arc::make_mut(self.editable_steps.as_mut().unwrap())
-            .retain(|step| !selected.contains(&step.review_id));
-        self.clear_selection();
-        self.update_generated_statistics();
-        Ok(())
-    }
-
-    pub fn trim_before_selection(&mut self) -> Result<(), RecordingReviewError> {
-        let first = self.selected_bounds()?.0;
-        self.begin_edit_operation();
-        Arc::make_mut(self.editable_steps.as_mut().unwrap()).drain(..first);
-        self.clear_selection();
-        self.update_generated_statistics();
-        Ok(())
-    }
-
-    pub fn trim_after_selection(&mut self) -> Result<(), RecordingReviewError> {
-        let last = self.selected_bounds()?.1;
-        self.begin_edit_operation();
-        Arc::make_mut(self.editable_steps.as_mut().unwrap()).truncate(last + 1);
-        self.clear_selection();
-        self.update_generated_statistics();
-        Ok(())
-    }
-
-    pub fn replace_step(
-        &mut self,
-        id: ReviewStepId,
-        edited: &crate::mkmacro::MkStep,
-    ) -> Result<(), RecordingReviewError> {
-        if !self
-            .proposed_steps()
-            .iter()
-            .any(|step| step.review_id == id)
-        {
-            return Err(RecordingReviewError::MissingReviewStep(id));
-        }
-        self.begin_edit_operation();
-        let step = Arc::make_mut(self.editable_steps.as_mut().unwrap())
-            .iter_mut()
-            .find(|step| step.review_id == id)
-            .ok_or(RecordingReviewError::MissingReviewStep(id))?;
-        step.action = edited.action.clone();
-        step.enabled = edited.enabled;
-        step.breakpoint = edited.breakpoint;
-        step.repeat = edited.repeat.max(1);
-        step.delay_after_ms = edited.delay_after_ms;
-        step.on_error = edited.on_error.clone();
-        step.metadata = edited.metadata.clone();
-        self.update_generated_statistics();
-        Ok(())
-    }
-
-    pub fn step_for_editor(&self, id: ReviewStepId) -> Option<crate::mkmacro::MkStep> {
-        let step = self
-            .proposed_steps()
-            .iter()
-            .find(|step| step.review_id == id)?;
-        Some(crate::mkmacro::MkStep {
-            id: id.0,
-            enabled: step.enabled,
-            breakpoint: step.breakpoint,
-            repeat: step.repeat,
-            delay_after_ms: step.delay_after_ms,
-            on_error: step.on_error.clone(),
-            metadata: step.metadata.clone(),
-            action: step.action.clone(),
-        })
-    }
-
-    pub fn undo(&mut self) -> bool {
-        let Some(snapshot) = Arc::make_mut(&mut self.undo).pop() else {
-            return false;
-        };
-        let current = self.snapshot();
-        Arc::make_mut(&mut self.redo).push(current);
-        self.restore(snapshot);
-        true
-    }
-
-    pub fn redo(&mut self) -> bool {
-        let Some(snapshot) = Arc::make_mut(&mut self.redo).pop() else {
-            return false;
-        };
-        let current = self.snapshot();
-        Arc::make_mut(&mut self.undo).push(current);
-        self.restore(snapshot);
-        true
-    }
-
-    pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
-    }
-
-    pub fn reconfigure(&mut self, discard_edits: bool) -> Result<(), RecordingReviewError> {
-        if self.mode == RecordingReviewMode::Editable && !discard_edits {
-            return Err(RecordingReviewError::ManualEditsRequireConfirmation);
-        }
-        self.mode = RecordingReviewMode::Generated;
-        self.editable_steps = None;
-        Arc::make_mut(&mut self.undo).clear();
-        Arc::make_mut(&mut self.redo).clear();
-        self.clear_selection();
-        self.reconfigure_confirmation = false;
-        self.update_generated_statistics();
-        Ok(())
-    }
-
-    pub fn clear_sensitive(&mut self) {
-        self.clipboard_observations.clear();
-        self.click_inspections.clear();
-        self.window_observations.clear();
-        self.notes.clear();
-        for suggestion in &mut self.suggestions {
-            suggestion.replacement.clear_sensitive();
-        }
-        // This method is a terminal Review cleanup boundary (Apply/Cancel/close).
-        // Drop all materialized proposal actions too: an enabled Freeze Paste
-        // suggestion may already have copied clipboard text into either plan.
-        Arc::make_mut(&mut self.generated_plan).steps.clear();
-        self.editable_steps = None;
-    }
-
-    fn selected_bounds(&self) -> Result<(usize, usize), RecordingReviewError> {
-        let mut selected = self
-            .proposed_steps()
-            .iter()
-            .enumerate()
-            .filter(|(_, step)| self.selection.contains(&step.review_id))
-            .map(|(index, _)| index);
-        let first = selected.next().ok_or(RecordingReviewError::NoSelection)?;
-        Ok((first, selected.next_back().unwrap_or(first)))
-    }
-
-    fn begin_edit_operation(&mut self) {
-        if self.mode == RecordingReviewMode::Generated {
-            self.editable_steps = Some(Arc::new(self.generated_plan.steps.clone()));
-            self.mode = RecordingReviewMode::Editable;
-        }
-        let snapshot = self.snapshot();
-        Arc::make_mut(&mut self.undo).push(snapshot);
-        Arc::make_mut(&mut self.redo).clear();
-    }
-
-    fn snapshot(&self) -> ReviewEditSnapshot {
-        ReviewEditSnapshot {
-            steps: self.proposed_steps().to_vec(),
-            selection: self.selection.clone(),
-            primary: self.primary,
-        }
-    }
-
-    fn restore(&mut self, snapshot: ReviewEditSnapshot) {
-        self.mode = RecordingReviewMode::Editable;
-        self.editable_steps = Some(Arc::new(snapshot.steps));
-        self.selection = snapshot.selection;
-        self.primary = snapshot.primary;
-        self.update_generated_statistics();
-    }
-
-    fn update_generated_statistics(&mut self) {
-        self.statistics.generated_action_count = self.proposed_steps().len();
-        let base = self.statistics.literal_action_count;
-        self.statistics.reduction_count =
-            base.saturating_sub(self.statistics.generated_action_count);
-        self.statistics.reduction_percent = if base == 0 {
-            0.0
-        } else {
-            self.statistics.reduction_count as f32 * 100.0 / base as f32
-        };
-    }
+#[cfg(test)]
+thread_local! {
+    static REVIEW_UI_TEST_STATE: std::cell::RefCell<RecordingReviewUiTestState> =
+        std::cell::RefCell::new(RecordingReviewUiTestState::default());
 }
 
-fn statistics(
-    duration: Duration,
-    raw_event_count: u64,
-    literal_action_count: usize,
-    cleaned_action_count: usize,
-    generated_action_count: usize,
-) -> RecordingReviewStatistics {
-    let reduction_count = literal_action_count.saturating_sub(generated_action_count);
-    RecordingReviewStatistics {
-        duration,
-        raw_event_count,
-        literal_action_count,
-        cleaned_action_count,
-        generated_action_count,
-        reduction_count,
-        reduction_percent: if literal_action_count == 0 {
-            0.0
-        } else {
-            reduction_count as f32 * 100.0 / literal_action_count as f32
-        },
-    }
+#[cfg(test)]
+fn reset_review_ui_test_state() {
+    REVIEW_UI_TEST_STATE.with(|state| *state.borrow_mut() = RecordingReviewUiTestState::default());
 }
 
-fn assign_review_ids(steps: &mut [PlannedStep]) {
-    for (index, step) in steps.iter_mut().enumerate() {
-        step.review_id = ReviewStepId(index as u64 + 1);
-    }
+#[cfg(test)]
+fn update_review_ui_test_state(update: impl FnOnce(&mut RecordingReviewUiTestState)) {
+    REVIEW_UI_TEST_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        update(&mut state);
+    });
+}
+
+#[cfg(test)]
+pub(in crate::gui) fn recording_review_test_state() -> RecordingReviewUiTestState {
+    REVIEW_UI_TEST_STATE.with(|state| state.borrow().clone())
 }
 
 fn provenance_label(step: &PlannedStep) -> String {
@@ -564,7 +61,6 @@ fn provenance_label(step: &PlannedStep) -> String {
         step.source.last + 1
     )
 }
-
 fn recording_review_footer_reserved_height(ui: &mut eframe::egui::Ui, labels: &[&str]) -> f32 {
     let spacing = ui.spacing().clone();
     let style = ui.style().clone();
@@ -629,19 +125,7 @@ fn recording_review_footer_reserved_height(ui: &mut eframe::egui::Ui, labels: &[
 
 #[derive(Clone)]
 pub(in crate::gui) struct ReviewCheckpoint {
-    recovery_target: Option<RecordingTarget>,
-    enabled_suggestions: HashSet<RecordingSuggestionId>,
-    generated_plan: Arc<RecordingPlan>,
-    editable_steps: Option<Arc<Vec<PlannedStep>>>,
-    mode: RecordingReviewMode,
-    view: RecordingReviewView,
-    selection: BTreeSet<ReviewStepId>,
-    primary: Option<ReviewStepId>,
-    undo: Arc<Vec<ReviewEditSnapshot>>,
-    redo: Arc<Vec<ReviewEditSnapshot>>,
-    statistics: RecordingReviewStatistics,
-    reconfigure_confirmation: bool,
-    message: Option<String>,
+    state: crate::mkmacro::recording_review::RecordingReviewCheckpoint,
 }
 #[derive(Default)]
 pub(in crate::gui) struct ReviewRuntime {
@@ -994,8 +478,13 @@ fn render_review_body(
                 );
                 #[cfg(test)]
                 {
-                    review.test_edit =
-                        Some((edit_response.rect, ui.clip_rect(), edit_response.enabled()));
+                    update_review_ui_test_state(|state| {
+                        state.test_edit = Some((
+                            edit_response.rect,
+                            ui.clip_rect(),
+                            edit_response.enabled(),
+                        ));
+                    });
                 }
                 if edit_response.clicked() {
                     edit = one;
@@ -1170,7 +659,11 @@ fn render_review_body(
         let response =
             ui.add_enabled(!review_editor_open, eframe::egui::Button::new("Cancel"));
         #[cfg(test)]
-        { review.test_cancel = Some((response.rect, ui.clip_rect(), response.enabled())); }
+        {
+            update_review_ui_test_state(|state| {
+                state.test_cancel = Some((response.rect, ui.clip_rect(), response.enabled()));
+            });
+        }
         #[cfg(test)]
         footer_buttons.push(("Cancel".to_owned(), response.id, response.rect));
         if response.clicked() {
@@ -1179,14 +672,16 @@ fn render_review_body(
     });
     #[cfg(test)]
     {
-        review.test_chrome = Some(ReviewChromeObservation {
-            body_id: body_output.id,
-            body_rect: body_output.inner_rect,
-            content_size: body_output.content_size,
-            scroll_offset: body_output.state.offset,
-            last_action,
-            footer_clip,
-            footer_buttons,
+        update_review_ui_test_state(|state| {
+            state.test_chrome = Some(ReviewChromeObservation {
+                body_id: body_output.id,
+                body_rect: body_output.inner_rect,
+                content_size: body_output.content_size,
+                scroll_offset: body_output.state.offset,
+                last_action,
+                footer_clip,
+                footer_buttons,
+            });
         });
     }
     #[cfg(not(test))]
@@ -1244,7 +739,7 @@ impl crate::gui::utility_window_host::HostedUtilityDialog for RecordingReviewSes
         true
     }
     fn session(&self) -> u64 {
-        self.epoch
+        self.epoch()
     }
     fn parent_targets_allowed(&self, _: &ReviewRuntime) -> bool {
         false
@@ -1285,35 +780,11 @@ impl crate::gui::utility_window_host::HostedUtilityDialog for RecordingReviewSes
     }
     fn capture(&self) -> ReviewCheckpoint {
         ReviewCheckpoint {
-            recovery_target: self.recovery_target,
-            enabled_suggestions: self.enabled_suggestions.clone(),
-            generated_plan: self.generated_plan.clone(),
-            editable_steps: self.editable_steps.clone(),
-            mode: self.mode,
-            view: self.view,
-            selection: self.selection.clone(),
-            primary: self.primary,
-            undo: self.undo.clone(),
-            redo: self.redo.clone(),
-            statistics: self.statistics.clone(),
-            reconfigure_confirmation: self.reconfigure_confirmation,
-            message: self.message.clone(),
+            state: self.checkpoint(),
         }
     }
     fn restore(&mut self, c: ReviewCheckpoint) {
-        self.recovery_target = c.recovery_target;
-        self.enabled_suggestions = c.enabled_suggestions;
-        self.generated_plan = c.generated_plan;
-        self.editable_steps = c.editable_steps;
-        self.mode = c.mode;
-        self.view = c.view;
-        self.selection = c.selection;
-        self.primary = c.primary;
-        self.undo = c.undo;
-        self.redo = c.redo;
-        self.statistics = c.statistics;
-        self.reconfigure_confirmation = c.reconfigure_confirmation;
-        self.message = c.message;
+        self.restore_checkpoint(c.state);
     }
     fn render_host(
         &mut self,
@@ -1333,13 +804,17 @@ impl crate::gui::utility_window_host::HostedUtilityDialog for RecordingReviewSes
     ) -> ReviewActions {
         use crate::gui::utility_dialog_size::UtilityDialogSizeWindowExt as _;
         let mut result = ReviewActions::default();
+        #[cfg(test)]
+        reset_review_ui_test_state();
         let mut open = true;
         let mut body = |ui: &mut eframe::egui::Ui| {
             let (button, next) =
                 crate::gui::utility_host::presentation_button(ui, presentation, allowed);
             #[cfg(test)]
             {
-                self.test_host_button = Some((button.rect, ui.clip_rect(), button.enabled()));
+                update_review_ui_test_state(|state| {
+                    state.test_host_button = Some((button.rect, ui.clip_rect(), button.enabled()));
+                });
             }
             if first && !ctx.will_discard() && button.clicked() {
                 result.presentation = Some(next);
@@ -1432,11 +907,16 @@ mod tests {
     use crate::mkmacro::{
         ClickInspection, ClipboardObservation, MkAction, MkDelayPayload, MkKey, MkRecorderSettings,
         MkUiControlType, MkUiSelector, ObservationBaseline, RecordedAction, RecordedStep,
-        RecordingNote, RecordingProvenance, RecordingSuggestionKind, SensitiveClipboardText,
-        SuggestionConfidence, UiElementInfo, WindowContext, WindowObservation,
-        WindowObservationKind, executor::fake::FakeBackend,
+        RecordingNote, RecordingPlan, RecordingProvenance, RecordingResult, RecordingSourceSpan,
+        RecordingSuggestion, RecordingSuggestionId, RecordingSuggestionKind, RecordingTarget,
+        SensitiveClipboardText, SuggestionConfidence, UiElementInfo, WindowContext,
+        WindowObservation, WindowObservationKind, executor::fake::FakeBackend,
     };
-    use std::{sync::Arc, time::Instant};
+    use std::{
+        collections::BTreeSet,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
 
     fn planned(id: u64, source: usize) -> PlannedStep {
         PlannedStep {
@@ -1644,19 +1124,18 @@ mod tests {
     }
 
     #[test]
-    fn rejected_review_frame_restores_editable_state_without_cloning_capture() {
+    fn rejected_review_frame_restores_editable_state_without_losing_transient_preview() {
         use crate::gui::utility_window_host::HostedUtilityDialog as _;
         let mut review = RecordingReviewSession::new(result());
-        let generated = review.generated_plan.clone();
+        let generated = review.proposal_plan();
         let baseline = review.cleaned_plan.clone();
         review.preview_ticket = Some(42);
         let checkpoint = review.capture();
-        assert!(Arc::ptr_eq(&generated, &checkpoint.generated_plan));
         let id = review.proposed_steps()[0].review_id;
         review.select(id, false, false);
         review.delete_selected().unwrap();
         crate::gui::utility_window_host::HostedUtilityDialog::restore(&mut review, checkpoint);
-        assert!(Arc::ptr_eq(&generated, &review.generated_plan));
+        assert_eq!(review.proposal_plan(), generated);
         assert_eq!(review.cleaned_plan, baseline);
         assert!(review.selection.is_empty());
         assert!(!review.can_undo());
@@ -1855,11 +1334,7 @@ mod tests {
         let mut settled_initial_layout: Option<Layout> = None;
         for _ in 0..8 {
             let output = context.run_ui(input(), |ctx| show(ctx, &mut dialog));
-            let observation = dialog
-                .recording_review
-                .as_ref()
-                .and_then(|review| review.test_chrome.as_ref())
-                .cloned();
+            let observation = recording_review_test_state().test_chrome;
             let current_layout =
                 frame_layout(&output, observation.as_ref(), &mut latest_footer_nodes);
             if let (Some(previous), Some(current)) = (&previous_layout, &current_layout)
@@ -1885,11 +1360,7 @@ mod tests {
         let mut settled_scrolled_layout: Option<Layout> = None;
         for _ in 0..8 {
             let output = context.run_ui(input(), |ctx| show(ctx, &mut dialog));
-            let observation = dialog
-                .recording_review
-                .as_ref()
-                .and_then(|review| review.test_chrome.as_ref())
-                .cloned();
+            let observation = recording_review_test_state().test_chrome;
             let current_layout =
                 frame_layout(&output, observation.as_ref(), &mut latest_footer_nodes);
             if let (Some(previous), Some(current)) = (&previous_scrolled_layout, &current_layout)

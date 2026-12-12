@@ -6161,7 +6161,7 @@ mod tests {
         let review_viewport =
             super::super::utility_window_host::UtilityWindowHost::<
                 recording_review::RecordingReviewSession,
-            >::test_viewport(dialog.recording_review.as_ref().unwrap().epoch);
+            >::test_viewport(dialog.recording_review.as_ref().unwrap().epoch());
         for _ in 0..2 {
             render_host_frame_for(
                 &ctx,
@@ -6173,11 +6173,8 @@ mod tests {
                 Some(review_viewport),
             );
         }
-        let review_epoch = dialog.recording_review.as_ref().unwrap().epoch;
-        let (dock, clip, enabled) = dialog
-            .recording_review
-            .as_ref()
-            .unwrap()
+        let review_epoch = dialog.recording_review.as_ref().unwrap().epoch();
+        let (dock, clip, enabled) = recording_review::recording_review_test_state()
             .test_host_button
             .unwrap();
         assert!(
@@ -6215,7 +6212,7 @@ mod tests {
         click_host_position(&ctx, &mut dialog, screen, false, reopen.center(), false);
         assert!(dialog.review_host.is_popped_out());
         assert_eq!(
-            dialog.recording_review.as_ref().unwrap().epoch,
+            dialog.recording_review.as_ref().unwrap().epoch(),
             review_epoch
         );
         assert!(
@@ -6237,10 +6234,7 @@ mod tests {
                 Some(review_viewport),
             );
         }
-        let (edit, clip, enabled) = dialog
-            .recording_review
-            .as_ref()
-            .unwrap()
+        let (edit, clip, enabled) = recording_review::recording_review_test_state()
             .test_edit
             .expect("Review Edit control");
         assert!(
@@ -6326,10 +6320,7 @@ mod tests {
                 Some(review_viewport),
             );
         }
-        let (cancel, clip, enabled) = dialog
-            .recording_review
-            .as_ref()
-            .unwrap()
+        let (cancel, clip, enabled) = recording_review::recording_review_test_state()
             .test_cancel
             .unwrap();
         assert!(
@@ -6364,7 +6355,7 @@ mod tests {
         }
         assert!(dialog.review_host.is_popped_out());
         assert_ne!(
-            dialog.recording_review.as_ref().unwrap().epoch,
+            dialog.recording_review.as_ref().unwrap().epoch(),
             review_epoch
         );
         dialog.force_close(&ctx);
@@ -6386,7 +6377,7 @@ mod tests {
         dialog
             .open_recording_review(review_result(target, Vec::new()))
             .unwrap();
-        let epoch = dialog.recording_review.as_ref().unwrap().epoch;
+        let epoch = dialog.recording_review.as_ref().unwrap().epoch();
         let ctx = eframe::egui::Context::default();
         let workers = crate::settings_save::SettingsSaveWorkerRegistry::default();
         let manager = super::super::utility_presentation::UtilityPresentationManager::new(
@@ -6414,7 +6405,7 @@ mod tests {
         dialog.host_state.transition(UtilityPresentation::Popout);
         assert!(!dialog.complete_review_child(&ctx));
         assert!(dialog.review_open_blocked);
-        assert_eq!(dialog.recording_review.as_ref().unwrap().epoch, epoch);
+        assert_eq!(dialog.recording_review.as_ref().unwrap().epoch(), epoch);
         assert!(dialog.ordinary_child_root_layer().is_none());
         dialog.force_close(&ctx);
         workers.join_all();
@@ -8512,7 +8503,7 @@ impl MkMacroDialog {
                                 id,
                                 &step,
                             );
-                            self.action_editor.bind_review_epoch(review.epoch);
+                            self.action_editor.bind_review_epoch(review.epoch());
                             self.pending_editor_origin =
                                 Some((EditorOpenOrigin::Review(origin), false));
                         }
@@ -9179,7 +9170,7 @@ impl MkMacroDialog {
         let completion = host.complete(ctx, &mut editor);
         self.action_editor = editor;
         self.editor_host = host;
-        if self.action_editor.review_epoch().is_some_and(|epoch| self.recording_review.as_ref().is_none_or(|review| review.epoch != epoch)) {
+        if self.action_editor.review_epoch().is_some_and(|epoch| self.recording_review.as_ref().is_none_or(|review| review.epoch() != epoch)) {
             self.editor_host.close_from_app(ctx);
             self.action_editor.cancel();
             return false;
@@ -9215,7 +9206,7 @@ impl MkMacroDialog {
                             && self.action_editor.host_epoch == epoch
                             && self.action_editor.draft_generation == generation
                             && self.action_editor.owner_macro_id() == Some(owner)
-                            && self.action_editor.review_epoch().is_none_or(|epoch| self.recording_review.as_ref().is_some_and(|review| review.epoch == epoch))
+                            && self.action_editor.review_epoch().is_none_or(|epoch| self.recording_review.as_ref().is_some_and(|review| review.epoch() == epoch))
                             && let Some(origin) = completion.origin.clone()
                         {
                             let before_revision = self.draft_revision;
@@ -10438,7 +10429,7 @@ impl MkMacroDialog {
                     && snapshot.recording_id == *recording_id
                     && recording_id.is_some()
             }),
-            MkMacroHostActionKind::OpenReview { epoch } => self.recording_review.as_ref().is_some_and(|review| review.epoch == *epoch),
+            MkMacroHostActionKind::OpenReview { epoch } => self.recording_review.as_ref().is_some_and(|review| review.epoch() == *epoch),
             MkMacroHostActionKind::EditStep { step, generation } => {
                 (self.action_editor.draft.is_none() || self.action_editor.edits_source(action.macro_id, step))
                     && action.macro_id == self.selected_macro_id
@@ -11217,7 +11208,9 @@ impl MkMacroDialog {
     ) -> Result<RecordingReviewOpenDisposition, String> {
         let mut review = recording_review::RecordingReviewSession::new(result);
         self.next_review_epoch = self.next_review_epoch.wrapping_add(1).max(1);
-        review.epoch = self.next_review_epoch;
+        if !review.assign_epoch(self.next_review_epoch) {
+            return Err("Recording Review epoch must be assigned exactly once and be nonzero".into());
+        }
         if self.recording_review.is_some() {
             self.queued_recording_reviews.push_back(review);
             self.queue_ui_notice(

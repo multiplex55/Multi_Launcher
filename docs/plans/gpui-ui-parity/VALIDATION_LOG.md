@@ -2775,3 +2775,11 @@ The final source passed all 11 selected cases in locked Windows Nextest `be34b2a
 ### MkMacro recording controls stock reference
 
 The same stable artifact SHA-256 `60D8B18C3334C6468FB09760B113E1123B275FF6172DC37AC3899251EB4CB34D` opened the same disposable fixture in 922 × 652 dark managers. Stock exposed Record and the eight grouped Record Options submenus. GPUI had no recording entry in the toolbar. No recording, playback, or options mutation was invoked. This is baseline evidence for the recorder controls. The Recording Review child and transactional Apply still need separate native evidence. [Paired controls](evidence/visual/mkmacro/README.md#recording-controls-reference)
+
+### MkMacro Recording Review shared regression checkpoint
+
+Default-feature locked Windows Nextest run `fb450afa-0cb4-4013-b797-9e9d2d88ad11` passed all 20 selected shared and stock cases after the stock toolbar caller switched to the checked epoch getter. Coverage included immutable recording baselines, local edit history, exact preview lifetime, sensitive cleanup, native editor return and stale source refusal, one-shot Apply/undo and stale anchor recovery, FIFO delivery, and the neutral host checkpoint and epoch contract. These cases exercise the shared extraction and stock adapter. GPUI presenter and native replay remain open.
+
+A cold QA feature initially failed during Cargo build script fingerprinting on an inaccessible local Codex directory. A temporary manifest exclusion was ineffective and was removed. A Git excludes rule supplied solely to the Cargo process let the QA build start without changing the repository manifest, any Git configuration file, or the inaccessible directory.
+
+The QA-feature library run `3c57cbbd-1066-494b-8c15-99d7d075a59b` passed all 21 selected tests and exited zero. The extra case verifies two compiled-in inert FIFO proposals and rejects repeat seeding. Native startup admission and rendering require the feature-enabled launcher build. The test profiles share macro hash `B73BBBCEDB0D12105F9E76B4C32A515C2CE6957F171A3747B80CD2F8574520CB` and settings hash `A838A95D9E61B3CB8E14DFE7D908AFE8965E6BAE5BDF14CE67302D817F5D4467`.

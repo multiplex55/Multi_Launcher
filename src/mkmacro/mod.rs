@@ -33,6 +33,7 @@ pub mod recorder_runtime;
 pub mod recorder_semantics;
 pub mod recorder_suggestions;
 pub mod recorder_windows;
+pub mod recording_review;
 mod reusable_validation;
 pub mod runtime;
 pub mod screen;
@@ -70,6 +71,10 @@ pub use recorder_runtime::*;
 pub use recorder_semantics::*;
 pub use recorder_suggestions::*;
 pub use recorder_windows::*;
+pub use recording_review::{
+    RecordingReviewError, RecordingReviewMode, RecordingReviewSession, RecordingReviewStatistics,
+    RecordingReviewView,
+};
 pub use runtime::{
     BreakpointOccurrence, CommandResult, CompletedStep, CompletedStepOutcome, DebugSnapshot,
     DiagnosticKey, InvocationSource, MacroDiagnosticKey, MacroRunSummary, MacroRuntime,

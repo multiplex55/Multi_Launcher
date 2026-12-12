@@ -232,7 +232,7 @@ pub(super) fn show_with_jump_mode(
                 && let Some(review) = dialog.recording_review.as_ref()
             {
                 dialog.stage_host_toolbar_action(super::MkMacroHostActionKind::OpenReview {
-                    epoch: review.epoch,
+                    epoch: review.epoch(),
                 });
             }
         });
