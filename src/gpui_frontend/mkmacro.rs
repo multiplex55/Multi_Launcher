@@ -517,12 +517,27 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.current_recording_review_epoch = Some(session.epoch());
+        let epoch = session.epoch();
+        self.current_recording_review_epoch = Some(epoch);
+        let manager_mount = self.mount.clone();
+        let manager_host = self.host.window_id();
+        let manager_popout = self.popout;
         if let Some(pane) = self.recording_review.as_ref().cloned() {
             pane.update(cx, |pane, cx| pane.set_session(Some(session), cx));
+            let pane_mount = pane.read(cx).receipt();
             let root = self.root.clone();
             window.defer(cx, move |window, app| {
-                let _ = root.update(app, |root, cx| root.open_mkmacro_recording_review(&pane, window, cx));
+                let _ = root.update(app, |root, cx| root.open_mkmacro_recording_review(
+                    &pane,
+                    epoch,
+                    &manager_mount,
+                    &pane_mount,
+                    manager_host,
+                    manager_popout,
+                    true,
+                    window,
+                    cx,
+                ));
             });
             return;
         }
@@ -531,9 +546,20 @@ impl Manager {
         let admission = self.admission.clone();
         let pane = cx.new(|cx| recording_review::Pane::new(manager, root, session, admission, window, cx));
         self.recording_review = Some(pane.clone());
+        let pane_mount = pane.read(cx).receipt();
         let root = self.root.clone();
         window.defer(cx, move |window, app| {
-            let _ = root.update(app, |root, cx| root.open_mkmacro_recording_review(&pane, window, cx));
+            let _ = root.update(app, |root, cx| root.open_mkmacro_recording_review(
+                &pane,
+                epoch,
+                &manager_mount,
+                &pane_mount,
+                manager_host,
+                manager_popout,
+                true,
+                window,
+                cx,
+            ));
         });
     }
 
@@ -572,10 +598,25 @@ impl Manager {
 
     pub(super) fn open_recording_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.drain_pending_recordings(window, cx);
-        if self.recording_review.is_some() {
+        if let Some(pane) = self.recording_review.as_ref().cloned() {
+            let Some(epoch) = pane.read(cx).session_epoch() else { return; };
+            let manager_mount = self.mount.clone();
+            let pane_mount = pane.read(cx).receipt();
+            let manager_host = self.host.window_id();
+            let manager_popout = self.popout;
             let root = self.root.clone();
             window.defer(cx, move |window, app| {
-                let _ = root.update(app, |root, cx| root.reveal_mkmacro_recording_review(window, cx));
+                let _ = root.update(app, |root, cx| root.open_mkmacro_recording_review(
+                    &pane,
+                    epoch,
+                    &manager_mount,
+                    &pane_mount,
+                    manager_host,
+                    manager_popout,
+                    false,
+                    window,
+                    cx,
+                ));
             });
         }
     }
@@ -602,6 +643,74 @@ impl Manager {
                 .recording_review
                 .as_ref()
                 .is_some_and(|current| current.entity_id() == pane)
+    }
+
+    pub(super) fn recording_review_presentation_current(
+        &self,
+        pane: &Entity<recording_review::Pane>,
+        epoch: u64,
+        manager_mount: &utility_mount::MountReceipt,
+        pane_mount: &utility_mount::MountReceipt,
+        manager_host: WindowId,
+        manager_popout: bool,
+        native: Option<NativeWindow>,
+        cx: &App,
+    ) -> bool {
+        self.recording_review_owner_current(pane.entity_id(), epoch)
+            && self.popout == manager_popout
+            && !self.rehosting
+            && self.mounted(manager_host, manager_popout)
+            && self.host.window_id() == manager_host
+            && self.mount.matches(manager_mount)
+            && manager_mount.is_current()
+            && (!manager_popout || self.native == native)
+            && self.recording_review.as_ref().is_some_and(|current| {
+                current.entity_id() == pane.entity_id()
+                    && {
+                        let state = current.read(cx);
+                        state.receipt().matches(pane_mount)
+                            && state.open()
+                            && !state.rehosting()
+                            && state.session_epoch() == Some(epoch)
+                    }
+            })
+    }
+
+    pub(super) fn recording_review_transfer_owner_current(
+        &self,
+        pane_mount: &utility_mount::MountReceipt,
+        epoch: u64,
+        cx: &App,
+    ) -> bool {
+        self.open
+            && self.mount.is_current()
+            && self.recording_review.as_ref().is_some_and(|pane| {
+                self.recording_review_owner_current(pane.entity_id(), epoch)
+                    && {
+                        let state = pane.read(cx);
+                        state.receipt().matches(pane_mount)
+                            && state.open()
+                            && state.session_epoch() == Some(epoch)
+                    }
+            })
+    }
+
+    pub(super) fn recording_review_manager_host_current(
+        &self,
+        pane_mount: &utility_mount::MountReceipt,
+        epoch: u64,
+        host: WindowId,
+        native: NativeWindow,
+        require_pane_attached: bool,
+        cx: &App,
+    ) -> bool {
+        self.recording_review_transfer_owner_current(pane_mount, epoch, cx)
+            && !self.rehosting
+            && self.mounted(host, self.popout)
+            && self.host.window_id() == host
+            && self.native == Some(native)
+            && (!require_pane_attached
+                || self.recording_review.as_ref().is_some_and(|pane| pane.read(cx).mounted(host, false)))
     }
 
     pub(super) fn recording_target_status(
@@ -3025,6 +3134,20 @@ impl RootWindow {
     }
 }
 
+fn recording_review_auto_open_authority(
+    manager: ForegroundIdentity,
+    root: Option<ForegroundIdentity>,
+    foreground: Option<ForegroundIdentity>,
+) -> Option<bool> {
+    if foreground == Some(manager) {
+        Some(true)
+    } else if root.is_some() && foreground == root {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3035,6 +3158,18 @@ mod tests {
     };
     use multi_launcher::mkmacro::MkMacroFolder;
     use std::sync::Arc;
+
+    #[test]
+    fn recording_review_auto_open_only_activates_from_its_manager() {
+        let manager = super::ForegroundIdentity { hwnd: 1, process_id: 10, thread_id: 20 };
+        let root = super::ForegroundIdentity { hwnd: 2, process_id: 10, thread_id: 20 };
+        let unrelated = super::ForegroundIdentity { hwnd: 3, process_id: 99, thread_id: 100 };
+
+        assert_eq!(super::recording_review_auto_open_authority(manager, Some(root), Some(manager)), Some(true));
+        assert_eq!(super::recording_review_auto_open_authority(manager, Some(root), Some(root)), Some(false));
+        assert_eq!(super::recording_review_auto_open_authority(manager, Some(root), Some(unrelated)), None);
+        assert_eq!(super::recording_review_auto_open_authority(manager, Some(root), None), None);
+    }
 
 
     #[test]

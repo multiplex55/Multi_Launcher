@@ -583,3 +583,15 @@ The GPUI launcher-attached title Close also [advanced to the next review](gpui/r
 | Applied draft with the new row selected | [Capture](g19-lifetime-egui-applied.jpg) | [Capture](g19-lifetime-gpui-applied.jpg) |
 
 [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-recording-target-lifetime-and-retarget)
+
+## Automatic Review opening, Dock, and anchor recovery
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Automatic native Review 1 | [Capture](g19-auto-final-stock-open.jpg) | [Capture](g19-auto-final-gpui-open.jpg) |
+| Review docked in launcher | [Capture](g19-auto-final-stock-docked.jpg) | [Capture](g19-auto-final-gpui-docked.jpg) |
+| Same review popped out | [Capture](g19-auto-final-stock-popout.jpg) | [Capture](g19-auto-final-gpui-popout.jpg) |
+| Missing anchor with Apply disabled | [Capture](g19-auto-final-stock-anchor.jpg) | [Capture](g19-auto-final-gpui-anchor.jpg) |
+| Explicit Append applied and selected | [Capture](g19-auto-final-stock-applied.jpg) | [Capture](g19-auto-final-gpui-applied.jpg) |
+
+[Replay receipt](../../../VALIDATION_LOG.md#mkmacro-automatic-review-dock-and-anchor-recovery)

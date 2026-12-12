@@ -1034,6 +1034,13 @@ impl HostedUtility for super::mkmacro::recording_review::Pane {
         }
         root.remember_host_presentation(Self::KEY, mode, cx);
     }
+    fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        let current = root.mkmacro_recording_review.view.as_ref().is_some_and(|view| {
+            let state = view.read(cx);
+            state.open() && state.receipt().matches(destination) && !state.popout
+        });
+        current && root.sync_mkmacro_recording_review_mount(cx).is_some()
+    }
     fn rollback_staged_dock(root: &mut RootWindow, _: &mut Context<RootWindow>) {
         root.floating_workspace.unmount(super::mkmacro::recording_review::FLOATING_KEY);
     }
@@ -1051,6 +1058,40 @@ impl HostedUtility for super::mkmacro::recording_review::Pane {
     fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
     fn open(&self) -> bool { self.open() }
     fn rehosting(&self) -> bool { self.rehosting() }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        if modal || self.fenced() || !self.open() || !self.rehosting() {
+            return false;
+        }
+        let Some(epoch) = self.session_epoch() else { return false; };
+        let pane_mount = self.receipt();
+        let host = window.window_handle().window_id();
+        let Some(native) = checked_native_window(window).ok().flatten()
+            .filter(|native| native_window_is_valid(*native))
+        else {
+            return false;
+        };
+        let Some(manager) = self.manager.upgrade() else { return false; };
+        let manager_current = manager.read(cx).recording_review_transfer_owner_current(&pane_mount, epoch, cx);
+        let source_current = if root.root_window.is_some_and(|root| root.window_id() == host) {
+            manager_current && root.native_window == Some(native)
+        } else {
+            manager.read(cx).recording_review_manager_host_current(
+                &pane_mount,
+                epoch,
+                host,
+                native,
+                !self.popout,
+                cx,
+            )
+        };
+        if !source_current { return false; }
+
+        let foreground = current_foreground_identity();
+        let root_foreground = root.native_window
+            .filter(|native| native_window_is_valid(*native))
+            .is_some_and(|native| foreground == Some(native.identity));
+        foreground == Some(native.identity) || root_foreground
+    }
     fn popout_activation_source(&self, root: &RootWindow) -> Option<(AnyWindowHandle, bool)> {
         let host = self.host;
         Some((host, root.root_window.is_none_or(|root| root.window_id() != host.window_id())))
@@ -3899,6 +3940,16 @@ impl RootWindow {
             store.effective_native_geometry(key)
         });
         let root_native = self.native_window;
+        let (failed_popout_host, failed_popout_native) = if T::KIND
+            == utility_mount::UtilityKind::MkMacroRecordingReview && popout
+        {
+            let source_native = gesture
+                .map(|gesture| gesture.source)
+                .filter(|native| native_window_is_valid(*native));
+            source_native.map_or((root_window, root_native), |native| (activation_source, Some(native)))
+        } else {
+            (root_window, root_native)
+        };
         cx.spawn(async move |_, cx| {
             let _permit = permit;
             let transfer_ticket = transfer_ticket;
@@ -4206,6 +4257,7 @@ impl RootWindow {
                     })
                     .unwrap_or(false);
                 let mut displayed = false;
+                let mut destination_activated = false;
                 let mut native_popup_error = None;
                 let inherited_ready = inherited.as_ref().is_none_or(|(origin, _)| root.update(cx, |root, cx|
                     root.file_search_origin_current(origin, origin.native.identity, cx)).unwrap_or(false));
@@ -4224,6 +4276,13 @@ impl RootWindow {
                                     false
                                 }
                             };
+                            if displayed
+                                && T::KIND == utility_mount::UtilityKind::MkMacroRecordingReview
+                                && !hosted_source_current(&root, &workspace, activation_source, cx)
+                            {
+                                let _ = set_native_window_visible(native, false);
+                                displayed = false;
+                            }
                             let authorized = if let Some((origin, _)) = inherited.as_ref() {
                                 root.update(cx, |root, cx| root.file_search_origin_current(origin, origin.native.identity, cx)).unwrap_or(false)
                             } else if let Some(origin) = cold_origin.as_ref() {
@@ -4243,11 +4302,16 @@ impl RootWindow {
                                 if inherited.is_some() || cold_origin.is_some() || requires_activation {
                                     let activation = activate_native_window(native);
                                     displayed = activation.is_ok() && current_foreground_identity() == Some(native.identity);
+                                    destination_activated = displayed;
                                     if !displayed && requires_checked_native_host(T::KIND) {
                                         let reason = activation.err().unwrap_or_else(|| "the destination did not become the foreground window".into());
                                         native_popup_error = Some(format!("Could not activate {}: {reason}.", T::TITLE));
                                     }
-                                } else { let _ = activate_native_window(native); }
+                                } else {
+                                    let activation = activate_native_window(native);
+                                    destination_activated = activation.is_ok()
+                                        && current_foreground_identity() == Some(native.identity);
+                                }
                             } else if inherited.is_some() || cold_origin.is_some() || requires_activation {
                                 if displayed && requires_checked_native_host(T::KIND) {
                                     native_popup_error = Some(format!("The launcher no longer owns the {} Pop Out request.", T::TITLE));
@@ -4287,6 +4351,47 @@ impl RootWindow {
                                 && T::popup(root).is_some_and(|popup| popup.window.window_id() == window.window_id() && popup.native == Some(native))
                                 && root.cold_utility_origin_retained(origin, cx)
                         }).unwrap_or(false));
+                }
+                if displayed
+                    && T::KIND == utility_mount::UtilityKind::MkMacroRecordingReview
+                {
+                    let destination_current = destination_activated && native.is_some_and(|native| {
+                        mounted_receipt.is_current()
+                            && native_window_is_valid(native)
+                            && current_foreground_identity() == Some(native.identity)
+                            && root.update(cx, |root, cx| {
+                                T::popup(root).is_some_and(|popup| {
+                                    popup.window.window_id() == window.window_id()
+                                        && popup.native == Some(native)
+                                })
+                                    && T::workspace(root).as_ref().is_some_and(|current| {
+                                        current.entity_id() == workspace.entity_id()
+                                            && current.read(cx).mounted(window.window_id(), true)
+                                    })
+                            }).unwrap_or(false)
+                    });
+                    let source_current = if destination_activated {
+                        false
+                    } else {
+                        hosted_source_current(&root, &workspace, activation_source, cx)
+                    };
+                    let current = if destination_activated {
+                        destination_current
+                    } else {
+                        source_current
+                    };
+                    if !current {
+                        tracing::debug!(
+                            utility = T::TITLE,
+                            destination_activated,
+                            gesture_foreground_authorized = gesture.is_some_and(|gesture| gesture.foreground_authorized),
+                            source_current,
+                            foreground = ?current_foreground_identity(),
+                            "rejected Recording Review Pop Out after foreground handoff"
+                        );
+                        if let Some(native) = native { let _ = set_native_window_visible(native, false); }
+                        displayed = false;
+                    }
                 }
                 if displayed {
                     displayed = root.update(cx, |root, cx| workspace.read(cx).transfer_commit_current(root, cx)).unwrap_or(false);
@@ -4368,12 +4473,12 @@ impl RootWindow {
                         }
                     });
                     let _ = update_kit_window_content(
-                        root_window,
+                        failed_popout_host,
                         &workspace,
                         cx,
                         |view, window, cx| {
                             if mounted_receipt.is_current() {
-                                view.replace(root_window, root_native, window, cx);
+                                view.replace(failed_popout_host, failed_popout_native, window, cx);
                                 view.set_popout(false);
                                 let restored = view.receipt();
                                 if transfer_ticket.is_some()

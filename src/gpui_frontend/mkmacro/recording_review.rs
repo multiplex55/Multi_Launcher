@@ -311,6 +311,9 @@ impl Pane {
         epoch: u64,
         cx: &App,
     ) -> Option<Result<(), RecordingInsertError>> {
+        if self.session.is_none() {
+            return None;
+        }
         let target = self.session.as_ref()?.effective_target();
         let manager = self.manager.upgrade()?;
         manager
@@ -339,7 +342,6 @@ impl Pane {
         choices: Vec<(u64, u64, String)>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let target = self.session.as_ref()?.effective_target();
         let can_interact = self.can_interact(&expected_mount, epoch, window);
         let warning = match status {
             Some(Ok(())) => return None,
@@ -351,7 +353,6 @@ impl Pane {
             .flex()
             .flex_col()
             .gap_1()
-            .child(Label::new(format!("Recording target macro #{}", target.macro_id)))
             .child(Label::new(warning).text_color(cx.theme().warning));
 
         match status {
@@ -362,6 +363,7 @@ impl Pane {
                 controls = controls.child(
                     Button::new("mkmacro-review-append-recovery")
                         .label("Append to end")
+                        .self_start()
                         .tab_stop(true)
                         .disabled(!can_interact)
                         .on_click(cx.listener(move |pane, _, window, cx| {
@@ -393,8 +395,12 @@ impl Pane {
             Some(Err(
                 RecordingInsertError::MissingTargetMacro | RecordingInsertError::AmbiguousTargetMacro,
             )) => {
-                let has_choices = !choices.is_empty();
-                let mut options = div().flex().flex_wrap().items_center().gap_1();
+                let mut options = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(Label::new("Retarget and append:"));
                 for (macro_id, macro_generation, name) in choices {
                     let retarget_mount = expected_mount.clone();
                     options = options.child(
@@ -440,12 +446,7 @@ impl Pane {
                         })),
                     );
                 }
-                controls = controls.child(Label::new("Retarget and append:"));
-                if has_choices {
-                    controls = controls.child(options);
-                } else {
-                    controls = controls.child(Label::new("No other saved macro is available."));
-                }
+                controls = controls.child(options);
             }
             Some(Ok(())) => return None,
             Some(Err(_)) | None => {}
@@ -775,6 +776,8 @@ impl Pane {
             .flex()
             .flex_col()
             .gap_2()
+            .w_full()
+            .min_w(px(0.))
             .p_2()
             .child(header)
             .children(status)
@@ -1059,23 +1062,92 @@ impl RootWindow {
     pub(super) fn open_mkmacro_recording_review(
         &mut self,
         pane: &Entity<Pane>,
+        epoch: u64,
+        manager_mount: &utility_mount::MountReceipt,
+        pane_mount: &utility_mount::MountReceipt,
+        manager_host: WindowId,
+        manager_popout: bool,
+        automatic: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !pane.read(cx).open() { return; }
-        self.mkmacro_recording_review.view = Some(pane.clone());
-        self.present_mkmacro_recording_review(pane, window, cx);
-        cx.notify();
-    }
+        let pane_id = pane.entity_id();
+        let (pane_open, pane_epoch, pane_rehosting, pane_popout, pane_host) = {
+            let state = pane.read(cx);
+            (state.open(), state.session_epoch(), state.rehosting(), state.popout, state.host.window_id())
+        };
+        let conflicting_owner_current = self.mkmacro_recording_review.view.as_ref().is_some_and(|current| {
+            if current.entity_id() == pane_id { return false; }
+            let state = current.read(cx);
+            state.session_epoch().is_some_and(|current_epoch| {
+                state.manager.upgrade().is_some_and(|manager| {
+                    manager.read(cx).recording_review_owner_current(current.entity_id(), current_epoch)
+                })
+            })
+        });
+        if !pane_open
+            || pane_epoch != Some(epoch)
+            || pane_rehosting
+            || window.window_handle().window_id() != manager_host
+            || !manager_mount.is_current()
+            || !pane_mount.is_current()
+            || conflicting_owner_current
+        {
+            return;
+        }
+        let native = checked_native_window(window).ok().flatten()
+            .filter(|native| native_window_is_valid(*native));
+        let manager_current = pane.read(cx).manager.upgrade().is_some_and(|manager| {
+            manager.read(cx).recording_review_presentation_current(
+                pane,
+                epoch,
+                manager_mount,
+                pane_mount,
+                manager_host,
+                manager_popout,
+                native,
+                cx,
+            )
+        });
+        if !manager_current { return; }
 
-    pub(super) fn reveal_mkmacro_recording_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pane) = self.mkmacro_recording_review.view.as_ref().cloned() else { return; };
-        self.present_mkmacro_recording_review(&pane, window, cx);
+        // Register the exact current review before native presentation checks.
+        // If a Pop Out is not eligible yet, the Manager's explicit Open action
+        // can still retry this same Pane and epoch.
+        self.mkmacro_recording_review.view = Some(pane.clone());
+        cx.notify();
+        if pane_popout {
+            // A popup for this exact Pane already exists; updating the session
+            // above is sufficient and never creates a second utility window.
+            if !automatic {
+                self.present_mkmacro_recording_review(pane, None, window, cx);
+                cx.notify();
+            }
+            return;
+        }
+        if self.root_window.is_some_and(|root| root.window_id() == pane_host) {
+            self.present_mkmacro_recording_review(pane, None, window, cx);
+            cx.notify();
+            return;
+        }
+        if !manager_popout || pane_host != manager_host {
+            return;
+        }
+        if automatic {
+            let Some(native) = native.filter(|native| checked_hash_popup_visible(*native)) else {
+                return;
+            };
+            self.present_mkmacro_recording_review(pane, Some(native), window, cx);
+        } else {
+            self.present_mkmacro_recording_review(pane, None, window, cx);
+        }
+        cx.notify();
     }
 
     fn present_mkmacro_recording_review(
         &mut self,
         pane: &Entity<Pane>,
+        automatic_manager_source: Option<NativeWindow>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1107,19 +1179,36 @@ impl RootWindow {
             });
             return;
         };
-        if current_foreground_identity() != Some(native.identity) {
+        let foreground_authorized = if let Some(source) = automatic_manager_source {
+            if source != native { return; }
+            let root = self.native_window
+                .filter(|root| native_window_is_valid(*root))
+                .map(|root| root.identity);
+            let Some(authorized) = super::recording_review_auto_open_authority(
+                native.identity,
+                root,
+                current_foreground_identity(),
+            ) else {
+                // Another application owns the foreground. Keep this exact Pane
+                // in the Manager so its explicit Open action can retry later.
+                return;
+            };
+            authorized
+        } else if current_foreground_identity() == Some(native.identity) {
+            true
+        } else {
             pane.update(cx, |pane, cx| {
                 pane.set_error(Some("Activate the MkMacro Manager before opening Recording Review.".into()));
                 cx.notify();
             });
             return;
-        }
+        };
 
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         pane.update(cx, |pane, cx| pane.set_rehosting(true, cx));
         let gesture = hash_dock::Gesture {
             source: native,
-            foreground_authorized: true,
+            foreground_authorized,
             visibility_revision: revision,
         };
         self.start_mkmacro_recording_review_host_rehost(true, source, gesture, cx);

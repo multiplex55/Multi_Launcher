@@ -28,4 +28,4 @@ A December 1, 2026 replay with the saved Always on top value enabled reproduced 
 
 ### Recording Review target macro lifetime
 
-G19 now checks the in-memory macro instance for Apply, explicit retarget offers, Undo and Redo while preserving the persisted schema and ID allocator. Same-ID deletion and recreation passed scoped tests. Paired Windows replay verified the separate missing-target path with a different-ID replacement and explicit retarget. Native automatic Review reveal and recovery text placement remain open. [Verification](VALIDATION_LOG.md#mkmacro-recording-target-lifetime-and-retarget)
+G19 now checks the in-memory macro instance for Apply, explicit retarget offers, Undo and Redo while preserving the persisted schema and ID allocator. Same-ID deletion and recreation passed scoped tests. Paired Windows replay verified the separate missing-target path with a different-ID replacement and explicit retarget. Automatic Review reveal and Dock/Pop Out passed on the paired native fixture. Recovery text placement and broader foreground timing replay remain open. [Verification](VALIDATION_LOG.md#mkmacro-recording-target-lifetime-and-retarget)
