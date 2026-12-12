@@ -8864,6 +8864,7 @@ impl RootWindow {
         self.drain_file_search_geometry(cx, false);
         self.drain_mkmacro_geometry(cx, false);
         self.drain_mkmacro_child_geometry(cx, false);
+        self.drain_mkmacro_recording_review_geometry(cx, false);
         self.drain_folder_size_geometry(cx, false);
         self.drain_file_lock_geometry(cx, false);
         self.drain_todo_geometry(cx, false);
@@ -9683,6 +9684,7 @@ impl RootWindow {
         self.drain_file_search_geometry(cx, true);
         self.drain_mkmacro_geometry(cx, true);
         self.drain_mkmacro_child_geometry(cx, true);
+        self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
         self.drain_todo_geometry(cx, true);
@@ -15503,6 +15505,7 @@ impl RootWindow {
         self.drain_file_search_geometry(cx, true);
         self.drain_mkmacro_geometry(cx, true);
         self.drain_mkmacro_child_geometry(cx, true);
+        self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
         self.drain_todo_geometry(cx, true);
@@ -19818,6 +19821,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_file_search_geometry(cx, true);
                     root.drain_mkmacro_geometry(cx, true);
                     root.drain_mkmacro_child_geometry(cx, true);
+                    root.drain_mkmacro_recording_review_geometry(cx, true);
                     root.drain_folder_size_geometry(cx, true);
                     root.drain_file_lock_geometry(cx, true);
                     root.drain_todo_geometry(cx, true);
@@ -20975,6 +20979,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_file_search_geometry(cx, false);
                         root.drain_mkmacro_geometry(cx, false);
                         root.drain_mkmacro_child_geometry(cx, false);
+                        root.drain_mkmacro_recording_review_geometry(cx, false);
                         root.drain_folder_size_geometry(cx, false);
                         root.drain_file_lock_geometry(cx, false);
                         root.drain_todo_geometry(cx, false);

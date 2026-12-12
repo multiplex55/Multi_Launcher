@@ -550,3 +550,7 @@ Both native windows reached 322 × 272 through Windows keyboard resize. [Stock](
 ### Stock fixed-anchor Apply reference
 
 Apply inserted the 401 ms proposal after the captured second row even with no selected macro. The [applied draft](egui/recording-review-anchor-applied.jpg), [Undo](egui/recording-review-anchor-undone.jpg) and [Redo](egui/recording-review-anchor-redone.jpg) left the store alone until [explicit Save](egui/recording-review-anchor-saved.jpg). [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-fixed-anchor-stock-replay)
+
+The [corrected GPUI compact layout](gpui/recording-review-compact-corrected.jpg) shows all three tabs and wraps Cancel fully onto its own row. Cancel [advanced to review #2](gpui/recording-review-compact-second.jpg), then [retired the final native shell](gpui/recording-review-compact-exhausted.jpg) directly.
+
+The GPUI launcher-attached title Close also [advanced to the next review](gpui/recording-review-attached-second.jpg) and then [removed the exhausted pane](gpui/recording-review-attached-exhausted.jpg) without closing the launcher or the native Manager.

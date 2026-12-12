@@ -998,6 +998,7 @@ impl HostedUtility for super::mkmacro::recording_review::Pane {
     const TITLE: &'static str = "Recording Review";
     const INITIAL: (f32, f32) = (780.0, 620.0);
     const MINIMUM: (f32, f32) = (320.0, 240.0);
+    fn popup_title(&self) -> SharedString { self.window_title() }
 
     fn workspace(root: &RootWindow) -> Option<Entity<Self>> {
         root.mkmacro_recording_review.view.clone()

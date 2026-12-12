@@ -121,6 +121,13 @@ impl Pane {
         self.session.as_ref().map(RecordingReviewSession::epoch)
     }
 
+    pub(in crate::gpui_frontend) fn window_title(&self) -> SharedString {
+        self.session
+            .as_ref()
+            .map(|session| format!("Recording Review — {}", session.epoch()).into())
+            .unwrap_or_else(|| "Recording Review".into())
+    }
+
     pub(in crate::gpui_frontend) fn can_interact(&self, expected_mount: &utility_mount::MountReceipt, epoch: u64, window: &Window) -> bool {
         self.open()
             && !self.rehosting
@@ -231,9 +238,9 @@ impl Pane {
         cx.notify();
     }
 
-    pub(in crate::gpui_frontend) fn cancel_current(&mut self, expected_mount: &utility_mount::MountReceipt, epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::gpui_frontend) fn cancel_current(&mut self, expected_mount: &utility_mount::MountReceipt, epoch: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.can_interact(expected_mount, epoch, window) {
-            return;
+            return false;
         }
         let pane_id = cx.entity().entity_id();
         let result = self.manager.update(cx, |manager, _| {
@@ -244,16 +251,75 @@ impl Pane {
                 if let Some(session) = self.session.as_mut() { session.clear_sensitive(); }
                 self.reconfigure_confirmation = false;
                 self.presentation_error = None;
+                let title = format!("Recording Review — {}", next.epoch());
                 self.set_session(Some(next), cx);
+                if self.popout {
+                    window.set_window_title(&title);
+                }
+                false
             }
             Some(None) => {
                 if let Some(session) = self.session.as_mut() { session.clear_sensitive(); }
                 self.reconfigure_confirmation = false;
                 self.presentation_error = None;
                 self.set_session(None, cx);
+                true
             }
-            None => {}
+            None => false,
         }
+    }
+
+    fn retire_empty_review(
+        &mut self,
+        expected_mount: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.open()
+            || self.rehosting
+            || !self.mount.matches(expected_mount)
+            || !expected_mount.is_current()
+            || !self.in_host(window)
+            || self.session.is_some()
+        {
+            return false;
+        }
+
+        let pane_id = cx.entity().entity_id();
+        let native_shell = self.popout;
+        if native_shell {
+            let id = window.window_handle().window_id();
+            let native = checked_native_window(window).ok().flatten();
+            let popup_is_current = self.native_close_current(id, native, window)
+                && native.is_some_and(|native| self.root.upgrade().is_some_and(|root| {
+                    root.read(cx).mkmacro_recording_review.popup.as_ref().is_some_and(|popup| {
+                        popup.window.window_id() == id && popup.native == Some(native)
+                    })
+                }));
+            if !popup_is_current {
+                self.presentation_error = Some("The checked Recording Review window is no longer current.".into());
+                cx.notify();
+                return false;
+            }
+        }
+
+        let retired = self.manager.update(cx, |manager, _| {
+            manager.dismiss_empty_recording_review(pane_id)
+        }).unwrap_or(false);
+        if !retired {
+            return false;
+        }
+
+        if native_shell {
+            // Keep the popup registration until its checked close observer retires the shell.
+            window.remove_window();
+        } else {
+            self.retire();
+            self.root.update(cx, |root, cx| {
+                root.retire_mkmacro_recording_review(pane_id, cx)
+            }).ok();
+        }
+        true
     }
 
     fn view_tabs(&self, expected_mount: utility_mount::MountReceipt, epoch: u64, cx: &mut Context<Self>) -> AnyElement {
@@ -380,7 +446,7 @@ impl Pane {
                 stats.literal_action_count,
                 stats.cleaned_action_count,
                 stats.generated_action_count
-            )))
+            )).font_weight(FontWeight::SEMIBOLD))
             .child(Label::new(format!(
                 "{:.1}% reduction · {:.2}s",
                 stats.reduction_percent,
@@ -393,9 +459,9 @@ impl Pane {
             None
         };
         let mode = Label::new(match session.mode() {
-            RecordingReviewMode::Generated => "Generated proposal",
-            RecordingReviewMode::Editable => "Editable proposal",
-        }).text_color(cx.theme().muted_foreground);
+            RecordingReviewMode::Generated => "Generated mode",
+            RecordingReviewMode::Editable => "Editable mode",
+        });
         let preview_state = session.preview_state().map(|state| {
             Label::new(format!("Trial playback: {state:?}")).text_color(cx.theme().muted_foreground)
         });
@@ -495,7 +561,10 @@ impl Pane {
         if let Some(message) = session.message() {
             body = body.child(Label::new(message.to_owned()).text_color(cx.theme().danger));
         }
+        body = body.child(div().h(px(1.)).w_full().bg(cx.theme().border));
         body = body.children(rows);
+        body = body.child(div().h(px(1.)).w_full().bg(cx.theme().border));
+        body = body.child(self.editing_controls(expected_mount.clone(), epoch, cx));
         if self.reconfigure_confirmation {
             let confirm_mount = expected_mount.clone();
             let keep_mount = expected_mount.clone();
@@ -520,6 +589,71 @@ impl Pane {
         body.into_any_element()
     }
 
+    fn editing_controls(&self, expected_mount: utility_mount::MountReceipt, epoch: u64, cx: &mut Context<Self>) -> AnyElement {
+        let can_interact = self.open() && !self.rehosting;
+        let can_edit = can_interact
+            && self.session.as_ref().is_some_and(|session| {
+                session.view() == RecordingReviewView::Actions && !session.selection().is_empty()
+            });
+        let can_undo = can_interact && self.session.as_ref().is_some_and(RecordingReviewSession::can_undo);
+        let can_redo = can_interact && self.session.as_ref().is_some_and(RecordingReviewSession::can_redo);
+        let can_reset = can_interact && self.session.is_some();
+
+        let delete_mount = expected_mount.clone();
+        let delete = cx.listener(move |pane, _, window, cx| {
+            pane.edit(&delete_mount, epoch, window, cx, |session| session.delete_selected());
+        });
+        let trim_before_mount = expected_mount.clone();
+        let trim_before = cx.listener(move |pane, _, window, cx| {
+            pane.edit(&trim_before_mount, epoch, window, cx, |session| session.trim_before_selection());
+        });
+        let trim_after_mount = expected_mount.clone();
+        let trim_after = cx.listener(move |pane, _, window, cx| {
+            pane.edit(&trim_after_mount, epoch, window, cx, |session| session.trim_after_selection());
+        });
+        let undo_mount = expected_mount.clone();
+        let undo = cx.listener(move |pane, _, window, cx| {
+            pane.edit(&undo_mount, epoch, window, cx, |session| {
+                if session.undo() { Ok(()) } else { Err(multi_launcher::mkmacro::RecordingReviewError::NoSelection) }
+            });
+        });
+        let redo_mount = expected_mount.clone();
+        let redo = cx.listener(move |pane, _, window, cx| {
+            pane.edit(&redo_mount, epoch, window, cx, |session| {
+                if session.redo() { Ok(()) } else { Err(multi_launcher::mkmacro::RecordingReviewError::NoSelection) }
+            });
+        });
+        let reconfigure_mount = expected_mount;
+        let reconfigure = cx.listener(move |pane, _, window, cx| {
+            if !pane.can_interact(&reconfigure_mount, epoch, window) { return; }
+            if let Some(session) = pane.session.as_mut() {
+                if session.mode() == RecordingReviewMode::Editable {
+                    pane.reconfigure_confirmation = true;
+                } else if let Err(error) = session.reconfigure(false) {
+                    pane.presentation_error = Some(error.to_string());
+                }
+                cx.notify();
+            }
+        });
+
+        div()
+            .id("mkmacro-review-editing-controls")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().flex().items_center().flex_wrap().gap_1()
+                .child(Button::new("mkmacro-review-delete").label("Delete selected").tab_stop(true).disabled(!can_edit).on_click(delete))
+                .child(Button::new("mkmacro-review-trim-before").label("Trim before").tab_stop(true).disabled(!can_edit).on_click(trim_before))
+                .child(Button::new("mkmacro-review-trim-after").label("Trim after").tab_stop(true).disabled(!can_edit).on_click(trim_after))
+                .child(Button::new("mkmacro-review-edit-action").label("Edit action").tab_stop(true).disabled(true)
+                    .tooltip("The retained action editor is in a later Recording Review checkpoint"))
+                .child(Button::new("mkmacro-review-undo").label("Undo review edit").tab_stop(true).disabled(!can_undo).on_click(undo))
+                .child(Button::new("mkmacro-review-redo").label("Redo review edit").tab_stop(true).disabled(!can_redo).on_click(redo)))
+            .child(div().flex().items_center().gap_1()
+                .child(Button::new("mkmacro-review-reconfigure").label("Reconfigure cleanup").tab_stop(true).disabled(!can_reset).on_click(reconfigure)))
+            .into_any_element()
+    }
+
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let enabled = self.session.is_some() && !self.rehosting && !self.admission.is_fenced();
         let expected_mount = self.mount.clone();
@@ -538,9 +672,6 @@ impl Pane {
                     .disabled(!self.open() || self.rehosting)
                     .on_click(cx.listener(move |pane, _, window, cx| pane.request_rehost(&expected_mount, window, cx))),
             )
-            .child(Label::new(self.session.as_ref().map(|session| {
-                format!("Macro {} · Review #{}", session.effective_target().macro_id, session.epoch())
-            }).unwrap_or_else(|| "Recording Review".into())).text_color(cx.theme().muted_foreground))
             .children(self.presentation_error.as_deref().map(|error| Label::new(error.to_owned()).text_color(cx.theme().danger)))
             .children(self.geometry_error.as_deref().map(|error| Label::new(error.to_owned()).text_color(cx.theme().danger)))
             .when(!enabled, |toolbar| toolbar.opacity(0.9))
@@ -549,10 +680,6 @@ impl Pane {
 
     fn footer(&self, expected_mount: utility_mount::MountReceipt, epoch: Option<u64>, cx: &mut Context<Self>) -> AnyElement {
         let can_interact = self.open() && !self.rehosting;
-        let can_edit = can_interact && self.session.as_ref().is_some_and(|session| session.view() == RecordingReviewView::Actions && !session.selection().is_empty());
-        let can_undo = can_interact && self.session.as_ref().is_some_and(RecordingReviewSession::can_undo);
-        let can_redo = can_interact && self.session.as_ref().is_some_and(RecordingReviewSession::can_redo);
-        let can_reset = can_interact && self.session.is_some();
         let mut footer = div()
             .id("mkmacro-review-footer")
             .flex()
@@ -564,41 +691,13 @@ impl Pane {
             .border_t_1()
             .border_color(cx.theme().border);
         if let Some(epoch) = epoch {
-            let delete_mount = expected_mount.clone();
-            let delete = cx.listener(move |pane, _, window, cx| pane.edit(&delete_mount, epoch, window, cx, |session| session.delete_selected()));
-            let trim_before_mount = expected_mount.clone();
-            let trim_before = cx.listener(move |pane, _, window, cx| pane.edit(&trim_before_mount, epoch, window, cx, |session| session.trim_before_selection()));
-            let trim_after_mount = expected_mount.clone();
-            let trim_after = cx.listener(move |pane, _, window, cx| pane.edit(&trim_after_mount, epoch, window, cx, |session| session.trim_after_selection()));
-            let undo_mount = expected_mount.clone();
-            let undo = cx.listener(move |pane, _, window, cx| pane.edit(&undo_mount, epoch, window, cx, |session| if session.undo() { Ok(()) } else { Err(multi_launcher::mkmacro::RecordingReviewError::NoSelection) }));
-            let redo_mount = expected_mount.clone();
-            let redo = cx.listener(move |pane, _, window, cx| pane.edit(&redo_mount, epoch, window, cx, |session| if session.redo() { Ok(()) } else { Err(multi_launcher::mkmacro::RecordingReviewError::NoSelection) }));
-            let reconfigure_mount = expected_mount.clone();
-            let reconfigure = cx.listener(move |pane, _, window, cx| {
-                if !pane.can_interact(&reconfigure_mount, epoch, window) { return; }
-                if let Some(session) = pane.session.as_mut() {
-                    if session.mode() == RecordingReviewMode::Editable {
-                        pane.reconfigure_confirmation = true;
-                    } else if let Err(error) = session.reconfigure(false) {
-                        pane.presentation_error = Some(error.to_string());
-                    }
-                    cx.notify();
+            let cancel_mount = expected_mount.clone();
+            let cancel = cx.listener(move |pane, _, window, cx| {
+                if pane.cancel_current(&cancel_mount, epoch, window, cx) {
+                    pane.retire_empty_review(&cancel_mount, window, cx);
                 }
             });
             footer = footer.child(div().flex().items_center().flex_wrap().gap_1()
-                .child(Button::new("mkmacro-review-delete").label("Delete selected").small().tab_stop(true).disabled(!can_edit).on_click(delete))
-                .child(Button::new("mkmacro-review-trim-before").label("Trim before").small().tab_stop(true).disabled(!can_edit).on_click(trim_before))
-                .child(Button::new("mkmacro-review-trim-after").label("Trim after").small().tab_stop(true).disabled(!can_edit).on_click(trim_after))
-                .child(Button::new("mkmacro-review-edit-action").label("Edit action").small().tab_stop(true).disabled(true)
-                    .tooltip("The retained action editor is in a later Recording Review checkpoint"))
-                .child(Button::new("mkmacro-review-undo").label("Undo").small().tab_stop(true).disabled(!can_undo).on_click(undo))
-                .child(Button::new("mkmacro-review-redo").label("Redo").small().tab_stop(true).disabled(!can_redo).on_click(redo))
-                .child(Button::new("mkmacro-review-reconfigure").label("Reconfigure cleanup").small().tab_stop(true).disabled(!can_reset).on_click(reconfigure))
-                .into_any_element());
-            let cancel_mount = expected_mount.clone();
-            let cancel = cx.listener(move |pane, _, window, cx| pane.cancel_current(&cancel_mount, epoch, window, cx));
-            footer = footer.child(div().flex().items_center().gap_1()
                 .child(Button::new("mkmacro-review-play-all").label("Play All").small().tab_stop(true).disabled(true)
                     .tooltip("Trial playback is in a later Recording Review checkpoint"))
                 .child(Button::new("mkmacro-review-play-selected").label("Play Selected Range").small().tab_stop(true).disabled(true)
@@ -608,41 +707,10 @@ impl Pane {
                 .child(Button::new("mkmacro-review-cancel").label("Cancel").small().tab_stop(true).disabled(!can_interact).on_click(cancel))
                 .into_any_element());
         } else {
-            let manager = self.manager.clone();
             let close_mount = expected_mount.clone();
             footer = footer.child(Button::new("mkmacro-review-close-empty").label("Close").small().tab_stop(true)
                 .on_click(cx.listener(move |pane, _, window, cx| {
-                    if !pane.open() || pane.rehosting || !pane.mount.matches(&close_mount)
-                        || !close_mount.is_current() || !pane.in_host(window) || pane.session.is_some()
-                    { return; }
-                    let pane_id = cx.entity().entity_id();
-                    let native_shell = pane.popout;
-                    if native_shell {
-                        let id = window.window_handle().window_id();
-                        let native = checked_native_window(window).ok().flatten();
-                        let popup_is_current = pane.native_close_current(id, native, window)
-                            && native.is_some_and(|native| pane.root.upgrade().is_some_and(|root| {
-                                root.read(cx).mkmacro_recording_review.popup.as_ref().is_some_and(|popup| {
-                                    popup.window.window_id() == id && popup.native == Some(native)
-                                })
-                            }));
-                        if !popup_is_current {
-                            pane.presentation_error = Some("The checked Recording Review window is no longer current.".into());
-                            cx.notify();
-                            return;
-                        }
-                    }
-                    let retired = manager.update(cx, |manager, _| manager.dismiss_empty_recording_review(pane_id)).unwrap_or(false);
-                    if retired {
-                        if native_shell {
-                            // Keep RootWindow's popup registration until its checked
-                            // on_window_closed observer transfers the shell to retiring.
-                            window.remove_window();
-                        } else {
-                            pane.retire();
-                            pane.root.update(cx, |root, cx| root.retire_mkmacro_recording_review(pane_id, cx)).ok();
-                        }
-                    }
+                    pane.retire_empty_review(&close_mount, window, cx);
                 })));
         }
         footer.into_any_element()
@@ -707,23 +775,65 @@ impl RootWindow {
     ) {
         if !pane.read(cx).open() { return; }
         self.mkmacro_recording_review.view = Some(pane.clone());
-        if !pane.read(cx).popout
-            && self.root_window.is_some_and(|root| root.window_id() == pane.read(cx).host.window_id())
-        {
-            if let Some(mount) = self.sync_mkmacro_recording_review_mount(cx) {
-                self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
-            }
-        }
+        self.present_mkmacro_recording_review(pane, window, cx);
         cx.notify();
     }
 
     pub(super) fn reveal_mkmacro_recording_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pane) = self.mkmacro_recording_review.view.as_ref().cloned() else { return; };
-        if pane.read(cx).popout {
+        self.present_mkmacro_recording_review(&pane, window, cx);
+    }
+
+    fn present_mkmacro_recording_review(
+        &mut self,
+        pane: &Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (popout, host_id, source, rehosting) = {
+            let state = pane.read(cx);
+            (state.popout, state.host.window_id(), state.receipt(), state.rehosting)
+        };
+        if popout {
             self.reveal_mkmacro_recording_review_popup(window, cx);
-        } else if let Some(mount) = self.sync_mkmacro_recording_review_mount(cx) {
-            self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+            return;
         }
+
+        if self.root_window.is_some_and(|root| root.window_id() == host_id) {
+            if let Some(mount) = self.sync_mkmacro_recording_review_mount(cx) {
+                self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+            }
+            return;
+        }
+
+        if rehosting || window.window_handle().window_id() != host_id {
+            return;
+        }
+        let Some(native) = checked_native_window(window).ok().flatten()
+            .filter(|native| native_window_is_valid(*native))
+        else {
+            pane.update(cx, |pane, cx| {
+                pane.set_error(Some("The MkMacro Manager window could not be checked before opening Recording Review.".into()));
+                cx.notify();
+            });
+            return;
+        };
+        if current_foreground_identity() != Some(native.identity) {
+            pane.update(cx, |pane, cx| {
+                pane.set_error(Some("Activate the MkMacro Manager before opening Recording Review.".into()));
+                cx.notify();
+            });
+            return;
+        }
+
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        pane.update(cx, |pane, cx| pane.set_rehosting(true, cx));
+        let gesture = hash_dock::Gesture {
+            source: native,
+            foreground_authorized: true,
+            visibility_revision: revision,
+        };
+        self.start_mkmacro_recording_review_host_rehost(true, source, gesture, cx);
     }
 
     pub(in crate::gpui_frontend) fn sync_mkmacro_recording_review_mount(
@@ -757,11 +867,10 @@ impl RootWindow {
         {
             return;
         }
-        let state = pane.read(cx);
-        let current_source = source.matches(&state.mount);
-        let rehosting = state.rehosting;
-        let already_target = state.popout == popout;
-        drop(state);
+        let (current_source, rehosting, already_target) = {
+            let state = pane.read(cx);
+            (source.matches(&state.mount), state.rehosting, state.popout == popout)
+        };
         if !current_source { return; }
         if !rehosting || already_target {
             pane.update(cx, |pane, cx| pane.set_rehosting(false, cx));
@@ -859,7 +968,7 @@ impl ReviewFrame {
         let metrics = self.metrics;
         let palette = self.palette;
         let title = div().id("mkmacro-review-title-drag").flex().flex_1().h_full().items_center().justify_center()
-            .child(Label::new("Recording Review").id("mkmacro-review-title").text_size(px(metrics.heading_text_size)));
+            .child(Label::new(view.read(cx).window_title()).id("mkmacro-review-title").text_size(px(metrics.heading_text_size)));
         let title = floating_workspace::pointer_region(title, movement, fitted, cx);
         let close_view = view.clone();
         let displayed_mount = view.read(cx).receipt();
@@ -872,15 +981,22 @@ impl ReviewFrame {
                         .filter(|pane| pane.entity_id() == close_view.entity_id())
                         .cloned()
                     {
-                        pane.update(cx, |pane, cx| {
+                        let pane_id = pane.entity_id();
+                        let exhausted = pane.update(cx, |pane, cx| {
                             if pane.mount.generation() == mount.generation
                                 && pane.mount.owner_identity() == mount.session_epoch
                                 && let Some(epoch) = displayed_epoch
                                 && pane.can_interact(&displayed_mount, epoch, window)
                             {
-                                pane.cancel_current(&displayed_mount, epoch, window, cx);
+                                pane.cancel_current(&displayed_mount, epoch, window, cx)
+                            } else {
+                                false
                             }
                         });
+                        if exhausted {
+                            pane.update(cx, |pane, _| pane.retire());
+                            root.retire_mkmacro_recording_review(pane_id, cx);
+                        }
                     }
                 })),
         );
