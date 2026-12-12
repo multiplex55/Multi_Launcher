@@ -3820,3 +3820,7 @@ Fresh configured Luna Max implementers delivered adaptive pointer placement and 
 ## G19 If marker insertion replay
 
 Insert Above and Below on Else have paired native screenshots and byte-identical Save on the same stable artifact. Cut and Delete and the earlier visual differences remain open. [Windows verification](VALIDATION_LOG.md#mkmacro-if-marker-insertions)
+
+## G19 If marker Cut and restore replay
+
+The paired Windows Cut/Paste round trip kept the outside witnesses, selected the exact restored block and saved byte-identical results. The immediate Diagnostics difference and Delete Block replay remain open. [Windows verification](VALIDATION_LOG.md#mkmacro-if-marker-cut-and-restore)

@@ -472,3 +472,12 @@ Both 922 × 652 managers centered a tall menu along the pointer when it fit at t
 | Default Delay inserted below Else | [Capture](egui/if-insert-below.jpg) | [Capture](gpui/if-insert-below.jpg) |
 
 Both frontends kept Else selected and inserted a fixed 1000 ms Delay on each side. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-if-marker-insertions)
+
+## Cut and restore an If block from Else
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Cut keeps the outside witness selected | [Capture](egui/if-cut.jpg) | [Capture](gpui/if-cut.jpg) |
+| Paste after Alpha restores and selects all seven block rows | [Capture](egui/if-cut-paste.jpg) | [Capture](gpui/if-cut-paste.jpg) |
+
+Stock retains the Diagnostics count in the immediate post-Cut draft while GPUI removes the section. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-if-marker-cut-and-restore)

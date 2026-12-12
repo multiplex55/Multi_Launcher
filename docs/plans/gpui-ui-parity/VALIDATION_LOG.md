@@ -2737,3 +2737,7 @@ Locked Windows Nextest run `610093f0-8e62-4018-8486-68ad1a46df1e` passed all nin
 ### MkMacro If marker insertions
 
 Both Windows frontends used stable artifact SHA-256 `595F2B3D542C27165864741B9CAD8CFEB0C933731359AC80A6B5798681A9F712` with the same disposable fixture, 922 × 652 dark native managers and disabled Paste Sequences shortcuts. Insert Above from Else placed a fixed 1000 ms Delay before Else, and Insert Below from the moved Else placed another immediately after it. Else remained selected, branch actions stayed in order and the outside witness remained after End If. Both files saved at SHA-256 `A4C7CF6F009CC0E3D9CAD75466D29FA51B5B2FBE9480C3127E8E78A96AF69799`. No source changed or macro ran. [Paired screenshots](evidence/visual/mkmacro/README.md#insert-above-and-below-on-else)
+
+### MkMacro If marker Cut and restore
+
+The paired Windows replay continued from the byte-identical saved insertion fixture on the same stable launcher artifact and 922 × 652 dark managers. Cutting from Else moved the complete seven-row If block to the internal clipboard and selected the outside witness. Pasting after Alpha put both branches and the inserted Delays back in order, before the outside witness, and selected the restored range. Both modes saved at SHA-256 `DD2D69C891878C6ECB02FEBF17585F6CE24713D9809CA401DE04D074B64E3190`. Immediately after Cut, stock still showed Diagnostics (2) while GPUI removed the section. No source changed or macro ran. [Paired screenshots](evidence/visual/mkmacro/README.md#cut-and-restore-an-if-block-from-else)
