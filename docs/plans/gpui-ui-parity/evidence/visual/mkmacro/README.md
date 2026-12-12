@@ -538,3 +538,7 @@ The stock manager exposes Record and Record Options below the main toolbar. [Rec
 | Manager after final native title Close | [Capture](egui/recording-review-exhausted.jpg) | [Capture](gpui/recording-review-exhausted.jpg) |
 
 GPUI initially revealed the review in the [launcher host](gpui/recording-review-root-reveal.jpg) and then used Pop Out for the matched native capture. Stock opened native directly from the native Manager. GPUI footer Cancel advances the queue and leaves an [empty shell](gpui/recording-review-empty-footer.jpg) on final Cancel. Its checked Close then retires the shell. Stock retires the shell immediately. Placement, action-control position, compact typography and exact title stay open, along with checked Apply and trial playback. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-retained-recording-review-qa-replay)
+
+### Stock Recording Review Apply reference
+
+Apply on the unanchored 401 ms proposal [adds the fourth draft row](egui/recording-review-applied-visible.jpg). One [Undo Recording Insert](egui/recording-review-undone.jpg) removes that row, and one [Redo](egui/recording-review-redone.jpg) restores it. Only explicit [Save](egui/recording-review-saved.jpg) writes the resulting document. The second queued proposal is cancelled independently. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-recording-review-apply-stock-reference)
