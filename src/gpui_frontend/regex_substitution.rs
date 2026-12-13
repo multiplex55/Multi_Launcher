@@ -1,7 +1,9 @@
 //! Retained controls for the shared RegexSession substitution result.
 use super::regex_tester::RegexWorkspace;
 use super::*;
+use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::regex_tester::SubstitutionEvaluationResult;
+use multi_launcher::regex_tester::policy::NORMAL_REPLACEMENT_BYTES;
 use std::time::Instant;
 const PREVIEW_BYTES: usize = 16 * 1024;
 fn utf8_prefix(text: &str, maximum: usize) -> &str {
@@ -17,53 +19,76 @@ fn utf8_prefix(text: &str, maximum: usize) -> &str {
 fn preview(text: &str) -> &str {
     utf8_prefix(text, PREVIEW_BYTES)
 }
+
+fn replacement_has_size_warning(length: usize, interactive_limit: usize) -> bool {
+    length > NORMAL_REPLACEMENT_BYTES && length <= interactive_limit
+}
+
+fn replacement_exceeds_interactive_limit(length: usize, interactive_limit: usize) -> bool {
+    length > interactive_limit
+}
+
 #[inline(never)]
 pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>) -> AnyElement {
     let enabled = view.open && !view.rehosting && !view.admission.is_fenced();
     let active = view.session.substitution_enabled();
     let receipt = view.mount.receipt.clone();
-    let clear_receipt = receipt.clone();
     let toggle = render_toggle(view, enabled, active, cx);
-    let (status, output) = if !active {
-        ("Substitution preview is disabled.".to_owned(), None)
+    let (status, truncated, output) = if !active {
+        (
+            "Enable substitution to preview changes. Input remains editable and unchanged."
+                .to_owned(),
+            None,
+            None,
+        )
     } else {
         match view.session.substitution_result() {
-            None => ("Replacement preview pending…".to_owned(), None),
+            None => ("Replacement preview pending…".to_owned(), None, None),
             Some(SubstitutionEvaluationResult::InvalidPattern(error)) => {
-                (format!("Invalid pattern: {}", error.message), None)
+                (format!("Invalid pattern: {}", error.message), None, None)
             }
-            Some(SubstitutionEvaluationResult::Suspended(reason)) => {
-                (format!("Replacement preview paused: {reason:?}"), None)
-            }
+            Some(SubstitutionEvaluationResult::Suspended(reason)) => (
+                format!("Replacement preview paused: {reason:?}"),
+                None,
+                None,
+            ),
             Some(SubstitutionEvaluationResult::Success(result)) => {
                 let text = preview(&result.output);
                 (
                     format!(
-                        "{} replacements · {} UTF-8 bytes{}",
+                        "{} replacements · {} output bytes",
                         result.replacements_made,
-                        result.output.len(),
-                        if text.len() < result.output.len() {
-                            " · preview truncated"
-                        } else {
-                            ""
-                        }
+                        result.output.len()
                     ),
+                    (text.len() < result.output.len()).then(|| {
+                        format!(
+                            "Showing the first {} bytes; the complete result is retained.",
+                            text.len()
+                        )
+                    }),
                     Some(text.to_owned()),
                 )
             }
         }
     };
     let replacement = &view.session.draft.replacement;
-    let replacement_editor = if replacement.len() > view.session.policy().replacement_bytes {
+    let replacement_limit = view.session.policy().replacement_bytes;
+    let replacement_is_blocked =
+        replacement_exceeds_interactive_limit(replacement.len(), replacement_limit);
+    let replacement_is_large = replacement_has_size_warning(replacement.len(), replacement_limit);
+    let replacement_editor = if replacement_is_blocked {
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(Label::new(format!(
-                "Replacement retained ({} bytes); exceeds the {} byte interactive limit.",
-                replacement.len(),
-                view.session.policy().replacement_bytes
-            )))
+            .child(
+                Label::new(format!(
+                    "Replacement retained ({} bytes); exceeds the {} byte interactive limit.",
+                    replacement.len(),
+                    replacement_limit
+                ))
+                .text_color(cx.theme().warning),
+            )
             .child(
                 Label::new(utf8_prefix(replacement, 128).to_owned())
                     .id("regex-replacement-oversize-preview"),
@@ -75,6 +100,37 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
             .aria_label("Replacement")
             .into_any_element()
     };
+    let clear_button = replacement_is_blocked.then(|| {
+        let clear_receipt = receipt.clone();
+        Button::new("regex-replacement-clear")
+            .label("Clear replacement")
+            .disabled(!enabled)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if !clear_receipt.is_current()
+                    || !view.open
+                    || view.rehosting
+                    || view.admission.is_fenced()
+                {
+                    return;
+                }
+                let replacement_limit = view.session.policy().replacement_bytes;
+                if replacement_exceeds_interactive_limit(
+                    view.session.draft.replacement.len(),
+                    replacement_limit,
+                ) {
+                    view.session.draft.replacement.clear();
+                    view.clipboard_epochs
+                        .replacement
+                        .fetch_add(1, Ordering::AcqRel);
+                    view.mount
+                        .replacement
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    view.session.mark_replacement_changed(Instant::now());
+                    view.pump(cx);
+                    cx.notify();
+                }
+            }))
+    });
     div()
         .id("regex-substitution")
         .flex()
@@ -86,39 +142,26 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
         .child(Label::new(
             "Rust replacement syntax: $1, ${name}, and $$ for a literal dollar.",
         ))
+        .children(replacement_is_large.then(|| {
+            Label::new("Large replacement: above the normal 1 KiB range.")
+                .id("regex-replacement-large-warning")
+                .text_color(cx.theme().warning)
+        }))
         .child(replacement_editor)
-        .child(
-            Button::new("regex-replacement-clear")
-                .label("Clear replacement")
-                .disabled(!enabled)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if !clear_receipt.is_current()
-                        || !view.open
-                        || view.rehosting
-                        || view.admission.is_fenced()
-                    {
-                        return;
-                    }
-                    if !view.session.draft.replacement.is_empty() {
-                        view.session.draft.replacement.clear();
-                        view.clipboard_epochs
-                            .replacement
-                            .fetch_add(1, Ordering::AcqRel);
-                        view.mount
-                            .replacement
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        view.session.mark_replacement_changed(Instant::now());
-                        view.pump(cx);
-                        cx.notify();
-                    }
-                })),
-        )
+        .children(clear_button)
+        .child(div().w_full().h(px(1.0)).bg(cx.theme().border))
+        .child(Label::new("Replacement result"))
         .child(Label::new(status).id("regex-substitution-status"))
+        .children(
+            truncated.map(|message| Label::new(message).id("regex-substitution-truncated-status")),
+        )
         .children(output.map(|output| {
             div()
                 .id("regex-substitution-output-scroll")
-                .max_h(px(180.0))
+                .min_w(px(0.0))
+                .max_h(px(200.0))
                 .overflow_y_scroll()
+                .overflow_x_scroll()
                 .child(Label::new(output).id("regex-substitution-output"))
         }))
         .into_any_element()
@@ -172,11 +215,46 @@ fn render_toggle(
 }
 #[cfg(test)]
 mod tests {
-    use super::{PREVIEW_BYTES, preview};
+    use super::{
+        PREVIEW_BYTES, preview, replacement_exceeds_interactive_limit, replacement_has_size_warning,
+    };
+    use multi_launcher::regex_tester::policy::NORMAL_REPLACEMENT_BYTES;
+
     #[test]
     fn preview_is_bounded_by_utf8_bytes_without_splitting() {
         let source = format!("{}é!", "a".repeat(PREVIEW_BYTES - 1));
         assert_eq!(preview(&source).len(), PREVIEW_BYTES - 1);
         assert!(source.starts_with(preview(&source)));
+    }
+
+    #[test]
+    fn replacement_size_warning_and_recovery_follow_active_limit() {
+        let interactive_limit = 4 * 1024;
+
+        assert!(!replacement_has_size_warning(
+            NORMAL_REPLACEMENT_BYTES,
+            interactive_limit
+        ));
+        assert!(replacement_has_size_warning(
+            NORMAL_REPLACEMENT_BYTES + 1,
+            interactive_limit
+        ));
+        assert!(replacement_has_size_warning(
+            interactive_limit,
+            interactive_limit
+        ));
+        assert!(!replacement_has_size_warning(
+            interactive_limit + 1,
+            interactive_limit
+        ));
+
+        assert!(!replacement_exceeds_interactive_limit(
+            interactive_limit,
+            interactive_limit
+        ));
+        assert!(replacement_exceeds_interactive_limit(
+            interactive_limit + 1,
+            interactive_limit
+        ));
     }
 }

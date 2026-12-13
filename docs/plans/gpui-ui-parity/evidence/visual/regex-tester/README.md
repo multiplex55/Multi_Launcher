@@ -19,3 +19,9 @@ Invalid input retired the prior match rows. The displayed diagnostic showed the 
 ## GPUI saved pin and complete parser diagnostic
 
 The later pin candidate passively restored both presentations with Search focused. The attached and native title Close controls kept the pin. The attached toolbar unpin persisted to settings. Dock retained the unsupported pattern and complete parser message in the same attached editor. The 962 × 712 saved native capture pairs with the stock saved native capture above. [Attached pin](gpui/saved-docked-pin.jpg) · [Full diagnostic](gpui/complete-parser-diagnostic.jpg) · [Native pin](gpui/saved-native-pin.jpg)
+
+## Paired Substitution controls
+
+Stock and GPUI used the same launcher SHA-256 `5977843AFE313F4A5405A4F786BC153C0BFDE361C08527572E01EE287ABA2D3D`. At 962 × 712, both showed the disabled explanation, then expanded `<${word}$$>` against `é éx` into `<é$> <é$>` with two replacements and 11 output bytes. Both showed the warning for an admitted 1025-byte draft without a Clear action. GPUI retained the second match and unchanged Test Text after the replacement edits. [Stock disabled](egui/p112-sub-egui-disabled.jpg) · [Stock result](egui/p112-sub-egui-result.jpg) · [Stock warning](egui/p112-sub-egui-large.jpg) · [GPUI disabled](gpui/p112-sub-gpui-disabled.jpg) · [GPUI result](gpui/p112-sub-gpui-result.jpg) · [GPUI warning](gpui/p112-sub-gpui-large.jpg) · [GPUI retained match](gpui/p112-sub-gpui-retained-match.jpg)
+
+At 666 × 483, both displayed the exact count. Stock clipped the result text at the information viewport. GPUI displayed the result and retained its template through Dock and Pop Out. GPUI still scrolls the entire workspace to reach Substitution. [Stock compact](egui/p112-sub-egui-compact.jpg) · [GPUI compact](gpui/p112-sub-gpui-compact.jpg) · [GPUI Dock](gpui/p112-sub-gpui-docked.jpg) · [GPUI Pop Out](gpui/p112-sub-gpui-popout.jpg)

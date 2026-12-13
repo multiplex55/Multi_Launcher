@@ -4003,3 +4003,7 @@ The scoped GPUI Alert matches the stock dialog width, placement, copy and order 
 ## P1.11 XML native Source viewport
 
 Native Source now fills its own bounded window body and uses the existing fill-aware Source Jump wrapper. Luna Max implemented the change and Sol Low review cleared the scoped layout. Locked Nextest `a0d8c17b-517f-485e-9848-190017f23180` passed 15 XML viewport, scope and overwrite cases. [Paired Windows replay](VALIDATION_LOG.md#p111-paired-xml-native-source-viewport).
+
+## G14 P1.12 Regex Substitution controls
+
+The retained editor and shared session now present the stock disabled state, admitted warning and over-limit-only recovery. Clear checks the current draft and policy before mutating. The result preview is read-only and bounded to 16 KiB on UTF-8 boundaries. The focused tests cover limit boundaries, bounded preview and replacement jobs preserving primary matching. Paired Windows verified the ordinary result, admitted warning and GPUI rehosting. The information selector, compact layout and protected clipboard criteria remain open. Continue P1.12 with the retained information selector and independently scrolled content. [P1.12 paired Regex Substitution controls](VALIDATION_LOG.md#p112-paired-regex-substitution-controls)
