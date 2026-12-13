@@ -208,6 +208,33 @@ impl CommandBus {
         let invocation = CommandInvocation { command: Command::Storage(command), original_action: action.clone(), query_override: None, source };
         handle_checked_tempfile_mutation(preferences, &invocation, effect)
     }
+    /// Settle the Windows Shell result without dispatching another cleanup.
+    pub fn complete_checked_recycle_clean(
+        &self,
+        action: &Action,
+        source: ActivationSource,
+        preferences: LauncherRunPreferences,
+        result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        use crate::plugin::Plugin as _;
+        let command = Command::Storage(super::StorageCommand::RecycleClean);
+        if !matches!(source, ActivationSource::Enter | ActivationSource::Click)
+            || crate::plugins::recycle::RecyclePlugin.search("rec").first() != Some(action)
+            || super::parse_action(action).as_ref().ok() != Some(&command)
+        {
+            return Err(CommandError::new("launcher", "Invalid checked Recycle Bin cleanup"));
+        }
+        let invocation = CommandInvocation {
+            command,
+            original_action: action.clone(),
+            query_override: None,
+            source,
+        };
+        let mut outcome = handle_checked_headless_effect(preferences, &invocation, result)?;
+        outcome.toasts.push(super::ToastPolicy::Success("Emptied Recycle Bin".into()));
+        Ok(outcome)
+    }
+
     /// Complete a checked stock temporary-file clear without repeating the
     /// held-file effect. Only a fully confirmed clear receives normal success
     /// query, visibility, history, and usage policy.
@@ -647,6 +674,39 @@ mod tests {
         assert_eq!(result.visibility, VisibilityPolicy::Hide);
         assert!(CommandBus.complete_checked_tempfile_new(StorageCommand::TempfileNew(None), &action, ActivationSource::Enter, false, prefs, Err(anyhow::anyhow!("published but not opened"))).is_err());
         assert!(CommandBus.complete_checked_tempfile_new(StorageCommand::TempfileNew(Some("other".into())), &action, ActivationSource::Enter, false, prefs, Ok(())).is_err());
+    }
+
+    #[test]
+    fn checked_recycle_clean_settles_only_the_actual_stock_shell_result() {
+        use super::{CommandBus, LauncherRunPreferences};
+        use crate::commands::{ActivationSource, HistoryPolicy, QueryPolicy, ToastPolicy, VisibilityPolicy};
+        use crate::plugin::Plugin as _;
+        let mut action = crate::plugins::recycle::RecyclePlugin.search("rec").pop().unwrap();
+        for clear in [true, false] {
+            let prefs = LauncherRunPreferences {
+                clear_query_after_run: clear, hide_after_run: clear, refocus: true,
+            };
+            let outcome = CommandBus.complete_checked_recycle_clean(
+                &action, ActivationSource::Enter, prefs, Ok(()),
+            ).unwrap();
+            assert_eq!(outcome.history, HistoryPolicy::Record);
+            assert_eq!(outcome.toasts, vec![ToastPolicy::Success("Emptied Recycle Bin".into())]);
+            assert_eq!(outcome.query, if clear { QueryPolicy::Set(String::new()) } else { QueryPolicy::Keep });
+            assert_eq!(outcome.visibility, if clear { VisibilityPolicy::Hide } else { VisibilityPolicy::Keep });
+            assert!(outcome.focus);
+            let error = CommandBus.complete_checked_recycle_clean(
+                &action, ActivationSource::Click, prefs, Err(anyhow::anyhow!("Shell failed")),
+            ).unwrap_err();
+            assert!(error.message.contains("Shell failed") && error.toast);
+            assert!(CommandBus.complete_checked_recycle_clean(
+                &action, ActivationSource::Dashboard, prefs, Ok(()),
+            ).is_err());
+        }
+        action.label.push('!');
+        let prefs = LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: true };
+        assert!(CommandBus.complete_checked_recycle_clean(
+            &action, ActivationSource::Enter, prefs, Ok(()),
+        ).is_err());
     }
 
     #[test]

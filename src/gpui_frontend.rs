@@ -15,6 +15,7 @@ mod external_launch;
 mod history_search;
 mod missing_search;
 mod history_clear;
+mod recycle_clean;
 mod note_remove;
 mod unused_note_assets;
 mod note_templates;
@@ -2024,6 +2025,8 @@ fn provider_action_is_publishable(
 ) -> bool {
     if provider == "link" {
         providers.link.current_row(query, action, enabled_plugins, enabled_capabilities).is_some()
+    } else if provider == "recycle" {
+        recycle_clean::current_provider(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "pinboard" {
         pinboard_list::current_provider(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "notification_inbox" {
@@ -2755,6 +2758,7 @@ struct RootWindow {
     external_launch_preferences: ExternalLaunchPreferences,
     require_confirm_destructive: bool,
     history_clear: history_clear::Owner,
+    recycle_clean: recycle_clean::Owner,
     note_remove: note_remove::Owner,
     action_sheet: Option<action_sheet::Sheet>,
     action_sheet_serial: u64,
@@ -10382,6 +10386,7 @@ impl RootWindow {
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
         self.tempfile_search.retire();
         self.tempfile_clear.retire();
+        self.recycle_clean.retire();
         self.note_open_epoch.fetch_add(1, Ordering::AcqRel);
         self.omni_search.retire(); self.search_catalog.providers.omni.install(None);
         self.indexed_applications.retire();
@@ -11627,6 +11632,7 @@ impl RootWindow {
         self.note_remove.revoke_if_query_changed(&query);
         self.external_launch.retire_timer_before_effect();
         self.tempfile_clear.retire();
+        self.recycle_clean.retire();
         self.invalidate_dashboard_actions();
         if self.calendar_results.accept_change(&query, self.launcher_results.generation) {
             self.query_history.synchronize(&query);
@@ -11691,6 +11697,7 @@ impl RootWindow {
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
         self.tempfile_search.retire();
         self.tempfile_clear.retire();
+        self.recycle_clean.retire();
         if self.prepare_named_mkmacro_search(&query, scroll_to_search, cx) {
             return false;
         }
@@ -11777,6 +11784,7 @@ impl RootWindow {
         self.external_launch.retire_timer_before_effect();
         self.external_launch.retire_history_before_effect();
         self.tempfile_clear.retire();
+        self.recycle_clean.retire();
         let (todo_actions, todo_entries): (Vec<_>, HashMap<_, _>) = self
             .project_todo_edit_rows(&query)
             .into_iter()
@@ -13318,6 +13326,7 @@ impl RootWindow {
     }
 
     fn claim_search_command_epoch(&mut self) -> u64 {
+        self.recycle_clean.retire();
         self.search_command_epoch = self.search_command_epoch.wrapping_add(1).max(1);
         self.search_command_epoch_signal.store(self.search_command_epoch, Ordering::Release);
         self.search_command_epoch
@@ -13358,6 +13367,10 @@ impl RootWindow {
             return;
         }
         let search_command_epoch = self.claim_search_command_epoch();
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "recycle") {
+            self.start_recycle_clean(generation, index, query, result.action, source, origin, window, cx);
+            return;
+        }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "notification_inbox") {
             if notification_inbox::current_activation(
                 origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
@@ -16911,6 +16924,7 @@ impl RootWindow {
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
         self.tempfile_search.retire();
         self.tempfile_clear.retire();
+        self.recycle_clean.retire();
         self.note_open_epoch.fetch_add(1, Ordering::AcqRel);
         self.omni_search.retire(); self.search_catalog.providers.omni.install(None);
         self.indexed_applications.retire();
@@ -21520,6 +21534,7 @@ pub(crate) fn run_foundation_window(
                 external_launch_preferences: external_launch_preferences_for_root.clone(),
                 require_confirm_destructive,
                 history_clear: history_clear::Owner::default(),
+                recycle_clean: recycle_clean::Owner::default(),
                 note_remove: note_remove::Owner::default(),
                 action_sheet: None,
                 action_sheet_serial: 0,
@@ -22168,6 +22183,7 @@ pub(crate) fn run_foundation_window(
                         }
                     } else {
                         root.invalidate_dashboard_actions();
+                        root.recycle_clean.retire();
                         root.external_launch.retire_on_os_deactivation();
                         root.external_launch.retire_omni_before_effect();
                         root.app_editor.revoke_picker_prelaunch();
@@ -22241,7 +22257,7 @@ pub(crate) fn run_foundation_window(
                             if let Some(view) = &root.file_search { view.read(cx).retire_explorer(); }
                             root.retire_json_workspace(cx);
                             if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
-                            root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire();
+                            root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                             root.note_open_epoch.fetch_add(1, Ordering::AcqRel);
                             root.omni_search.retire(); root.search_catalog.providers.omni.install(None);
                             root.indexed_applications.retire();
@@ -22277,7 +22293,7 @@ pub(crate) fn run_foundation_window(
                             if let Some(view) = &root.file_search { view.read(cx).retire_explorer(); }
                             root.retire_json_workspace(cx);
                             if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
-                            root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire();
+                            root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                             root.note_open_epoch.fetch_add(1, Ordering::AcqRel);
                             root.omni_search.retire(); root.search_catalog.providers.omni.install(None);
                             root.indexed_applications.retire();
@@ -23792,14 +23808,14 @@ pub(crate) fn run_foundation_window(
                                     root.retire_context_favorite();
                                     root.retire_search_jump_mode();
                                     root.cancel_docked_hash_preview();
-                                    root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire();
+                                    root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                                     if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.park_attached_preview_actions(cx)); }
                                 },
                             );
                         } else {
                             let _ = root_view.update(&mut *cx, |root, cx| {
                                 root.window_search.retire();
-                                root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire();
+                                root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                                 if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.park_attached_preview_actions(cx)); }
                             });
                         }
@@ -24539,6 +24555,36 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn recycle_clean_stock_search_composes_only_for_the_enabled_provider() {
+        use super::{LauncherResultOrigin, provider_action_is_publishable};
+        use multi_launcher::plugin::Plugin as _;
+        use multi_launcher::plugins::recycle::RecyclePlugin;
+        use std::collections::{HashMap, HashSet};
+
+        let enabled = HashSet::from(["recycle".to_owned()]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        assert_eq!(catalog.providers.cached_commands(Some(&enabled)), RecyclePlugin.commands());
+        let action = RecyclePlugin.search("rec").pop().unwrap();
+        let rows = super::search_providers::search_routed(
+            catalog.providers.plugins(), "rec", Some(&enabled), None,
+        );
+        assert_eq!(rows, vec![("recycle".to_owned(), action.clone())]);
+        let publishable = |provider: &str, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>| provider_action_is_publishable(
+            &catalog.providers, provider, "rec", &action, enabled, caps,
+        );
+        assert!(publishable("recycle", Some(&enabled), None));
+        assert!(!publishable("history", Some(&enabled), None));
+        assert!(!publishable("recycle", Some(&HashSet::new()), None));
+        let denied = HashMap::from([("recycle".to_owned(), vec![])]);
+        assert!(!publishable("recycle", Some(&enabled), Some(&denied)));
+        let composed = catalog.compose("rec", rows, false);
+        assert_eq!(composed.len(), 1);
+        assert_eq!(composed[0].origin, LauncherResultOrigin::Provider("recycle".into()));
+        assert_eq!(composed[0].action, action);
+        assert!(!super::is_supported_launcher_search_action(&action));
     }
 
     #[test]

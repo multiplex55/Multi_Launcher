@@ -2,6 +2,8 @@
 
 **Status:** In implementation. **Owner:** G11 implementer with shared file-transfer and Explorer integration owners. The first Downloads Triage increment supports the G04 Hash dependency. [Current checkpoint](../gui/downloads-triage.md#first-gpui-inspect-checkpoint)
 
+Recycle Bin Search has a checked GPUI review, one-shot native effect claim and terminal Shell settlement. Paired Windows verified Search and Cancel, while GPUI restored Search focus after Escape. Stock Escape parked the launcher. Positive native cleanup needs an isolated Recycle Bin. [Focused evidence](../VALIDATION_LOG.md#p217-checked-recycle-bin-search)
+
 ## Objective and dependencies
 
 Recreate the current coordinated file workflows in GPUI Kit, including review decisions, queues, live progress, receipts/history, recovery, Downloads classification/actions, and saved Explorer folder-list authoring. Preserve the authoritative job services; closing or moving a window must not accidentally duplicate or abandon an operation.

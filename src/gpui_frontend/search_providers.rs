@@ -1049,6 +1049,7 @@ impl InstalledLauncherProviders {
             Some(&self.clipboard as &dyn multi_launcher::plugin::Plugin),
             Some(&self.snippets as &dyn multi_launcher::plugin::Plugin),
             Some(&self.tempfile as &dyn multi_launcher::plugin::Plugin),
+            Some(&multi_launcher::plugins::recycle::RecyclePlugin as &dyn multi_launcher::plugin::Plugin),
             Some(&self.clipboard_modify as &dyn multi_launcher::plugin::Plugin),
             Some(&self.paste_sequences as &dyn multi_launcher::plugin::Plugin),
             Some(&self.file_search as &dyn multi_launcher::plugin::Plugin),

@@ -1276,6 +1276,9 @@ impl ActionsSettings {
                     })
                     {
                         if let Some(value) = acknowledged_confirmation_policy(&changes, &ack) {
+                            if root.require_confirm_destructive != value {
+                                root.recycle_clean.retire();
+                            }
                             root.require_confirm_destructive = value;
                         }
                         if let Some(enabled) = acknowledged_escape_preference(&changes, &ack) {
