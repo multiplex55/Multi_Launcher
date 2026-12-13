@@ -1,5 +1,7 @@
 use sysinfo::System;
 
+pub mod master_volume;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PowerPlan {
     pub guid: String,

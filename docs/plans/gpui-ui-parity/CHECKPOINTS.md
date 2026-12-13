@@ -4223,3 +4223,7 @@ Counter-only GPUI Search passed eight combined tests and paired Windows aggregat
 ## P3.10 checked attached Brightness
 
 Three canonical service tests and four launcher cases passed. Paired Windows verified Refresh, draft Cancel and unchanged native monitor readback, with no actual Set. Continue master Volume exact endpoint admission, a prepared isolated body and fake checked writes. [Validation](VALIDATION_LOG.md#p310-checked-attached-brightness) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.10 checked master Volume endpoint
+
+The shared endpoint key and checked write passed five fake endpoint cases plus two provider tests. Continue the attached master-only presenter and asynchronous exact authority. [Validation](VALIDATION_LOG.md#p310-checked-master-volume-endpoint) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
