@@ -15,21 +15,30 @@ fn inspection_receipt_current(issued: &Arc<FileLockInspection>, current: Option<
         && current.is_some_and(|current| Arc::ptr_eq(current, issued))
 }
 
-pub(super) fn toolbar(view: &FileLockView, inspection: Arc<FileLockInspection>, generation: u64, cx: &mut Context<FileLockView>) -> AnyElement {
-    let copy_snapshot = inspection.clone();
-    let reveal_snapshot = inspection;
+pub(super) fn copy_snapshot_button(view: &FileLockView, inspection: Option<Arc<FileLockInspection>>, generation: u64,
+    cx: &mut Context<FileLockView>) -> AnyElement {
+    let copy_mount = view.mount.clone();
+    let copy_focus = view.copy_focus.clone();
+    Button::new("file-lock-copy-snapshot").label("Copy snapshot").tab_stop(true).track_focus(&view.copy_focus)
+        .disabled(inspection.is_none() || view.action_pending || view.picker || view.rehosting)
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if let Some(inspection) = inspection.as_ref() {
+                view.start_action(Action::Copy, inspection.clone(), generation, None, &copy_mount, copy_focus.clone(), window, cx);
+            }
+        })).into_any_element()
+}
+
+pub(super) fn report_actions(view: &FileLockView, inspection: Arc<FileLockInspection>, generation: u64,
+    cx: &mut Context<FileLockView>) -> AnyElement {
     let selected = view.selected;
-    let revealable = selected.and_then(|key| selected_process(&reveal_snapshot, key, generation))
+    let revealable = selected.and_then(|key| selected_process(&inspection, key, generation))
         .is_some_and(|process| process.executable_path.is_some());
-    let copy_mount = view.mount.clone(); let reveal_mount = view.mount.clone();
-    let copy_focus = view.copy_focus.clone(); let reveal_focus = view.reveal_focus.clone();
+    let reveal_mount = view.mount.clone();
+    let reveal_focus = view.reveal_focus.clone();
     div().flex().flex_wrap().gap_2()
-        .child(Button::new("file-lock-copy-snapshot").label("Copy snapshot").tab_stop(true).track_focus(&view.copy_focus)
-            .disabled(view.action_pending || view.picker || view.rehosting)
-            .on_click(cx.listener(move |view, _, window, cx| view.start_action(Action::Copy, copy_snapshot.clone(), generation, None, &copy_mount, copy_focus.clone(), window, cx))))
         .child(Button::new("file-lock-reveal-executable").label("Reveal executable").tab_stop(true).track_focus(&view.reveal_focus)
             .disabled(!revealable || view.action_pending || view.picker || view.rehosting)
-            .on_click(cx.listener(move |view, _, window, cx| view.start_action(Action::Reveal, reveal_snapshot.clone(), generation, selected, &reveal_mount, reveal_focus.clone(), window, cx))))
+            .on_click(cx.listener(move |view, _, window, cx| view.start_action(Action::Reveal, inspection.clone(), generation, selected, &reveal_mount, reveal_focus.clone(), window, cx))))
         .into_any_element()
 }
 

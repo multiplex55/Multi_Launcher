@@ -15,3 +15,7 @@ December 3, 2026, paired GPUI screenshots at 1516 × 937 physical pixels on the 
 ## Structured report at narrower width
 
 December 3, 2026, same dark 1516 × 937 physical Windows launcher baseline. Candidate `4895A5478D45588741CEBE5604BC22BB5BA7B22B733832CD7148D33307EBC55C` built atop `255c5e87f`. The attached Inspector was moved and narrowed with File Search still open. The owned PowerShell process was selected with Shift+Tab and Enter. PID, start and raw FILETIME, and the complete executable path remain separately readable. [Structured report](gpui/structured-report.jpg) · [Validation](../../../VALIDATION_LOG.md#g10-p202-file-lock-structured-report-and-keyboard)
+
+## Paired Inspect, Refresh and snapshot readiness
+
+December 13, 2026, candidate `49D09F267B1C63A29960C30C64C9D472D264DFDEC490495CF1F9F230EA51BF98`. [Stock holder](egui/p202-controls-egui-holder.jpg) and [GPUI holder](gpui/p202-controls-gpui-holder.jpg) both show separate Inspect and Refresh, enabled Copy snapshot and the same PID and FILETIME. [Stock released](egui/p202-controls-egui-released.jpg) and [GPUI released](gpui/p202-controls-gpui-released.jpg) show the empty current report after Refresh. Clipboard access was not invoked. [Validation](../../../VALIDATION_LOG.md#p202-file-lock-inspect-refresh-and-snapshot-readiness)

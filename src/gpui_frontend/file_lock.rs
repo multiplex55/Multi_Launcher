@@ -272,6 +272,8 @@ impl Render for FileLockView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.session.view(); let generation = view.generation();
         let submitted = submission_current(self.submitted.as_ref(), self.selected_file.as_ref(), generation);
+        let current_inspection = view.inspection().filter(|inspection| submitted && view.inspection_is_current()
+            && self.selected_file.as_ref() == Some(&inspection.path)).cloned();
         let mount = self.mount.clone(); let picker_attempt = self.picker_attempt;
         let path = self.selected_file.clone();
         let target = !self.popout; let rehost_mount = self.mount.clone();
@@ -309,9 +311,14 @@ impl Render for FileLockView {
                     .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && view.picker_attempt == picker_attempt { view.choose(window, cx); }
                     }) }))
-                .child(Button::new("file-lock-inspect").label(if submitted && view.status() == FileLockSessionStatus::Complete { "Refresh" } else { "Inspect" })
+                .child(Button::new("file-lock-inspect").label("Inspect")
                     .disabled(self.picker || self.action_pending || view.is_busy() || path.is_none())
-                    .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
+                    .on_click({ let mount = mount.clone(); let path = path.clone(); cx.listener(move |view, _, window, cx| {
+                        if mount.is_current() && mount.matches(&view.mount) && let Some(path) = path.clone() { view.inspect(path, generation, window, cx); }
+                    }) }))
+                .child(Button::new("file-lock-refresh").label("Refresh")
+                    .disabled(self.picker || self.action_pending || view.is_busy() || path.is_none())
+                    .on_click({ let mount = mount.clone(); let path = path.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && let Some(path) = path.clone() { view.inspect(path, generation, window, cx); }
                     }) }))
                 .child(Button::new("file-lock-cancel").label("Cancel").disabled(!view.is_busy() || self.action_pending)
@@ -326,6 +333,7 @@ impl Render for FileLockView {
                             view.selected = None; cx.notify();
                         }
                     }) }))
+                .child(actions::copy_snapshot_button(self, current_inspection.clone(), generation, cx))
                 .when(self.popout, |toolbar| toolbar.child(Button::new("file-lock-close").label("Close").on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) { view.close(window, cx); }
                 }) }))));
@@ -346,9 +354,8 @@ impl Render for FileLockView {
             FileLockSessionStatus::Complete => "Inspection complete.".to_owned(),
             FileLockSessionStatus::Closed => "Inspector closed.".to_owned(),
         }}));
-        if let Some(inspection) = view.inspection().filter(|inspection| submitted && view.inspection_is_current()
-            && self.selected_file.as_ref() == Some(&inspection.path)) {
-            panel = panel.child(actions::toolbar(self, inspection.clone(), generation, cx));
+        if let Some(inspection) = current_inspection {
+            panel = panel.child(actions::report_actions(self, inspection.clone(), generation, cx));
             if inspection.reports_no_processes() { panel = panel.child(Label::new("Windows reported no processes using this file.")); }
             let mut rows = div().id("file-lock-processes").flex().flex_col().gap_1().max_h(px(300.0)).overflow_y_scroll().track_scroll(&self.rows_scroll);
             for process in inspection.processes.iter().take(multi_launcher::file_lock::MAX_REPORTED_FILE_USERS) {

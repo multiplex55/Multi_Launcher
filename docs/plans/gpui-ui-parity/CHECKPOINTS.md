@@ -4035,3 +4035,7 @@ The toolbar now uses separate Scan and Refresh controls against the exact admitt
 ## P2.01 Folder Size fresh native geometry
 
 Folder Size now applies the stock client size before a fresh native reveal. Saved geometry retains precedence. Independent review, three targeted geometry cases in the 14-case locked launcher run, and same-artifact Windows corroborate the 902 × 652 fresh manual and remembered sizes and saved-bounds precedence. Default placement origin, original report and pointer-menu presentation, and clipboard verification remain open. [Validation](VALIDATION_LOG.md#p201-folder-size-fresh-native-geometry) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.02 File Lock toolbar and exact report readiness
+
+Separate Inspect and Refresh use the shared checked inspection path. Copy snapshot is visible in the main row and becomes available only for the current successful inspection. Five focused cases, independent review and paired attached Windows replay matched picker staging, exact holder identity and Refresh after release. Fresh native sizing and the original clipboard gate remain open. [Validation](VALIDATION_LOG.md#p202-file-lock-inspect-refresh-and-snapshot-readiness) · [Windowing](DAILY_DRIVER_WINDOWING.md)
