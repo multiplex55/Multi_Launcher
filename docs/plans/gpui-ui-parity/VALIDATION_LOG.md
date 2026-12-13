@@ -3492,3 +3492,9 @@ Paired native on `6B4CDC66D67A7146A4DB565D3CE2DA2941D0AF11B64B720043D29B02016D80
 ## P3.10 shared CPU Usage List
 
 Locked fast-dev library Nextest run `cbad1b94-b9ea-46b5-852a-accc71df2829` passed all five selected cases in 1.370 seconds after a 14m03s build. The cases covered exact stock typed admission and malformed count ownership, aggregate worker exclusion, per-logical-CPU ranking and limits, and the two-sample timing gate. Independent review confirmed that the Windows sampler supplies CPU metadata before process refresh, performs no enumeration for zero count, and leaves stock refresh behavior in place. The [stock zero-count reference](evidence/visual/cpu-list/README.md) confirmed Processes and footer Close. GPUI and positive native ranking evidence remain open at this checkpoint.
+
+## P3.10 attached CPU Usage List
+
+The locked launcher Nextest run `02f55920-34b8-44cc-a1d3-ee21defe327b` passed all seven selected cases in 1.826 seconds after a 7m20s build. The CPU List checks covered passive filtered Search, only current Click or Enter opening the exact typed count, mount and visible host identity, Close and quit, and refusal of a held queued sample after a scope loss and re-enable. The related aggregate cases confirmed current provider/query/capability wake and quit ownership. Independent review confirmed the permission-change revocation fix. The library checkpoint `23e1f29b0e775c6c06c5edbc67d20b22ead9289b` was pushed with `git push origin HEAD` and verified by exact SHA on the GitLab branch.
+
+The production fast-dev link took 6m45s. Paired Windows on `C2D689EAD8F2DDDE59EE37493D46A0B6E5D68605EF5A8C79CD9FA9E830802BCF` confirmed malformed omission, passive positive matching, zero-count attachment and Close in both frontends. Both owned processes exited. Live positive ranking and exact appearance remain open. [Paired evidence](evidence/visual/cpu-list/README.md#paired-windows-zero-count-replay)

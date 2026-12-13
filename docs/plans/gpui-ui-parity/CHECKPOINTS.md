@@ -4235,3 +4235,7 @@ Seven shared and four launcher tests passed, plus paired native read, local draf
 ## P3.10 shared CPU Usage List
 
 Five locked library tests passed. The stock typed opener and rank projection are reused, aggregate Search remains counter-only, and the CPU-only sampler waits for its second sample before publishing. A stock zero-count replay established the attached layout and Close. Continue focused GPUI checks and paired zero-count native replay. [Validation](VALIDATION_LOG.md#p310-shared-cpu-usage-list) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.10 attached CPU Usage List
+
+Five shared and seven launcher cases passed, including queued admission revocation. Paired Windows verified malformed omission, passive positive Search and zero-count open and Close. Positive native ranked rows require an isolated session with owned processes. Continue the read-only local Network rates Search, preserving the stock projection and worker scope. [Validation](VALIDATION_LOG.md#p310-attached-cpu-usage-list) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

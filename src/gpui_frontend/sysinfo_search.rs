@@ -1,10 +1,14 @@
-//! Informational Search rows from the stock counter-only SysInfo provider.
-use super::{HashWakeSignal, RootWindow, json_utility, plugin_editor};
+//! Aggregate counters and the passive CPU List opener share one SysInfo provider.
+use super::{
+    ActivationSource, HashWakeSignal, LauncherResultActivationOrigin, LauncherResultOrigin,
+    LauncherSearchResult, RootWindow, json_utility, plugin_editor,
+};
 use gpui_kit::Context;
 use multi_launcher::actions::Action;
-use multi_launcher::common::query::split_action_filters;
+use multi_launcher::commands::{Command, SystemCommand, parse_action};
+use multi_launcher::common::query::{apply_action_filters, split_action_filters};
 use multi_launcher::plugin::Plugin;
-use multi_launcher::plugins::sysinfo::SysInfoPlugin;
+use multi_launcher::plugins::sysinfo::{SysInfoPlugin, cpu_list_opener};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -81,17 +85,62 @@ impl Owner {
         enabled: Option<&HashSet<String>>,
         caps: Option<&HashMap<String, Vec<String>>>,
     ) -> bool {
-        eligible(query, enabled, caps)
+        let (effective, filters) = split_action_filters(query);
+        if !self.available(enabled, caps) {
+            return false;
+        }
+        if let Some(opener) = cpu_list_opener(&effective) {
+            return opener == *row && !apply_action_filters(vec![opener], &filters).is_empty();
+        }
+        SysInfoPlugin::is_aggregate_query(&effective)
+            && self.projected.lock().is_ok_and(|projection| {
+                projection
+                    .as_ref()
+                    .is_some_and(|(projected, rows)| projected == &effective && rows.contains(row))
+            })
+    }
+
+    pub(super) fn available(
+        &self,
+        enabled: Option<&HashSet<String>>,
+        caps: Option<&HashMap<String, Vec<String>>>,
+    ) -> bool {
+        enabled.is_none_or(|set| set.contains("sysinfo"))
+            && multi_launcher::settings::provider_search_capability_enabled(caps, "sysinfo")
             && self
                 .shutdown
                 .provider
                 .lock()
                 .is_ok_and(|slot| slot.is_some())
-            && self.projected.lock().is_ok_and(|projection| {
-                projection.as_ref().is_some_and(|(effective, rows)| {
-                    effective == &split_action_filters(query).0 && rows.contains(row)
-                })
-            })
+    }
+
+    pub(super) fn cpu_list_activation(
+        &self,
+        origin: LauncherResultActivationOrigin,
+        source: ActivationSource,
+        query: &str,
+        result: &LauncherSearchResult,
+        enabled: Option<&HashSet<String>>,
+        caps: Option<&HashMap<String, Vec<String>>>,
+    ) -> Option<usize> {
+        if !matches!(
+            (origin, source),
+            (
+                LauncherResultActivationOrigin::DeferredSearchEnter,
+                ActivationSource::Enter
+            ) | (
+                LauncherResultActivationOrigin::ResultWidget,
+                ActivationSource::Click | ActivationSource::Enter
+            )
+        ) || !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name=="sysinfo")
+            || !self.current(query, &result.action, enabled, caps)
+        {
+            return None;
+        }
+        match parse_action(&result.action) {
+            Ok(Command::System(SystemCommand::CpuList(count))) => Some(count),
+            _ => None,
+        }
     }
 
     fn accepts_wake(
@@ -138,6 +187,19 @@ impl Plugin for Owner {
     }
 
     fn search(&self, query: &str) -> Vec<Action> {
+        if let Some(opener) = cpu_list_opener(query) {
+            if let Ok(mut projected) = self.projected.lock() {
+                *projected = None;
+            }
+            return self
+                .shutdown
+                .provider
+                .lock()
+                .is_ok_and(|slot| slot.is_some())
+                .then_some(opener)
+                .into_iter()
+                .collect();
+        }
         let rows = self
             .shutdown
             .provider
@@ -153,6 +215,10 @@ impl Plugin for Owner {
 }
 
 impl RootWindow {
+    pub(super) fn project_sysinfo(&self, query: &str) -> bool {
+        cpu_list_opener(&split_action_filters(query).0).is_some() || self.resume_sysinfo(query)
+    }
+
     fn sysinfo_visible(&self) -> bool {
         !self.restart_admission.is_fenced()
             && json_utility::native_host_current(
@@ -249,13 +315,109 @@ mod tests {
         for query in [
             "",
             "other",
-            "info cpu list 2",
+            "info cpu list invalid",
             "info cpu extra",
             "information",
         ] {
             assert!(!owner.accepts_wake(&owner.shutdown.signal, query, Some(&enabled), None));
             assert!(owner.search(query).is_empty());
         }
+    }
+
+    #[test]
+    fn cpu_list_opener_is_passive_exact_filtered_and_only_current_click_or_enter_dispatches() {
+        use super::{ActivationSource, LauncherResultActivationOrigin as Origin};
+        use crate::gpui_frontend::{LauncherSearchResults, ResolvedQueryResultsLayout};
+        let enabled = HashSet::from(["sysinfo".to_owned()]);
+        let denied = HashMap::from([("sysinfo".to_owned(), Vec::new())]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        let owner = &catalog.providers.sysinfo;
+        let query = "info cpu list 2 !id:unrelated";
+        let search = |query| {
+            search_providers::search_routed(
+                catalog.providers.plugins(),
+                query,
+                Some(&enabled),
+                None,
+            )
+        };
+        assert!(!owner.accepts_wake(&owner.shutdown.signal, query, Some(&enabled), None));
+        assert_eq!(search("info cpu list 0")[0].1.label, "Top 0 CPU processes");
+        for invalid in [
+            "info cpu list",
+            "info cpu list -1",
+            "info cpu list x",
+            "info cpu list 1 extra",
+            "info cpu list 2 !id:sysinfo:cpu_list:2",
+        ] {
+            assert!(search(invalid).is_empty(), "{invalid}");
+        }
+        let rows = search(query);
+        assert_eq!(rows.len(), 1);
+        assert!(owner.projected.lock().unwrap().is_none());
+        let row = &rows[0].1;
+        assert!(provider_action_is_publishable(
+            &catalog.providers,
+            "sysinfo",
+            query,
+            row,
+            Some(&enabled),
+            None
+        ));
+        assert!(!owner.current(
+            "info cpu list 2 !id:sysinfo:cpu_list:2",
+            row,
+            Some(&enabled),
+            None
+        ));
+        assert!(!owner.current("info cpu list 3", row, Some(&enabled), None));
+        assert!(!owner.current(query, row, Some(&HashSet::new()), None));
+        assert!(!owner.current(query, row, Some(&enabled), Some(&denied)));
+        let mut forged = row.clone();
+        forged.label.push('!');
+        assert!(!owner.current(query, &forged, Some(&enabled), None));
+        let composed = catalog.compose(query, rows, false);
+        let mut results = LauncherSearchResults::default();
+        results.replace(
+            query.to_owned(),
+            composed,
+            ResolvedQueryResultsLayout::default(),
+            0,
+        );
+        assert!(
+            results
+                .resolve_result(results.generation.wrapping_add(1), 0, query)
+                .is_none()
+        );
+        let mut result = results
+            .resolve_result(results.generation, 0, query)
+            .unwrap();
+        let activate = |origin, source, result: &super::LauncherSearchResult| {
+            owner.cpu_list_activation(origin, source, query, result, Some(&enabled), None)
+        };
+        assert_eq!(
+            activate(Origin::ResultWidget, ActivationSource::Click, &result),
+            Some(2)
+        );
+        assert_eq!(
+            activate(
+                Origin::DeferredSearchEnter,
+                ActivationSource::Enter,
+                &result
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            activate(Origin::DeferredGesture, ActivationSource::Gesture, &result),
+            None
+        );
+        result.origin = LauncherResultOrigin::CachedCommand;
+        assert_eq!(
+            activate(Origin::ResultWidget, ActivationSource::Click, &result),
+            None
+        );
+        let _ = owner.shutdown_handle().take();
+        assert!(search(query).is_empty());
     }
 
     #[test]
@@ -293,7 +455,7 @@ mod tests {
         assert!(
             search_providers::search_routed(
                 providers.plugins(),
-                "info cpu list 2",
+                "info cpu list 2 extra",
                 Some(&enabled),
                 None,
             )

@@ -1754,6 +1754,8 @@ fn floating_owner_has_focus(
             .is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         volume_host::KEY => root.volume.view.as_ref()
             .is_some_and(|view| view.read(cx).owns_focus(window, cx)),
+        cpu_list::KEY => root.cpu_list.view.as_ref()
+            .is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         snippet_fill::KEY => root.snippet_fill.as_ref().is_some_and(|view| view.read(cx).contains_focus(window, cx)),
         floating_workspace::FloatingWindowKey::TimerFinished => {
             root.timer_finished.owns_focus(window, cx)

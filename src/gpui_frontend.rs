@@ -71,6 +71,7 @@ mod image_compare;
 mod brightness;
 mod volume;
 mod volume_host;
+mod cpu_list;
 mod screen_recorder_controller;
 mod screen_recorder_run;
 mod screen_recorder_setup;
@@ -2936,6 +2937,7 @@ struct RootWindow {
     image_compare: image_compare::Host,
     brightness: brightness::Host,
     volume: volume_host::Host,
+    cpu_list: cpu_list::Host,
     recording: screen_recorder_controller::Host,
     table_resources: multi_launcher::settings::TableUtilityResourcePreferences,
     screenshot_editors: HashMap<u64, Entity<screenshot_editor::ScreenshotEditor>>,
@@ -4166,6 +4168,7 @@ fn intercept_root_pane_escape(
     let image_compare = context_stack_has_primary(&event.context_stack, "ImageComparePane");
     let brightness = context_stack_has_primary(&event.context_stack, "BrightnessPane");
     let volume = context_stack_has_primary(&event.context_stack, "VolumePane");
+    let cpu_list = context_stack_has_primary(&event.context_stack, "CpuListPane");
     let hotfolder = context_stack_has_primary(&event.context_stack, "HotFolderPane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
     let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane")
@@ -4179,7 +4182,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !password_generator && !screen_recorder && !image_compare && !brightness && !volume && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !password_generator && !screen_recorder && !image_compare && !brightness && !volume && !cpu_list && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4379,6 +4382,9 @@ fn intercept_root_pane_escape(
     }
     if volume {
         return root.update(cx, |root, cx| root.handle_volume_escape(window, cx, receipt.held));
+    }
+    if cpu_list {
+        return root.update(cx, |root, cx| root.handle_cpu_list_escape(window, cx, receipt.held));
     }
     if notification_inbox {
         let view = state.notification_inbox_view.clone();
@@ -6489,6 +6495,8 @@ impl RootWindow {
                     .is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 volume_host::KEY => self.volume.view.as_ref()
                     .is_some_and(|view| view.read(cx).mount() == Some(mount)),
+                cpu_list::KEY => self.cpu_list.view.as_ref()
+                    .is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
                     self.note_image_viewer_session(id).is_some_and(|session| session.attached_mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NotePrint(id) =>
@@ -6852,6 +6860,7 @@ impl RootWindow {
                 image_compare::KEY => self.focus_image_compare(false, window, cx),
                 brightness::KEY => self.focus_brightness(false, window, cx),
                 volume_host::KEY => self.focus_volume(false, window, cx),
+                cpu_list::KEY => self.focus_cpu_list(false, window, cx),
                 qr_generator::FLOATING_KEY => {
                     if let Some(view) = &self.qr_generator_view {
                         view.update(cx, |view, cx| view.focus(mount, window, cx));
@@ -7098,6 +7107,7 @@ impl RootWindow {
                 | image_compare::KEY
                 | brightness::KEY
                 | volume_host::KEY
+                | cpu_list::KEY
                 | floating_workspace::FloatingWindowKey::ClipboardModify(_)
                 | floating_workspace::FloatingWindowKey::Snippets(_)
                 | floating_workspace::FloatingWindowKey::QuickNotes(_)
@@ -7164,6 +7174,7 @@ impl RootWindow {
             image_compare::KEY => self.focus_image_compare(false, window, cx),
             brightness::KEY => self.focus_brightness(false, window, cx),
             volume_host::KEY => self.focus_volume(false, window, cx),
+            cpu_list::KEY => self.focus_cpu_list(false, window, cx),
             qr_generator::FLOATING_KEY => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| {
@@ -7834,6 +7845,7 @@ impl RootWindow {
             image_compare::KEY => self.focus_image_compare(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             brightness::KEY => self.focus_brightness(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             volume_host::KEY => self.focus_volume(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
+            cpu_list::KEY => self.focus_cpu_list(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             table_utility::FLOATING_KEY => {
                 if let Some(view) = &self.table_utility_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -8265,6 +8277,11 @@ impl RootWindow {
                 volume_host::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, volume_host::DEFAULT_SIZE),
             )),
+            cpu_list::KEY => Some((
+                cpu_list::MIN_SIZE,
+                cpu_list::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, self.cpu_list.preferred_size(cx)),
+            )),
             qr_generator::FLOATING_KEY => Some((
                 qr_generator::MIN_SIZE,
                 qr_generator::MAX_SIZE,
@@ -8433,6 +8450,8 @@ impl RootWindow {
             brightness::KEY => self.brightness.view.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             volume_host::KEY => self.volume.view.as_ref()
+                .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            cpu_list::KEY => self.cpu_list.view.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
@@ -8654,6 +8673,7 @@ impl RootWindow {
             | image_compare::KEY
             | brightness::KEY
             | volume_host::KEY
+            | cpu_list::KEY
             | image_crop::KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
@@ -8696,6 +8716,7 @@ impl RootWindow {
             Some(image_compare::KEY) => self.focus_image_compare(false, window, cx),
             Some(brightness::KEY) => self.focus_brightness(false, window, cx),
             Some(volume_host::KEY) => self.focus_volume(false, window, cx),
+            Some(cpu_list::KEY) => self.focus_cpu_list(false, window, cx),
             Some(qr_generator::FLOATING_KEY) => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| view.focus(view.mount, window, cx));
@@ -10636,6 +10657,7 @@ impl RootWindow {
         self.image_compare.retire(None, cx);
         self.brightness.retire();
         self.volume.retire();
+        self.cpu_list.retire();
         if let Some(view) = self.mkmacro.clone() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.folder_size_view.clone() { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = self.file_lock_view.clone() { view.update(cx, |view, _| view.shutdown()); }
@@ -11961,7 +11983,7 @@ impl RootWindow {
         self.search_catalog.providers.prepare_legacy_macro_projection(&query);
         let mut raw_provider_actions = search_providers::search_routed_excluding(
             self.search_catalog.providers.plugins()
-                .filter(|plugin| plugin.name() != "sysinfo" || self.resume_sysinfo(&query)),
+                .filter(|plugin| plugin.name() != "sysinfo" || self.project_sysinfo(&query)),
             &query,
             effective.as_deref(),
             self.enabled_capabilities.as_ref(),
@@ -13597,9 +13619,18 @@ impl RootWindow {
             return;
         };
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name)) { return; }
-        // Aggregate percentages are informational, including on Enter and gestures.
-        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "sysinfo") { return; }
         if !self.launcher_result_activation_is_live(origin, window, cx) {
+            return;
+        }
+        // Aggregate percentages remain informational. Only the current typed
+        // CPU List row may dispatch, never a generic or gesture command.
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "sysinfo") {
+            if let Some(count) = self.search_catalog.providers.sysinfo.cpu_list_activation(
+                origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            ) {
+                self.claim_search_command_epoch();
+                self.open_cpu_list(count, window, cx);
+            }
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "qr") {
@@ -17273,6 +17304,7 @@ impl RootWindow {
         self.image_compare.retire(None, cx);
         self.brightness.retire();
         self.volume.retire();
+        self.cpu_list.retire();
         if let Some(view) = &self.mkmacro { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = &self.regex_view { view.update(cx, |view, _| view.shutdown()); }
         self.window_search.retire();
@@ -18999,6 +19031,7 @@ impl Render for RootWindow {
         let mut floating_image_compare = image_compare::render_current_frame(self, cx, metrics, palette);
         let mut floating_brightness = brightness::render_current_frame(self, cx, metrics, palette);
         let mut floating_volume = volume_host::render_current_frame(self, cx, metrics, palette);
+        let mut floating_cpu_list = cpu_list::render_current_frame(self, cx, metrics, palette);
         let mut floating_hash_frame = floating_hash_frame;
         let mut floating_quick_notes_frame = floating_quick_notes_frame;
         let mut floating_multi_manager_frame = floating_multi_manager_frame;
@@ -19075,6 +19108,8 @@ impl Render for RootWindow {
             } else if key == brightness::KEY && let Some(frame) = floating_brightness.take() {
                 workspace = workspace.child(frame);
             } else if key == volume_host::KEY && let Some(frame) = floating_volume.take() {
+                workspace = workspace.child(frame);
+            } else if key == cpu_list::KEY && let Some(frame) = floating_cpu_list.take() {
                 workspace = workspace.child(frame);
             } else if key == qr_generator::FLOATING_KEY
                 && let Some(frame) = floating_qr_frame.take()
@@ -21690,6 +21725,7 @@ pub(crate) fn run_foundation_window(
     let brightness_for_root = brightness_lifetime.clone();
     let volume_lifetime = volume_host::Lifetime::default();
     let volume_for_root = volume_lifetime.clone();
+    let cpu_list_for_root = cpu_list::Lifetime::default();
     let timer_wake_for_run = timer_wake.clone();
     let timer_busy_for_run = timer_busy.clone();
     let timer_restore_for_run = timer_restore_result.clone();
@@ -21727,9 +21763,11 @@ pub(crate) fn run_foundation_window(
         let settings_save_workers_for_quit = settings_save_workers_for_quit.clone();
         let brightness_for_quit = brightness_for_root.clone();
         let volume_for_quit = volume_for_root.clone();
+        let cpu_list_for_quit = cpu_list_for_root.clone();
         let quit_subscription = cx.on_app_quit(move |app| {
             brightness_for_quit.request_shutdown();
             volume_for_quit.request_shutdown();
+            let cpu_list_task = cpu_list_for_quit.shutdown();
             let sysinfo_task = sysinfo_for_quit.take().map(|provider| {
                 app.background_executor().spawn(async move { drop(provider) })
             });
@@ -21748,6 +21786,7 @@ pub(crate) fn run_foundation_window(
                     root.image_compare.retire(None, cx);
                     root.brightness.retire();
                     root.volume.retire();
+                    root.cpu_list.retire();
                     recording_shutdown = root.recording.shutdown();
                     pin_shutdown = root.shutdown_pin_capture(cx);
                     if screen_draw_shutdown.is_none() && let Err(error) = root.screen_draw_host.close(cx) {
@@ -21836,6 +21875,7 @@ pub(crate) fn run_foundation_window(
                 if let Some(driver) = recording_shutdown { driver.await; }
                 if let Some(shutdown) = pin_shutdown { shutdown.await; }
                 if let Some(task) = sysinfo_task { task.await; }
+                if let Some(task) = cpu_list_task { task.await; }
                 if let Some(task) = timer_task { let _ = task.await; }
                 if let Some(task) = gesture_task { let _ = task.await; }
                 if let Some(task) = recovery_task && let Err(error) = task.await {
@@ -22082,6 +22122,7 @@ pub(crate) fn run_foundation_window(
                 image_compare: image_compare::Host::default(),
                 brightness: brightness::Host::new(brightness_for_root),
                 volume: volume_host::Host::new(volume_for_root),
+                cpu_list: cpu_list::Host::new(cpu_list_for_root),
                 recording: screen_recorder_controller::Host::default(),
                 table_resources,
                 screenshot_editors: HashMap::new(),
@@ -22591,6 +22632,7 @@ pub(crate) fn run_foundation_window(
             let activation_subscription = root.update(cx, |_, cx| {
                 cx.observe_window_activation(window, |root, window, cx| {
                     if window.is_window_active() {
+                        root.cpu_list.resume();
                         root.defer_queued_drop_alias(window, cx);
                         root.schedule_plugin_editor_initial_entry(window, cx);
                         if let Some(view) = root.clipboard_modify_view.clone().filter(|view| view.read(cx).is_mounted_in(window.window_handle().window_id(), false)) {
@@ -24609,6 +24651,7 @@ pub(crate) fn run_foundation_window(
                     if desired_visible && turn.current() && !turn.pending() && visibility.is_current(revision, true) {
                         if !was_visible && root_activation_accepted && !restart_admission_for_hotkey.is_fenced() {
                             let _ = root_view.update(&mut *cx, |root, cx| {
+                                root.cpu_list.resume();
                                 let query = root.query.read(cx).value().to_string();
                                 if root.search_catalog.providers.browser_tabs.needs_resume(&query)
                                     || root.resume_sysinfo(&query)

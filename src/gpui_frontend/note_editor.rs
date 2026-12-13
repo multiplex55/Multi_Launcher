@@ -4438,6 +4438,7 @@ impl Render for NoteEditor {
             | image_compare::KEY
             | brightness::KEY
             | volume_host::KEY
+            | cpu_list::KEY
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)
@@ -5996,6 +5997,7 @@ impl RootWindow {
             | image_compare::KEY
             | brightness::KEY
             | volume_host::KEY
+            | cpu_list::KEY
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)
