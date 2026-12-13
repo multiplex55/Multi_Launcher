@@ -4023,3 +4023,7 @@ The first usable measured canvas now latches its fit. Resize retains scale and s
 ## G18 P1.15 normal Color Picker Settings popup
 
 The selected-color swatch now opens a native GPUI surface with saturation/value, hue and alpha controls. The Settings draft and checked Save owner are reused. GPUI keeps its exact sRGBA edits, including original RGB during alpha changes. Focus, same-host invocation and drag retirement passed independent review and targeted verification. The paired opaque controls matched exact RGB output, and both observed live Cancel semantics and host transfer. Translucent compatibility, remaining popup modes and protected effects stay open. Continue the eligible P1.16 Calculator Search history boundary. [Validation](VALIDATION_LOG.md#p115-paired-normal-color-picker-settings-popup)
+
+## G05 P1.16 Calculator Search history admission
+
+Both frontends share pure scalar projection. GPUI claims the normal automatic history write only after current query, result generation, capability, restart and live preference checks. The background lane serializes the accepted append ahead of History reads. Stock synchronous behavior and the existing explicit Save on Enter activation remain. All 11 focused cases and paired Windows result/history checks passed. Continue the already reviewed P2.01 Folder Size controls with the same linked candidate. [Validation](VALIDATION_LOG.md#p116-calculator-search-history-admission)

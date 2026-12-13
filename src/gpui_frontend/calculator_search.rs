@@ -1,8 +1,11 @@
-//! Admission of already-published Calculator rows.
+//! Calculator worker admission, history recording and checked row activation.
 use super::RootWindow;
 use gpui_kit::Context;
 use multi_launcher::actions::Action;
 use multi_launcher::commands::{CalculatorCommand, Command, parse_action};
+use multi_launcher::plugin::Plugin;
+use multi_launcher::plugins::calc_history::{CALC_HISTORY_FILE, MAX_ENTRIES, append_entry};
+use multi_launcher::plugins_builtin::CalculatorPlugin;
 
 pub(super) const SEARCH_PENDING_STATUS: &str = "Wait for the Calculator search to finish.";
 
@@ -29,11 +32,7 @@ impl RootWindow {
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let (output, permit) = task.await;
-            let _ = owner.update(cx, |root, cx| {
-                root.calculator_search.active = false;
-                if root.restart_status.as_deref() == Some(SEARCH_PENDING_STATUS) {
-                    root.restart_status = None;
-                }
+            let accepted = owner.update(cx, |root, cx| {
                 let gate_enabled = root
                     .enabled_plugins
                     .as_ref()
@@ -51,14 +50,31 @@ impl RootWindow {
                     gate_enabled,
                     root.restart_admission.is_fenced(),
                 );
-                if current {
-                    let mut actions = pending.other_rows;
-                    actions.splice(pending.insert_at..pending.insert_at, output.rows);
-                    root.publish_launcher_provider_results(pending.query, actions, false);
-                    root.calculator_search.history = output.history.map(|entries| HistoryReceipt {
-                        generation: root.launcher_results.generation,
-                        entries,
-                    });
+                let live = configured_calculator(root.search_catalog.calculator_settings.as_ref());
+                let output = output.admit(current, live.save_on_enter())?;
+                let mut actions = pending.other_rows;
+                actions.splice(pending.insert_at..pending.insert_at, output.rows);
+                root.publish_launcher_provider_results(pending.query, actions, false);
+                root.calculator_search.history = output.history.map(|entries| HistoryReceipt {
+                    generation: root.launcher_results.generation,
+                    entries,
+                });
+                cx.notify();
+                output.append.map(|entry| {
+                    cx.background_executor().spawn(async move {
+                        let _ = append_entry(CALC_HISTORY_FILE, entry, MAX_ENTRIES);
+                    })
+                })
+            });
+            // Publication claims the write. Keep the lane and restart permit until it
+            // finishes so even an immediate history query observes the accepted entry.
+            if let Ok(Some(write)) = accepted {
+                write.await;
+            }
+            let _ = owner.update(cx, |root, cx| {
+                root.calculator_search.active = false;
+                if root.restart_status.as_deref() == Some(SEARCH_PENDING_STATUS) {
+                    root.restart_status = None;
                 }
                 drop(permit);
                 root.start_pending_calculator_search(cx);
@@ -109,6 +125,44 @@ struct HistoryReceipt {
 pub(super) struct SearchOutput {
     pub rows: Vec<(String, Action)>,
     history: Option<Vec<HistoryEntry>>,
+    save_on_enter: bool,
+    append: Option<HistoryEntry>,
+}
+
+impl SearchOutput {
+    fn admit(self, current: bool, save_on_enter: bool) -> Option<Self> {
+        (current && self.save_on_enter == save_on_enter).then_some(self)
+    }
+}
+
+fn configured_calculator(settings: Option<&serde_json::Value>) -> CalculatorPlugin {
+    let mut plugin = CalculatorPlugin::default();
+    if let Some(settings) = settings {
+        plugin.apply_settings(settings);
+    }
+    plugin
+}
+
+// Route evaluation through the same capability and action filters as stock.
+// Each request owns one provider invocation, before any row filtering.
+struct ScalarPlugin {
+    calculator: CalculatorPlugin,
+    append: std::sync::OnceLock<HistoryEntry>,
+}
+
+impl Plugin for ScalarPlugin {
+    fn name(&self) -> &str { self.calculator.name() }
+    fn description(&self) -> &str { self.calculator.description() }
+    fn capabilities(&self) -> &[&str] { self.calculator.capabilities() }
+    fn search(&self, query: &str) -> Vec<Action> {
+        let Some((action, entry)) = self.calculator.project_scalar(query) else {
+            return Vec::new();
+        };
+        if let Some(entry) = entry {
+            self.append.get_or_init(|| entry);
+        }
+        vec![action]
+    }
 }
 
 pub(super) fn history_query(query: &str) -> bool {
@@ -137,7 +191,8 @@ pub(super) fn run_search(
     enabled: Option<std::collections::HashSet<String>>,
     caps: Option<std::collections::HashMap<String, Vec<String>>>,
 ) -> SearchOutput {
-    use multi_launcher::plugin::Plugin;
+    let calculator = configured_calculator(settings.as_ref());
+    let save_on_enter = calculator.save_on_enter();
     if history_query(query) {
         let entries: Vec<_> = multi_launcher::plugins::calc_history::load_history(
             multi_launcher::plugins::calc_history::CALC_HISTORY_FILE,
@@ -145,14 +200,13 @@ pub(super) fn run_search(
         let rows = super::search_providers::search_routed(
             [&HistoryPlugin(&entries) as &dyn Plugin], query, enabled.as_ref(), caps.as_ref(),
         );
-        SearchOutput { rows, history: Some(entries) }
+        SearchOutput { rows, history: Some(entries), save_on_enter, append: None }
     } else {
-        let mut plugin = multi_launcher::plugins_builtin::CalculatorPlugin::default();
-        if let Some(settings) = settings { plugin.apply_settings(&settings); }
+        let plugin = ScalarPlugin { calculator, append: Default::default() };
         let rows = super::search_providers::search_routed(
             [&plugin as &dyn Plugin], query, enabled.as_ref(), caps.as_ref(),
         );
-        SearchOutput { rows, history: None }
+        SearchOutput { rows, history: None, save_on_enter, append: plugin.append.into_inner() }
     }
 }
 
@@ -251,6 +305,8 @@ mod tests {
             Some(enabled),
             None,
         );
+        let output = output.admit(true, true).unwrap();
+        assert!(output.append.is_none());
         let rows = output.rows;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1.action, "calc:42");
@@ -261,6 +317,61 @@ mod tests {
                 .result,
             "42"
         );
+    }
+
+    #[test]
+    fn immediate_history_claim_requires_current_search_and_effective_preference() {
+        use super::{publication_is_current, run_search};
+        let query = "= 6 * 7";
+        for (generation, published, live, enabled, fenced, save_on_enter) in [
+            (5, query, query, true, false, false), // preference toggled twice
+            (3, "= 42", query, true, false, false),
+            (3, query, "= 42", true, false, false),
+            (3, query, query, false, false, false),
+            (3, query, query, true, true, false),
+            (3, query, query, true, false, true),
+        ] {
+            let output = run_search(query, None, None, None);
+            assert!(output.append.is_some());
+            let current = publication_is_current(3, generation, query, published, live, enabled, fenced);
+            assert!(output.admit(current, save_on_enter).is_none());
+        }
+        let deferred = run_search(query, Some(serde_json::json!({"save_on_enter": true})), None, None);
+        assert!(deferred.admit(true, false).is_none());
+    }
+
+    #[test]
+    fn accepted_scalar_owns_one_write_even_after_later_supersession() {
+        use super::{HistoryEntry, run_search};
+        let query = "id:calc:42 = 6 * 7";
+        let mut accepted = run_search(query, None, None, None).admit(true, false).unwrap();
+        assert_eq!(accepted.rows.len(), 1);
+        let action = &accepted.rows[0].1;
+        assert_eq!(action.args, None);
+        assert_eq!(classify("calculator", query, action).unwrap().result, "42");
+        let entry = accepted.append.take().unwrap();
+        assert!(accepted.append.is_none());
+        assert!(run_search("= 7 * 6", None, None, None).admit(false, false).is_none());
+        assert_eq!(entry, HistoryEntry { expr: "6 * 7".into(), result: "42".into() });
+    }
+
+    #[test]
+    fn scalar_routing_gates_evaluation_before_action_filtering() {
+        use super::run_search;
+        let disabled = std::collections::HashMap::from([("calculator".to_owned(), Vec::new())]);
+        for output in [
+            run_search("= 42", None, None, Some(disabled)),
+            run_search("= 42", None, Some(Default::default()), None),
+            run_search("= (", None, None, None),
+        ] {
+            assert!(output.rows.is_empty());
+            assert!(output.append.is_none());
+        }
+        // Stock evaluates before filtering the action, so a hidden result
+        // still records a current, successful calculation.
+        let filtered = run_search("id:unrelated = 42", None, None, None);
+        assert!(filtered.rows.is_empty());
+        assert_eq!(filtered.append.unwrap().expr, "42");
     }
 
     #[test]

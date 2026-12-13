@@ -81,6 +81,33 @@ pub fn calculator_history_rows<'a>(
         .collect()
 }
 
+impl CalculatorPlugin {
+    pub fn save_on_enter(&self) -> bool {
+        self.save_on_enter
+    }
+
+    /// Evaluate without writing. Async callers must first admit the result
+    /// against the live request before recording its optional history entry.
+    pub fn project_scalar(&self, query: &str) -> Option<(Action, Option<CalcHistoryEntry>)> {
+        let expr = query.trim().strip_prefix('=')?.trim();
+        if expr.is_empty() {
+            return None;
+        }
+        let result = exmex::eval_str::<f64>(expr).ok()?.to_string();
+        let action = Action {
+            label: format!("{expr} = {result}"),
+            desc: "Calculator".into(),
+            action: format!("calc:{result}"),
+            args: self.save_on_enter.then(|| expr.to_owned()),
+        };
+        let entry = (!self.save_on_enter).then(|| CalcHistoryEntry {
+            expr: expr.to_owned(),
+            result,
+        });
+        Some((action, entry))
+    }
+}
+
 impl Plugin for CalculatorPlugin {
     fn search(&self, query: &str) -> Vec<Action> {
         let trimmed = query.trim();
@@ -97,40 +124,13 @@ impl Plugin for CalculatorPlugin {
             return calculator_history_rows(&history);
         }
 
-        if let Some(rest) = trimmed.strip_prefix('=') {
-            let expr = rest.trim();
-            if expr.is_empty() {
-                return Vec::new();
-            }
-            match exmex::eval_str::<f64>(expr) {
-                Ok(v) => {
-                    let result = v.to_string();
-                    if self.save_on_enter {
-                        vec![Action {
-                            label: format!("{} = {}", expr, result),
-                            desc: "Calculator".into(),
-                            action: format!("calc:{}", result),
-                            args: Some(expr.to_string()),
-                        }]
-                    } else {
-                        let entry = CalcHistoryEntry {
-                            expr: expr.to_string(),
-                            result: result.clone(),
-                        };
-                        let _ = calc_history::append_entry(CALC_HISTORY_FILE, entry, MAX_ENTRIES);
-                        vec![Action {
-                            label: format!("{} = {}", expr, result),
-                            desc: "Calculator".into(),
-                            action: format!("calc:{}", result),
-                            args: None,
-                        }]
-                    }
-                }
-                Err(_) => Vec::new(),
-            }
-        } else {
-            Vec::new()
+        let Some((action, entry)) = self.project_scalar(trimmed) else {
+            return Vec::new();
+        };
+        if let Some(entry) = entry {
+            let _ = calc_history::append_entry(CALC_HISTORY_FILE, entry, MAX_ENTRIES);
         }
+        vec![action]
     }
 
     fn name(&self) -> &str {
@@ -208,6 +208,26 @@ impl Plugin for CalculatorPlugin {
 #[cfg(test)]
 mod calculator_plugin_tests {
     use super::*;
+
+    #[test]
+    fn scalar_projection_preserves_expression_and_selects_one_history_owner() {
+        let query = "  =  6  * 7  ";
+        let mut plugin = CalculatorPlugin::default();
+        let (immediate, entry) = plugin.project_scalar(query).unwrap();
+        assert_eq!(immediate.label, "6  * 7 = 42");
+        assert_eq!(immediate.action, "calc:42");
+        assert_eq!(immediate.args, None);
+        assert_eq!(entry, Some(CalcHistoryEntry {
+            expr: "6  * 7".into(),
+            result: "42".into(),
+        }));
+
+        plugin.apply_settings(&serde_json::json!({"save_on_enter": true}));
+        let (deferred, entry) = plugin.project_scalar(query).unwrap();
+        assert_eq!(deferred, Action { args: Some("6  * 7".into()), ..immediate });
+        assert!(entry.is_none());
+        assert_eq!(plugin.search(query), vec![deferred]);
+    }
 
     #[test]
     fn calc_pad_is_an_exact_opener_and_inline_calculator_behavior_is_preserved() {
