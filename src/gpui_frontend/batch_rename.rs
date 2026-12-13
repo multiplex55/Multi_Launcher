@@ -655,7 +655,28 @@ impl BatchRenameView {
     }
 }
 
-fn checkbox(id: &'static str, label: &'static str, checked: bool) -> Checkbox {
+fn indicator(
+    checked: bool,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> CheckboxIndicator {
+    CheckboxIndicator::new()
+        .checked(checked)
+        .size(px(18.0))
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(appearance::to_hsla(palette.control_border))
+        .when(checked, |indicator| {
+            indicator
+                .bg(appearance::to_hsla(palette.accent))
+                .text_color(appearance::to_hsla(palette.primary_text))
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(if checked { "✓" } else { "" })
+}
+
+fn checkbox(id: &'static str, label: &'static str, checked: bool, cx: &App) -> Checkbox {
     Checkbox::new(id)
         .checked(checked)
         .accessibility_label(label)
@@ -664,7 +685,7 @@ fn checkbox(id: &'static str, label: &'static str, checked: bool) -> Checkbox {
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(CheckboxIndicator::new().checked(checked))
+                .child(indicator(checked, appearance::current(cx).palette))
                 .child(Label::new(label).id(id)),
         )
 }
@@ -716,7 +737,7 @@ impl BatchRenameView {
                             })),
                     )
                     .child(
-                        checkbox("rename-recursive", "Include subfolders", self.recursive)
+                        checkbox("rename-recursive", "Include subfolders", self.recursive, cx)
                             .disabled(picking)
                             .on_change(move |state, _, _, app| {
                                 let _ = weak.update(app, |view, cx| {
@@ -775,6 +796,7 @@ impl BatchRenameView {
                             "rename-protect",
                             "Protect extension (default)",
                             self.protect,
+                            cx,
                         )
                         .on_change(move |state, _, _, app| {
                             let _ = weak.update(app, |view, cx| {
@@ -904,6 +926,7 @@ impl BatchRenameView {
         let selected = review.selected.clone();
         let files = review.files.clone();
         let owner = cx.weak_entity();
+        let palette = appearance::current(cx).palette;
         // Kit labels default to the constructor call site. Scope each repeated
         // cell by its column within the header or stable scan-entry row.
         let headings = div()
@@ -932,7 +955,7 @@ impl BatchRenameView {
                         Checkbox::new((action, entry.0 as usize))
                             .checked(checked)
                             .accessibility_label(format!("{action} {file}"))
-                            .child(CheckboxIndicator::new().checked(checked))
+                            .child(indicator(checked, palette))
                             .on_change(move |state, _, _, app| {
                                 let checked = state == CheckboxState::Checked;
                                 let update = if include {

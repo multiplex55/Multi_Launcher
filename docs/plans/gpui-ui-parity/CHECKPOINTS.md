@@ -4059,3 +4059,7 @@ File Lock applies stock client size before native reveal and preserves saved pla
 ## P2.06 Batch Renamer read-only Prefix preview
 
 First attached GPUI scan and preview parity increment. Exact opener, root picker, generation-checked scan, recursion, bulk selection and protected-extension Prefix preview use the shared engine. Three focused cases, source review and paired Windows cover the read-only path. Native transfer, other rules and guarded mutations remain part of G09. [Validation](VALIDATION_LOG.md#p206-batch-renamer-read-only-prefix-preview) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.06 Batch Renamer row checkbox controls
+
+Explicit GPUI checkbox indicators make the existing Include, Select, recursion and extension controls visible. A targeted native replay confirmed individual Alpha selection and Beta exclusion. The read-only scope is unchanged. [Validation](VALIDATION_LOG.md#p206-batch-renamer-row-checkboxes)
