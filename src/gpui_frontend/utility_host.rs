@@ -6,6 +6,83 @@ use super::utility_mount::UtilityPopup;
 use super::*;
 use multi_launcher::settings::{RememberedPresentation, SavedWindowPosition, UtilityToolKey};
 
+pub(super) enum InheritedOrigin {
+    FileSearch(super::file_search_handoff::FileSearchOrigin),
+    #[cfg(windows)]
+    Downloads(super::downloads_triage::DirectoryOrigin),
+}
+
+impl InheritedOrigin {
+    fn source_current(&self, root: &RootWindow, cx: &mut Context<RootWindow>) -> bool {
+        let (_, native, _, _) = self.source();
+        self.current(root, native.identity, cx)
+    }
+
+    fn source(&self) -> (&utility_mount::MountReceipt, NativeWindow, bool, u64) {
+        match self {
+            Self::FileSearch(origin) => (&origin.mount, origin.native, origin.popout, origin.root_revision),
+            #[cfg(windows)]
+            Self::Downloads(origin) => (&origin.source.mount, origin.source.native, false, origin.source.root_revision),
+        }
+    }
+
+    fn current(&self, root: &RootWindow, foreground: ForegroundIdentity, cx: &mut Context<RootWindow>) -> bool {
+        match self {
+            Self::FileSearch(origin) => root.file_search_origin_current(origin, foreground, cx),
+            #[cfg(windows)]
+            Self::Downloads(origin) => root.downloads_origin_current(origin, foreground, cx),
+        }
+    }
+
+    fn report(&self, root: &RootWindow, message: &str, cx: &mut Context<RootWindow>) {
+        match self {
+            Self::FileSearch(origin) => root.file_search_origin_error(origin, message, cx),
+            #[cfg(windows)]
+            Self::Downloads(origin) => {
+                if root.downloads_origin_current(origin, origin.source.native.identity, cx)
+                    && let Some(view) = root.downloads_triage.clone()
+                {
+                    view.update(cx, |view, cx| view.report_inspect_error(message.into(), cx));
+                }
+            }
+        }
+    }
+
+    fn abort(&self, root: &mut RootWindow, owner: EntityId, expected: &utility_mount::MountReceipt,
+        message: &str, cx: &mut Context<RootWindow>) {
+        match self {
+            Self::FileSearch(origin) => root.abort_file_search_handoff(origin, owner, expected, message, cx),
+            #[cfg(windows)]
+            Self::Downloads(origin) => {
+                if let Some(view) = root.folder_size_view.clone().filter(|v| v.entity_id() == owner) {
+                    view.update(cx, |view, cx| {
+                        if expected.is_current() && expected.matches(&view.mount) {
+                            if origin.fresh { view.staging = false; view.shutdown(); }
+                            else { view.rehosting = false; }
+                            cx.notify();
+                        }
+                    });
+                }
+                self.report(root, message, cx);
+            }
+        }
+    }
+
+    fn commit(&self, root: &mut RootWindow, owner: EntityId, host: WindowId, cx: &mut Context<RootWindow>) -> bool {
+        match self {
+            Self::FileSearch(origin) => root.commit_file_search_handoff(origin, owner, host, cx),
+            #[cfg(windows)]
+            Self::Downloads(origin) => root.folder_size_view.clone().filter(|v| v.entity_id() == owner)
+                .is_some_and(|view| view.update(cx, |view, cx| {
+                    if !view.is_mounted_in(host, true) || !view.rehosting || view.busy() { return false; }
+                    view.prefill(origin.target.clone(), cx);
+                    view.staging = false;
+                    true
+                })),
+        }
+    }
+}
+
 pub(super) fn default_popup_geometry(
     metrics: NativeWindowMetrics,
     client_size: (f32, f32),
@@ -3293,19 +3370,19 @@ impl RootWindow {
     }
     pub(super) fn drain_folder_size_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::folder_size::FolderSizeView>(cx, detach); }
     pub(super) fn start_folder_size_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) { self.start_hosted_rehost::<super::folder_size::FolderSizeView>(popout, gesture, source, None, None, cx); }
-    pub(super) fn start_inherited_folder_size_rehost(&mut self, source: utility_mount::MountReceipt, origin: super::file_search_handoff::FileSearchOrigin, permit: EffectPermit, cx: &mut Context<Self>) {
+    pub(super) fn start_inherited_folder_size_rehost(&mut self, source: utility_mount::MountReceipt, origin: InheritedOrigin, permit: EffectPermit, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<super::folder_size::FolderSizeView>(true, None, source, Some((origin, permit)), None, cx);
     }
     pub(super) fn start_inherited_file_lock_rehost(&mut self, source: utility_mount::MountReceipt, origin: super::file_search_handoff::FileSearchOrigin, permit: EffectPermit, cx: &mut Context<Self>) {
-        self.start_hosted_rehost::<super::file_lock::FileLockView>(true, None, source, Some((origin, permit)), None, cx);
+        self.start_hosted_rehost::<super::file_lock::FileLockView>(true, None, source, Some((InheritedOrigin::FileSearch(origin), permit)), None, cx);
     }
-    pub(super) fn activate_inherited_folder_size_popup(&mut self, origin: super::file_search_handoff::FileSearchOrigin, permit: EffectPermit, cx: &mut Context<Self>) {
-        self.activate_file_search_popup::<super::folder_size::FolderSizeView>(origin, permit, cx);
+    pub(super) fn activate_inherited_folder_size_popup(&mut self, origin: InheritedOrigin, permit: EffectPermit, cx: &mut Context<Self>) {
+        self.activate_inherited_popup::<super::folder_size::FolderSizeView>(origin, permit, cx);
     }
     pub(super) fn activate_inherited_file_lock_popup(&mut self, origin: super::file_search_handoff::FileSearchOrigin, permit: EffectPermit, cx: &mut Context<Self>) {
-        self.activate_file_search_popup::<super::file_lock::FileLockView>(origin, permit, cx);
+        self.activate_inherited_popup::<super::file_lock::FileLockView>(InheritedOrigin::FileSearch(origin), permit, cx);
     }
-    fn file_search_popup_target_current<T: HostedUtility>(&self, workspace: &Entity<T>, mount: &utility_mount::MountReceipt,
+    fn inherited_popup_target_current<T: HostedUtility>(&self, workspace: &Entity<T>, mount: &utility_mount::MountReceipt,
         host: AnyWindowHandle, native: NativeWindow, cx: &mut Context<Self>) -> bool {
         let installed = !self.restart_admission.is_fenced()
             && T::workspace(self).as_ref().is_some_and(|view| view.entity_id() == workspace.entity_id())
@@ -3316,6 +3393,7 @@ impl RootWindow {
         let modal_clear = host.update(cx, |_, window, app| {
             let contexts = window.context_stack();
             !window.has_active_dialog(app)
+                && !window.has_active_prompt()
                 && !context_stack_has_primary(&contexts, "PopupMenu")
                 && !context_stack_has_primary(&contexts, "Dialog")
                 && !context_stack_has_primary(&contexts, "AlertDialog")
@@ -3323,42 +3401,43 @@ impl RootWindow {
         }).unwrap_or(false);
         inherited_popup_target_allowed(mount.is_current(), installed, checked_hash_popup_visible(native), modal_clear)
     }
-    fn activate_file_search_popup<T: HostedUtility>(&mut self, origin: super::file_search_handoff::FileSearchOrigin,
+    fn activate_inherited_popup<T: HostedUtility>(&mut self, origin: InheritedOrigin,
         permit: EffectPermit, cx: &mut Context<Self>) {
         let (Some(workspace), Some(popup)) = (T::workspace(self), T::popup(self)) else { return; };
         let Some(native) = popup.native else { return; };
         let host = popup.window; let mount = workspace.read(cx).receipt();
         workspace.update(cx, |view, cx| { view.set_rehosting(true, cx); cx.notify(); });
         let root = cx.entity().downgrade(); let worker_mount = mount.clone();
-        let source_mount = origin.mount.clone(); let source_native = origin.native;
-        let source_popup = origin.popout; let source_revision = origin.root_revision;
+        let (source_mount, source_native, source_popup, source_revision) = origin.source();
+        let source_mount = source_mount.clone();
         let visibility = self.root_visibility.clone(); let admission = self.restart_admission.clone();
         let guard = Arc::new(AtomicU64::new(1));
         cx.spawn(async move |_, cx| {
             let _permit = permit;
-            let current = root.update(cx, |root, cx| root.file_search_origin_current(&origin, source_native.identity, cx)
-                && root.file_search_popup_target_current::<T>(&workspace, &mount, host, native, cx)).unwrap_or(false);
+            let current = root.update(cx, |root, cx| origin.current(root, source_native.identity, cx)
+                && root.inherited_popup_target_current::<T>(&workspace, &mount, host, native, cx)).unwrap_or(false);
             let accepted = current && activate_for_secondary_window_if(&guard, 1, native, Some(source_native.identity), &||
                 worker_mount.is_current() && source_mount.is_current() && !admission.is_fenced()
                     && checked_hash_popup_visible(native) && native_window_is_valid(source_native)
                     && (source_popup || json_utility::native_host_current(&visibility, source_revision, Some(source_native), false)));
             let committed = root.update(cx, |root, cx| {
                 if !accepted || current_foreground_identity() != Some(native.identity)
-                    || !root.file_search_origin_current(&origin, native.identity, cx)
-                    || !root.file_search_popup_target_current::<T>(&workspace, &mount, host, native, cx) { return false; }
-                if !root.commit_file_search_handoff(&origin, workspace.entity_id(), host.window_id(), cx) { return false; }
+                    || !origin.current(root, native.identity, cx)
+                    || !root.inherited_popup_target_current::<T>(&workspace, &mount, host, native, cx) { return false; }
+                if !origin.commit(root, workspace.entity_id(), host.window_id(), cx) { return false; }
                 workspace.update(cx, |view, cx| { view.set_rehosting(false, cx); cx.notify(); });
-                if origin.popout { T::remember(root, RememberedPresentation::Popout, cx); }
+                if source_popup { T::remember(root, RememberedPresentation::Popout, cx); }
                 true
             }).unwrap_or(false);
             if committed {
                 let _ = update_kit_window_content(host, &workspace, cx, |view, window, cx| {
                     if mount.is_current() && view.mounted(window.window_handle().window_id(), true)
-                        && !window.has_active_dialog(cx) && current_foreground_identity() == Some(native.identity) { view.focus(window, cx); }
+                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                        && current_foreground_identity() == Some(native.identity) { view.focus(window, cx); }
                 });
             } else { let _ = root.update(cx, |root, cx| {
                 workspace.update(cx, |view, cx| { if mount.is_current() && view.receipt().matches(&mount) { view.set_rehosting(false, cx); cx.notify(); } });
-                root.file_search_origin_error(&origin, "The window could not be activated.", cx);
+                origin.report(root, "The window could not be activated.", cx);
             }); }
         }).detach();
     }
@@ -3893,7 +3972,7 @@ impl RootWindow {
         popout: bool,
         gesture: Option<hash_dock::Gesture>,
         source: utility_mount::MountReceipt,
-        inherited: Option<(super::file_search_handoff::FileSearchOrigin, EffectPermit)>,
+        inherited: Option<(InheritedOrigin, EffectPermit)>,
         cold_origin: Option<ColdUtilityOrigin>,
         cx: &mut Context<Self>,
     ) {
@@ -3933,7 +4012,7 @@ impl RootWindow {
                 T::set_rehosting(view, false, cx);
             });
             if let Some((origin, _)) = inherited.as_ref() {
-                self.abort_file_search_handoff(origin, workspace.entity_id(), &source, &format!("{} is busy.", T::TITLE), cx);
+                origin.abort(self, workspace.entity_id(), &source, &format!("{} is busy.", T::TITLE), cx);
             } else { workspace.update(cx, |view, cx| view.set_rehosting(false, cx)); }
             return;
         };
@@ -3943,7 +4022,7 @@ impl RootWindow {
                 T::set_rehosting(view, false, cx);
             });
             if let Some((origin, _)) = inherited.as_ref() {
-                self.abort_file_search_handoff(origin, workspace.entity_id(), &source, "The launcher window is unavailable.", cx);
+                origin.abort(self, workspace.entity_id(), &source, "The launcher window is unavailable.", cx);
             } else { workspace.update(cx, |view, cx| view.set_rehosting(false, cx)); }
             return;
         };
@@ -4107,7 +4186,7 @@ impl RootWindow {
                             T::set_rehosting(view, false, cx);
                         });
                         if let Some((origin, _)) = inherited.as_ref() {
-                            let _ = root.update(cx, |root, cx| root.abort_file_search_handoff(origin, workspace.entity_id(), &source, "Could not open the destination window.", cx));
+                            let _ = root.update(cx, |root, cx| origin.abort(root, workspace.entity_id(), &source, "Could not open the destination window.", cx));
                         } else { let _ = workspace.update(cx, |view, cx| {
                             view.set_rehosting(false, cx);
                             view.set_error(Some(format!(
@@ -4158,7 +4237,7 @@ impl RootWindow {
                     Ok(Ok((native, transfer_ready))) => (native, transfer_ready),
                     _ => {
                         if let Some((origin, _)) = inherited.as_ref() {
-                            let _ = root.update(cx, |root, cx| root.abort_file_search_handoff(origin, workspace.entity_id(), &source, "Could not attach the destination window.", cx));
+                            let _ = root.update(cx, |root, cx| origin.abort(root, workspace.entity_id(), &source, "Could not attach the destination window.", cx));
                         }
                         let candidate_native = cx
                             .update(|app| {
@@ -4278,7 +4357,7 @@ impl RootWindow {
                 let mut destination_activated = false;
                 let mut native_popup_error = None;
                 let inherited_ready = inherited.as_ref().is_none_or(|(origin, _)| root.update(cx, |root, cx|
-                    root.file_search_origin_current(origin, origin.native.identity, cx)).unwrap_or(false));
+                    origin.source_current(root, cx)).unwrap_or(false));
                 let cold_ready = cold_origin.as_ref().is_none_or(|origin| root.update(cx, |root, cx|
                     root.cold_utility_origin_current(origin, cx)).unwrap_or(false));
                 if installed && transfer_ready && inherited_ready && cold_ready && hosted_source_current(&root, &workspace, activation_source, cx) {
@@ -4302,7 +4381,7 @@ impl RootWindow {
                                 displayed = false;
                             }
                             let authorized = if let Some((origin, _)) = inherited.as_ref() {
-                                root.update(cx, |root, cx| root.file_search_origin_current(origin, origin.native.identity, cx)).unwrap_or(false)
+                                root.update(cx, |root, cx| origin.source_current(root, cx)).unwrap_or(false)
                             } else if let Some(origin) = cold_origin.as_ref() {
                                 root.update(cx, |root, cx| root.cold_utility_origin_current(origin, cx)).unwrap_or(false)
                             } else { gesture.is_some_and(|gesture| {
@@ -4356,10 +4435,10 @@ impl RootWindow {
                 }
                 if displayed && let Some((origin, _)) = inherited.as_ref() {
                     displayed = native.is_some_and(|native| root.update(cx, |root, cx| {
-                        if !root.file_search_origin_current(origin, native.identity, cx)
-                            || !T::popup(root).is_some_and(|popup| popup.window.window_id() == window.window_id() && popup.native == Some(native))
-                            || !mounted_receipt.is_current() { return false; }
-                        root.commit_file_search_handoff(origin, workspace.entity_id(), window.window_id(), cx)
+                        if !origin.current(root, native.identity, cx)
+                            || !root.inherited_popup_target_current::<T>(&workspace, &mounted_receipt, window, native, cx)
+                        { return false; }
+                        origin.commit(root, workspace.entity_id(), window.window_id(), cx)
                     }).unwrap_or(false));
                 }
                 if displayed && let Some(origin) = cold_origin.as_ref() {
@@ -4540,7 +4619,7 @@ impl RootWindow {
                     );
                     if let Some((origin, _)) = inherited.as_ref() {
                         let restored = cx.update(|app| workspace.read(app).receipt());
-                        let _ = root.update(cx, |root, cx| root.abort_file_search_handoff(origin, workspace.entity_id(), &restored, "The destination could not be activated.", cx));
+                        let _ = root.update(cx, |root, cx| origin.abort(root, workspace.entity_id(), &restored, "The destination could not be activated.", cx));
                     }
                     retire_failed_utility_candidate(&root, window, native, T::KIND, cx).await;
                 }

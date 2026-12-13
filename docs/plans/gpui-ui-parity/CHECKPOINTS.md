@@ -4067,3 +4067,7 @@ Explicit GPUI checkbox indicators make the existing Include, Select, recursion a
 ## P2.07 Search and Replace read-only literal preview
 
 Attached GPUI supports exact root staging, explicit literal Search, separate match inspection and approval, and generation-bound read-only preview. Three focused cases and paired Windows verify one selected occurrence while unselected text remains intact. Advanced modes, native hosting and mutation or recovery remain part of G09. [Validation](VALIDATION_LOG.md#p207-search-and-replace-read-only-literal-preview) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.09 Downloads directory Inspect to Folder Size
+
+The exact current Triage directory can stage Folder Size without scanning through a checked source-to-destination receipt. Focused tests, source review and paired Windows cover attached prefill, native reuse, fresh remembered native prefill and stale refusal. File Inspect and ZIP keep their existing typed routes. [Validation](VALIDATION_LOG.md#p209-downloads-directory-inspect-to-folder-size) · [Windowing](DAILY_DRIVER_WINDOWING.md)

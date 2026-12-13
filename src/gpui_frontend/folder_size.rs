@@ -428,23 +428,37 @@ impl RootWindow {
             self.root_visibility.request_revision.load(Ordering::Acquire), Some(native), false) { return; }
         let Ok(root_path) = ExplicitDirectoryRoot::new(receipt.path.clone()) else { return; };
         let fresh = self.folder_size_view.as_ref().is_none_or(|view| !view.read(cx).open);
-        if fresh && self.folder_size_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid)) {
-            source.update(cx, |view, cx| view.report_folder_size_error("The previous Folder Size window is closing.", cx));
-            return;
-        }
-        if self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).host_close_blocked() || (fresh && view.read(cx).busy())) {
-            source.update(cx, |view, cx| view.report_folder_size_error("Folder Size is busy.", cx)); return;
-        }
         let origin = FileSearchOrigin { receipt, mount: state.mount_receipt(), host: window.window_handle(), native,
             focus: state.folder_action_focus(), popout, root_revision: self.root_visibility.request_revision.load(Ordering::Acquire), target: HandoffTarget::FolderSize(root_path), fresh };
         let Some(permit) = self.restart_admission.admit() else { return; };
-        if fresh && self.folder_size_popup.is_some() {
-            source.update(cx, |view, cx| view.report_folder_size_error("The previous Folder Size window is closing.", cx));
-            return;
+        if let Err(message) = self.open_inherited_folder_size(utility_host::InheritedOrigin::FileSearch(origin), permit, window, cx) {
+            source.update(cx, |view, cx| view.report_folder_size_error(message, cx));
+        }
+    }
+    pub(super) fn open_inherited_folder_size(&mut self, origin: utility_host::InheritedOrigin, permit: EffectPermit,
+        window: &mut Window, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        use utility_host::InheritedOrigin;
+        let (native, popout, fresh, require_idle, root_path) = match &origin {
+            InheritedOrigin::FileSearch(source) => (source.native, source.popout, source.fresh, false,
+                source.folder_root().ok_or("Invalid Folder Size selection.")?),
+            #[cfg(windows)]
+            InheritedOrigin::Downloads(origin) => (origin.source.native, false, origin.fresh, true, &origin.target),
+        };
+        if (fresh && self.folder_size_popup.is_some()) || ((fresh || require_idle)
+            && self.folder_size_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid))) {
+            return Err("The previous Folder Size window is closing.");
+        }
+        if self.folder_size_view.as_ref().is_some_and(|view| {
+            let state = view.read(cx);
+            state.host_close_blocked() || ((fresh || require_idle) && state.busy())
+                || (require_idle && !fresh && !state.is_mounted_in(
+                    self.folder_size_popup.as_ref().map_or(window.window_handle().window_id(), |popup| popup.window.window_id()),
+                    self.folder_size_popup.is_some()))
+        }) {
+            return Err("Folder Size is busy.");
         }
         if self.folder_size_popup.as_ref().is_some_and(|popup| popup.native.is_none_or(|target| !checked_hash_popup_visible(target))) {
-            source.update(cx, |view, cx| view.report_folder_size_error("Restore the Folder Size window and retry.", cx));
-            return;
+            return Err("Restore the Folder Size window and retry.");
         }
         let view = if fresh {
             let root = cx.entity().downgrade(); let visibility = self.root_visibility.clone();
@@ -453,7 +467,7 @@ impl RootWindow {
             self.folder_size_view = Some(view.clone()); view
         } else { self.folder_size_view.as_ref().unwrap().clone() };
         if self.folder_size_popup.is_some() {
-            self.activate_inherited_folder_size_popup(origin, permit, cx); return;
+            self.activate_inherited_folder_size_popup(origin, permit, cx); return Ok(());
         }
         let remembered = multi_launcher::settings::UtilityToolKey::parse("folder-size").ok().is_some_and(|key|
             self.utility_presentations.preference(key).unwrap_or(multi_launcher::settings::RememberedPresentation::Docked)
@@ -463,10 +477,10 @@ impl RootWindow {
             let mount = view.update(cx, |view, _| { view.rehosting = true; view.staging = fresh; view.mount.clone() });
             self.start_inherited_folder_size_rehost(mount, origin, permit, cx);
         } else {
-            let Some(root_path) = origin.folder_root() else { return; };
             view.update(cx, |view, cx| view.prefill(root_path.clone(), cx));
             self.raise_folder_size_workspace(window, cx); cx.notify();
         }
+        Ok(())
     }
     pub(super) fn open_folder_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced() || window.has_active_dialog(cx) || !window.is_window_active()

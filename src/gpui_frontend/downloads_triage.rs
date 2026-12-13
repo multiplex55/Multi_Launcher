@@ -8,6 +8,7 @@ use multi_launcher::{
     platform::app_data::AppDataRoot,
 };
 use std::time::SystemTime;
+use multi_launcher::batch_rename::ExplicitDirectoryRoot;
 
 const PAGE_SIZE: usize = 100;
 
@@ -28,6 +29,44 @@ pub(super) struct InspectReceipt {
     pub revision: u64,
     pub index: usize,
     pub entry: EntrySnapshot,
+}
+
+pub(super) struct DirectoryOrigin {
+    pub(super) receipt: InspectReceipt,
+    pub(super) source: InspectSource,
+    pub(super) target: ExplicitDirectoryRoot,
+    pub(super) fresh: bool,
+}
+
+pub(super) struct InspectSource {
+    pub(super) mount: utility_mount::MountReceipt,
+    pub(super) host: AnyWindowHandle,
+    pub(super) native: NativeWindow,
+    pub(super) root_revision: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InspectTarget {
+    Hash(PathBuf),
+    FolderSize(ExplicitDirectoryRoot),
+}
+
+fn checked_target(entry: &EntrySnapshot, cancel: &ScanCancellation) -> Result<InspectTarget, String> {
+    recheck_source_metadata(entry, cancel).map_err(|error| error.to_string())?;
+    match entry.metadata().kind {
+        EntryKind::File => Ok(InspectTarget::Hash(entry.path())),
+        EntryKind::Directory => ExplicitDirectoryRoot::new(entry.path())
+            .map(InspectTarget::FolderSize)
+            .map_err(|_| "Invalid folder path.".into()),
+    }
+}
+
+fn inspect_modal_clear(window: &mut Window, cx: &mut App) -> bool {
+    if window.has_active_dialog(cx) || window.has_active_prompt() { return false; }
+    let contexts = window.context_stack();
+    !context_stack_has_primary(&contexts, "PopupMenu")
+        && !context_stack_has_primary(&contexts, "Dialog")
+        && !context_stack_has_primary(&contexts, "AlertDialog")
 }
 
 fn inspect_selection_current(
@@ -55,6 +94,7 @@ pub(super) struct DownloadsTriageView {
     inspect_focus: FocusHandle,
     zip_focus: FocusHandle,
     selection_revision: u64,
+    inspect_owner: utility_mount::MountOwner,
     inspect_cancel: Option<ScanCancellation>,
     inspect_error: Option<String>,
     zip_error: Option<String>,
@@ -85,6 +125,7 @@ impl DownloadsTriageView {
             inspect_focus: cx.focus_handle(),
             zip_focus: cx.focus_handle(),
             selection_revision: 0,
+            inspect_owner: utility_mount::MountOwner::default(),
             inspect_cancel: None,
             inspect_error: None,
             zip_error: None,
@@ -117,6 +158,7 @@ impl DownloadsTriageView {
     }
 
     fn retire_inspect(&mut self) {
+        self.inspect_owner.retire();
         self.selection_revision = self.selection_revision.wrapping_add(1).max(1);
         self.inspect_error = None;
         self.zip_error = None;
@@ -137,7 +179,7 @@ impl DownloadsTriageView {
             return None;
         }
         let entry = self.scan.as_ref()?.rows().get(index)?.entry();
-        (entry.metadata().kind == EntryKind::File).then(|| InspectReceipt {
+        Some(InspectReceipt {
             owner,
             generation: self.generation,
             revision: self.selection_revision,
@@ -162,9 +204,7 @@ impl DownloadsTriageView {
                 .scan
                 .as_ref()
                 .and_then(|scan| scan.rows().get(receipt.index))
-                .is_some_and(|row| {
-                    row.entry() == &receipt.entry && row.entry().metadata().kind == EntryKind::File
-                })
+                .is_some_and(|row| row.entry() == &receipt.entry)
     }
 
     pub fn inspect_is_focused(&self, window: &Window) -> bool {
@@ -200,19 +240,35 @@ impl DownloadsTriageView {
     }
 
     pub fn report_inspect_error(&mut self, error: String, cx: &mut Context<Self>) {
-        self.inspect_error = Some(format!("Could not inspect file: {error}"));
+        let kind = self.receipt(cx.entity_id()).map_or("file", |receipt| match receipt.entry.metadata().kind {
+            EntryKind::Directory => "folder",
+            EntryKind::File => "file",
+        });
+        self.inspect_error = Some(format!("Could not inspect {kind}: {error}"));
         cx.notify();
     }
 
     fn inspect(&mut self, receipt: InspectReceipt, window: &mut Window, cx: &mut Context<Self>) {
         if self.inspect_cancel.is_some()
             || !window.is_window_active()
+            || !inspect_modal_clear(window, cx)
             || !self.receipt_is_current(&receipt, cx.entity_id())
         {
             return;
         }
         let Some(permit) = self.admission.admit() else {
             return;
+        };
+        let Some(root) = self.root.upgrade() else { return; };
+        let state = root.read(cx);
+        let Some(native) = state.native_window else { return; };
+        let host = window.window_handle();
+        if state.root_window.is_none_or(|window| window.window_id() != host.window_id())
+            || current_foreground_identity() != Some(native.identity)
+        { return; }
+        let issued = InspectSource {
+            mount: self.inspect_owner.attach(), host, native,
+            root_revision: state.root_visibility.request_revision.load(Ordering::Acquire),
         };
         self.inspect_error = None;
         self.inspect_focus.focus(window, cx);
@@ -221,7 +277,7 @@ impl DownloadsTriageView {
         self.inspect_cancel = Some(cancellation);
         let entry = receipt.entry.clone();
         let task = cx.background_executor().spawn(async move {
-            let result = recheck_source_metadata(&entry, &worker_cancel);
+            let result = checked_target(&entry, &worker_cancel);
             (result, permit)
         });
         let root = self.root.clone();
@@ -235,7 +291,7 @@ impl DownloadsTriageView {
                 return;
             };
             let _ = update_kit_window_content(handle, &root_view, cx, |root, window, cx| {
-                root.open_hash_from_downloads(source, receipt, result, permit, window, cx);
+                root.finish_downloads_inspect(source, receipt, issued, result, permit, window, cx);
             });
         })
         .detach();
@@ -366,6 +422,7 @@ impl DownloadsTriageView {
 
 impl Drop for DownloadsTriageView {
     fn drop(&mut self) {
+        self.inspect_owner.retire();
         if let Some(cancel) = self.cancellation.take() {
             cancel.cancel();
         }
@@ -530,7 +587,7 @@ impl Render for DownloadsTriageView {
             )
             .when(self.inspect_cancel.is_some(), |pane| {
                 pane.child(
-                    Label::new("Checking selected file…").id("downloads-triage-inspect-status"),
+                    Label::new("Checking selected entry…").id("downloads-triage-inspect-status"),
                 )
             })
             .when_some(root, |pane, path| {
@@ -668,11 +725,32 @@ impl RootWindow {
         }
     }
 
-    fn open_hash_from_downloads(
+    pub(super) fn downloads_origin_current(
+        &self, origin: &DirectoryOrigin, foreground: ForegroundIdentity, cx: &mut Context<Self>,
+    ) -> bool {
+        let source = &origin.source;
+        if !source.mount.is_current() || self.restart_admission.is_fenced()
+            || self.action_sheet.is_some() || self.context_favorite_popup.is_some()
+            || self.native_window != Some(source.native)
+            || !self.root_window.is_some_and(|host| host.window_id() == source.host.window_id())
+            || current_foreground_identity() != Some(foreground)
+            || !json_utility::native_host_current(&self.root_visibility, source.root_revision, Some(source.native), false)
+            || origin.receipt.entry.metadata().kind != EntryKind::Directory
+            || origin.receipt.entry.path() != origin.target.as_path()
+        { return false; }
+        let Some(view) = self.downloads_triage.clone() else { return false; };
+        view.read(cx).receipt_is_current(&origin.receipt, view.entity_id())
+            && source.host.update(cx, |_, window, app| {
+                inspect_modal_clear(window, app) && view.read(app).inspect_is_focused(window)
+            }).unwrap_or(false)
+    }
+
+    fn finish_downloads_inspect(
         &mut self,
         source: WeakEntity<DownloadsTriageView>,
         receipt: InspectReceipt,
-        result: Result<(), multi_launcher::file_transfer::AdmissionError>,
+        issued: InspectSource,
+        result: Result<InspectTarget, String>,
         operation: EffectPermit,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -691,32 +769,44 @@ impl RootWindow {
         {
             return;
         }
-        let current = self
-            .root_window
-            .is_some_and(|root| root.window_id() == window.window_handle().window_id())
-            && self.root_visibility.active.load(Ordering::Acquire)
-            && self.root_visibility.visible.load(Ordering::Acquire)
+        let current = issued.mount.is_current()
+            && self.native_window == Some(issued.native)
+            && issued.host.window_id() == window.window_handle().window_id()
+            && inspect_modal_clear(window, cx)
+            && self.root_window.is_some_and(|root| root.window_id() == issued.host.window_id())
             && window.is_window_active()
             && self.action_sheet.is_none()
             && self.context_favorite_popup.is_none()
-            && self.native_window.is_some_and(|native| {
-                native_window_is_valid(native)
-                    && current_foreground_identity() == Some(native.identity)
-            })
+            && native_window_is_valid(issued.native)
+            && json_utility::native_host_current(&self.root_visibility, issued.root_revision, Some(issued.native), false)
+            && current_foreground_identity() == Some(issued.native.identity)
             && !self.restart_admission.is_fenced()
             && view.read(cx).inspect_is_focused(window)
             && view.read(cx).receipt_is_current(&receipt, view.entity_id());
         if !current {
             return;
         }
-        if let Err(error) = result {
-            view.update(cx, |view, cx| {
-                view.report_inspect_error(error.to_string(), cx)
-            });
-            return;
-        }
+        let path = match result {
+            Err(error) => {
+                view.update(cx, |view, cx| view.report_inspect_error(error, cx));
+                return;
+            }
+            Ok(InspectTarget::FolderSize(target)) => {
+                let fresh = self.folder_size_view.as_ref().is_none_or(|view| !view.read(cx).open);
+                let origin = DirectoryOrigin {
+                    receipt, source: issued, target, fresh,
+                };
+                if let Err(message) = self.open_inherited_folder_size(
+                    utility_host::InheritedOrigin::Downloads(origin), operation, window, cx,
+                ) {
+                    view.update(cx, |view, cx| view.report_inspect_error(message.into(), cx));
+                }
+                return;
+            }
+            Ok(InspectTarget::Hash(path)) => path,
+        };
         let outcome = self.open_hash_generator_window(
-            HashOpenIntent::File(receipt.entry.path()),
+            HashOpenIntent::File(path),
             operation,
             window,
             cx,
@@ -738,6 +828,34 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{current_row, inspect_selection_current};
+
+    #[test]
+    fn inspect_checks_exact_directory_identity_and_keeps_zip_file_only() {
+        use super::{InspectTarget, ScanCancellation, checked_target, is_zip};
+        use multi_launcher::file_transfer::inspect_source;
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().join("Measure this folder.zip");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("five.txt"), b"12345").unwrap();
+        let archive = fixture.path().join("sibling.zip");
+        std::fs::write(&archive, b"file").unwrap();
+        let cancel = ScanCancellation::new();
+        let directory = inspect_source(&folder, &cancel).unwrap();
+        let file = inspect_source(&archive, &cancel).unwrap();
+        assert!(!is_zip(&directory));
+        assert!(is_zip(&file));
+        assert_eq!(checked_target(&file, &cancel).unwrap(), InspectTarget::Hash(archive));
+        let InspectTarget::FolderSize(root) = checked_target(&directory, &cancel).unwrap() else {
+            panic!("directory Inspect must stage Folder Size");
+        };
+        assert_eq!(root.as_path(), folder);
+        std::fs::rename(&folder, fixture.path().join("original")).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert!(checked_target(&directory, &cancel).is_err());
+        let replacement = inspect_source(&folder, &cancel).unwrap();
+        cancel.cancel();
+        assert!(checked_target(&replacement, &cancel).is_err());
+    }
 
     #[test]
     fn inspect_receipt_requires_exact_active_selection() {
