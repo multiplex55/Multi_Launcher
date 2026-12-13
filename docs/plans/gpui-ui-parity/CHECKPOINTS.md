@@ -4063,3 +4063,7 @@ First attached GPUI scan and preview parity increment. Exact opener, root picker
 ## P2.06 Batch Renamer row checkbox controls
 
 Explicit GPUI checkbox indicators make the existing Include, Select, recursion and extension controls visible. A targeted native replay confirmed individual Alpha selection and Beta exclusion. The read-only scope is unchanged. [Validation](VALIDATION_LOG.md#p206-batch-renamer-row-checkboxes)
+
+## P2.07 Search and Replace read-only literal preview
+
+Attached GPUI supports exact root staging, explicit literal Search, separate match inspection and approval, and generation-bound read-only preview. Three focused cases and paired Windows verify one selected occurrence while unselected text remains intact. Advanced modes, native hosting and mutation or recovery remain part of G09. [Validation](VALIDATION_LOG.md#p207-search-and-replace-read-only-literal-preview) · [Windowing](DAILY_DRIVER_WINDOWING.md)
