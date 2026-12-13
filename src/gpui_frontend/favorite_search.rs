@@ -52,29 +52,127 @@ fn project(query: &str, watched: Option<&dyn Plugin>) -> Vec<Action> {
         .map(|fav| {
             fav.search(query)
                 .into_iter()
-                .filter(is_executable)
+                .filter(is_launchable)
                 .collect()
         })
         .unwrap_or_default()
 }
 
+pub(super) fn is_launchable(action: &Action) -> bool {
+    is_executable(action) || document(action).is_some()
+}
+
 #[cfg(windows)]
-pub(super) fn is_executable(action: &Action) -> bool {
-    let bytes = action.action.as_bytes();
+fn local_favorite(action: &Action) -> bool {
     action.desc == "Fav"
-        && bytes.len() >= 4
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-        && external_launch::saved_external(action).is_some()
         && multi_launcher::actions::exec::ordinary_local_path_is_admissible(std::path::Path::new(
             &action.action,
         ))
 }
 
+#[cfg(windows)]
+fn is_executable(action: &Action) -> bool {
+    local_favorite(action) && external_launch::saved_external(action).is_some()
+}
+
 #[cfg(not(windows))]
-pub(super) fn is_executable(_: &Action) -> bool {
+fn is_executable(_: &Action) -> bool {
     false
+}
+
+pub(super) fn document(action: &Action) -> Option<multi_launcher::commands::ExternalCommand> {
+    #[cfg(windows)]
+    if local_favorite(action) && action.args.is_none() {
+        return external_launch::saved_document(action);
+    }
+    #[cfg(not(windows))]
+    let _ = action;
+    None
+}
+
+#[derive(Clone)]
+pub(super) struct DocumentOrigin {
+    index: usize,
+    generation: u64,
+    generation_signal: Arc<AtomicU64>,
+    command_epoch: u64,
+    command_signal: Arc<AtomicU64>,
+    favorites_version: u64,
+}
+
+impl DocumentOrigin {
+    pub(super) fn capture(
+        results: &LauncherSearchResults,
+        index: usize,
+        command_signal: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            index,
+            generation: results.generation,
+            generation_signal: results.generation_signal.clone(),
+            command_epoch: command_signal.load(Ordering::Acquire),
+            command_signal,
+            favorites_version: multi_launcher::plugins::fav::fav_version(),
+        }
+    }
+
+    // Store changes revoke an unclaimed launch. Once the worker returns, the
+    // Search publication and activation still own its success or failure UI.
+    pub(super) fn presentation_current(&self) -> bool {
+        self.generation_signal.load(Ordering::Acquire) == self.generation
+            && self.command_signal.load(Ordering::Acquire) == self.command_epoch
+    }
+
+    pub(super) fn current(&self) -> bool {
+        self.presentation_current()
+            && multi_launcher::plugins::fav::fav_version() == self.favorites_version
+    }
+
+    pub(super) fn matches(
+        &self,
+        results: &LauncherSearchResults,
+        query: &str,
+        action: &Action,
+    ) -> bool {
+        self.current() && results.resolve_result(self.generation, self.index, query)
+            .is_some_and(|row| row.action == *action
+                && matches!(row.origin, LauncherResultOrigin::Provider(name) if name == "favorites"))
+    }
+}
+
+#[cfg(windows)]
+fn checked_saved_file(action: &Action, path: &str) -> anyhow::Result<()> {
+    let entries = multi_launcher::plugins::fav::load_favs(path)?;
+    anyhow::ensure!(
+        entries.iter().any(|entry| entry.label == action.label
+            && entry.action == action.action
+            && entry.args == action.args),
+        "Favorite changed or no longer exists"
+    );
+    multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&action.action))
+}
+
+pub(super) fn claim_document(
+    action: &Action,
+    command: &multi_launcher::commands::ExternalCommand,
+    path: &str,
+    gate: &external_launch::EffectGate,
+    current: impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(current(), "Favorite is no longer current");
+    anyhow::ensure!(
+        document(action).as_ref() == Some(command),
+        "Invalid favorite document"
+    );
+    #[cfg(windows)]
+    checked_saved_file(action, path)?;
+    #[cfg(not(windows))]
+    let _ = path;
+    anyhow::ensure!(
+        gate.claim(&current) && current(),
+        "Favorite is no longer current"
+    );
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -84,14 +182,7 @@ pub(super) fn checked_launch_with(
     launch: impl FnOnce(&str, Option<&str>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(is_executable(action), "Unsupported favorite target");
-    let entries = multi_launcher::plugins::fav::load_favs(path)?;
-    anyhow::ensure!(
-        entries.iter().any(|entry| entry.label == action.label
-            && entry.action == action.action
-            && entry.args == action.args),
-        "Favorite changed or no longer exists"
-    );
-    multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&action.action))?;
+    checked_saved_file(action, path)?;
     launch(&action.action, action.args.as_deref())
 }
 
@@ -106,9 +197,21 @@ pub(super) fn checked_launch_with(
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{Provider, checked_launch_with, is_executable, project};
+    use super::super::{
+        LauncherSearchResults, ResolvedQueryResultsLayout, external_launch::EffectGate,
+        tests::completion_catalog,
+    };
+    use super::{
+        DocumentOrigin, Provider, checked_launch_with, claim_document, document, is_executable,
+        project,
+    };
     use multi_launcher::actions::Action;
     use multi_launcher::plugin::Plugin;
+    use multi_launcher::plugins::fav::FavEntry;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
 
     struct Fixture(Vec<Action>);
     impl Plugin for Fixture {
@@ -162,6 +265,161 @@ mod tests {
                 .any(|action| action.label == "fav list" && action.action == "query:fav list")
         );
         assert!(!commands.iter().any(|action| action.label == "fav rm"));
+    }
+
+    fn favorite(label: &str, path: &str) -> Action {
+        Action {
+            label: label.into(),
+            desc: "Fav".into(),
+            action: path.into(),
+            args: None,
+        }
+    }
+
+    #[test]
+    fn favorite_document_list_and_filter_keep_exact_provider_row_and_generation() {
+        let amber = favorite("Amber", r"C:\Docs\Amber.txt");
+        let cobalt = favorite("Cobalt", r"C:\Docs\Cobalt.PDF");
+        let provider = Fixture(vec![
+            amber.clone(),
+            cobalt.clone(),
+            Action {
+                args: Some("--flag".into()),
+                ..cobalt.clone()
+            },
+            Action {
+                desc: "Other".into(),
+                ..cobalt.clone()
+            },
+        ]);
+        let catalog = completion_catalog(Vec::new(), true, None);
+        let mut results = LauncherSearchResults::default();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let install = |results: &mut LauncherSearchResults, query: &str| {
+            let rows = project(query, Some(&provider))
+                .into_iter()
+                .map(|action| ("favorites".into(), action))
+                .collect();
+            results.replace(
+                query.into(),
+                catalog.compose(query, rows, false),
+                ResolvedQueryResultsLayout::default(),
+                2,
+            );
+        };
+        install(&mut results, "fav list");
+        assert_eq!(results.actions.len(), 2);
+        let origin = DocumentOrigin::capture(&results, 1, epoch.clone());
+        assert!(origin.matches(&results, "fav list", &cobalt));
+        assert!(!origin.matches(&results, "fav list", &amber));
+        assert!(!origin.matches(&results, "fav Cobalt", &cobalt));
+        install(&mut results, "fav Cobalt");
+        assert_eq!(results.actions.len(), 1);
+        assert!(!origin.current());
+        let origin = DocumentOrigin::capture(&results, 0, epoch.clone());
+        assert!(origin.matches(&results, "fav Cobalt", &cobalt));
+        epoch.fetch_add(1, Ordering::Release);
+        assert!(!origin.current());
+    }
+
+    #[test]
+    fn favorite_document_presentation_expires_on_new_activation_or_republication() {
+        let mut results = LauncherSearchResults::default();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let publish = |results: &mut LauncherSearchResults| {
+            results.replace(
+                "fav list".into(),
+                vec![super::super::LauncherSearchResult {
+                    action: favorite("Amber", r"C:\Docs\Amber.txt"),
+                    origin: super::super::LauncherResultOrigin::Provider("favorites".into()),
+                    display_label: None,
+                    hide_description: false,
+                }],
+                ResolvedQueryResultsLayout::default(),
+                2,
+            );
+        };
+        publish(&mut results);
+        let mut origin = DocumentOrigin::capture(&results, 0, epoch.clone());
+        origin.favorites_version = origin.favorites_version.wrapping_sub(1);
+        assert!(!origin.current());
+        assert!(origin.presentation_current());
+        // A second activation claims the epoch even if single-flight rejects it.
+        epoch.fetch_add(1, Ordering::Release);
+        assert!(!origin.presentation_current());
+        let origin = DocumentOrigin::capture(&results, 0, epoch);
+        assert!(origin.presentation_current());
+        publish(&mut results);
+        assert!(!origin.presentation_current());
+    }
+
+    #[test]
+    fn favorite_document_rejects_nonlocal_and_unsupported_targets() {
+        for target in [
+            r"\\server\share\report.txt",
+            r"\\?\C:\report.txt",
+            r"C:report.txt",
+            r"C:\Docs\..\report.txt",
+            r"C:\Docs\report.txt:stream.txt",
+            r"C:\Docs\NUL.txt",
+            r"C:\Docs\report.lnk",
+            r"C:\Docs",
+            "report.txt",
+            "https://example.com/report.txt",
+        ] {
+            assert!(document(&favorite("Report", target)).is_none(), "{target}");
+        }
+    }
+
+    #[test]
+    fn favorite_document_claim_rechecks_exact_membership_file_and_one_shot_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("fav.json");
+        let path = store.to_str().unwrap();
+        let file = dir.path().join("Amber.txt");
+        std::fs::write(&file, "favorite").unwrap();
+        let action = favorite("Amber", file.to_str().unwrap());
+        let command = document(&action).unwrap();
+        let entry = FavEntry {
+            label: action.label.clone(),
+            action: action.action.clone(),
+            args: None,
+        };
+        let changed = [
+            FavEntry {
+                label: "amber".into(),
+                ..entry.clone()
+            },
+            FavEntry {
+                action: r"C:\Other.txt".into(),
+                ..entry.clone()
+            },
+            FavEntry {
+                args: Some("changed".into()),
+                ..entry.clone()
+            },
+        ];
+        let write = |entries: &[FavEntry]| {
+            std::fs::write(&store, serde_json::to_vec(entries).unwrap()).unwrap()
+        };
+        let claim = |gate: &EffectGate| claim_document(&action, &command, path, gate, || true);
+        let gate = EffectGate::default();
+        write(&changed);
+        assert!(claim(&gate).is_err());
+        write(&[changed[1].clone(), entry.clone()]);
+        assert!(claim_document(&action, &command, path, &gate, || false).is_err());
+        let revoked = EffectGate::default();
+        assert!(revoked.revoke_pending());
+        assert!(claim(&revoked).is_err());
+        claim(&gate).unwrap();
+        assert!(claim(&gate).is_err());
+        write(&[]);
+        assert!(claim(&EffectGate::default()).is_err());
+        write(&[entry]);
+        std::fs::remove_file(&file).unwrap();
+        assert!(claim(&EffectGate::default()).is_err());
+        std::fs::create_dir(&file).unwrap();
+        assert!(claim(&EffectGate::default()).is_err());
     }
 
     #[test]

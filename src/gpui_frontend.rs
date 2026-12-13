@@ -756,7 +756,7 @@ impl LauncherSearchCatalog {
                 let clipboard_modify_result = provider == "clipboard_modify";
                 let todo_edit_result = provider == "todo" && action.action.starts_with("todo:edit:");
                 let score = if external_launch::AssociationKind::from_provider_name(&provider)
-                    .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || paste_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || todo_edit_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_executable(&action))
+                    .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || paste_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || todo_edit_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_launchable(&action))
                 {
                     let cached = CachedSearchEntry::from_action(&action);
                     multi_launcher::actions::search::score_provider_candidate(
@@ -11157,7 +11157,7 @@ impl RootWindow {
                                 self.search_catalog.providers.snippets_owner().as_deref(), self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                         })
                 } else if provider == "favorites" {
-                    favorite_search::is_executable(action) || is_supported_launcher_search_action(action)
+                    favorite_search::is_launchable(action) || is_supported_launcher_search_action(action)
                 } else if provider == "bookmarks" && matches!(parse_action(action), Ok(Command::Storage(StorageCommand::BookmarkDialog | StorageCommand::BookmarkAdd(_) | StorageCommand::BookmarkRemove(_)))) {
                     self.search_catalog.providers.bookmark_row_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "omni_search" {
@@ -12416,12 +12416,12 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "favorites")
-            && favorite_search::is_executable(&result.action)
+            && favorite_search::is_launchable(&result.action)
         {
             if self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("favorites"))
                 && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "favorites")
             {
-                self.start_favorite_launch(result.action, query, source, window, cx);
+                self.start_favorite_launch(index, result.action, query, source, window, cx);
             }
             return;
         }
