@@ -59,7 +59,7 @@ fn project(query: &str, watched: Option<&dyn Plugin>) -> Vec<Action> {
 }
 
 pub(super) fn is_launchable(action: &Action) -> bool {
-    is_executable(action) || document(action).is_some()
+    is_executable(action) || association(action).is_some()
 }
 
 #[cfg(windows)]
@@ -80,10 +80,23 @@ fn is_executable(_: &Action) -> bool {
     false
 }
 
-pub(super) fn document(action: &Action) -> Option<multi_launcher::commands::ExternalCommand> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Association {
+    Document,
+    Folder,
+}
+
+// Favorites store literal targets without a type. Keep Search free of filesystem
+// access and check the required object kind in the worker before claiming the gate.
+pub(super) fn association(
+    action: &Action,
+) -> Option<(Association, multi_launcher::commands::ExternalCommand)> {
     #[cfg(windows)]
     if local_favorite(action) && action.args.is_none() {
-        return external_launch::saved_document(action);
+        if let Some(command) = external_launch::saved_document(action) {
+            return Some((Association::Document, command));
+        }
+        return saved_folder::candidate(action).map(|command| (Association::Folder, command));
     }
     #[cfg(not(windows))]
     let _ = action;
@@ -91,7 +104,7 @@ pub(super) fn document(action: &Action) -> Option<multi_launcher::commands::Exte
 }
 
 #[derive(Clone)]
-pub(super) struct DocumentOrigin {
+pub(super) struct AssociationOrigin {
     index: usize,
     generation: u64,
     generation_signal: Arc<AtomicU64>,
@@ -100,7 +113,7 @@ pub(super) struct DocumentOrigin {
     favorites_version: u64,
 }
 
-impl DocumentOrigin {
+impl AssociationOrigin {
     pub(super) fn capture(
         results: &LauncherSearchResults,
         index: usize,
@@ -141,7 +154,7 @@ impl DocumentOrigin {
 }
 
 #[cfg(windows)]
-fn checked_saved_file(action: &Action, path: &str) -> anyhow::Result<()> {
+fn check_membership(action: &Action, path: &str) -> anyhow::Result<()> {
     let entries = multi_launcher::plugins::fav::load_favs(path)?;
     anyhow::ensure!(
         entries.iter().any(|entry| entry.label == action.label
@@ -149,10 +162,10 @@ fn checked_saved_file(action: &Action, path: &str) -> anyhow::Result<()> {
             && entry.args == action.args),
         "Favorite changed or no longer exists"
     );
-    multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&action.action))
+    Ok(())
 }
 
-pub(super) fn claim_document(
+pub(super) fn claim_association(
     action: &Action,
     command: &multi_launcher::commands::ExternalCommand,
     path: &str,
@@ -160,14 +173,21 @@ pub(super) fn claim_document(
     current: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(current(), "Favorite is no longer current");
-    anyhow::ensure!(
-        document(action).as_ref() == Some(command),
-        "Invalid favorite document"
-    );
+    let Some((kind, expected)) = association(action) else {
+        anyhow::bail!("Invalid favorite association");
+    };
+    anyhow::ensure!(expected == *command, "Favorite target changed");
     #[cfg(windows)]
-    checked_saved_file(action, path)?;
+    {
+        check_membership(action, path)?;
+        let target = std::path::Path::new(&command.target);
+        match kind {
+            Association::Document => multi_launcher::actions::exec::checked_local_file(target)?,
+            Association::Folder => multi_launcher::actions::exec::checked_local_directory(target)?,
+        }
+    }
     #[cfg(not(windows))]
-    let _ = path;
+    let _ = (kind, path);
     anyhow::ensure!(
         gate.claim(&current) && current(),
         "Favorite is no longer current"
@@ -182,7 +202,8 @@ pub(super) fn checked_launch_with(
     launch: impl FnOnce(&str, Option<&str>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(is_executable(action), "Unsupported favorite target");
-    checked_saved_file(action, path)?;
+    check_membership(action, path)?;
+    multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&action.action))?;
     launch(&action.action, action.args.as_deref())
 }
 
@@ -202,8 +223,8 @@ mod tests {
         tests::completion_catalog,
     };
     use super::{
-        DocumentOrigin, Provider, checked_launch_with, claim_document, document, is_executable,
-        project,
+        Association, AssociationOrigin, Provider, association, checked_launch_with,
+        claim_association, is_executable, project,
     };
     use multi_launcher::actions::Action;
     use multi_launcher::plugin::Plugin;
@@ -280,6 +301,17 @@ mod tests {
     fn favorite_document_list_and_filter_keep_exact_provider_row_and_generation() {
         let amber = favorite("Amber", r"C:\Docs\Amber.txt");
         let cobalt = favorite("Cobalt", r"C:\Docs\Cobalt.PDF");
+        assert_list_and_filter(amber, cobalt);
+    }
+
+    #[test]
+    fn favorite_folder_list_and_filter_keep_exact_provider_row_and_generation() {
+        let amber = favorite("Amber", r"C:\Saved\Amber Folder");
+        let cobalt = favorite("Cobalt", r"C:\Saved\Cobalt Folder");
+        assert_list_and_filter(amber, cobalt);
+    }
+
+    fn assert_list_and_filter(amber: Action, cobalt: Action) {
         let provider = Fixture(vec![
             amber.clone(),
             cobalt.clone(),
@@ -309,14 +341,14 @@ mod tests {
         };
         install(&mut results, "fav list");
         assert_eq!(results.actions.len(), 2);
-        let origin = DocumentOrigin::capture(&results, 1, epoch.clone());
+        let origin = AssociationOrigin::capture(&results, 1, epoch.clone());
         assert!(origin.matches(&results, "fav list", &cobalt));
         assert!(!origin.matches(&results, "fav list", &amber));
         assert!(!origin.matches(&results, "fav Cobalt", &cobalt));
         install(&mut results, "fav Cobalt");
         assert_eq!(results.actions.len(), 1);
         assert!(!origin.current());
-        let origin = DocumentOrigin::capture(&results, 0, epoch.clone());
+        let origin = AssociationOrigin::capture(&results, 0, epoch.clone());
         assert!(origin.matches(&results, "fav Cobalt", &cobalt));
         epoch.fetch_add(1, Ordering::Release);
         assert!(!origin.current());
@@ -340,14 +372,14 @@ mod tests {
             );
         };
         publish(&mut results);
-        let mut origin = DocumentOrigin::capture(&results, 0, epoch.clone());
+        let mut origin = AssociationOrigin::capture(&results, 0, epoch.clone());
         origin.favorites_version = origin.favorites_version.wrapping_sub(1);
         assert!(!origin.current());
         assert!(origin.presentation_current());
         // A second activation claims the epoch even if single-flight rejects it.
         epoch.fetch_add(1, Ordering::Release);
         assert!(!origin.presentation_current());
-        let origin = DocumentOrigin::capture(&results, 0, epoch);
+        let origin = AssociationOrigin::capture(&results, 0, epoch);
         assert!(origin.presentation_current());
         publish(&mut results);
         assert!(!origin.presentation_current());
@@ -355,6 +387,10 @@ mod tests {
 
     #[test]
     fn favorite_document_rejects_nonlocal_and_unsupported_targets() {
+        assert!(matches!(
+            association(&favorite("Folder", r"C:\Docs")),
+            Some((Association::Folder, _))
+        ));
         for target in [
             r"\\server\share\report.txt",
             r"\\?\C:\report.txt",
@@ -363,12 +399,64 @@ mod tests {
             r"C:\Docs\report.txt:stream.txt",
             r"C:\Docs\NUL.txt",
             r"C:\Docs\report.lnk",
-            r"C:\Docs",
             "report.txt",
             "https://example.com/report.txt",
         ] {
-            assert!(document(&favorite("Report", target)).is_none(), "{target}");
+            assert!(association(&favorite("Report", target)).is_none(), "{target}");
         }
+    }
+
+    #[test]
+    fn favorite_folder_claim_requires_exact_membership_live_directory_and_unused_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("fav.json");
+        let path = store.to_str().unwrap();
+        let folder = dir.path().join("Amber Folder");
+        let action = favorite("Amber", folder.to_str().unwrap());
+        let (kind, command) = association(&action).unwrap();
+        assert_eq!(kind, Association::Folder);
+        assert_eq!(command.target, action.action);
+        assert!(command.args.is_none());
+        assert!(
+            association(&Action {
+                args: Some(String::new()),
+                ..action.clone()
+            })
+            .is_none()
+        );
+        let mut entry = FavEntry {
+            label: action.label.clone(),
+            action: action.action.clone(),
+            args: None,
+        };
+        let save = |entry: &FavEntry| {
+            std::fs::write(&store, serde_json::to_vec(&[entry]).unwrap()).unwrap();
+        };
+        save(&entry);
+        let gate = EffectGate::default();
+        let claim = || claim_association(&action, &command, path, &gate, || true);
+        assert!(
+            claim().unwrap_err().to_string().contains("Cannot inspect folder path")
+        );
+        std::fs::create_dir(&folder).unwrap();
+        entry.args = Some("--changed".into());
+        save(&entry);
+        assert!(claim().is_err());
+        entry.args = None;
+        save(&entry);
+        let mut replaced = command.clone();
+        replaced.target = dir.path().to_str().unwrap().into();
+        assert!(claim_association(&action, &replaced, path, &gate, || true).is_err());
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::write(&folder, "replacement").unwrap();
+        assert!(
+            claim().unwrap_err().to_string().contains("Folder object has the wrong type")
+        );
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert!(claim_association(&action, &command, path, &gate, || false).is_err());
+        claim().unwrap();
+        assert!(claim().is_err());
     }
 
     #[test]
@@ -379,7 +467,8 @@ mod tests {
         let file = dir.path().join("Amber.txt");
         std::fs::write(&file, "favorite").unwrap();
         let action = favorite("Amber", file.to_str().unwrap());
-        let command = document(&action).unwrap();
+        let (kind, command) = association(&action).unwrap();
+        assert_eq!(kind, Association::Document);
         let entry = FavEntry {
             label: action.label.clone(),
             action: action.action.clone(),
@@ -402,12 +491,12 @@ mod tests {
         let write = |entries: &[FavEntry]| {
             std::fs::write(&store, serde_json::to_vec(entries).unwrap()).unwrap()
         };
-        let claim = |gate: &EffectGate| claim_document(&action, &command, path, gate, || true);
+        let claim = |gate: &EffectGate| claim_association(&action, &command, path, gate, || true);
         let gate = EffectGate::default();
         write(&changed);
         assert!(claim(&gate).is_err());
         write(&[changed[1].clone(), entry.clone()]);
-        assert!(claim_document(&action, &command, path, &gate, || false).is_err());
+        assert!(claim_association(&action, &command, path, &gate, || false).is_err());
         let revoked = EffectGate::default();
         assert!(revoked.revoke_pending());
         assert!(claim(&revoked).is_err());
