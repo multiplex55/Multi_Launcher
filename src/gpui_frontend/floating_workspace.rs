@@ -66,6 +66,7 @@ pub(super) enum FloatingWindowKey {
     #[cfg(windows)]
     FileOperationsCenter,
     ExplorerTabs,
+    HotFolder,
     UnusedNoteAssets,
     DuplicateFinder,
     #[cfg(windows)]

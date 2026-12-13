@@ -4079,3 +4079,7 @@ Attached GPUI authoring uses canonical storage, ordered duplicate paths, stable 
 ## P2.10 File Operations read-only Duplicate review
 
 First GPUI Center workflow, with the exact direct opener, owned single-file picker and attached File Search handoff. Seven focused cases and paired Windows verify blank staging, exact Review and no writes. The operation stops at the shared plan. Queue, Start, other transfer modes and receipts remain under G11. [Validation](VALIDATION_LOG.md#p210-file-operations-read-only-duplicate-review) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.11 Hot Folder disabled rule authoring
+
+The Astra Medium implementer froze the checked attached manager and canonical disabled Rename add. Sol Low review found a redundant raw query guard rejected valid action filters. The implementer corrected it and added assertions. The corrected stable build, four Hot Folder cases in the grouped launcher run and paired Windows with stock cold readback passed. Only explicit Save changes the rules store, with current native owner, mount, source and revision checks. No watcher or runtime admission was introduced. Keep all other Hot Folder acceptance open. Continue Calendar Week, which exposed stock date re-anchoring after a later occurrence in the paired replay. [Validation](VALIDATION_LOG.md#p211-hot-folder-disabled-rule-authoring) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md) · [Priority](USER_PRIORITIES.md)

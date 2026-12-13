@@ -634,6 +634,7 @@ pub(super) struct InstalledLauncherProviders {
     #[cfg(windows)]
     file_operations: multi_launcher::plugins::file_operations::FileOperationsPlugin,
     explorer_tabs: multi_launcher::plugins::ExplorerTabsManager,
+    hotfolder: multi_launcher::plugins::hotfolder::HotFolderPlugin,
     duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
     #[cfg(windows)]
     zip_extractor: multi_launcher::plugins::zip_extractor::ZipExtractorPlugin,
@@ -852,6 +853,7 @@ impl InstalledLauncherProviders {
             #[cfg(windows)]
             file_operations: multi_launcher::plugins::file_operations::FileOperationsPlugin,
             explorer_tabs: multi_launcher::plugins::ExplorerTabsManager,
+            hotfolder: multi_launcher::plugins::hotfolder::HotFolderPlugin,
             duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
             #[cfg(windows)]
             zip_extractor: multi_launcher::plugins::zip_extractor::ZipExtractorPlugin,
@@ -914,6 +916,7 @@ impl InstalledLauncherProviders {
             #[cfg(windows)]
             Some(&self.file_operations as &dyn multi_launcher::plugin::Plugin),
             Some(&self.explorer_tabs as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.hotfolder as &dyn multi_launcher::plugin::Plugin),
             Some(&self.duplicate_finder as &dyn multi_launcher::plugin::Plugin),
             #[cfg(windows)]
             Some(&self.zip_extractor as &dyn multi_launcher::plugin::Plugin),
