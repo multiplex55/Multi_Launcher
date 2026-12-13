@@ -1,6 +1,6 @@
 use crate::commands::{CommandError, CommandOutcome, PinboardCommand, PinboardCommandHost};
 
-pub(crate) fn handle_pinboard<H>(
+pub fn handle_pinboard<H>(
     host: &mut H,
     command: &PinboardCommand,
 ) -> Result<CommandOutcome, CommandError>

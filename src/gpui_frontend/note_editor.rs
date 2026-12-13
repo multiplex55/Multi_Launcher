@@ -4443,6 +4443,7 @@ impl Render for NoteEditor {
             | floating_workspace::FloatingWindowKey::TempfileAlias
             | floating_workspace::FloatingWindowKey::Timer
             | floating_workspace::FloatingWindowKey::TodoView
+            | floating_workspace::FloatingWindowKey::PinboardList
             | floating_workspace::FloatingWindowKey::TodoQuickAdd
             | floating_workspace::FloatingWindowKey::MouseGestures
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
@@ -5989,6 +5990,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::TempfileAlias
             | floating_workspace::FloatingWindowKey::Timer
             | floating_workspace::FloatingWindowKey::TodoView
+            | floating_workspace::FloatingWindowKey::PinboardList
             | floating_workspace::FloatingWindowKey::TodoQuickAdd
             | floating_workspace::FloatingWindowKey::MouseGestures
             | floating_workspace::FloatingWindowKey::MouseGestureSettings

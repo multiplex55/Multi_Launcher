@@ -48,6 +48,7 @@ pub(super) enum FloatingWindowKey {
     MarkdownStudio,
     DiagramStudio,
     ScreenshotEditor(u64),
+    PinboardList,
     ImageCrop,
     OcrResults,
     PasteSequences,

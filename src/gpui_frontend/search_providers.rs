@@ -27,6 +27,54 @@ impl multi_launcher::plugin::Plugin for TimerMutationRows<'_> {
 pub(super) struct CalendarBare;
 struct ScreenshotProvider;
 
+/// The idle Screenshot Pins route is the only Pinboard operation available in
+/// this GPUI slice. Keep the stock query and action intact while withholding
+/// capture and live-source actions until their GPUI owners are integrated.
+pub(super) struct PinboardListBare;
+
+impl multi_launcher::plugin::Plugin for PinboardListBare {
+    fn name(&self) -> &str {
+        multi_launcher::plugin::Plugin::name(&multi_launcher::plugins::pinboard::PinboardPlugin)
+    }
+
+    fn description(&self) -> &str {
+        multi_launcher::plugin::Plugin::description(&multi_launcher::plugins::pinboard::PinboardPlugin)
+    }
+
+    fn capabilities(&self) -> &[&str] {
+        multi_launcher::plugin::Plugin::capabilities(&multi_launcher::plugins::pinboard::PinboardPlugin)
+    }
+
+    fn query_prefixes(&self) -> &[&str] {
+        multi_launcher::plugin::Plugin::query_prefixes(&multi_launcher::plugins::pinboard::PinboardPlugin)
+    }
+
+    fn search(&self, query: &str) -> Vec<Action> {
+        multi_launcher::plugin::Plugin::search(
+            &multi_launcher::plugins::pinboard::PinboardPlugin,
+            query,
+        )
+        .into_iter()
+        .filter(|action| {
+            action.args.is_none()
+                && matches!(
+                    multi_launcher::commands::parse_action(action),
+                    Ok(multi_launcher::commands::Command::Pinboard(
+                        multi_launcher::commands::PinboardCommand::List
+                    ))
+                )
+        })
+        .collect()
+    }
+
+    fn commands(&self) -> Vec<Action> {
+        multi_launcher::plugin::Plugin::commands(&multi_launcher::plugins::pinboard::PinboardPlugin)
+            .into_iter()
+            .filter(|action| action.action == "query:pinboard")
+            .collect()
+    }
+}
+
 /// Restrict the stock Screen Draw provider to the idle toolbar opener. The
 /// remaining stock commands require capture admission not yet wired into GPUI.
 pub(super) struct ScreenDrawBare;
@@ -672,6 +720,7 @@ pub(super) struct InstalledLauncherProviders {
     xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
     regex_tester: multi_launcher::plugins::regex_tester::RegexTesterPlugin,
     screenshot: ScreenshotProvider,
+    pinboard: PinboardListBare,
     image_crop: multi_launcher::plugins::crop::CropPlugin,
     pub(super) color_picker: multi_launcher::plugins::color_picker::ColorPickerPlugin,
     screen_draw: ScreenDrawBare,
@@ -886,6 +935,7 @@ impl InstalledLauncherProviders {
             xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
             regex_tester: multi_launcher::plugins::regex_tester::RegexTesterPlugin,
             screenshot: ScreenshotProvider,
+            pinboard: PinboardListBare,
             image_crop: multi_launcher::plugins::crop::CropPlugin,
             color_picker: multi_launcher::plugins::color_picker::ColorPickerPlugin::default(),
             screen_draw: ScreenDrawBare,
@@ -956,6 +1006,7 @@ impl InstalledLauncherProviders {
             Some(&self.xml_toolkit as &dyn multi_launcher::plugin::Plugin),
             Some(&self.regex_tester as &dyn multi_launcher::plugin::Plugin),
             Some(&self.screenshot as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.pinboard as &dyn multi_launcher::plugin::Plugin),
             Some(&self.image_crop as &dyn multi_launcher::plugin::Plugin),
             Some(&self.color_picker as &dyn multi_launcher::plugin::Plugin),
             Some(&self.screen_draw as &dyn multi_launcher::plugin::Plugin),
@@ -1438,6 +1489,56 @@ mod tests {
             Some(&enabled),
             None,
         ));
+    }
+
+    #[test]
+    fn pinboard_admits_only_the_stock_list_action_from_bare_and_list_queries() {
+        use multi_launcher::commands::{Command, PinboardCommand, parse_action};
+
+        let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
+        let enabled = HashSet::from(["pinboard".to_owned()]);
+        let expected = multi_launcher::plugins::pinboard::PinboardPlugin
+            .search("pinboard list")
+            .pop()
+            .expect("stock Pinboard List action");
+
+        for query in ["pinboard", " PINBOARD ", "pinboard list"] {
+            let rows = super::search_routed(providers.plugins(), query, Some(&enabled), None);
+            assert_eq!(rows, [("pinboard".to_owned(), expected.clone())], "{query:?}");
+            assert!(matches!(parse_action(&rows[0].1), Ok(Command::Pinboard(PinboardCommand::List))));
+            assert!(super::super::pinboard_list::current_provider(
+                query,
+                &rows[0].1,
+                Some(&enabled),
+                None,
+            ));
+        }
+
+        for query in [
+            "pinboard capture",
+            "pinboard live",
+            "pinboard list extra",
+            "pinboard: list",
+            "pinboardish",
+        ] {
+            assert!(
+                super::search_routed(providers.plugins(), query, Some(&enabled), None).is_empty(),
+                "{query:?}"
+            );
+        }
+
+        assert!(super::search_routed(providers.plugins(), "pinboard", Some(&HashSet::new()), None).is_empty());
+        let disabled_search = HashMap::from([("pinboard".to_owned(), Vec::new())]);
+        assert!(super::search_routed(providers.plugins(), "pinboard", Some(&enabled), Some(&disabled_search)).is_empty());
+        let mut forged = expected;
+        forged.label.push('!');
+        assert!(!super::super::pinboard_list::current_provider(
+            "pinboard list",
+            &forged,
+            Some(&enabled),
+            None,
+        ));
+        assert_eq!(super::admitted_commands(&providers.pinboard).iter().map(|row| row.action.as_str()).collect::<Vec<_>>(), ["query:pinboard"]);
     }
 
     #[test]

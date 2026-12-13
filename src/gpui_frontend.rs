@@ -96,6 +96,7 @@ mod regex_jump;
 mod clipboard_history;
 mod screen_draw_host;
 mod screen_draw_toolbar;
+mod pinboard_list;
 mod snippets;
 mod snippet_fill;
 mod clipboard_modify_view;
@@ -222,10 +223,13 @@ use multi_launcher::common::query::ActionFilterMetadata;
 use multi_launcher::clipboard_modify::clipboard::{
     ArboardClipboardBackend, ClipboardBackend, ClipboardError,
 };
-use multi_launcher::commands::handlers::{handle_hash_generator, handle_query, handle_screen_draw};
+use multi_launcher::commands::handlers::{
+    handle_hash_generator, handle_pinboard, handle_query, handle_screen_draw,
+};
 use multi_launcher::commands::{
     ActivationSource, Command, CommandInvocation, CommandOutcome, DialogCommand,
-    FavoriteLogPolicy, HashGeneratorCommand, HistoryPolicy, PendingQueryPolicy, QueryCommand,
+    FavoriteLogPolicy, HashGeneratorCommand, HistoryPolicy, PendingQueryPolicy, PinboardCommand,
+    PinboardCommandHost, QueryCommand,
     QueryPolicy, ResultsPolicy, ScreenDrawCommand, ScreenDrawCommandHost, StorageCommand,
     VisibilityPolicy, parse_action, parse_command,
 };
@@ -2012,6 +2016,7 @@ enum InstalledSearchRoute {
     DiagramStudio,
     HashOpen,
     ScreenDrawToolbar,
+    PinboardList,
     QuerySet(CommandOutcome),
     Settings,
     Help,
@@ -2085,6 +2090,7 @@ fn classify_installed_search_command(
         Command::ScreenDraw(ScreenDrawCommand::OpenToolbar) => {
             Ok(InstalledSearchRoute::ScreenDrawToolbar)
         }
+        Command::Pinboard(PinboardCommand::List) => Ok(InstalledSearchRoute::PinboardList),
         Command::Query(command @ QueryCommand::Set { .. }) => {
             let outcome = handle_query(command, source);
             if query_set_outcome_text(&outcome).is_none() {
@@ -2195,6 +2201,42 @@ fn dispatch_screen_draw_toolbar(
         || !matches!(outcome.history, HistoryPolicy::Skip)
     {
         return Err("The Screen Draw toolbar command returned an unexpected Search outcome.".into());
+    }
+    Ok(())
+}
+
+struct PinboardListCommandHost<'a, 'cx> {
+    root: &'a mut RootWindow,
+    window: &'a mut Window,
+    cx: &'a mut Context<'cx, RootWindow>,
+}
+
+impl PinboardCommandHost for PinboardListCommandHost<'_, '_> {
+    fn open_pinboard_list(&mut self) -> Result<(), String> {
+        self.root.open_pinboard_list(self.window, self.cx)
+    }
+}
+
+fn dispatch_pinboard_list(
+    invocation: CommandInvocation,
+    root: &mut RootWindow,
+    window: &mut Window,
+    cx: &mut Context<RootWindow>,
+) -> Result<(), String> {
+    let Command::Pinboard(command @ PinboardCommand::List) = invocation.command else {
+        return Err("The selected launcher action is not the Screenshot Pins list route.".into());
+    };
+    let mut host = PinboardListCommandHost { root, window, cx };
+    let outcome = handle_pinboard(&mut host, &command).map_err(|error| error.to_string())?;
+    if outcome.query != QueryPolicy::Keep
+        || outcome.pending_query != PendingQueryPolicy::Keep
+        || outcome.visibility != VisibilityPolicy::Keep
+        || outcome.restore
+        || outcome.focus
+        || outcome.search
+        || outcome.history != HistoryPolicy::Skip
+    {
+        return Err("The Pinboard List command returned an unexpected Search outcome.".into());
     }
     Ok(())
 }
@@ -2805,6 +2847,8 @@ struct RootWindow {
     // The root owns the shared center independently of Hash presentation mounts.
     activity_center: multi_launcher::activity::ActivityCenter,
     activity_view: Option<Entity<activity::ActivityView>>,
+    pinboard: Entity<multi_launcher::pinboard::Pinboard>,
+    pinboard_list_view: Option<Entity<pinboard_list::PinboardListView>>,
     json_view: Option<Entity<json_utility::JsonWorkspace>>,
     xml_view: Option<Entity<xml_utility::XmlWorkspace>>,
     regex_view: Option<Entity<regex_tester::RegexWorkspace>>,
@@ -3909,6 +3953,7 @@ fn intercept_root_pane_escape(
     let explorer_tabs = context_stack_has_primary(&event.context_stack, "ExplorerTabsPane");
     let ocr_results = context_stack_has_primary(&event.context_stack, "OcrResultPane");
     let todo_list = context_stack_has_primary(&event.context_stack, "TodoListPane");
+    let pinboard_list = context_stack_has_primary(&event.context_stack, "ScreenshotPinsPane");
     let hotfolder = context_stack_has_primary(&event.context_stack, "HotFolderPane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
     let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane")
@@ -3922,7 +3967,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4092,6 +4137,13 @@ fn intercept_root_pane_escape(
     if todo_list {
         return root.update(cx, |root, cx| root.handle_todo_list_escape(window, cx, receipt.held));
     }
+    if pinboard_list {
+        let view = state.pinboard_list_view.clone();
+        let handled = view.is_some_and(|view| root.update(cx, |root, cx| {
+            pinboard_list::handle_escape(root, &view, window, cx, receipt.held)
+        }));
+        return handled;
+    }
     if hotfolder {
         return root.update(cx, |root, cx| root.handle_hotfolder_escape(window, cx, receipt.held));
     }
@@ -4164,6 +4216,7 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "ExplorerTabsPane")
         && !context_stack_has_primary(context_stack, "OcrResultPane")
         && !context_stack_has_primary(context_stack, "TodoListPane")
+        && !context_stack_has_primary(context_stack, "ScreenshotPinsPane")
         && !context_stack_has_primary(context_stack, "HotFolderPane")
         && !context_stack_has_primary(context_stack, "ZipExtractorPane")
         && !context_stack_has_primary(context_stack, "QuickNotesPane")
@@ -5751,6 +5804,48 @@ fn restart_blocker_message(blocker: RestartBlocker) -> String {
 }
 
 impl RootWindow {
+    pub(super) fn open_pinboard_list(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.restart_admission.is_fenced() {
+            return Err("GPUI is closing; the Screenshot Pins list cannot be opened.".into());
+        }
+        if window.has_active_dialog(cx) {
+            return Err("Close the active dialog before opening Screenshot Pins.".into());
+        }
+        if self
+            .root_window
+            .is_none_or(|host| host.window_id() != window.window_handle().window_id())
+        {
+            return Err("The Screenshot Pins list requires the current launcher window.".into());
+        }
+
+        let existing = self.pinboard_list_view.clone();
+        let current_mount = existing.as_ref().and_then(|view| {
+            let view = view.read(cx);
+            view.is_current(view.mount).then_some(view.mount)
+        });
+        let mount = if let Some(mount) = current_mount {
+            self.floating_workspace.mount(pinboard_list::KEY, mount);
+            mount
+        } else {
+            let pinboard = self.pinboard.clone();
+            let view = cx.new(|cx| pinboard_list::PinboardListView::new(pinboard, cx));
+            let mount = view.read(cx).mount;
+            self.pinboard_list_view = Some(view);
+            self.floating_workspace.mount(pinboard_list::KEY, mount);
+            mount
+        };
+        self.raise_floating_workspace_window(pinboard_list::KEY, mount, window, cx);
+        if self.floating_workspace.focused_window() != Some(pinboard_list::KEY) {
+            return Err("The Screenshot Pins list could not be focused in the launcher.".into());
+        }
+        cx.notify();
+        Ok(())
+    }
+
     fn apply_pending_help_filter_sync(
         &mut self,
         window: &mut Window,
@@ -6243,6 +6338,10 @@ impl RootWindow {
                     view.open && view.mount == mount
                 }),
                 ocr_results::KEY => self.ocr_results.mount() == Some(mount) && self.live_ocr_source(cx),
+                pinboard_list::KEY => self
+                    .pinboard_list_view
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).is_current(mount)),
                 todo_list::KEY => self.todo_list_view.as_ref().is_some_and(|view| {
                     let view = view.read(cx);
                     view.open && view.mount == mount
@@ -6670,6 +6769,7 @@ impl RootWindow {
                 explorer_tabs::KEY => { if let Some(view) = &self.explorer_tabs_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 ocr_results::KEY => self.ocr_results.focus(floating_workspace::PointerKind::Move, window, cx),
                 todo_list::KEY => { if let Some(view) = &self.todo_list_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+                pinboard_list::KEY => { if let Some(view) = &self.pinboard_list_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 hotfolder::KEY => { if let Some(view) = &self.hotfolder_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => {
@@ -6724,6 +6824,7 @@ impl RootWindow {
                 | explorer_tabs::KEY
                 | ocr_results::KEY
                 | todo_list::KEY
+                | pinboard_list::KEY
                 | hotfolder::KEY
                 | unused_note_assets::KEY
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
@@ -6966,6 +7067,7 @@ impl RootWindow {
             explorer_tabs::KEY => { if let Some(view) = &self.explorer_tabs_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             ocr_results::KEY => self.ocr_results.focus(floating_workspace::PointerKind::Move, window, cx),
             todo_list::KEY => { if let Some(view) = &self.todo_list_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+            pinboard_list::KEY => { if let Some(view) = &self.pinboard_list_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             hotfolder::KEY => { if let Some(view) = &self.hotfolder_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
@@ -7344,6 +7446,14 @@ impl RootWindow {
                     });
                 }
             }
+            pinboard_list::KEY => {
+                if let Some(view) = &self.pinboard_list_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.focus(window, cx),
+                        floating_workspace::PointerKind::Resize => view.resize_focus.focus(window, cx),
+                    });
+                }
+            }
             hotfolder::KEY => {
                 if let Some(view) = &self.hotfolder_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -7699,6 +7809,12 @@ impl RootWindow {
                 todo_list::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, todo_list::DEFAULT_SIZE),
             )),
+            pinboard_list::KEY => Some((
+                pinboard_list::MIN_SIZE,
+                pinboard_list::MAX_SIZE,
+                self.floating_workspace
+                    .preferred_size(key, pinboard_list::DEFAULT_SIZE),
+            )),
             hotfolder::KEY => Some((
                 hotfolder::MIN_SIZE,
                 hotfolder::MAX_SIZE,
@@ -7881,6 +7997,7 @@ impl RootWindow {
             explorer_tabs::KEY => self.explorer_tabs_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             ocr_results::KEY => self.ocr_results.resize_focused(window),
             todo_list::KEY => self.todo_list_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            pinboard_list::KEY => self.pinboard_list_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             hotfolder::KEY => self.hotfolder_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             unused_note_assets::KEY => self.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => self
@@ -8078,6 +8195,7 @@ impl RootWindow {
             | explorer_tabs::KEY
             | ocr_results::KEY
             | todo_list::KEY
+            | pinboard_list::KEY
             | hotfolder::KEY
             | unused_note_assets::KEY
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
@@ -8334,6 +8452,11 @@ impl RootWindow {
             Some(ocr_results::KEY) => self.ocr_results.focus(floating_workspace::PointerKind::Move, window, cx),
             Some(todo_list::KEY) => {
                 if let Some(view) = &self.todo_list_view {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }
+            Some(pinboard_list::KEY) => {
+                if let Some(view) = &self.pinboard_list_view {
                     view.update(cx, |view, cx| view.focus(window, cx));
                 }
             }
@@ -10501,6 +10624,7 @@ impl RootWindow {
             || self.todo_quick_add.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.ocr_results.owns_focus(window, cx)
             || self.todo_list_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.pinboard_list_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.zip_extractor_owns_focus(window, cx)
             || self.downloads_triage_owns_focus(window, cx)
@@ -13258,6 +13382,13 @@ impl RootWindow {
                 self.enabled_plugins.as_ref(),
                 self.enabled_capabilities.as_ref(),
             );
+        let pinboard_list_open = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "pinboard")
+            && pinboard_list::current_provider(
+                &query,
+                &result.action,
+                self.enabled_plugins.as_ref(),
+                self.enabled_capabilities.as_ref(),
+            );
         let installed_invocation = match if screen_draw_open {
             parse_command(result.action, None, source)
                 .map(|invocation| InstalledSearchInvocation {
@@ -13296,6 +13427,16 @@ impl RootWindow {
             cx.notify();
             return;
         }
+        if matches!(&installed_invocation.route, InstalledSearchRoute::PinboardList)
+            && !pinboard_list_open
+        {
+            self.launcher_search_error = Some(
+                "The Screenshot Pins list action is no longer available for this Search query."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         let query_set = matches!(
             &installed_invocation.route,
             InstalledSearchRoute::QuerySet(_)
@@ -13321,6 +13462,10 @@ impl RootWindow {
             &installed_invocation.route,
             InstalledSearchRoute::ScreenDrawToolbar
         );
+        let pinboard_list_route = matches!(
+            &installed_invocation.route,
+            InstalledSearchRoute::PinboardList
+        );
         let Some(operation) = self.restart_admission.admit() else {
             if query_set {
                 self.launcher_search_error =
@@ -13343,6 +13488,11 @@ impl RootWindow {
             } else if screen_draw_toolbar_open {
                 self.launcher_search_error = Some(
                     "GPUI is closing; the Screen Draw toolbar can no longer be opened.".to_owned(),
+                );
+            } else if pinboard_list_route {
+                self.launcher_search_error = Some(
+                    "GPUI is closing; the Screenshot Pins list can no longer be opened."
+                        .to_owned(),
                 );
             } else {
                 self.hash_open_error =
@@ -13367,6 +13517,14 @@ impl RootWindow {
                 ) {
                     self.launcher_search_error =
                         Some(format!("Could not open Screen Draw toolbar: {error}"));
+                    cx.notify();
+                }
+            }
+            InstalledSearchRoute::PinboardList => {
+                drop(operation);
+                if let Err(error) = dispatch_pinboard_list(invocation, self, window, cx) {
+                    self.launcher_search_error =
+                        Some(format!("Could not open Screenshot Pins: {error}"));
                     cx.notify();
                 }
             }
@@ -17115,6 +17273,9 @@ impl Render for RootWindow {
         let mut floating_explorer_tabs_frame = explorer_tabs::render_frame(self, cx, metrics, palette);
         let mut floating_ocr_frame = ocr_results::render_frame(self, cx, metrics, palette);
         let mut floating_todo_list_frame = todo_list::render_frame(self, cx, metrics, palette);
+        let mut floating_pinboard_list_frame = self.pinboard_list_view.as_ref().and_then(|view| {
+            pinboard_list::render_frame(view, cx, metrics, palette)
+        });
         let mut floating_hotfolder_frame = hotfolder::render_frame(self, cx, metrics, palette);
         let mut floating_unused_assets_frame = unused_note_assets::render_frame(self, cx, metrics, palette);
         let floating_gesture_settings_frame =
@@ -17362,6 +17523,9 @@ impl Render for RootWindow {
                     || root.handle_explorer_tabs_escape(window, cx, event.is_held)
                     || root.handle_ocr_escape(window, cx, event.is_held)
                     || root.handle_todo_list_escape(window, cx, event.is_held)
+                    || root.pinboard_list_view.clone().is_some_and(|view| {
+                        pinboard_list::handle_escape(root, &view, window, cx, event.is_held)
+                    })
                     || root.handle_hotfolder_escape(window, cx, event.is_held)
                 {
                     window.prevent_default();
@@ -17617,6 +17781,7 @@ impl Render for RootWindow {
             || floating_explorer_tabs_frame.is_some()
             || floating_ocr_frame.is_some()
             || floating_todo_list_frame.is_some()
+            || floating_pinboard_list_frame.is_some()
             || floating_hotfolder_frame.is_some()
             || floating_unused_assets_frame.is_some()
             || floating_gesture_settings_frame.is_some()
@@ -17911,6 +18076,8 @@ impl Render for RootWindow {
             } else if key == ocr_results::KEY && let Some(frame) = floating_ocr_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == todo_list::KEY && let Some(frame) = floating_todo_list_frame.take() {
+                workspace = workspace.child(frame);
+            } else if key == pinboard_list::KEY && let Some(frame) = floating_pinboard_list_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == hotfolder::KEY && let Some(frame) = floating_hotfolder_frame.take() {
                 workspace = workspace.child(frame);
@@ -20541,6 +20708,8 @@ pub(crate) fn run_foundation_window(
             }
             let query = cx.new(|cx| InputState::new(window, cx).placeholder("Type a query"));
             query.focus_handle(cx).focus(window, cx);
+            let pinboard_for_root =
+                cx.new(|_| multi_launcher::pinboard::Pinboard::default());
             let focus_handle = cx.focus_handle();
             focus_handle.focus(window, cx);
             let resize_focus_handle = cx.focus_handle();
@@ -20711,6 +20880,8 @@ pub(crate) fn run_foundation_window(
                 hash_session: session_for_root,
                 activity_center,
                 activity_view: None,
+                pinboard: pinboard_for_root,
+                pinboard_list_view: None,
                 json_view: None,
                 xml_view: None,
                 regex_view: None,
