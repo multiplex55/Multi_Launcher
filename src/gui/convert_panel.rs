@@ -1,354 +1,20 @@
-mod preferences;
+use crate::convert_panel::{self as domain, ConversionDraft, MAX_TARGETS, PanelCategory, PanelUnit,
+    calculate_targets, category_options, filtered_favorites, filtered_units, preferences,
+    reconcile_selection_values};
+#[cfg(test)]
+use crate::convert_panel::{BaseUnit, ConversionFailure, TargetResult, TargetValue, category_units};
 
 use super::jump_mode::{
     TargetKind,
     ui::{JumpModeScope, register_and_apply_target},
 };
-use crate::unit_conversion::{self, Category, ConversionError, ConversionOutcome, Unit};
 use eframe::egui;
 use preferences::{DisplayPreferences, NumberFormat, PreferencesState};
 
-const MAX_TARGETS: usize = 6;
 const WIDE_LAYOUT_MIN_WIDTH: f32 = 640.0;
 
 fn converter_root_id() -> egui::Id {
     egui::Id::new("convert-panel-window")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PanelCategory {
-    Physical(Category),
-    Base,
-}
-
-impl PanelCategory {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Physical(Category::Length) => "Distance",
-            Self::Physical(category) => category.display_name(),
-            Self::Base => "Base",
-        }
-    }
-}
-
-fn category_options() -> impl Iterator<Item = PanelCategory> {
-    Category::ALL
-        .iter()
-        .copied()
-        .map(PanelCategory::Physical)
-        .chain(std::iter::once(PanelCategory::Base))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum BaseUnit {
-    Decimal,
-    Hexadecimal,
-    Binary,
-    Octal,
-}
-
-impl BaseUnit {
-    const ALL: &'static [Self] = &[Self::Decimal, Self::Hexadecimal, Self::Binary, Self::Octal];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Decimal => "dec",
-            Self::Hexadecimal => "hex",
-            Self::Binary => "bin",
-            Self::Octal => "oct",
-        }
-    }
-
-    fn radix(self) -> u32 {
-        match self {
-            Self::Decimal => 10,
-            Self::Hexadecimal => 16,
-            Self::Binary => 2,
-            Self::Octal => 8,
-        }
-    }
-
-    fn numeric_base(self) -> crate::common::numeric_base::NumericBase {
-        use crate::common::numeric_base::NumericBase;
-        match self {
-            Self::Decimal => NumericBase::Decimal,
-            Self::Hexadecimal => NumericBase::Hexadecimal,
-            Self::Binary => NumericBase::Binary,
-            Self::Octal => NumericBase::Octal,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum PanelUnit {
-    Physical(Unit),
-    Base(BaseUnit),
-}
-
-impl PanelUnit {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Physical(unit) => unit.symbol(),
-            Self::Base(unit) => unit.label(),
-        }
-    }
-
-    fn belongs_to(self, category: PanelCategory) -> bool {
-        match (category, self) {
-            (PanelCategory::Physical(category), Self::Physical(unit)) => {
-                unit.category() == category
-            }
-            (PanelCategory::Base, Self::Base(_)) => true,
-            _ => false,
-        }
-    }
-
-    fn matches_filter(self, filter: &str) -> bool {
-        if filter.is_empty() {
-            return true;
-        }
-        match self {
-            Self::Physical(unit) => unit_conversion::catalog()
-                .iter()
-                .find(|definition| definition.unit == unit)
-                .is_some_and(|definition| {
-                    std::iter::once(definition.symbol)
-                        .chain(definition.aliases.iter().copied())
-                        .chain(definition.case_sensitive_aliases.iter().copied())
-                        .any(|candidate| candidate.to_lowercase().contains(filter))
-                }),
-            Self::Base(unit) => unit.label().to_lowercase().contains(filter),
-        }
-    }
-}
-
-fn category_units(category: PanelCategory) -> Vec<PanelUnit> {
-    match category {
-        PanelCategory::Physical(category) => unit_conversion::units_in_category(category)
-            .map(|definition| PanelUnit::Physical(definition.unit))
-            .collect(),
-        PanelCategory::Base => BaseUnit::ALL.iter().copied().map(PanelUnit::Base).collect(),
-    }
-}
-
-fn filtered_units(category: PanelCategory, filter: &str) -> Vec<PanelUnit> {
-    let filter = filter.trim().to_lowercase();
-    category_units(category)
-        .into_iter()
-        .filter(|unit| unit.matches_filter(&filter))
-        .collect()
-}
-
-fn filtered_favorites(preferences: &DisplayPreferences, category: PanelCategory) -> Vec<PanelUnit> {
-    preferences
-        .favorites
-        .iter()
-        .copied()
-        .filter(|unit| unit.belongs_to(category))
-        .collect()
-}
-
-fn reconcile_selection_values(
-    category: PanelCategory,
-    from_options: &[PanelUnit],
-    to_options: &[PanelUnit],
-    from: &mut Option<PanelUnit>,
-    targets: &mut Vec<Option<PanelUnit>>,
-) {
-    let valid_options = category_units(category);
-    let from_fallback = from_options
-        .first()
-        .copied()
-        .or_else(|| valid_options.first().copied());
-    let to_fallback = to_options
-        .first()
-        .copied()
-        .or_else(|| valid_options.first().copied());
-
-    if !from.is_some_and(|selected| valid_options.contains(&selected)) {
-        *from = from_fallback;
-    }
-    if targets.is_empty() {
-        targets.push(to_fallback);
-    }
-    for target in targets {
-        if !target.is_some_and(|selected| valid_options.contains(&selected)) {
-            *target = to_fallback;
-        }
-    }
-}
-
-fn next_target(category: PanelCategory, targets: &[Option<PanelUnit>]) -> Option<PanelUnit> {
-    let options = category_units(category);
-    options
-        .iter()
-        .copied()
-        .find(|option| !targets.contains(&Some(*option)))
-        .or_else(|| options.first().copied())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ConversionFailure {
-    Physical(ConversionError),
-    InvalidBaseDigits { radix: u32 },
-    BaseMagnitudeOutOfRange,
-    IncompatibleUnitKinds,
-}
-
-impl std::fmt::Display for ConversionFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Physical(error) => std::fmt::Display::fmt(error, formatter),
-            Self::InvalidBaseDigits { radix } => {
-                write!(formatter, "Enter a valid base-{radix} integer")
-            }
-            Self::BaseMagnitudeOutOfRange => {
-                formatter.write_str("Base conversion is limited to signed 64-bit values")
-            }
-            Self::IncompatibleUnitKinds => {
-                write!(formatter, "Select units from the same conversion type")
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum TargetValue {
-    Physical {
-        outcome: ConversionOutcome,
-        display: String,
-    },
-    Base {
-        display: String,
-    },
-}
-
-impl TargetValue {
-    fn display(&self) -> &str {
-        match self {
-            Self::Physical { display, .. } | Self::Base { display } => display,
-        }
-    }
-
-    fn is_approximate(&self) -> bool {
-        matches!(self, Self::Physical { outcome, .. } if outcome.is_approximate())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct TargetResult {
-    target: PanelUnit,
-    value: Result<TargetValue, ConversionFailure>,
-}
-
-fn format_number(value: f64, preferences: &DisplayPreferences) -> Option<String> {
-    if !value.is_finite() {
-        return None;
-    }
-    match preferences.number_format {
-        NumberFormat::Smart => crate::common::number_format::format_number(value),
-        NumberFormat::Fixed => Some(format!("{:.*}", preferences.decimal_places as usize, value)),
-        NumberFormat::Scientific => Some(format!(
-            "{:.*e}",
-            preferences.decimal_places as usize, value
-        )),
-    }
-}
-
-fn convert_base(input: &str, from: BaseUnit, to: BaseUnit) -> Result<String, ConversionFailure> {
-    let trimmed = input.trim();
-    let (outer_negative, remaining) = trimmed
-        .strip_prefix('-')
-        .map_or((false, trimmed), |rest| (true, rest));
-    let parsed = match i64::from_str_radix(remaining, from.radix()) {
-        Ok(parsed) => parsed,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
-            ) =>
-        {
-            return Err(ConversionFailure::BaseMagnitudeOutOfRange);
-        }
-        Err(_) => {
-            return Err(ConversionFailure::InvalidBaseDigits {
-                radix: from.radix(),
-            });
-        }
-    };
-    let signed = if outer_negative {
-        parsed
-            .checked_neg()
-            .ok_or(ConversionFailure::BaseMagnitudeOutOfRange)?
-    } else {
-        parsed
-    };
-
-    if signed < 0 {
-        Ok(match to {
-            BaseUnit::Decimal => signed.to_string(),
-            BaseUnit::Hexadecimal => format!("{signed:x}"),
-            BaseUnit::Binary => format!("{signed:b}"),
-            BaseUnit::Octal => format!("{signed:o}"),
-        })
-    } else {
-        Ok(crate::common::numeric_base::format_unsigned(
-            signed as u128,
-            to.numeric_base(),
-        ))
-    }
-}
-
-fn convert_target(
-    input: &str,
-    from: Option<PanelUnit>,
-    target: PanelUnit,
-    preferences: &DisplayPreferences,
-) -> Result<TargetValue, ConversionFailure> {
-    match (from, target) {
-        (Some(PanelUnit::Physical(from)), PanelUnit::Physical(to)) => {
-            let expression = format!("{} {} to {}", input.trim(), from.symbol(), to.symbol());
-            let outcome = unit_conversion::evaluate_conversion(&expression)
-                .map_err(ConversionFailure::Physical)?;
-            let formatted = format_number(outcome.value, preferences).ok_or_else(|| {
-                ConversionFailure::Physical(ConversionError::OutOfRange {
-                    expression: expression.clone(),
-                })
-            })?;
-            let display = if outcome.is_approximate() {
-                format!("{formatted} {} (approx.)", to.symbol())
-            } else {
-                format!("{formatted} {}", to.symbol())
-            };
-            Ok(TargetValue::Physical { outcome, display })
-        }
-        (Some(PanelUnit::Base(from)), PanelUnit::Base(to)) => {
-            let value = convert_base(input, from, to)?;
-            let display = format!("{value} {}", to.label());
-            Ok(TargetValue::Base { display })
-        }
-        _ => Err(ConversionFailure::IncompatibleUnitKinds),
-    }
-}
-
-fn calculate_targets(
-    input: &str,
-    from: Option<PanelUnit>,
-    targets: &[Option<PanelUnit>],
-    preferences: &DisplayPreferences,
-) -> Vec<TargetResult> {
-    if input.trim().is_empty() {
-        return Vec::new();
-    }
-    targets
-        .iter()
-        .flatten()
-        .copied()
-        .map(|target| TargetResult {
-            target,
-            value: convert_target(input, from, target, preferences),
-        })
-        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -360,12 +26,7 @@ pub(crate) enum ConvertPanelEffect {
 struct RootEffects {
     frame_nr: u64,
     pass_nr: u64,
-    input: String,
-    from_filter: String,
-    to_filter: String,
-    category: PanelCategory,
-    from: Option<PanelUnit>,
-    targets: Vec<Option<PanelUnit>>,
+    draft: ConversionDraft,
     preferences: DisplayPreferences,
     focus_requested: bool,
     input_id: Option<egui::Id>,
@@ -381,12 +42,7 @@ struct RootEffects {
 /// only by production construction; `Default` remains filesystem-free.
 pub struct ConvertPanel {
     pub open: bool,
-    input: String,
-    from_filter: String,
-    to_filter: String,
-    category: PanelCategory,
-    from: Option<PanelUnit>,
-    targets: Vec<Option<PanelUnit>>,
+    draft: ConversionDraft,
     focus_input: bool,
     preferences: PreferencesState,
     copy_feedback: Option<Result<(), String>>,
@@ -431,12 +87,7 @@ impl Default for ConvertPanel {
     fn default() -> Self {
         Self {
             open: false,
-            input: String::new(),
-            from_filter: String::new(),
-            to_filter: String::new(),
-            category: PanelCategory::Physical(Category::Length),
-            from: None,
-            targets: vec![None],
+            draft: ConversionDraft::default(),
             focus_input: false,
             preferences: PreferencesState::default(),
             copy_feedback: None,
@@ -486,7 +137,7 @@ impl ConvertPanel {
             preferences: PreferencesState::with_data_root(root),
             ..Self::default()
         };
-        panel.reconcile_selections();
+        panel.draft.reconcile_selections();
         panel
     }
 
@@ -509,7 +160,7 @@ impl ConvertPanel {
 
     #[cfg(test)]
     pub(super) fn test_category_label(&self) -> &'static str {
-        self.category.label()
+        self.draft.category.label()
     }
 
     pub(super) fn jump_generation(&self) -> u64 {
@@ -564,12 +215,7 @@ impl ConvertPanel {
         let pass_nr = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
 
         let mut window_open = self.open;
-        let mut input = self.input.clone();
-        let mut from_filter = self.from_filter.clone();
-        let mut to_filter = self.to_filter.clone();
-        let mut category = self.category;
-        let mut from = self.from;
-        let mut targets = self.targets.clone();
+        let mut draft = self.draft.clone();
         let mut preferences = self.preferences.current.clone();
         let mut authorized_pass = false;
         let mut focus_requested = false;
@@ -606,12 +252,7 @@ impl ConvertPanel {
                                 scope,
                                 &mut order,
                                 &mut anchors,
-                                &mut input,
-                                &mut from_filter,
-                                &mut to_filter,
-                                &mut category,
-                                &mut from,
-                                &mut targets,
+                                &mut draft,
                                 &mut preferences,
                                 &mut input_id,
                                 &mut add_target_id,
@@ -640,13 +281,7 @@ impl ConvertPanel {
             && output
                 .as_ref()
                 .is_some_and(|output| output.response.rect.intersects(ctx.content_rect()));
-        let state_changed = input != self.input
-            || from_filter != self.from_filter
-            || to_filter != self.to_filter
-            || category != self.category
-            || from != self.from
-            || targets != self.targets
-            || preferences != self.preferences.current;
+        let state_changed = draft != self.draft || preferences != self.preferences.current;
         let close_requested = (window_lifecycle_authorized && self.host_close_requested)
             || (window_lifecycle_authorized && !window_open);
         if (content_authorized
@@ -661,12 +296,7 @@ impl ConvertPanel {
             self.pending_root_effects = Some(RootEffects {
                 frame_nr,
                 pass_nr,
-                input,
-                from_filter,
-                to_filter,
-                category,
-                from,
-                targets,
+                draft,
                 preferences,
                 focus_requested,
                 input_id,
@@ -699,34 +329,24 @@ impl ConvertPanel {
             return None;
         }
 
-        let needs_repaint = effects.input != self.input
-            || effects.from_filter != self.from_filter
-            || effects.to_filter != self.to_filter
-            || effects.category != self.category
-            || effects.from != self.from
-            || effects.targets != self.targets
+        let needs_repaint = effects.draft != self.draft
             || effects.preferences != self.preferences.current
             || effects.focus_requested
             || effects.focus_add_target
             || effects.effect.is_some()
             || effects.favorite_limit_hit
             || !effects.window_open;
-        if self.category != effects.category
-            || self.targets != effects.targets
-            || self.from_filter != effects.from_filter
-            || self.to_filter != effects.to_filter
+        if self.draft.category != effects.draft.category
+            || self.draft.targets != effects.draft.targets
+            || self.draft.from_filter != effects.draft.from_filter
+            || self.draft.to_filter != effects.draft.to_filter
             || self.preferences.current.favorites != effects.preferences.favorites
         {
             self.jump_generation = self.jump_generation.wrapping_add(1);
         }
         self.popup_anchors = effects.popup_anchors;
         self.popup_viewport = Some(ctx.viewport_id());
-        self.input = effects.input;
-        self.from_filter = effects.from_filter;
-        self.to_filter = effects.to_filter;
-        self.category = effects.category;
-        self.from = effects.from;
-        self.targets = effects.targets;
+        self.draft = effects.draft;
         self.preferences.current = effects.preferences;
         if effects.favorite_limit_hit {
             self.preferences.feedback = Some(format!(
@@ -764,12 +384,7 @@ impl ConvertPanel {
         scope: Option<&JumpModeScope>,
         order: &mut u64,
         anchors: &mut Vec<(egui::Id, egui::LayerId)>,
-        input: &mut String,
-        from_filter: &mut String,
-        to_filter: &mut String,
-        category: &mut PanelCategory,
-        from: &mut Option<PanelUnit>,
-        targets: &mut Vec<Option<PanelUnit>>,
+        draft: &mut ConversionDraft,
         preferences: &mut DisplayPreferences,
         input_id: &mut Option<egui::Id>,
         add_target_id: &mut Option<egui::Id>,
@@ -789,10 +404,10 @@ impl ConvertPanel {
         }
 
         let wide_layout = ui.available_width() >= WIDE_LAYOUT_MIN_WIDTH;
-        let previous_category = *category;
+        let mut selected_category = draft.category;
         responsive_row(ui, wide_layout, |ui| {
             ui.label("Category");
-            let category_response = category_selector(ui, category, wide_layout, scope, order);
+            let category_response = category_selector(ui, &mut selected_category, wide_layout, scope, order);
             register_and_apply_target(
                 scope,
                 ui,
@@ -865,10 +480,8 @@ impl ConvertPanel {
             self.test_control_rects
                 .push(("digits".to_owned(), digits_response.rect));
         });
-        if *category != previous_category {
-            *from = None;
-            *targets = vec![None];
-        }
+        draft.select_category(selected_category);
+        let ConversionDraft { input, from_filter, to_filter, category, from, targets } = draft;
 
         ui.separator();
         responsive_row(ui, wide_layout, |ui| {
@@ -1314,7 +927,7 @@ impl ConvertPanel {
                     .push(("add target".to_owned(), add_target.rect));
             }
             if add_target.clicked() && targets.len() < MAX_TARGETS {
-                targets.push(next_target(*category, targets));
+                targets.push(domain::next_target(*category, targets));
             }
         });
 
@@ -1470,36 +1083,9 @@ impl ConvertPanel {
         }
     }
 
-    fn select_category(&mut self, category: PanelCategory) {
-        self.category = category;
-        self.from = None;
-        self.targets = vec![None];
-        self.reconcile_selections();
-    }
-
-    fn filtered_units(&self) -> Vec<PanelUnit> {
-        filtered_units(self.category, &self.from_filter)
-    }
-
-    fn reconcile_selections(&mut self) {
-        let from_options = filtered_units(self.category, &self.from_filter);
-        let to_options = filtered_units(self.category, &self.to_filter);
-        reconcile_selection_values(
-            self.category,
-            &from_options,
-            &to_options,
-            &mut self.from,
-            &mut self.targets,
-        );
-    }
-
+    #[cfg(test)]
     fn compute_results(&self) -> Vec<TargetResult> {
-        calculate_targets(
-            &self.input,
-            self.from,
-            &self.targets,
-            &self.preferences.current,
-        )
+        self.draft.results(&self.preferences.current)
     }
 
     pub(crate) fn save_preferences(&mut self) {
@@ -1526,12 +1112,6 @@ impl ConvertPanel {
         self.preferences.has_unsaved_changes()
     }
 
-    #[cfg(test)]
-    fn add_target(&mut self) {
-        if self.targets.len() < MAX_TARGETS {
-            self.targets.push(next_target(self.category, &self.targets));
-        }
-    }
 }
 
 fn stable_action_scope(id: egui::Id) -> egui::UiBuilder {
@@ -1833,42 +1413,48 @@ mod tests {
     #[test]
     fn category_changes_reset_choices_from_the_new_filtered_category() {
         let mut panel = ConvertPanel {
-            from: Some(PanelUnit::Physical(Unit::Kilometer)),
-            targets: vec![Some(PanelUnit::Physical(Unit::Mile))],
-            from_filter: "oz".to_owned(),
-            to_filter: "oz".to_owned(),
+            draft: super::ConversionDraft {
+                from: Some(PanelUnit::Physical(Unit::Kilometer)),
+                targets: vec![Some(PanelUnit::Physical(Unit::Mile))],
+                from_filter: "oz".to_owned(),
+                to_filter: "oz".to_owned(),
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
 
-        panel.select_category(PanelCategory::Physical(Category::Mass));
-        let filtered = panel.filtered_units();
+        panel.draft.select_category(PanelCategory::Physical(Category::Mass));
+        let filtered = super::filtered_units(panel.draft.category, &panel.draft.from_filter);
         assert_eq!(filtered, vec![PanelUnit::Physical(Unit::Ounce)]);
-        assert_eq!(panel.from, Some(PanelUnit::Physical(Unit::Ounce)));
-        assert_eq!(panel.targets, vec![Some(PanelUnit::Physical(Unit::Ounce))]);
+        assert_eq!(panel.draft.from, Some(PanelUnit::Physical(Unit::Ounce)));
+        assert_eq!(panel.draft.targets, vec![Some(PanelUnit::Physical(Unit::Ounce))]);
     }
 
     #[test]
     fn filtering_uses_case_insensitive_symbols_and_catalog_aliases_without_collapsing_units() {
         let mut panel = ConvertPanel {
-            category: PanelCategory::Physical(Category::Data),
-            from_filter: "mB".to_owned(),
+            draft: super::ConversionDraft {
+                category: PanelCategory::Physical(Category::Data),
+                from_filter: "mB".to_owned(),
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
-        let matching = panel.filtered_units();
+        let matching = super::filtered_units(panel.draft.category, &panel.draft.from_filter);
         assert!(matching.contains(&PanelUnit::Physical(Unit::Megabyte)));
         assert!(matching.contains(&PanelUnit::Physical(Unit::Megabit)));
         assert_ne!(Unit::Megabyte, Unit::Megabit);
 
-        panel.from_filter = "MEGABIT".to_owned();
+        panel.draft.from_filter = "MEGABIT".to_owned();
         assert_eq!(
-            panel.filtered_units(),
+            super::filtered_units(panel.draft.category, &panel.draft.from_filter),
             vec![PanelUnit::Physical(Unit::Megabit)]
         );
 
-        panel.category = PanelCategory::Physical(Category::Volume);
-        panel.from_filter = "imperial gallon".to_owned();
+        panel.draft.category = PanelCategory::Physical(Category::Volume);
+        panel.draft.from_filter = "imperial gallon".to_owned();
         assert_eq!(
-            panel.filtered_units(),
+            super::filtered_units(panel.draft.category, &panel.draft.from_filter),
             vec![PanelUnit::Physical(Unit::ImperialGallon)]
         );
     }
@@ -1876,31 +1462,37 @@ mod tests {
     #[test]
     fn filtering_does_not_discard_valid_category_selections() {
         let mut panel = ConvertPanel {
-            from: Some(PanelUnit::Physical(Unit::Kilometer)),
-            targets: vec![Some(PanelUnit::Physical(Unit::Mile))],
-            from_filter: "mi".to_owned(),
-            to_filter: "mi".to_owned(),
+            draft: super::ConversionDraft {
+                from: Some(PanelUnit::Physical(Unit::Kilometer)),
+                targets: vec![Some(PanelUnit::Physical(Unit::Mile))],
+                from_filter: "mi".to_owned(),
+                to_filter: "mi".to_owned(),
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
 
-        panel.reconcile_selections();
-        assert_eq!(panel.from, Some(PanelUnit::Physical(Unit::Kilometer)));
-        assert_eq!(panel.targets, vec![Some(PanelUnit::Physical(Unit::Mile))]);
+        panel.draft.reconcile_selections();
+        assert_eq!(panel.draft.from, Some(PanelUnit::Physical(Unit::Kilometer)));
+        assert_eq!(panel.draft.targets, vec![Some(PanelUnit::Physical(Unit::Mile))]);
 
-        panel.from_filter = "no such unit".to_owned();
-        panel.to_filter = "no such unit".to_owned();
-        panel.reconcile_selections();
-        assert_eq!(panel.from, Some(PanelUnit::Physical(Unit::Kilometer)));
-        assert_eq!(panel.targets, vec![Some(PanelUnit::Physical(Unit::Mile))]);
+        panel.draft.from_filter = "no such unit".to_owned();
+        panel.draft.to_filter = "no such unit".to_owned();
+        panel.draft.reconcile_selections();
+        assert_eq!(panel.draft.from, Some(PanelUnit::Physical(Unit::Kilometer)));
+        assert_eq!(panel.draft.targets, vec![Some(PanelUnit::Physical(Unit::Mile))]);
     }
 
     #[test]
     fn physical_panel_calculation_matches_inline_domain_and_smart_formatting() {
         let mut panel = ConvertPanel {
-            input: "1/2".to_owned(),
-            category: PanelCategory::Physical(Category::Length),
-            from: Some(PanelUnit::Physical(Unit::Kilometer)),
-            targets: vec![Some(PanelUnit::Physical(Unit::Mile))],
+            draft: super::ConversionDraft {
+                input: "1/2".to_owned(),
+                category: PanelCategory::Physical(Category::Length),
+                from: Some(PanelUnit::Physical(Unit::Kilometer)),
+                targets: vec![Some(PanelUnit::Physical(Unit::Mile))],
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
 
@@ -1909,7 +1501,7 @@ mod tests {
         let expected = crate::common::number_format::format_number(inline.value).unwrap();
         assert_eq!(outcome.value, inline.value);
         assert_eq!(display, format!("{expected} mi"));
-        panel.input.clear();
+        panel.draft.input.clear();
         assert!(panel.compute_results().is_empty());
     }
 
@@ -1935,10 +1527,13 @@ mod tests {
 
         for (input, category, from, to, expected) in cases {
             let panel = ConvertPanel {
-                input: input.to_owned(),
-                category: PanelCategory::Physical(category),
-                from: Some(PanelUnit::Physical(from)),
-                targets: vec![Some(PanelUnit::Physical(to))],
+                draft: super::ConversionDraft {
+                    input: input.to_owned(),
+                    category: PanelCategory::Physical(category),
+                    from: Some(PanelUnit::Physical(from)),
+                    targets: vec![Some(PanelUnit::Physical(to))],
+                    ..Default::default()
+                },
                 ..ConvertPanel::default()
             };
             let (outcome, display) = physical_result(&panel, 0);
@@ -1953,10 +1548,13 @@ mod tests {
     #[test]
     fn base_category_keeps_its_existing_radix_conversion_behavior() {
         let mut panel = ConvertPanel {
-            input: "ff".to_owned(),
-            category: PanelCategory::Base,
-            from: Some(PanelUnit::Base(BaseUnit::Hexadecimal)),
-            targets: vec![Some(PanelUnit::Base(BaseUnit::Decimal))],
+            draft: super::ConversionDraft {
+                input: "ff".to_owned(),
+                category: PanelCategory::Base,
+                from: Some(PanelUnit::Base(BaseUnit::Hexadecimal)),
+                targets: vec![Some(PanelUnit::Base(BaseUnit::Decimal))],
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
         let result = panel.compute_results();
@@ -1965,9 +1563,9 @@ mod tests {
             Ok(TargetValue::Base { display }) if display == "255 dec"
         ));
 
-        panel.input = "-10".to_owned();
-        panel.from = Some(PanelUnit::Base(BaseUnit::Decimal));
-        panel.targets = vec![Some(PanelUnit::Base(BaseUnit::Binary))];
+        panel.draft.input = "-10".to_owned();
+        panel.draft.from = Some(PanelUnit::Base(BaseUnit::Decimal));
+        panel.draft.targets = vec![Some(PanelUnit::Base(BaseUnit::Binary))];
         let result = panel.compute_results();
         let expected = format!("{:b} bin", -10_i64);
         assert!(matches!(
@@ -1975,8 +1573,8 @@ mod tests {
             Ok(TargetValue::Base { display }) if display.as_str() == expected.as_str()
         ));
 
-        panel.input = (-i64::MAX).to_string();
-        panel.targets = vec![Some(PanelUnit::Base(BaseUnit::Hexadecimal))];
+        panel.draft.input = (-i64::MAX).to_string();
+        panel.draft.targets = vec![Some(PanelUnit::Base(BaseUnit::Hexadecimal))];
         let result = panel.compute_results();
         let expected = format!("{:x} hex", -i64::MAX);
         assert!(matches!(
@@ -1984,7 +1582,7 @@ mod tests {
             Ok(TargetValue::Base { display }) if display.as_str() == expected.as_str()
         ));
 
-        panel.input = i64::MAX.to_string();
+        panel.draft.input = i64::MAX.to_string();
         let result = panel.compute_results();
         let expected = format!("{:x} hex", i64::MAX);
         assert!(matches!(
@@ -1992,43 +1590,43 @@ mod tests {
             Ok(TargetValue::Base { display }) if display.as_str() == expected.as_str()
         ));
 
-        panel.input = i64::MIN.to_string();
+        panel.draft.input = i64::MIN.to_string();
         let result = panel.compute_results();
         assert!(matches!(
             &result[0].value,
             Err(super::ConversionFailure::BaseMagnitudeOutOfRange)
         ));
 
-        panel.input = (i64::MAX as u128 + 1).to_string();
+        panel.draft.input = (i64::MAX as u128 + 1).to_string();
         let result = panel.compute_results();
         assert!(matches!(
             &result[0].value,
             Err(super::ConversionFailure::BaseMagnitudeOutOfRange)
         ));
 
-        panel.input = "--9223372036854775808".into();
+        panel.draft.input = "--9223372036854775808".into();
         let result = panel.compute_results();
         assert!(matches!(
             &result[0].value,
             Err(super::ConversionFailure::BaseMagnitudeOutOfRange)
         ));
 
-        panel.input = "-+1".into();
-        panel.targets = vec![Some(PanelUnit::Base(BaseUnit::Decimal))];
+        panel.draft.input = "-+1".into();
+        panel.draft.targets = vec![Some(PanelUnit::Base(BaseUnit::Decimal))];
         let result = panel.compute_results();
         assert!(matches!(
             &result[0].value,
             Ok(TargetValue::Base { display }) if display.as_str() == "-1 dec"
         ));
 
-        panel.input = "--1".into();
+        panel.draft.input = "--1".into();
         let result = panel.compute_results();
         assert!(matches!(
             &result[0].value,
             Ok(TargetValue::Base { display }) if display.as_str() == "1 dec"
         ));
 
-        panel.input = "++1".into();
+        panel.draft.input = "++1".into();
         let result = panel.compute_results();
         assert!(matches!(
             &result[0].value,
@@ -2039,12 +1637,15 @@ mod tests {
     #[test]
     fn swapping_and_multiple_targets_keep_the_input_and_respect_the_target_cap() {
         let mut panel = ConvertPanel {
-            input: "1/2".into(),
-            from: Some(PanelUnit::Physical(Unit::Kilometer)),
-            targets: vec![
-                Some(PanelUnit::Physical(Unit::Mile)),
-                Some(PanelUnit::Physical(Unit::Foot)),
-            ],
+            draft: super::ConversionDraft {
+                input: "1/2".into(),
+                from: Some(PanelUnit::Physical(Unit::Kilometer)),
+                targets: vec![
+                    Some(PanelUnit::Physical(Unit::Mile)),
+                    Some(PanelUnit::Physical(Unit::Foot)),
+                ],
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
         panel.open();
@@ -2053,9 +1654,9 @@ mod tests {
         for _ in 0..3 {
             frame(&mut panel, &ctx, size, Vec::new());
         }
-        let input = panel.input.clone();
-        let old_from = panel.from.unwrap();
-        let old_target = panel.targets[0].unwrap();
+        let input = panel.draft.input.clone();
+        let old_from = panel.draft.from.unwrap();
+        let old_target = panel.draft.targets[0].unwrap();
         let swap_rect = panel
             .test_swap_rects
             .iter()
@@ -2064,16 +1665,16 @@ mod tests {
             .map(|(_, rect)| *rect)
             .expect("each target row exposes a Swap control");
         click(&mut panel, &ctx, size, swap_rect.center());
-        assert_eq!(panel.input, input);
-        assert_eq!(panel.from, Some(old_target));
-        assert_eq!(panel.targets[0], Some(old_from));
+        assert_eq!(panel.draft.input, input);
+        assert_eq!(panel.draft.from, Some(old_target));
+        assert_eq!(panel.draft.targets[0], Some(old_from));
 
         let add_target_rect = panel
             .test_add_target_rect
             .expect("the target cap has an Add target control");
         click(&mut panel, &ctx, size, add_target_rect.center());
-        assert_eq!(panel.targets.len(), 3);
-        assert_eq!(panel.input, input);
+        assert_eq!(panel.draft.targets.len(), 3);
+        assert_eq!(panel.draft.input, input);
 
         let results = panel.compute_results();
         assert_eq!(results.len(), 3);
@@ -2085,21 +1686,24 @@ mod tests {
             Ok(TargetValue::Physical { outcome, .. }) if outcome.value == expected.value
         ));
 
-        for _ in panel.targets.len()..MAX_TARGETS {
-            panel.add_target();
+        for _ in panel.draft.targets.len()..MAX_TARGETS {
+            panel.draft.add_target();
         }
-        assert_eq!(panel.targets.len(), MAX_TARGETS);
-        panel.add_target();
-        assert_eq!(panel.targets.len(), MAX_TARGETS);
+        assert_eq!(panel.draft.targets.len(), MAX_TARGETS);
+        panel.draft.add_target();
+        assert_eq!(panel.draft.targets.len(), MAX_TARGETS);
     }
 
     #[test]
     fn errors_replace_success_and_physical_parity_preserves_approximation_metadata() {
         let mut panel = ConvertPanel {
-            input: "1".into(),
-            category: PanelCategory::Physical(Category::Duration),
-            from: Some(PanelUnit::Physical(Unit::Month)),
-            targets: vec![Some(PanelUnit::Physical(Unit::Day))],
+            draft: super::ConversionDraft {
+                input: "1".into(),
+                category: PanelCategory::Physical(Category::Duration),
+                from: Some(PanelUnit::Physical(Unit::Month)),
+                targets: vec![Some(PanelUnit::Physical(Unit::Day))],
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
         let (outcome, display) = physical_result(&panel, 0);
@@ -2107,7 +1711,7 @@ mod tests {
         assert_eq!(outcome.approximations, vec![Approximation::ThirtyDayMonth]);
         assert!(display.contains("approx."));
 
-        panel.input = "not a number".into();
+        panel.draft.input = "not a number".into();
         let failed = panel.compute_results();
         assert!(matches!(
             &failed[0].value,
@@ -2125,10 +1729,13 @@ mod tests {
             ("1", Category::Data, Unit::Megabit, Unit::Bit),
         ] {
             let panel = ConvertPanel {
-                input: input.to_owned(),
-                category: PanelCategory::Physical(category),
-                from: Some(PanelUnit::Physical(from)),
-                targets: vec![Some(PanelUnit::Physical(to))],
+                draft: super::ConversionDraft {
+                    input: input.to_owned(),
+                    category: PanelCategory::Physical(category),
+                    from: Some(PanelUnit::Physical(from)),
+                    targets: vec![Some(PanelUnit::Physical(to))],
+                    ..Default::default()
+                },
                 ..ConvertPanel::default()
             };
             let (outcome, _) = physical_result(&panel, 0);
@@ -2142,9 +1749,12 @@ mod tests {
     #[test]
     fn fixed_and_scientific_precision_change_display_without_changing_value() {
         let mut panel = ConvertPanel {
-            input: "1".into(),
-            from: Some(PanelUnit::Physical(Unit::Kilometer)),
-            targets: vec![Some(PanelUnit::Physical(Unit::Mile))],
+            draft: super::ConversionDraft {
+                input: "1".into(),
+                from: Some(PanelUnit::Physical(Unit::Kilometer)),
+                targets: vec![Some(PanelUnit::Physical(Unit::Mile))],
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
         let (smart, smart_display) = physical_result(&panel, 0);
@@ -2168,7 +1778,7 @@ mod tests {
         let path = root.path().join("converter_preferences.json");
         let mut panel = ConvertPanel::with_data_root(&root);
         assert!(!path.exists());
-        panel.input = "secret calculation input".into();
+        panel.draft.input = "secret calculation input".into();
         panel.preferences.current.favorites = vec![
             PanelUnit::Physical(Unit::Kilometer),
             PanelUnit::Base(BaseUnit::Binary),
@@ -2197,18 +1807,21 @@ mod tests {
                 PanelUnit::Base(BaseUnit::Binary)
             ]
         );
-        assert!(reopened.input.is_empty());
+        assert!(reopened.draft.input.is_empty());
     }
 
     #[test]
     fn constrained_window_keeps_value_copy_and_preference_controls_reachable() {
         let mut panel = ConvertPanel {
-            input: "1".into(),
-            from: Some(PanelUnit::Physical(Unit::Meter)),
-            targets: vec![
-                Some(PanelUnit::Physical(Unit::Kilometer)),
-                Some(PanelUnit::Physical(Unit::Foot)),
-            ],
+            draft: super::ConversionDraft {
+                input: "1".into(),
+                from: Some(PanelUnit::Physical(Unit::Meter)),
+                targets: vec![
+                    Some(PanelUnit::Physical(Unit::Kilometer)),
+                    Some(PanelUnit::Physical(Unit::Foot)),
+                ],
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
         panel.open();
@@ -2307,16 +1920,19 @@ mod tests {
     #[test]
     fn narrow_layout_contains_controls_and_tab_reveals_nested_copy_and_save() {
         let mut panel = ConvertPanel {
-            input: "1".into(),
-            from: Some(PanelUnit::Physical(Unit::Meter)),
-            targets: vec![
-                Some(PanelUnit::Physical(Unit::Kilometer)),
-                Some(PanelUnit::Physical(Unit::Centimeter)),
-                Some(PanelUnit::Physical(Unit::Millimeter)),
-                Some(PanelUnit::Physical(Unit::Foot)),
-                Some(PanelUnit::Physical(Unit::Inch)),
-                Some(PanelUnit::Physical(Unit::Mile)),
-            ],
+            draft: super::ConversionDraft {
+                input: "1".into(),
+                from: Some(PanelUnit::Physical(Unit::Meter)),
+                targets: vec![
+                    Some(PanelUnit::Physical(Unit::Kilometer)),
+                    Some(PanelUnit::Physical(Unit::Centimeter)),
+                    Some(PanelUnit::Physical(Unit::Millimeter)),
+                    Some(PanelUnit::Physical(Unit::Foot)),
+                    Some(PanelUnit::Physical(Unit::Inch)),
+                    Some(PanelUnit::Physical(Unit::Mile)),
+                ],
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
         panel.open();
@@ -2431,9 +2047,12 @@ mod tests {
     #[test]
     fn add_target_enter_keeps_focus_on_the_same_control_after_layout_changes() {
         let mut panel = ConvertPanel {
-            input: "1".into(),
-            from: Some(PanelUnit::Physical(Unit::Meter)),
-            targets: vec![Some(PanelUnit::Physical(Unit::Kilometer))],
+            draft: super::ConversionDraft {
+                input: "1".into(),
+                from: Some(PanelUnit::Physical(Unit::Meter)),
+                targets: vec![Some(PanelUnit::Physical(Unit::Kilometer))],
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
         panel.open();
@@ -2448,12 +2067,12 @@ mod tests {
             .expect("Add target is registered with a stable response ID");
         ctx.memory_mut(|memory| memory.request_focus(add_target_id));
         assert!(ctx.memory(|memory| memory.has_focus(add_target_id)));
-        let previous_target_count = panel.targets.len();
+        let previous_target_count = panel.draft.targets.len();
 
         frame(&mut panel, &ctx, size, vec![key(egui::Key::Enter, true)]);
         frame(&mut panel, &ctx, size, vec![key(egui::Key::Enter, false)]);
 
-        assert_eq!(panel.targets.len(), previous_target_count + 1);
+        assert_eq!(panel.draft.targets.len(), previous_target_count + 1);
         assert_eq!(panel.test_add_target_id, Some(add_target_id));
         assert!(ctx.memory(|memory| memory.has_focus(add_target_id)));
     }
@@ -2461,12 +2080,15 @@ mod tests {
     #[test]
     fn removing_a_target_transfers_focus_to_the_surviving_add_control() {
         let mut panel = ConvertPanel {
-            input: "1".into(),
-            from: Some(PanelUnit::Physical(Unit::Meter)),
-            targets: vec![
-                Some(PanelUnit::Physical(Unit::Kilometer)),
-                Some(PanelUnit::Physical(Unit::Foot)),
-            ],
+            draft: super::ConversionDraft {
+                input: "1".into(),
+                from: Some(PanelUnit::Physical(Unit::Meter)),
+                targets: vec![
+                    Some(PanelUnit::Physical(Unit::Kilometer)),
+                    Some(PanelUnit::Physical(Unit::Foot)),
+                ],
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
         panel.open();
@@ -2486,7 +2108,7 @@ mod tests {
 
         click(&mut panel, &ctx, size, remove.center());
 
-        assert_eq!(panel.targets.len(), 1);
+        assert_eq!(panel.draft.targets.len(), 1);
         assert_eq!(panel.test_add_target_id, Some(add_target_id));
         assert!(ctx.memory(|memory| memory.has_focus(add_target_id)));
     }
@@ -2494,9 +2116,12 @@ mod tests {
     #[test]
     fn copy_effect_contains_the_displayed_target_unit_and_discarded_save_has_no_file_effect() {
         let mut panel = ConvertPanel {
-            input: "1".into(),
-            from: Some(PanelUnit::Physical(Unit::Meter)),
-            targets: vec![Some(PanelUnit::Physical(Unit::Kilometer))],
+            draft: super::ConversionDraft {
+                input: "1".into(),
+                from: Some(PanelUnit::Physical(Unit::Meter)),
+                targets: vec![Some(PanelUnit::Physical(Unit::Kilometer))],
+                ..Default::default()
+            },
             ..ConvertPanel::default()
         };
         panel.open();

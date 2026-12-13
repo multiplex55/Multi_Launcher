@@ -32,6 +32,7 @@ pub mod color;
 pub mod color_pick;
 pub mod commands;
 pub mod common;
+pub mod convert_panel;
 pub mod completion;
 pub mod snippet_prompt;
 pub mod coordinate_tool;

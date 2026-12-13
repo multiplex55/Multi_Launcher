@@ -4175,3 +4175,7 @@ Luna Max restored both installed providers, with independent Sol Low review and 
 ## P3.04 attached Mermaid Viewer
 
 Astra Medium delivered the checked child lifecycle and shared retained preview. Sol Low reviewed the mount and prompt boundaries. Eight targeted launcher cases and paired Windows replay passed. Keep native Viewer hosting, Visual observation and remaining geometry and canvas criteria open. Continue the G16 interactive Convert Panel against the stock physical and signed Base reference. [Validation](VALIDATION_LOG.md#p304-attached-mermaid-viewer-and-retained-child-lifecycle) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.05 retained Convert Panel
+
+Shared physical and Base conversion passed 25 library cases. Checked GPUI Search, display preferences and menu delivery passed five launcher cases. Paired Windows confirmed the corrected unit menus, conversion outputs, error recovery and retained warm reopen. Continue G16 DropCalc probability Search. Data & Recovery belongs to G06 and its registered provider has no conversion command. [Validation](VALIDATION_LOG.md#p305-attached-convert-panel-with-shared-physical-and-base-draft) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

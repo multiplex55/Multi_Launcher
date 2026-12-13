@@ -10,21 +10,21 @@ use std::path::PathBuf;
 const PREFERENCES_FILE: &str = "converter_preferences.json";
 const PREFERENCES_FORMAT_VERSION: u32 = 1;
 const MAX_PREFERENCES_BYTES: usize = 16 * 1024;
-pub(super) const MAX_FAVORITES: usize = 32;
-pub(super) const MAX_DECIMAL_PLACES: u8 = 12;
+pub(crate) const MAX_FAVORITES: usize = 32;
+pub(crate) const MAX_DECIMAL_PLACES: u8 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum NumberFormat {
+pub enum NumberFormat {
     Smart,
     Fixed,
     Scientific,
 }
 
 impl NumberFormat {
-    pub(super) const ALL: &'static [Self] = &[Self::Smart, Self::Fixed, Self::Scientific];
+    pub(crate) const ALL: &'static [Self] = &[Self::Smart, Self::Fixed, Self::Scientific];
 
-    pub(super) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Smart => "Smart",
             Self::Fixed => "Fixed",
@@ -34,10 +34,10 @@ impl NumberFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DisplayPreferences {
-    pub(super) favorites: Vec<PanelUnit>,
-    pub(super) number_format: NumberFormat,
-    pub(super) decimal_places: u8,
+pub struct DisplayPreferences {
+    pub favorites: Vec<PanelUnit>,
+    pub number_format: NumberFormat,
+    pub decimal_places: u8,
 }
 
 impl Default for DisplayPreferences {
@@ -66,12 +66,12 @@ enum StoredFavorite {
     Base { radix: u8 },
 }
 
-pub(super) struct PreferencesStore {
+pub(crate) struct PreferencesStore {
     path: PathBuf,
 }
 
 impl PreferencesStore {
-    pub(super) fn new(root: &AppDataRoot) -> Self {
+    pub(crate) fn new(root: &AppDataRoot) -> Self {
         Self {
             path: root.path().join(PREFERENCES_FILE),
         }
@@ -81,7 +81,7 @@ impl PreferencesStore {
         Self { path: path.into() }
     }
 
-    pub(super) fn load(&self) -> Result<(DisplayPreferences, Option<Vec<u8>>), String> {
+    pub(crate) fn load(&self) -> Result<(DisplayPreferences, Option<Vec<u8>>), String> {
         let Some(bytes) = self.read_snapshot()? else {
             return Ok((DisplayPreferences::default(), None));
         };
@@ -144,7 +144,7 @@ impl PreferencesStore {
         Ok(Some(bytes))
     }
 
-    pub(super) fn save(
+    pub(crate) fn save(
         &self,
         preferences: &DisplayPreferences,
         expected_snapshot: Option<&[u8]>,
@@ -284,17 +284,17 @@ fn validate_preferences(preferences: &DisplayPreferences) -> Result<(), String> 
 }
 
 #[derive(Default)]
-pub(super) struct PreferencesState {
+pub struct PreferencesState {
     store: Option<PreferencesStore>,
-    pub(super) current: DisplayPreferences,
+    pub current: DisplayPreferences,
     saved: DisplayPreferences,
     baseline: Option<Vec<u8>>,
-    pub(super) load_error: Option<String>,
-    pub(super) feedback: Option<String>,
+    pub load_error: Option<String>,
+    pub(crate) feedback: Option<String>,
 }
 
 impl PreferencesState {
-    pub(super) fn with_data_root(root: &AppDataRoot) -> Self {
+    pub fn with_data_root(root: &AppDataRoot) -> Self {
         Self::with_store(PreferencesStore::new(root))
     }
 
@@ -313,11 +313,11 @@ impl PreferencesState {
         }
     }
 
-    pub(super) fn has_unsaved_changes(&self) -> bool {
+    pub(crate) fn has_unsaved_changes(&self) -> bool {
         self.current != self.saved
     }
 
-    pub(super) fn save_explicitly(&mut self) {
+    pub(crate) fn save_explicitly(&mut self) {
         if let Some(error) = self.load_error.as_deref() {
             self.feedback = Some(format!(
                 "Cannot save Converter preferences because they could not be loaded: {error}"
@@ -347,7 +347,7 @@ mod tests {
         DisplayPreferences, MAX_DECIMAL_PLACES, MAX_FAVORITES, NumberFormat, PreferencesState,
         PreferencesStore,
     };
-    use crate::gui::convert_panel::{BaseUnit, PanelUnit};
+    use crate::convert_panel::{BaseUnit, PanelUnit};
     use crate::unit_conversion::Unit;
 
     #[test]
