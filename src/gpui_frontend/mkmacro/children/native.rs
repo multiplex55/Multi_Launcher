@@ -114,6 +114,21 @@ pub(super) struct Transfer {
     )>,
 }
 
+fn transfer_mounts_current(
+    ticket: Option<u64>,
+    source: &utility_mount::MountReceipt,
+    issued: &utility_mount::MountReceipt,
+    destination: &utility_mount::MountReceipt,
+    current: &utility_mount::MountReceipt,
+) -> bool {
+    issued.matches(source)
+        && ticket == Some(source.generation())
+        && source.owner_identity() == destination.owner_identity()
+        && !source.matches(destination)
+        && current.matches(destination)
+        && destination.is_current()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TextareaRole {
     ActionText,
@@ -196,11 +211,9 @@ impl Pane {
         destination: &utility_mount::MountReceipt,
         window: &Window,
     ) -> bool {
-        self.transfer
-            .as_ref()
-            .is_some_and(|t| t.source.matches(source) && ticket == Some(source.generation()))
-            && self.mount.matches(destination)
-            && destination.is_current()
+        self.transfer.as_ref().is_some_and(|transfer| {
+            transfer_mounts_current(ticket, source, &transfer.source, destination, &self.mount)
+        })
             && self.host.window_id() == window.window_handle().window_id()
     }
 
@@ -293,7 +306,9 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if !self.replaces_current(ticket, source, destination, window) {
+        if !self.replaces_current(ticket, source, destination, window)
+            || (self.review.is_some() && !self.scope_current(cx))
+        {
             return Err("The macro companion destination changed.".into());
         }
         let (prepared_for, fields, textareas) = self
@@ -457,7 +472,10 @@ impl Pane {
             manager.open
                 && !manager.close_prompt
                 && !manager.fenced()
-                && self.action_scope(manager)
+                && match &self.review {
+                    Some(review) => review.scope_current(manager, cx),
+                    None => self.action_scope(manager),
+                }
         })
     }
 
@@ -573,7 +591,10 @@ impl Pane {
     }
 
     pub(super) fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.in_host(window) || !self.interactive(cx) {
+        if !self.in_host(window) || !self.interactive(cx)
+            || (self.review.is_some() && (self.composing_review_text(cx)
+                || window.has_active_dialog(cx) || window.has_active_prompt()))
+        {
             return;
         }
         let root = self.root.clone();
@@ -616,6 +637,29 @@ impl Pane {
             });
         });
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{transfer_mounts_current, utility_mount::MountOwner};
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_review_editor_transfer_accepts_only_exact_destination_and_restored_source() {
+        let owner = MountOwner::default();
+        let source = owner.attach();
+        let ticket = Some(source.generation());
+        let destination = owner.attach();
+        assert!(transfer_mounts_current(ticket, &source, &source, &destination, &destination));
+        let foreign = MountOwner::default().attach();
+        assert!(!transfer_mounts_current(ticket, &source, &foreign, &destination, &destination));
+        assert!(!transfer_mounts_current(ticket, &source, &source, &foreign, &foreign));
+        assert!(!transfer_mounts_current(None, &source, &source, &destination, &destination));
+        // A failed Dock rebinds the original host under a fresh receipt.
+        let restored = owner.attach();
+        assert!(!transfer_mounts_current(ticket, &source, &source, &destination, &destination));
+        assert!(!transfer_mounts_current(ticket, &source, &source, &destination, &restored));
+        assert!(transfer_mounts_current(ticket, &source, &source, &restored, &restored));
     }
 }
 
@@ -697,6 +741,11 @@ impl RootWindow {
         pane: &Entity<Pane>,
         cx: &mut Context<Self>,
     ) {
+        let review = pane.read(cx).review.clone();
+        if let Some(review) = review {
+            review.native_closed(pane.entity_id(), cx);
+            return;
+        }
         let Some(manager) = self.mkmacro.clone() else {
             return;
         };

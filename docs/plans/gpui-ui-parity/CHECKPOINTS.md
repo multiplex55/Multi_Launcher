@@ -3963,3 +3963,8 @@ The exact Favorite Search receipt now forwards saved literal HTTP and HTTPS URLs
 ## P1.06 Window Search Action Sheet Close
 
 The GPUI Universal Action Sheet now admits the registry Close Window action for the exact selected Window Search row. Confirmation checks the published identity and title, Search generation, and a one-use focus lease. Cancel and revoked leases cannot post a close. The secondary result retains the query and skips History and usage. Astra Medium implemented the route. Sol Low review caught a focus-loss race and cleared the correction. Locked Nextest `b5a87152-d014-4d1e-b5c2-6439341f53fb` passed 34 focused cases. [Paired replay](VALIDATION_LOG.md#p106-paired-window-search-action-sheet-close).
+
+
+## G19 Review Action Editor rehost
+
+The Review-owned editor uses the ordinary checked Action Editor workspace lane, with separate proposal ownership. The retained editor matches the target offer and fields across Dock and Pop Out and ignores stale mount callbacks. The shared lane excludes overlapping Manager and Review editors. Astra Medium implemented the transfer and Sol Low reviewed the mount, rollback and commit paths. Locked Nextest `1cdc54ec-a6f9-4a09-83d3-d39b815d91c2` passed all 10 scoped cases. [Paired replay](VALIDATION_LOG.md#g19-paired-review-action-editor-rehost).

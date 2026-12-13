@@ -3078,3 +3078,10 @@ The same locked 1516 × 937 Windows launcher (SHA-256 `3E5045347AB65C76F19D1D26A
 The locked stable launcher (SHA-256 `2BB57C3855B1AB26459FF4D1A89970C3C972C24681663A1A8C618B2D322AB6E8`) ran both 1516 × 937 Windows modes with matching disposable settings. Each mode used two windows in one fixture process (fixture SHA-256 `1431166AE119A1B2B9161286B73D52EB736662855CBE6E0B44567886ABD3A003`). From `win P106 Sheet Beta`, Down and Ctrl+Enter opened the sheet for the exact Beta Switch row. Close Window displayed the destructive confirmation, including the click source and irreversible-action warning. Cancel left both fixture HWNDs alive. Confirm after reopening retired only Beta and retained `win P106 Sheet Beta`. Both modes left History absent and usage empty. GPUI also retired the Alpha confirmation when focus left for the owned Alpha window. Returning to Search preserved the query and Alpha stayed live. Both launchers and fixture processes retired.
 
 [Paired captures](evidence/visual/window-search/README.md#checked-action-sheet-close).
+
+
+## G19 Paired Review Action Editor rehost
+
+Both Windows frontends ran the same locked launcher (SHA-256 `F0BE81D126BCBD32060C91A78D6779C12DC254E1B5F48CAFCA01A2DF83D5849C`) at 1516 × 937 with the guarded three-Delay proposal. The native Action Editor changed the middle Delay from 2200 to 1666 ms. Dock moved the editor into its own 640 × 720 frame on the original root while the native Review and Manager survived. Pop Out retained 1666 ms. GPUI also docked Review independently, reopened the remembered native child and docked the child above Review. The attached editor title Close discarded a separate 1333 ms draft and retained the 1666 ms proposal. Both editor Apply and subsequent Review Apply left the original store at `B73BBBCEDB0D12105F9E76B4C32A515C2CE6957F171A3747B80CD2F8574520CB`. Explicit Manager Save produced byte-identical stores at `C2C3D9B167BEB1D660B06A34031111BF8F26EA94BABE02B719900A42FEE6594F`. Both disposable launchers retired.
+
+[Paired captures](evidence/visual/mkmacro/README.md#review-action-editor-rehost).

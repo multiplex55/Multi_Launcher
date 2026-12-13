@@ -657,3 +657,12 @@ The follow-up shows [complete compact Options labels](g19-options-gpui-collapsed
 ## Recorder shortcut conflict
 
 The stock [reference](g19-shortcuts-egui-conflict-reference.jpg) established the duplicate-binding authoring path. The [same-artifact stock](g19-shortcuts-egui-conflict.jpg) and [GPUI](g19-shortcuts-gpui-conflict.jpg) captures show the saved duplicate F9 and Clear action. Both frontends saved the same bytes after Clear and after authoring distinct bindings. [Replay receipt](../../../VALIDATION_LOG.md#mkmacro-recorder-shortcut-paired-authoring)
+
+
+## Review Action Editor rehost
+
+Both Windows frontends ran the same locked launcher (SHA-256 `F0BE81D126BCBD32060C91A78D6779C12DC254E1B5F48CAFCA01A2DF83D5849C`) at 1516 × 937 with the guarded three-Delay proposal. The native Action Editor changed the middle Delay from 2200 to 1666 ms. Dock moved the editor into its own 640 × 720 frame on the original root while the native Review and Manager survived. Pop Out retained 1666 ms. GPUI also docked Review independently, reopened the remembered native child and docked the child above Review. The attached editor title Close discarded a separate 1333 ms draft and retained the 1666 ms proposal. Both editor Apply and subsequent Review Apply left the original store at `B73BBBCEDB0D12105F9E76B4C32A515C2CE6957F171A3747B80CD2F8574520CB`. Explicit Manager Save produced byte-identical stores at `C2C3D9B167BEB1D660B06A34031111BF8F26EA94BABE02B719900A42FEE6594F`. Both disposable launchers retired.
+
+GPUI retained the marked Duration field through the rehosts. Its attached frame sits lower in the root than stock, the title chrome differs, and Accent and On error still use different controls. Failed-transfer recovery is covered by the scoped tests. Native failure injection and exact caret replay remain open.
+
+[Stock Dock](g19-review-rehost-egui-docked.jpg) · [GPUI Dock](g19-review-rehost-gpui-docked.jpg) · [Stock Pop Out](g19-review-rehost-egui-native.jpg) · [GPUI Pop Out](g19-review-rehost-gpui-native.jpg) · [GPUI stacked with Review](g19-review-rehost-gpui-stacked.jpg)

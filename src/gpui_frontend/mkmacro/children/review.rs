@@ -1,8 +1,10 @@
-//! A Review-owned native instance of the ordinary retained action form.
+//! A Review-owned instance of the ordinary retained action form and host.
 use super::*;
 use multi_launcher::mkmacro::{RecordingReviewSession, RecordingReviewView, ReviewStepId};
 use recording_review::Pane as Review;
-use utility_mount::{MountOwner, MountReceipt};
+use utility_mount::MountReceipt;
+#[cfg(test)]
+use utility_mount::MountOwner;
 
 #[derive(Clone)]
 pub(in crate::gpui_frontend::mkmacro) struct Offer {
@@ -53,6 +55,7 @@ impl Offer {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Link {
     parent: WeakEntity<Review>,
     offer: Rc<Offer>,
@@ -62,20 +65,36 @@ pub(super) struct Link {
 pub(in crate::gpui_frontend::mkmacro) struct Host {
     offer: Rc<Offer>,
     child: Entity<Pane>,
-    owner: MountOwner,
-    mount: MountReceipt,
-    window: AnyWindowHandle,
-    native: NativeWindow,
     parent_window: AnyWindowHandle,
     parent_native: NativeWindow,
-    closed: Subscription,
 }
 
 impl Link {
     pub(super) fn live(&self, pane: &Pane) -> bool {
-        pane.mount.is_current() && self.offer.parent_mount.is_current()
+        !pane.rehosting && pane.mount.is_current() && self.offer.parent_mount.is_current()
             && pane.receipt == (Receipt::Review { epoch: self.offer.epoch, step: self.offer.id })
             && self.parent.upgrade().is_some() && !self.admission.is_fenced()
+    }
+
+    pub(super) fn scope_current(&self, manager: &Manager, cx: &App) -> bool {
+        let Some(parent) = self.parent.upgrade() else { return false; };
+        let review = parent.read(cx);
+        manager.recording_review_owner_current(parent.entity_id(), self.offer.epoch)
+            && manager.action_editor.is_none()
+            && review.open() && !review.rehosting()
+            && review.editor.as_ref().is_some_and(|host| Rc::ptr_eq(&host.offer, &self.offer))
+            && review.session.as_ref().is_some_and(|session| self.offer.current(session, &review.mount))
+    }
+
+    pub(super) fn native_closed(&self, child: EntityId, cx: &mut App) {
+        let _ = self.parent.update(cx, |review, cx| {
+            if review.editor.as_ref().is_some_and(|host| {
+                Rc::ptr_eq(&host.offer, &self.offer) && host.child.entity_id() == child
+            }) && let Some(host) = review.editor.take() {
+                host.child.read(cx).owner.retire();
+                cx.notify();
+            }
+        });
     }
 
     pub(super) fn deliver(&self, pane: &Pane, action: Action, window: &mut Window, cx: &mut Context<Pane>) {
@@ -86,15 +105,17 @@ impl Link {
         window.defer(cx, move |window, app| {
             let _ = parent.update(app, |review, cx| {
                 let Some(host) = review.editor.as_ref() else { return; };
-                if !host.owns(&offer, child, &mount) || host.window != window.window_handle()
-                    || checked_native_window(window) != Ok(Some(host.native))
-                    || !native_window_is_valid(host.native) || !review.open() || review.rehosting()
+                let pane = host.child.read(cx);
+                let Some(native) = pane.native_host else { return; };
+                if !host.owns(&offer, child, &mount, pane) || !pane.in_host(window)
+                    || checked_native_window(window) != Ok(Some(native))
+                    || !native_window_is_valid(native) || !review.open() || review.rehosting()
                     || !review.mount.matches(&offer.parent_mount) || review.host != host.parent_window
                     || review.session_epoch() != Some(offer.epoch)
                 {
                     return;
                 }
-                let foreground = current_foreground_identity() == Some(host.native.identity);
+                let foreground = current_foreground_identity() == Some(native.identity);
                 match action {
                     Action::Close => {}
                     Action::Apply(action, common, settings, None) => {
@@ -118,23 +139,22 @@ impl Link {
                     _ => return,
                 }
                 let Some(host) = review.editor.take() else { return; };
-                host.owner.retire();
-                drop(host.closed);
                 if foreground && native_window_is_valid(host.parent_native) {
                     // Only hand focus back from this exact editor. Never reveal a
                     // hidden parent or steal activation after a foreground change.
                     if native_window_is_visible(host.parent_native).unwrap_or(false)
-                        && current_foreground_identity() == Some(host.native.identity)
+                        && current_foreground_identity() == Some(native.identity)
+                        && native != host.parent_native
                     {
                         let _ = activate_native_window(host.parent_native);
                     }
                 }
-                window.remove_window();
                 review.set_error(None);
                 cx.notify();
                 let parent = cx.weak_entity();
                 let parent_window = host.parent_window;
                 let native = host.parent_native;
+                host.retire(cx);
                 cx.defer(move |app| {
                     let _ = parent_window.update(app, |_, window, app| {
                         let _ = parent.update(app, |review, cx| {
@@ -153,17 +173,28 @@ impl Link {
 }
 
 impl Host {
-    fn owns(&self, offer: &Rc<Offer>, child: EntityId, mount: &MountReceipt) -> bool {
+    fn owns(&self, offer: &Rc<Offer>, child: EntityId, mount: &MountReceipt, pane: &Pane) -> bool {
         Rc::ptr_eq(offer, &self.offer) && self.child.entity_id() == child
-            && mount.is_current() && mount.matches(&self.mount)
+            && delivery_current(mount, &pane.mount, pane.rehosting)
     }
 
+    pub(super) fn child(&self) -> Entity<Pane> { self.child.clone() }
+
     pub(in crate::gpui_frontend::mkmacro) fn retire(self, app: &mut App) {
-        self.owner.retire();
-        drop(self.closed);
-        let host = self.window;
+        let root = self.child.read(app).root.clone();
+        let child = self.child.entity_id();
+        self.child.update(app, |pane, cx| pane.retire(cx));
         app.defer(move |app| {
-            let _ = host.update(app, |_, window, _| window.remove_window());
+            let _ = root.update(app, |root, cx| {
+                let lane = &mut root.mkmacro_children.editor;
+                if lane.popup.is_none() && lane.view.as_ref().is_some_and(|view| {
+                    view.read(cx).pane.entity_id() == child
+                }) {
+                    lane.view = None;
+                    root.floating_workspace.unmount(EDITOR_KEY);
+                }
+                cx.notify();
+            });
         });
     }
 
@@ -179,6 +210,13 @@ impl Host {
             return Err("The selected Review action changed.".into());
         }
         let parent_window = window.window_handle();
+        let launcher = review.root.upgrade().ok_or("The launcher is unavailable.")?;
+        let lane = &launcher.read(cx).mkmacro_children.editor;
+        if lane.popup.is_some() || !lane.retiring.is_empty()
+            || review.manager.upgrade().is_none_or(|manager| manager.read(cx).action_editor.is_some())
+        {
+            return Err("Finish or cancel the existing Action Editor first.".into());
+        }
         let parent_native = checked_native_window(window)?.filter(|native|
             native_window_is_valid(*native) && current_foreground_identity() == Some(native.identity))
             .ok_or("Activate Recording Review before editing an action.")?;
@@ -220,7 +258,6 @@ impl Host {
             });
             child
         }).map_err(|error| format!("Could not open the Action Editor: {error}"))?;
-        let mount = child.read(cx).mount.clone();
         let owner = child.read(cx).owner.clone();
         let prepared = window.update(cx, |_, window, app| {
             let native = checked_native_window(window)?.ok_or("Missing Action Editor window.")?;
@@ -248,29 +285,60 @@ impl Host {
                 return Err(error);
             }
         };
-        let parent = cx.weak_entity();
         let id = window.window_id();
-        let expected = offer.clone();
-        let shown = mount.clone();
         let entity = child.entity_id();
+        let root = review.root.clone();
         let closed = cx.on_window_closed(move |app, closed| {
-            if closed != id || !shown.is_current() { return; }
-            let parent = parent.clone();
-            let expected = expected.clone();
-            let shown = shown.clone();
-            app.defer(move |app| {
-                let _ = parent.update(app, |review, cx| {
-                    if review.editor.as_ref().is_some_and(|host| host.owns(&expected, entity, &shown))
-                        && let Some(host) = review.editor.take()
-                    {
-                        host.owner.retire();
-                        cx.notify();
-                    }
-                });
+            if closed != id { return; }
+            let _ = root.update(app, |root, cx| {
+                let lane = &mut root.mkmacro_children.editor;
+                if lane.popup.as_ref().is_none_or(|popup| popup.window.window_id() != id)
+                    || lane.view.as_ref().is_none_or(|view| {
+                        let view = view.read(cx);
+                        view.pane.entity_id() != entity || view.host.window_id() != id
+                    })
+                {
+                    return;
+                }
+                lane.popup = None;
+                if let Some(view) = lane.view.take() {
+                    let pane = view.read(cx).pane.clone();
+                    root.retire_mkmacro_child(EDITOR_KEY, &pane, cx);
+                }
+                cx.notify();
             });
         });
-        Ok(Self { offer, child, owner, mount, window, native, parent_window, parent_native, closed })
+        launcher.update(cx, |root, cx| {
+            let lane = &mut root.mkmacro_children.editor;
+            lane.view = Some(cx.new(|cx| NativeChild::<true>::new(child.clone(), review.admission.clone(), cx)));
+            lane.popup = Some(utility_mount::UtilityPopup {
+                window, native: Some(native), _subscription: closed, geometry: None,
+            });
+            cx.notify();
+        });
+        let prefers_dock = UtilityToolKey::parse(NativeChild::<true>::TOOL).ok().is_some_and(|key| {
+            launcher.read(cx).utility_presentations.preference(key) == Some(RememberedPresentation::Docked)
+        });
+        if prefers_dock {
+            // The native origin stays available if the launcher cannot be revealed.
+            let weak = child.downgrade();
+            let shown = child.read(cx).mount.clone();
+            cx.defer(move |app| {
+                let _ = window.update(app, |_, window, app| {
+                    let _ = weak.update(app, |pane, cx| {
+                        if pane.popout && pane.mount.matches(&shown) {
+                            pane.request_rehost(window, cx);
+                        }
+                    });
+                });
+            });
+        }
+        Ok(Self { offer, child, parent_window, parent_native })
     }
+}
+
+fn delivery_current(shown: &MountReceipt, current: &MountReceipt, moving: bool) -> bool {
+    !moving && shown.is_current() && shown.matches(current)
 }
 
 #[cfg(test)]
@@ -322,6 +390,36 @@ mod tests {
         assert!(review.assign_epoch(epoch));
         review.select(ReviewStepId(2), false, false);
         review
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_review_editor_rehost_rejects_stale_apply_and_close_and_preserves_one_proposal() {
+        let mut review = session(1);
+        let parent = MountOwner::default().attach();
+        let offer = Offer::capture(&review, parent.clone()).unwrap();
+        let child = MountOwner::default();
+        let original = child.attach();
+        let docked = child.attach();
+        assert!(!delivery_current(&original, &docked, false));
+        assert!(!delivery_current(&docked, &docked, true));
+        assert!(delivery_current(&docked, &docked, false));
+        let popped = child.attach();
+        assert!(!delivery_current(&docked, &popped, false));
+        assert!(offer.current(&review, &parent));
+        let before = review.proposed_steps().to_vec();
+        let action = MkAction::Delay(MkDelayPayload { fixed_ms: 1666, ..Default::default() });
+        let apply = |review: &mut RecordingReviewSession| offer.apply(
+            review, &parent, action.clone(), step_fields::Common::read(&offer.original),
+            action_draft::StepSettings::from_step(&offer.original),
+        );
+        assert!(delivery_current(&popped, &popped, false));
+        apply(&mut review).unwrap();
+        child.retire();
+        assert!(!delivery_current(&popped, &popped, false));
+        assert!(apply(&mut review).is_err());
+        let mut expected = before;
+        expected[1].action = action;
+        assert_eq!(review.proposed_steps(), expected);
     }
 
     #[::core::prelude::v1::test]

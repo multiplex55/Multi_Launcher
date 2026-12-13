@@ -884,6 +884,11 @@ impl HostedUtility for super::mkmacro::children::NativeChild<$editor> {
     fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> { self.pane.update(cx, |pane, cx| pane.restore_transfer(ticket, source, destination, window, cx).map(|()| true)) }
     fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) { self.pending_cancel = Some((ticket, source.clone())); }
     fn close_blocked(&self, cx: &App) -> bool { !self.pane.read(cx).scope_current(cx) }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        // A failed Dock restores this same HWND with a fresh mount receipt.
+        Self::popup(root).is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+            && Self::workspace(root).is_some_and(|view| view.read(cx).mounted(id, true))
+    }
     fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool {
         self.pane.update(cx, |pane, cx| pane.defer_native_close(id, cx));
         false

@@ -1657,6 +1657,11 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.recording_review.as_ref().is_some_and(|review| review.read(cx).editor.is_some()) {
+            self.status = Some("Finish or cancel the Recording Review Action Editor first.".into());
+            cx.notify();
+            return;
+        }
         let Some(item) = self.selected() else { return; };
         let macro_id = item.id;
         let Some(payload) = action_draft::Payload::from_action(payload) else {

@@ -2018,18 +2018,24 @@ impl Pane {
     #[inline(never)]
     fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
         let disabled = !self.interactive(cx);
+        let shown = self.mount.clone();
         let compact = self.compact_block_form();
         let mut footer = div().flex().gap_2().p_2()
             .when(compact, |footer| footer.gap_1().pt(px(6.)).pb(px(13.)).border_t_1()
                 .border_color(appearance::to_hsla(appearance::current(cx).palette.control_border)));
         if self.editor.is_some() {
+            let shown = shown.clone();
             footer = footer.child(
                 Button::new("mkmacro-delay-apply")
                     .label("Apply")
                     .when(compact, |button| button.small().h(px(28.)))
                     .disabled(disabled)
                     .tab_stop(true)
-                    .on_click(cx.listener(|pane, _, window, cx| pane.apply(window, cx))),
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        if pane.mount.matches(&shown) && pane.in_host(window) && pane.interactive(cx) {
+                            pane.apply(window, cx);
+                        }
+                    })),
             );
         }
         footer
@@ -2044,7 +2050,11 @@ impl Pane {
                     .tab_stop(true)
                     .disabled(disabled)
                     .on_click(
-                        cx.listener(|pane, _, window, cx| pane.deliver(Action::Close, window, cx)),
+                        cx.listener(move |pane, _, window, cx| {
+                            if pane.mount.matches(&shown) {
+                                pane.deliver(Action::Close, window, cx);
+                            }
+                        }),
                     ),
             )
             .into_any_element()
@@ -2146,7 +2156,9 @@ impl RootWindow {
         }
         match key {
             CATALOG_KEY => manager.catalog.clone(),
-            EDITOR_KEY => manager.action_editor.clone(),
+            EDITOR_KEY => manager.action_editor.clone().or_else(|| {
+                manager.recording_review.as_ref()?.read(cx).editor.as_ref().map(review::Host::child)
+            }),
             _ => None,
         }
     }
@@ -2211,15 +2223,19 @@ impl RootWindow {
                     let catalog = catalog.read(cx);
                     catalog.popout && catalog.open()
                 });
-            let position = base.map(|base| {
-                if key == CATALOG_KEY || catalog_is_native {
-                    let (_, _, size) = dimensions(key);
-                    floating_workspace::adjacent_right_position(base, size, available, 16.)
-                        .unwrap_or(((available.width - size.width).max(0.), base.y))
-                } else {
-                    (base.x, base.y + 169.)
-                }
-            });
+            let position = if view.read(cx).review.is_some() {
+                Some((16., 16.))
+            } else {
+                base.map(|base| {
+                    if key == CATALOG_KEY || catalog_is_native {
+                        let (_, _, size) = dimensions(key);
+                        floating_workspace::adjacent_right_position(base, size, available, 16.)
+                            .unwrap_or(((available.width - size.width).max(0.), base.y))
+                    } else {
+                        (base.x, base.y + 169.)
+                    }
+                })
+            };
             self.floating_workspace
                 .mount_at_initial_position(key, mount, position);
             let tool = if key == EDITOR_KEY {
@@ -2374,6 +2390,7 @@ impl Frame {
     #[inline(never)]
     fn title(&self, cx: &mut Context<RootWindow>) -> AnyElement {
         let view = self.view.downgrade();
+        let mount = self.mount;
         let title = self.view.read(cx).title();
         let active = self.view.read(cx).interactive(cx);
         let drag = div()
@@ -2407,7 +2424,11 @@ impl Frame {
                     .tab_stop(active)
                     .disabled(!active)
                     .on_click(cx.listener(move |_, _, window, cx| {
-                        let _ = view.update(cx, |pane, cx| pane.deliver(Action::Close, window, cx));
+                        let _ = view.update(cx, |pane, cx| {
+                            if pane.mount_id() == Some(mount) {
+                                pane.deliver(Action::Close, window, cx);
+                            }
+                        });
                     })),
             )
             .into_any_element()
@@ -2526,8 +2547,8 @@ impl Frame {
 impl Pane {
     #[inline(never)]
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.review.is_some() { return Empty.into_any_element(); }
         let enabled = self.interactive(cx);
+        let shown = self.mount.clone();
         let rehost_bounds = self.rehost_button_bounds.clone();
         div()
             .flex()
@@ -2545,7 +2566,8 @@ impl Pane {
                             .when(self.compact_block_form(), |button| button.small().h(px(28.)))
                             .tab_stop(enabled)
                             .disabled(!enabled)
-                            .on_click(cx.listener(|pane, _, window, cx| {
+                            .on_click(cx.listener(move |pane, _, window, cx| {
+                                if !pane.mount.matches(&shown) { return; }
                                 pane.request_rehost(window, cx);
                                 if pane.rehosting {
                                     pane.retire_position_picker(cx);
