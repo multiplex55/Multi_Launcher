@@ -63,6 +63,7 @@ pub(super) enum FloatingWindowKey {
     Diff,
     BatchRename,
     SearchReplace,
+    ExplorerTabs,
     UnusedNoteAssets,
     DuplicateFinder,
     #[cfg(windows)]

@@ -30,6 +30,7 @@ mod diff_binary;
 mod diff_view;
 mod batch_rename;
 mod search_replace;
+mod explorer_tabs;
 mod duplicate_finder;
 #[cfg(windows)]
 mod zip_extractor;
@@ -2825,6 +2826,7 @@ struct RootWindow {
     diff_view: Option<Entity<diff_view::DiffView>>,
     batch_rename_view: Option<Entity<batch_rename::BatchRenameView>>,
     search_replace_view: Option<Entity<search_replace::SearchReplaceView>>,
+    explorer_tabs_view: Option<Entity<explorer_tabs::ExplorerTabsView>>,
     unused_note_assets: Option<Entity<unused_note_assets::UnusedAssets>>,
     diff_sequence: u64,
     diff_running: Rc<std::cell::Cell<bool>>,
@@ -3850,6 +3852,7 @@ fn intercept_root_pane_escape(
     let diff = context_stack_has_primary(&event.context_stack, "DiffPane");
     let batch_rename = context_stack_has_primary(&event.context_stack, "BatchRenamePane");
     let search_replace = context_stack_has_primary(&event.context_stack, "SearchReplacePane");
+    let explorer_tabs = context_stack_has_primary(&event.context_stack, "ExplorerTabsPane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
     let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane")
         || context_stack_has_primary(&event.context_stack, "QuickNotesWindow");
@@ -3862,7 +3865,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !explorer_tabs && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4019,6 +4022,9 @@ fn intercept_root_pane_escape(
     if search_replace {
         return root.update(cx, |root, cx| root.handle_search_replace_escape(window, cx, receipt.held));
     }
+    if explorer_tabs {
+        return root.update(cx, |root, cx| root.handle_explorer_tabs_escape(window, cx, receipt.held));
+    }
     if duplicate_finder {
         let view = state.duplicate_finder_view.clone();
         let handled = view.is_some_and(|view| view.update(cx, |view, cx| view.handle_escape(window, cx, receipt.held)));
@@ -4084,6 +4090,7 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "DiffPane")
         && !context_stack_has_primary(context_stack, "BatchRenamePane")
         && !context_stack_has_primary(context_stack, "SearchReplacePane")
+        && !context_stack_has_primary(context_stack, "ExplorerTabsPane")
         && !context_stack_has_primary(context_stack, "ZipExtractorPane")
         && !context_stack_has_primary(context_stack, "QuickNotesPane")
         && !context_stack_has_primary(context_stack, "QuickNotesWindow")
@@ -6151,6 +6158,10 @@ impl RootWindow {
                     let view = view.read(cx);
                     view.open && view.mount == mount
                 }),
+                explorer_tabs::KEY => self.explorer_tabs_view.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    view.open && view.mount == mount
+                }),
                 unused_note_assets::KEY => self.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                     .gesture_settings.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
@@ -6565,6 +6576,7 @@ impl RootWindow {
                 diff_view::KEY => { if let Some(view) = &self.diff_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 batch_rename::KEY => { if let Some(view) = &self.batch_rename_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 search_replace::KEY => { if let Some(view) = &self.search_replace_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+                explorer_tabs::KEY => { if let Some(view) = &self.explorer_tabs_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                     if let Some(view) = &self.gesture_settings {
@@ -6615,6 +6627,7 @@ impl RootWindow {
                 | diff_view::KEY
                 | batch_rename::KEY
                 | search_replace::KEY
+                | explorer_tabs::KEY
                 | unused_note_assets::KEY
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
                 | floating_workspace::FloatingWindowKey::DashboardEditor
@@ -6851,6 +6864,7 @@ impl RootWindow {
             diff_view::KEY => { if let Some(view) = &self.diff_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             batch_rename::KEY => { if let Some(view) = &self.batch_rename_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             search_replace::KEY => { if let Some(view) = &self.search_replace_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+            explorer_tabs::KEY => { if let Some(view) = &self.explorer_tabs_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                 if let Some(view) = &self.gesture_settings {
@@ -7202,6 +7216,14 @@ impl RootWindow {
                     });
                 }
             }
+            explorer_tabs::KEY => {
+                if let Some(view) = &self.explorer_tabs_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.focus(window, cx),
+                        floating_workspace::PointerKind::Resize => view.resize_focus.focus(window, cx),
+                    });
+                }
+            }
             diff_view::KEY => {
                 if let Some(view) = &self.diff_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -7528,6 +7550,11 @@ impl RootWindow {
                 search_replace::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, search_replace::DEFAULT_SIZE),
             )),
+            explorer_tabs::KEY => Some((
+                explorer_tabs::MIN_SIZE,
+                explorer_tabs::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, explorer_tabs::DEFAULT_SIZE),
+            )),
             diff_view::KEY => Some((
                 diff_view::MIN_SIZE,
                 diff_view::MAX_SIZE,
@@ -7700,6 +7727,7 @@ impl RootWindow {
             diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             batch_rename::KEY => self.batch_rename_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             search_replace::KEY => self.search_replace_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            explorer_tabs::KEY => self.explorer_tabs_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             unused_note_assets::KEY => self.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                 .gesture_settings.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
@@ -7893,6 +7921,7 @@ impl RootWindow {
             | diff_view::KEY
             | batch_rename::KEY
             | search_replace::KEY
+            | explorer_tabs::KEY
             | unused_note_assets::KEY
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::DashboardEditor
@@ -8131,6 +8160,11 @@ impl RootWindow {
             }
             Some(search_replace::KEY) => {
                 if let Some(view) = &self.search_replace_view {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }
+            Some(explorer_tabs::KEY) => {
+                if let Some(view) = &self.explorer_tabs_view {
                     view.update(cx, |view, cx| view.focus(window, cx));
                 }
             }
@@ -8879,6 +8913,9 @@ impl RootWindow {
         if self.folder_authoring.busy() { return Err(folder_authoring::WAIT.into()); }
         if self.bookmark_authoring.busy() { return Err(bookmark_authoring::WAIT.into()); }
         if let Some(blocker) = self.app_editor.restart_blocker(cx) {
+            return Err(blocker.to_owned());
+        }
+        if let Some(blocker) = self.explorer_tabs_view.as_ref().and_then(|view| view.read(cx).restart_blocker(cx)) {
             return Err(blocker.to_owned());
         }
         if let Some(blocker) = self.result_favorites.restart_blocker() {
@@ -11285,6 +11322,8 @@ impl RootWindow {
                     batch_rename::provider_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "search_replace" {
                     search_replace::provider_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                } else if provider == "explorer_tabs" {
+                    explorer_tabs::provider_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "duplicate_finder" {
                     duplicate_finder::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "MultiManager" {
@@ -12565,6 +12604,12 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "search_replace") {
             if search_replace::provider_is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 self.open_search_replace_view(window, cx);
+            }
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "explorer_tabs") {
+            if explorer_tabs::provider_is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+                self.open_explorer_tabs_view(window, cx);
             }
             return;
         }
@@ -16794,6 +16839,7 @@ impl Render for RootWindow {
         let mut floating_diff_frame = diff_view::render_frame(self, cx, metrics, palette);
         let mut floating_batch_rename_frame = batch_rename::render_frame(self, cx, metrics, palette);
         let mut floating_search_replace_frame = search_replace::render_frame(self, cx, metrics, palette);
+        let mut floating_explorer_tabs_frame = explorer_tabs::render_frame(self, cx, metrics, palette);
         let mut floating_unused_assets_frame = unused_note_assets::render_frame(self, cx, metrics, palette);
         let floating_gesture_settings_frame =
             gesture_settings::render_current_frame(self, cx, metrics, palette);
@@ -17031,6 +17077,7 @@ impl Render for RootWindow {
                 if root.handle_diff_escape(window, cx, event.is_held)
                     || root.handle_batch_rename_escape(window, cx, event.is_held)
                     || root.handle_search_replace_escape(window, cx, event.is_held)
+                    || root.handle_explorer_tabs_escape(window, cx, event.is_held)
                 {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -17278,6 +17325,7 @@ impl Render for RootWindow {
             || floating_diff_frame.is_some()
             || floating_batch_rename_frame.is_some()
             || floating_search_replace_frame.is_some()
+            || floating_explorer_tabs_frame.is_some()
             || floating_unused_assets_frame.is_some()
             || floating_gesture_settings_frame.is_some()
             || floating_dashboard_editor_frame.is_some()
@@ -17560,6 +17608,8 @@ impl Render for RootWindow {
             } else if key == batch_rename::KEY && let Some(frame) = floating_batch_rename_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == search_replace::KEY && let Some(frame) = floating_search_replace_frame.take() {
+                workspace = workspace.child(frame);
+            } else if key == explorer_tabs::KEY && let Some(frame) = floating_explorer_tabs_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == unused_note_assets::KEY && let Some(frame) = floating_unused_assets_frame.take() {
                 workspace = workspace.child(frame);
@@ -20410,6 +20460,7 @@ pub(crate) fn run_foundation_window(
                 diff_view: None,
                 batch_rename_view: None,
                 search_replace_view: None,
+                explorer_tabs_view: None,
                 unused_note_assets: None,
                 diff_sequence: 0,
                 diff_running: Rc::default(),

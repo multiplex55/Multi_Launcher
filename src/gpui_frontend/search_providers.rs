@@ -631,6 +631,7 @@ pub(super) struct InstalledLauncherProviders {
     diff: super::diff_view::DiffOpener,
     batch_rename: multi_launcher::plugins::batch_rename::BatchRenamePlugin,
     search_replace: multi_launcher::plugins::search_replace::SearchReplacePlugin,
+    explorer_tabs: multi_launcher::plugins::ExplorerTabsManager,
     duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
     #[cfg(windows)]
     zip_extractor: multi_launcher::plugins::zip_extractor::ZipExtractorPlugin,
@@ -846,6 +847,7 @@ impl InstalledLauncherProviders {
             diff: super::diff_view::DiffOpener::default(),
             batch_rename: multi_launcher::plugins::batch_rename::BatchRenamePlugin,
             search_replace: multi_launcher::plugins::search_replace::SearchReplacePlugin,
+            explorer_tabs: multi_launcher::plugins::ExplorerTabsManager,
             duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
             #[cfg(windows)]
             zip_extractor: multi_launcher::plugins::zip_extractor::ZipExtractorPlugin,
@@ -905,6 +907,7 @@ impl InstalledLauncherProviders {
             Some(&self.diff as &dyn multi_launcher::plugin::Plugin),
             Some(&self.batch_rename as &dyn multi_launcher::plugin::Plugin),
             Some(&self.search_replace as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.explorer_tabs as &dyn multi_launcher::plugin::Plugin),
             Some(&self.duplicate_finder as &dyn multi_launcher::plugin::Plugin),
             #[cfg(windows)]
             Some(&self.zip_extractor as &dyn multi_launcher::plugin::Plugin),

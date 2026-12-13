@@ -4071,3 +4071,7 @@ Attached GPUI supports exact root staging, explicit literal Search, separate mat
 ## P2.09 Downloads directory Inspect to Folder Size
 
 The exact current Triage directory can stage Folder Size without scanning through a checked source-to-destination receipt. Focused tests, source review and paired Windows cover attached prefill, native reuse, fresh remembered native prefill and stale refusal. File Inspect and ZIP keep their existing typed routes. [Validation](VALIDATION_LOG.md#p209-downloads-directory-inspect-to-folder-size) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.08 Explorer Tabs saved-list authoring
+
+Attached GPUI authoring uses canonical storage, ordered duplicate paths, stable IDs and checked dirty transitions. Five scoped tests, independent review and paired Windows cover same-store bytes and stock readback. GPUI manager Search is passive and stock saved runs remain separate. Native run, saved-folder picker and broader host acceptance remain open. [Validation](VALIDATION_LOG.md#p208-explorer-tabs-saved-list-authoring) · [Windowing](DAILY_DRIVER_WINDOWING.md)
