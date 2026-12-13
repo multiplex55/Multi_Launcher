@@ -39,3 +39,7 @@ Both frontends used SHA-256 `856648A30697CD340BB711F7831A8588181B77842A22E964DB7
 
 - Stock [Capture choices](egui/p112-detail-egui-menu.jpg) · [Unmatched](egui/p112-detail-egui-unmatched.jpg) · [Expanded text](egui/p112-detail-egui-expanded.jpg) · [Dock](egui/p112-detail-egui-docked.jpg) · [Matched empty](egui/p112-detail-egui-empty.jpg) · [Compact capture controls](egui/p112-detail-egui-compact.jpg)
 - GPUI [Capture choices](gpui/p112-detail-gpui-menu.jpg) · [Unmatched](gpui/p112-detail-gpui-unmatched.jpg) · [Expanded text](gpui/p112-detail-gpui-expanded.jpg) · [Dock](gpui/p112-detail-gpui-docked.jpg) · [Matched empty](gpui/p112-detail-gpui-empty.jpg) · [Compact capture controls](gpui/p112-detail-gpui-compact.jpg) · [Pop Out](gpui/p112-detail-gpui-rehost.jpg)
+
+## Paired long disclosures
+
+Both frontends separately scrolled the same 992-byte, 36-line match and capture to `END_OF_MATCH`, keeping the input editor, selector and navigation footer in place. No clipboard action was invoked. [Stock tails](egui/p112-long-egui-capture-tail.jpg) · [GPUI tails](gpui/p112-long-gpui-capture-tail.jpg)
