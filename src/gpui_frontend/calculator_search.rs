@@ -54,7 +54,7 @@ impl RootWindow {
                 let output = output.admit(current, live.save_on_enter())?;
                 let mut actions = pending.other_rows;
                 actions.splice(pending.insert_at..pending.insert_at, output.rows);
-                root.publish_launcher_provider_results(pending.query, actions, false);
+                root.publish_launcher_provider_results(pending.query, actions, false, cx);
                 root.calculator_search.history = output.history.map(|entries| HistoryReceipt {
                     generation: root.launcher_results.generation,
                     entries,

@@ -190,7 +190,7 @@ impl RootWindow {
                     .is_some_and(|index| index > position)
             })
             .unwrap_or(other.len());
-        self.publish_launcher_provider_results(query.clone(), other.clone(), scroll);
+        self.publish_launcher_provider_results(query.clone(), other.clone(), scroll, cx);
         let generation = self.launcher_results.generation;
         let epoch = self.window_search.epoch.load(Ordering::Acquire);
         let catalog = self
@@ -255,7 +255,7 @@ impl RootWindow {
                 }
                 let mut all = other;
                 all.splice(insert_at..insert_at, routed);
-                root.publish_launcher_provider_results(query, all, false);
+                root.publish_launcher_provider_results(query, all, false, cx);
                 root.window_search.generation = root.launcher_results.generation;
                 root.window_search.rows = root.launcher_results.actions.iter().enumerate()
                     .filter_map(|(index, result)| {

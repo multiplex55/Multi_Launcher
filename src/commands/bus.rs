@@ -107,6 +107,45 @@ impl CommandBus {
         Ok(outcome)
     }
 
+    /// Settle an admitted Stopwatch Search result without repeating the effect.
+    pub fn complete_checked_stopwatch_search_action(
+        &self,
+        command: super::TimerCommand,
+        action: &Action,
+        source: ActivationSource,
+        preferences: LauncherRunPreferences,
+        result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        use super::TimerCommand;
+        if !matches!(
+            command,
+            TimerCommand::StopwatchStart(_)
+                | TimerCommand::StopwatchShow(_)
+                | TimerCommand::StopwatchPause(_)
+                | TimerCommand::StopwatchResume(_)
+                | TimerCommand::StopwatchStop(_)
+        ) || !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || action.desc != "Stopwatch"
+            || action.args.is_some()
+            || super::parse_action(action).ok() != Some(Command::Timer(command.clone()))
+        {
+            return Err(CommandError::new("launcher", "Invalid checked Stopwatch Search action"));
+        }
+        let changed = !matches!(command, TimerCommand::StopwatchShow(_));
+        let invocation = CommandInvocation {
+            command: Command::Timer(command),
+            original_action: action.clone(),
+            query_override: None,
+            source,
+        };
+        let mut outcome = handle_checked_headless_effect(preferences, &invocation, result)?;
+        if changed {
+            outcome.search = true;
+            outcome.invalidate_results = true;
+        }
+        Ok(outcome)
+    }
+
     /// Complete an atomically committed checked History clear without repeating its effect.
     pub fn complete_checked_history_clear(&self, action: &Action, source: ActivationSource,
         preferences: LauncherRunPreferences, result: anyhow::Result<()>) -> Result<CommandOutcome, CommandError> {
@@ -666,6 +705,97 @@ mod tests {
             forged.label = "Other timer".into();
             assert!(CommandBus.complete_checked_dashboard_timer_action(operation, &forged, preferences, Ok(())).is_err());
         }
+    }
+
+    #[test]
+    fn checked_stopwatch_search_action_refreshes_mutations_and_preserves_show_policy() {
+        use crate::commands::{TimerCommand, ToastPolicy};
+        let preferences = LauncherRunPreferences {
+            clear_query_after_run: false,
+            hide_after_run: false,
+            refocus: true,
+        };
+        for (command, payload, label) in [
+            (TimerCommand::StopwatchStart("Café".into()), "start:Café", "Start stopwatch Café"),
+            (TimerCommand::StopwatchPause(42), "pause:42", "Pause stopwatch 42"),
+            (TimerCommand::StopwatchResume(42), "resume:42", "Resume stopwatch 42"),
+            (TimerCommand::StopwatchStop(42), "stop:42", "Stop stopwatch 42"),
+            (TimerCommand::StopwatchShow(42), "show:42", "Café (00:00:01.23)"),
+        ] {
+            let action = Action {
+                label: label.into(),
+                desc: "Stopwatch".into(),
+                action: format!("stopwatch:{payload}"),
+                args: None,
+            };
+            let show = matches!(command, TimerCommand::StopwatchShow(_));
+            let outcome = CommandBus.complete_checked_stopwatch_search_action(
+                command.clone(), &action, ActivationSource::Enter, preferences, Ok(()),
+            ).unwrap();
+            assert_eq!(outcome.history, HistoryPolicy::Record);
+            assert_eq!(outcome.toasts, [ToastPolicy::Launched(label.into())]);
+            assert_eq!(outcome.query, QueryPolicy::Keep);
+            assert_eq!(outcome.visibility, VisibilityPolicy::Keep);
+            assert!(outcome.focus);
+            assert_eq!(outcome.search, !show);
+            assert_eq!(outcome.invalidate_results, !show);
+
+            if show {
+                let clear_and_hide = LauncherRunPreferences {
+                    clear_query_after_run: true,
+                    hide_after_run: true,
+                    refocus: false,
+                };
+                let cleared = CommandBus.complete_checked_stopwatch_search_action(
+                    command, &action, ActivationSource::Click, clear_and_hide, Ok(()),
+                ).unwrap();
+                assert_eq!(cleared.query, QueryPolicy::Set(String::new()));
+                assert_eq!(cleared.visibility, VisibilityPolicy::Hide);
+                assert!(cleared.search && cleared.invalidate_results);
+            }
+        }
+    }
+
+    #[test]
+    fn checked_stopwatch_search_action_rejects_mismatch_and_propagates_failure() {
+        use crate::commands::TimerCommand;
+        let preferences = LauncherRunPreferences {
+            clear_query_after_run: false,
+            hide_after_run: false,
+            refocus: false,
+        };
+        let mut action = Action {
+            label: "Pause stopwatch 42".into(),
+            desc: "Stopwatch".into(),
+            action: "stopwatch:pause:42".into(),
+            args: None,
+        };
+        let complete = |command, action: &Action, source, result| {
+            CommandBus.complete_checked_stopwatch_search_action(
+                command, action, source, preferences, result,
+            )
+        };
+        let pause = TimerCommand::StopwatchPause(42);
+        let error = complete(
+            pause.clone(), &action, ActivationSource::Click, Err(anyhow::anyhow!("already paused")),
+        ).unwrap_err();
+        assert!(error.toast && error.refocus);
+        assert!(error.message.contains("already paused"));
+        assert!(complete(TimerCommand::StopwatchPause(43), &action, ActivationSource::Click, Ok(())).is_err());
+        assert!(complete(pause.clone(), &action, ActivationSource::Dashboard, Ok(())).is_err());
+        action.args = Some("unexpected".into());
+        assert!(complete(pause.clone(), &action, ActivationSource::Enter, Ok(())).is_err());
+        action.args = None;
+        action.desc = "Timer".into();
+        assert!(complete(pause, &action, ActivationSource::Enter, Ok(())).is_err());
+
+        action.action = "timer:pause:42".into();
+        let timer = TimerCommand::Pause(42);
+        assert!(CommandBus.complete_checked_timer_search_mutation(
+            timer.clone(), &action, ActivationSource::Enter, preferences, Ok(()),
+        ).is_ok());
+        action.desc = "Stopwatch".into();
+        assert!(complete(timer, &action, ActivationSource::Enter, Ok(())).is_err());
     }
 
     #[test]

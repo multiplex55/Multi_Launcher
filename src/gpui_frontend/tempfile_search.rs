@@ -88,7 +88,7 @@ impl Plugin for Rows<'_> {
 }
 impl RootWindow {
     pub(super) fn start_tempfile_search(&mut self, query: String, other: Vec<(String, Action)>, scroll: bool, cx: &mut Context<Self>) {
-        self.publish_launcher_provider_results(query.clone(), other.clone(), scroll);
+        self.publish_launcher_provider_results(query.clone(), other.clone(), scroll, cx);
         let enabled = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
             .map(|membership| membership.into_owned());
         if !self::enabled(enabled.as_ref(), self.enabled_capabilities.as_ref()) { return; }
@@ -136,7 +136,7 @@ impl RootWindow {
                     let index = combined.iter().position(|(name, _)| names.iter().position(|candidate| candidate == name).is_some_and(|i| i > position)).unwrap_or(combined.len());
                     for (offset, row) in rows.iter().enumerate() { combined.insert(index + offset, ("tempfile".into(), row.action.clone())); }
                     root.tempfile_search.projection = Some((request.query.clone(), rows.iter().map(|row| (row.action.action.clone(), row.action.clone())).collect()));
-                    root.publish_launcher_provider_results(request.query.clone(), combined, false);
+                    root.publish_launcher_provider_results(request.query.clone(), combined, false, cx);
                     root.tempfile_search.projection = None;
                     root.tempfile_search.published = Some((request.query, root.launcher_results.generation, rows, Arc::new(AtomicBool::new(true))));
                     cx.notify();

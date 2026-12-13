@@ -106,6 +106,7 @@ mod tempfile_alias;
 mod tempfile_floating;
 mod timer_view;
 mod timer_search;
+mod stopwatch_search;
 mod timer_host;
 mod timer_finished;
 mod todo_view;
@@ -326,6 +327,7 @@ enum LauncherResultOrigin {
     NoteNew { version: u64 },
     TodoEdit(todo_view::TodoSearchEntry),
     TimerMutation(timer_search::SearchRow),
+    StopwatchSearch(stopwatch_search::SearchRow),
     CachedCommand,
     Provider(String),
 }
@@ -757,6 +759,8 @@ impl LauncherSearchCatalog {
                 let timer_result = provider == "timer" && matches!(parse_action(&action),
                     Ok(Command::Timer(multi_launcher::commands::TimerCommand::Start { .. } | multi_launcher::commands::TimerCommand::AlarmSet { .. })))
                     && timer_view::current_provider(raw_query, &action, None, None);
+                let stopwatch_result = provider == "stopwatch"
+                    && stopwatch_search::typed_action_matches(raw_query, &action);
                 let multi_manager_result = provider == "MultiManager" && multi_manager::current_provider(raw_query, &action, None, None);
                 let bookmark_command = provider == "bookmarks" && matches!(parse_action(&action), Ok(Command::Storage(StorageCommand::BookmarkDialog | StorageCommand::BookmarkAdd(_) | StorageCommand::BookmarkRemove(_))))
                     && self.providers.bookmark_row_is_current(raw_query, &action, None, None);
@@ -773,7 +777,7 @@ impl LauncherSearchCatalog {
                 let clipboard_modify_result = provider == "clipboard_modify";
                 let todo_edit_result = provider == "todo" && action.action.starts_with("todo:edit:");
                 let score = if external_launch::AssociationKind::from_provider_name(&provider)
-                    .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || paste_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || todo_edit_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_launchable(&action))
+                    .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || paste_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || stopwatch_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || todo_edit_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_launchable(&action))
                 {
                     let cached = CachedSearchEntry::from_action(&action);
                     multi_launcher::actions::search::score_provider_candidate(
@@ -782,7 +786,7 @@ impl LauncherSearchCatalog {
                         raw_query,
                         &provider_term,
                         self.match_exact || self.fuzzy_weight <= 0.0,
-                        (date_result && multi_launcher::actions::search::date_resolved_postfilter_bypass(raw_query, &action.action)) || file_result || paste_result || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || folder_command
+                        (date_result && multi_launcher::actions::search::date_resolved_postfilter_bypass(raw_query, &action.action)) || file_result || paste_result || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || stopwatch_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || folder_command
                             || bookmark_authoring::normalized_add_bypass(&action, bookmark_command)
                             || (clipboard_modify_result && multi_launcher::actions::search::clipboard_modify_resolved_postfilter_bypass(raw_query, &action.action)),
                         &self.matcher,
@@ -2999,6 +3003,7 @@ struct RootWindow {
     timer_session: Option<Arc<multi_launcher::plugins::timer_session::TimerSession>>,
     timer_wake: Arc<HashWakeSignal>,
     timer_search_retry: timer_search::Retry,
+    stopwatch_search_refresh: stopwatch_search::Refresh,
     timer_busy: Arc<AtomicBool>,
     gesture_owner: Option<Arc<multi_launcher::plugins::mouse_gestures::GpuiGestureOwner>>,
     gesture_wake: Arc<HashWakeSignal>,
@@ -9182,6 +9187,7 @@ impl RootWindow {
         allow_multi_manager_save: bool,
         cx: &mut Context<Self>,
     ) -> Result<RestartSnapshot, String> {
+        stopwatch_search::active_restart_blocker()?;
         if self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Err(dashboard_editor::WAIT.into()); }
         let gesture_reservation = multi_launcher::plugins::mouse_gestures::reserve_frontend_restart()
             .map_err(|error| format!("Mouse Gestures prevents restart: {error}. Disable gestures and stop click observation, or quit and reopen."))?;
@@ -11480,7 +11486,7 @@ impl RootWindow {
             return false;
         }
         if query.trim().is_empty() {
-            self.publish_launcher_provider_results(query, Vec::new(), scroll_to_search);
+            self.publish_launcher_provider_results(query, Vec::new(), scroll_to_search, cx);
             return true;
         }
         let missing_enabled = missing_search::query_is_missing(&query) && {
@@ -11546,11 +11552,11 @@ impl RootWindow {
             self.start_pending_calculator_search(cx);
             return false;
         }
-        self.publish_launcher_provider_results(query, raw_provider_actions, scroll_to_search);
+        self.publish_launcher_provider_results(query, raw_provider_actions, scroll_to_search, cx);
         !missing_enabled
     }
 
-    fn publish_launcher_provider_results(&mut self, query: String, mut raw_provider_actions: Vec<(String, Action)>, scroll_to_search: bool) {
+    fn publish_launcher_provider_results(&mut self, query: String, mut raw_provider_actions: Vec<(String, Action)>, scroll_to_search: bool, cx: &mut Context<Self>) {
         self.snippets_search.request_epoch.fetch_add(1, Ordering::AcqRel);
         self.external_launch.retire_timer_before_effect();
         self.external_launch.retire_history_before_effect();
@@ -11573,6 +11579,15 @@ impl RootWindow {
                 raw_provider_actions.push(("timer".into(), entry.action.clone()));
                 (entry.action.action.clone(), entry)
             }).collect();
+        let stopwatch_actions: Vec<_> = raw_provider_actions.iter()
+            .filter(|(provider, _)| provider == "stopwatch")
+            .map(|(_, action)| action.clone())
+            .collect();
+        let stopwatch_rows = self.stopwatch_search_rows_for_publication(&query, &stopwatch_actions);
+        let stopwatch_search_rows: HashMap<_, _> = stopwatch_rows.iter()
+            .cloned()
+            .map(|entry| (entry.action.action.clone(), entry))
+            .collect();
         let raw_provider_results_empty = raw_provider_actions.is_empty();
         let omni_projection = self.search_catalog.providers.omni.projection(&query);
         let history_projection = self.search_catalog.providers.history.projection(&query);
@@ -11620,6 +11635,8 @@ impl RootWindow {
                 } else if provider == "timer" {
                     timer_view::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                         || timer_mutations.get(&action.action).is_some_and(|entry| &entry.action == action)
+                } else if provider == "stopwatch" {
+                    stopwatch_search_rows.get(&action.action).is_some_and(|entry| &entry.action == action)
                 } else if provider == "todo" {
                     todo_view::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                         || todo_entries.get(&action.action).is_some_and(|(projected, _)| projected == action)
@@ -11717,6 +11734,12 @@ impl RootWindow {
                 && entry.action == result.action
             {
                 result.origin = LauncherResultOrigin::TimerMutation(entry.clone());
+            } else if let Some(entry) = stopwatch_search::stopwatch_search_entry_for_origin(
+                &result.origin,
+                &result.action,
+                &stopwatch_search_rows,
+            ) {
+                result.origin = LauncherResultOrigin::StopwatchSearch(entry);
             }
         }
         let layout = self
@@ -11734,6 +11757,7 @@ impl RootWindow {
         let ocr_selection = self.retained_ocr_selection(&query, &actions);
         self.launcher_results
             .replace(query.clone(), actions, layout, self.search_catalog.page_jump);
+        self.arm_stopwatch_search_refresh(&query, &stopwatch_rows, cx);
         if let Some(index) = ocr_selection { self.launcher_results.selected = Some(index); }
         self.reconcile_note_remove_results(&query);
         self.clipboard_modify_startup.published = self.clipboard_modify_startup.projection.take()
@@ -12737,6 +12761,19 @@ impl RootWindow {
             return;
         }
         let search_command_epoch = self.claim_search_command_epoch();
+        if let LauncherResultOrigin::StopwatchSearch(entry) = &result.origin {
+            self.start_stopwatch_search_action(
+                entry.clone(),
+                query,
+                generation,
+                index,
+                search_command_epoch,
+                source,
+                window,
+                cx,
+            );
+            return;
+        }
         if let LauncherResultOrigin::TimerMutation(entry) = &result.origin {
             self.start_timer_search_mutation(entry.clone(), query, generation, index, search_command_epoch, source, window, cx);
             return;
@@ -20379,6 +20416,12 @@ pub(crate) fn run_foundation_window(
         LauncherSearchCatalog::new(search_startup, enabled_plugins.as_ref());
     launcher_search_catalog.providers.install_legacy_macro_source(&app_data_root.path().join(multi_launcher::plugins::macros::MACROS_FILE));
     launcher_search_catalog.providers.mkmacro.configure(startup_settings.plugin_settings.get("mkmacro"));
+    if let Some(settings) = startup_settings.plugin_settings.get("stopwatch") {
+        multi_launcher::plugin::Plugin::apply_settings(
+            &mut launcher_search_catalog.providers.stopwatch,
+            settings,
+        );
+    }
     if let Ok(saved) = multi_launcher::paste_sequence::SequenceStore::new(
         app_data_root.path().join(multi_launcher::paste_sequence::PASTE_SEQUENCES_FILE),
     ).load() {
@@ -21052,6 +21095,7 @@ pub(crate) fn run_foundation_window(
                 timer_session: timer_session_for_run.clone(),
                 timer_wake: timer_wake_for_run.clone(),
                 timer_search_retry: timer_search::Retry::default(),
+                stopwatch_search_refresh: stopwatch_search::Refresh::default(),
                 timer_busy: timer_busy_for_run.clone(),
                 timer_finished: timer_finished::State::default(),
                 note_open_epoch: Arc::new(AtomicU64::new(0)),

@@ -737,7 +737,7 @@ impl RootWindow {
                 effective.as_deref(),
                 self.enabled_capabilities.as_ref(),
             );
-            self.publish_launcher_provider_results(query, rows, false);
+            self.publish_launcher_provider_results(query, rows, false, cx);
         }
         cx.notify();
     }

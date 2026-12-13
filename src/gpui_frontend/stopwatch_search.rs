@@ -1,0 +1,1231 @@
+//! Search projections for the stock Stopwatch provider.
+//!
+//! The stopwatch plugin remains the source of query syntax and action labels.
+//! This adapter adds the live watch identity needed to reject stale Search rows.
+
+use super::{LauncherResultOrigin, RootWindow, current_foreground_identity, search_providers};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::{App, Context, Window};
+use multi_launcher::{
+    actions::Action,
+    commands::{ActivationSource, Command, TimerCommand, parse_action},
+    plugin::Plugin,
+    plugins::stopwatch::{STOPWATCHES, StopwatchEntry},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct WatchIdentity {
+    pub id: u64,
+    pub generation: u64,
+    pub paused: bool,
+}
+
+impl From<&StopwatchEntry> for WatchIdentity {
+    fn from(watch: &StopwatchEntry) -> Self {
+        Self {
+            id: watch.id,
+            generation: watch.generation,
+            paused: watch.paused,
+        }
+    }
+}
+
+/// Capture one coherent read of watch identity and pause state.
+pub(super) fn current_watches() -> Option<Vec<WatchIdentity>> {
+    let watches = STOPWATCHES.lock().ok()?;
+    let mut snapshot = watches
+        .values()
+        .map(WatchIdentity::from)
+        .collect::<Vec<_>>();
+    snapshot.sort_unstable_by_key(|watch| watch.id);
+    Some(snapshot)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Operation {
+    Start,
+    Show,
+    Pause,
+    Resume,
+    Stop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Request {
+    operation: Operation,
+    id: Option<u64>,
+    name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum RowKey {
+    Start(String),
+    Watch { operation: Operation, id: u64 },
+}
+
+/// A routed stock action and the exact stopwatch state that produced its row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SearchRow {
+    pub action: Action,
+    pub watch: Option<WatchIdentity>,
+    key: RowKey,
+}
+
+impl SearchRow {
+    pub(super) fn command(&self) -> Option<TimerCommand> {
+        let Command::Timer(command) = parse_action(&self.action).ok()? else {
+            return None;
+        };
+        operation(&self.action).map(|_| command)
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.watch == other.watch
+            && self.action.action == other.action.action
+            && self.action.args == other.action.args
+    }
+}
+
+/// A pending one-shot refresh for the exact currently running Show rows.
+#[derive(Default)]
+pub(super) struct Refresh {
+    serial: u64,
+    pending: Option<(u64, String, Vec<WatchIdentity>)>,
+}
+
+impl Refresh {
+    pub(super) fn arm(&mut self, query: &str, running: &[WatchIdentity]) -> Option<u64> {
+        if running.is_empty() {
+            self.cancel();
+            return None;
+        }
+        let running = running.to_vec();
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(_, current_query, current)| {
+                current_query == query && current == &running
+            })
+        {
+            return None;
+        }
+        self.serial = self.serial.wrapping_add(1).max(1);
+        let serial = self.serial;
+        self.pending = Some((serial, query.to_owned(), running));
+        Some(serial)
+    }
+
+    pub(super) fn is_current(&self, serial: u64, query: &str, running: &[WatchIdentity]) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|(current, current_query, watches)| {
+                *current == serial && current_query == query && watches == running
+            })
+    }
+
+    pub(super) fn settle(&mut self, serial: u64) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(current, _, _)| *current == serial)
+        {
+            self.pending = None;
+        }
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.serial = self.serial.wrapping_add(1).max(1);
+        self.pending = None;
+    }
+}
+
+/// Revalidate a resolved result by stable watch ID and state, not its changing
+/// elapsed-time label. The caller still checks query text and result generation.
+pub(super) fn selection_is_current(
+    entry: &SearchRow,
+    selected: &SearchRow,
+    live: &[SearchRow],
+) -> bool {
+    entry.same_target(selected) && live.iter().any(|candidate| candidate.same_target(entry))
+}
+
+/// Preserve a selected Stopwatch row only across elapsed-label-only refreshes.
+/// The old generation and resolved result bind the selection to what the user
+/// saw; its target then carries the stable operation and watch identity forward.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RefreshSelection {
+    pub(super) query: String,
+    pub(super) generation: u64,
+    row: SearchRow,
+}
+
+fn same_targets(left: &[SearchRow], right: &[SearchRow]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .all(|row| right.iter().any(|candidate| candidate.same_target(row)))
+}
+
+pub(super) fn clock_only_refresh(previous: &[SearchRow], live: &[SearchRow]) -> bool {
+    same_targets(previous, live)
+        && previous.iter().any(|row| {
+            live.iter()
+                .find(|candidate| candidate.same_target(row))
+                .is_some_and(|candidate| candidate.action.label != row.action.label)
+        })
+}
+
+pub(super) fn capture_refresh_selection(
+    query: &str,
+    generation: u64,
+    resolved_generation: u64,
+    selected: &SearchRow,
+    previous: &[SearchRow],
+    live: &[SearchRow],
+    admitted: bool,
+) -> Option<RefreshSelection> {
+    (generation == resolved_generation
+        && admitted
+        && clock_only_refresh(previous, live)
+        && selection_is_current(selected, selected, previous)
+        && selection_is_current(selected, selected, live))
+    .then(|| RefreshSelection {
+        query: query.to_owned(),
+        generation,
+        row: selected.clone(),
+    })
+}
+
+pub(super) fn restored_selection_index(
+    selection: &RefreshSelection,
+    query: &str,
+    generation: u64,
+    rows: &[SearchRow],
+    live: &[SearchRow],
+    admitted: bool,
+) -> Option<usize> {
+    if selection.query != query
+        || selection.generation == generation
+        || !admitted
+        || !selection_is_current(&selection.row, &selection.row, live)
+    {
+        return None;
+    }
+    let mut matching = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.same_target(&selection.row));
+    let index = matching.next()?.0;
+    matching.next().is_none().then_some(index)
+}
+
+pub(super) fn stopwatch_search_entry_for_origin(
+    origin: &LauncherResultOrigin,
+    action: &Action,
+    entries: &HashMap<String, SearchRow>,
+) -> Option<SearchRow> {
+    if !matches!(origin, LauncherResultOrigin::Provider(provider) if provider == "stopwatch") {
+        return None;
+    }
+    entries
+        .get(&action.action)
+        .filter(|entry| entry.action == *action)
+        .cloned()
+}
+
+struct StopwatchRows<'a>(&'a [Action]);
+
+impl Plugin for StopwatchRows<'_> {
+    fn name(&self) -> &str {
+        "stopwatch"
+    }
+
+    fn description(&self) -> &str {
+        "Simple stopwatches (prefix: `sw`)"
+    }
+
+    fn capabilities(&self) -> &[&str] {
+        &["search"]
+    }
+
+    fn query_prefixes(&self) -> &[&str] {
+        &["sw"]
+    }
+
+    fn search(&self, _query: &str) -> Vec<Action> {
+        self.0.to_vec()
+    }
+}
+
+fn operation(action: &Action) -> Option<(Operation, Option<u64>)> {
+    let Ok(Command::Timer(command)) = parse_action(action) else {
+        return None;
+    };
+    Some(match command {
+        TimerCommand::StopwatchStart(_) => (Operation::Start, None),
+        TimerCommand::StopwatchShow(id) => (Operation::Show, Some(id)),
+        TimerCommand::StopwatchPause(id) => (Operation::Pause, Some(id)),
+        TimerCommand::StopwatchResume(id) => (Operation::Resume, Some(id)),
+        TimerCommand::StopwatchStop(id) => (Operation::Stop, Some(id)),
+        _ => return None,
+    })
+}
+
+fn request(query: &str) -> Option<Request> {
+    let (query, _) = multi_launcher::common::query::split_action_filters(query);
+    let rest = multi_launcher::common::strip_prefix_ci(query.trim(), "sw")?.trim();
+    if rest.is_empty() || multi_launcher::common::strip_prefix_ci(rest, "list").is_some() {
+        return Some(Request {
+            operation: Operation::Show,
+            id: None,
+            name: None,
+        });
+    }
+    if let Some(name) = multi_launcher::common::strip_prefix_ci(rest, "start") {
+        return Some(Request {
+            operation: Operation::Start,
+            id: None,
+            name: Some(name.trim().to_owned()),
+        });
+    }
+    for (prefix, operation) in [
+        ("show", Operation::Show),
+        ("pause", Operation::Pause),
+        ("resume", Operation::Resume),
+        ("stop", Operation::Stop),
+    ] {
+        if let Some(tail) = multi_launcher::common::strip_prefix_ci(rest, prefix) {
+            let tail = tail.trim();
+            let id = if tail.is_empty() {
+                None
+            } else {
+                Some(tail.parse::<u64>().ok()?)
+            };
+            return Some(Request {
+                operation,
+                id,
+                name: None,
+            });
+        }
+    }
+    None
+}
+
+pub(super) fn typed_action_matches(query: &str, action: &Action) -> bool {
+    let Some(request) = request(query) else {
+        return false;
+    };
+    operation(action).is_some_and(|(operation, id)| {
+        let name_matches = request.name.as_deref().is_none_or(|expected| {
+            matches!(parse_action(action), Ok(Command::Timer(TimerCommand::StopwatchStart(name))) if name == expected)
+        });
+        request.operation == operation
+            && request.id.is_none_or(|requested| id == Some(requested))
+            && name_matches
+    })
+}
+
+pub(super) fn restart_blocked(watches: &[WatchIdentity]) -> bool {
+    !watches.is_empty()
+}
+
+pub(super) fn active_restart_blocker() -> Result<(), String> {
+    let watches = current_watches().ok_or_else(|| {
+        "Stopwatch state could not be checked. Stop active Stopwatches before restarting Multi Launcher.".to_owned()
+    })?;
+    if restart_blocked(&watches) {
+        Err("Stop all active Stopwatches before restarting or changing frontends.".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn refresh_interval() -> Option<Duration> {
+    interval_for(multi_launcher::plugins::stopwatch::refresh_rate())
+}
+
+fn interval_for(seconds: f32) -> Option<Duration> {
+    (seconds.is_finite() && seconds > 0.0)
+        .then(|| Duration::from_secs_f32(seconds.clamp(0.05, 5.0)))
+}
+
+pub(super) fn running_show_watches(rows: &[SearchRow]) -> Vec<WatchIdentity> {
+    let mut watches: Vec<WatchIdentity> = rows
+        .iter()
+        .filter(|row| operation(&row.action).is_some_and(|(op, _)| op == Operation::Show))
+        .filter_map(|row| row.watch.filter(|watch| !watch.paused))
+        .collect();
+    watches.sort_unstable_by_key(|watch| watch.id);
+    watches
+}
+
+pub(super) fn row_is_current(
+    entry: &SearchRow,
+    query: &str,
+    live_watches: &[WatchIdentity],
+    plugins: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    let live = routed_rows(
+        query,
+        std::slice::from_ref(&entry.action),
+        live_watches,
+        plugins,
+        capabilities,
+    );
+    live.iter().any(|candidate| candidate.same_target(entry))
+}
+
+fn project(query: &str, actions: &[Action], watches: &[WatchIdentity]) -> Vec<SearchRow> {
+    let Some(request) = request(query) else {
+        return Vec::new();
+    };
+    actions
+        .iter()
+        .filter_map(|action| {
+            let (operation, id) = operation(action)?;
+            if request.operation != operation {
+                return None;
+            }
+            let Some(id) = id else {
+                let Operation::Start = operation else {
+                    return None;
+                };
+                let name_matches = request.name.as_deref().is_some_and(|expected| {
+                    matches!(parse_action(action), Ok(Command::Timer(TimerCommand::StopwatchStart(name))) if name == expected)
+                });
+                if !name_matches {
+                    return None;
+                }
+                return Some(SearchRow {
+                    key: RowKey::Start(action.action.clone()),
+                    action: action.clone(),
+                    watch: None,
+                });
+            };
+            if request.id.is_some_and(|requested| requested != id) {
+                return None;
+            }
+
+            let watch = watches.iter().find(|watch| watch.id == id).copied();
+            let explicit_numeric_mutation = matches!(
+                operation,
+                Operation::Pause | Operation::Resume | Operation::Stop
+            ) && request.id == Some(id);
+            if watch.is_none() && !explicit_numeric_mutation {
+                return None;
+            }
+            if let Some(watch) = watch
+                && !explicit_numeric_mutation
+                && matches!(
+                    (operation, watch.paused),
+                    (Operation::Pause, true) | (Operation::Resume, false)
+                )
+            {
+                return None;
+            }
+
+            Some(SearchRow {
+                key: RowKey::Watch { operation, id },
+                action: action.clone(),
+                watch,
+            })
+        })
+        .collect()
+}
+
+fn enabled(
+    plugins: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    plugins.is_none_or(|plugins| plugins.contains("stopwatch"))
+        && multi_launcher::settings::provider_search_capability_enabled(capabilities, "stopwatch")
+}
+
+/// Route stock actions only while Stopwatch Search is admitted, then bind each
+/// row to the watch snapshot that makes its operation current.
+pub(super) fn routed_rows(
+    query: &str,
+    actions: &[Action],
+    watches: &[WatchIdentity],
+    plugins: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> Vec<SearchRow> {
+    if !enabled(plugins, capabilities) {
+        return Vec::new();
+    }
+    let rows = project(query, actions, watches);
+    let projected_actions = rows
+        .iter()
+        .map(|row| row.action.clone())
+        .collect::<Vec<_>>();
+    let provider = StopwatchRows(&projected_actions);
+    let routed =
+        search_providers::search_routed([&provider as &dyn Plugin], query, plugins, capabilities);
+    rows.into_iter()
+        .filter(|row| {
+            routed.iter().any(|(_, action)| {
+                action.action == row.action.action && action.args == row.action.args
+            })
+        })
+        .collect()
+}
+
+/// Search the stock provider with the launcher's routed query and filters,
+/// then bind its admitted actions to the current live watch snapshot.
+pub(super) fn routed_stock_rows(
+    query: &str,
+    provider: &dyn Plugin,
+    watches: &[WatchIdentity],
+    plugins: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> Vec<SearchRow> {
+    let actions = search_providers::search_routed([provider], query, plugins, capabilities)
+        .into_iter()
+        .filter_map(|(name, action)| (name == "stopwatch").then_some(action))
+        .collect::<Vec<_>>();
+    routed_rows(query, &actions, watches, plugins, capabilities)
+}
+
+impl RootWindow {
+    pub(super) fn stopwatch_search_rows_for_publication(
+        &self,
+        query: &str,
+        actions: &[Action],
+    ) -> Vec<SearchRow> {
+        if self
+            .plugin_membership_pending
+            .is_some_and(|plugin| plugin.id() == "stopwatch")
+        {
+            return Vec::new();
+        }
+        let Some(watches) = current_watches() else {
+            return Vec::new();
+        };
+        routed_rows(
+            query,
+            actions,
+            &watches,
+            self.enabled_plugins.as_ref(),
+            self.enabled_capabilities.as_ref(),
+        )
+    }
+
+    fn live_stopwatch_search_rows(&self, query: &str) -> Option<Vec<SearchRow>> {
+        if self
+            .plugin_membership_pending
+            .is_some_and(|plugin| plugin.id() == "stopwatch")
+        {
+            return Some(Vec::new());
+        }
+        let watches = current_watches()?;
+        Some(routed_stock_rows(
+            query,
+            &self.search_catalog.providers.stopwatch,
+            &watches,
+            self.enabled_plugins.as_ref(),
+            self.enabled_capabilities.as_ref(),
+        ))
+    }
+
+    pub(super) fn stopwatch_search_selection_current(
+        &self,
+        entry: &SearchRow,
+        query: &str,
+        generation: u64,
+        index: usize,
+        cx: &App,
+    ) -> bool {
+        if self.query.read(cx).value().as_str() != query
+            || self.launcher_results.query != query
+            || self
+                .plugin_membership_pending
+                .is_some_and(|plugin| plugin.id() == "stopwatch")
+        {
+            return false;
+        }
+        let Some(selected) = self
+            .launcher_results
+            .resolve_result(generation, index, query)
+        else {
+            return false;
+        };
+        let LauncherResultOrigin::StopwatchSearch(selected_entry) = &selected.origin else {
+            return false;
+        };
+        matches!(self.live_stopwatch_search_rows(query), Some(live)
+            if selection_is_current(entry, selected_entry, &live))
+    }
+
+    pub(super) fn start_stopwatch_search_action(
+        &mut self,
+        entry: SearchRow,
+        query: String,
+        generation: u64,
+        index: usize,
+        input_epoch: u64,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || self.restart_admission.is_fenced()
+            || window.has_active_dialog(cx)
+            || !window.is_window_active()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        {
+            return;
+        }
+        if !self.stopwatch_search_selection_current(&entry, &query, generation, index, cx) {
+            self.launcher_search_error =
+                Some("Stopwatch result changed; choose the current result again.".to_owned());
+            self.refresh_launcher_results_with_viewport(query, false, cx);
+            cx.notify();
+            return;
+        }
+        let Some(command) = entry.command() else {
+            return;
+        };
+        let Some(native) = self
+            .native_window
+            .filter(|native| current_foreground_identity() == Some(native.identity))
+        else {
+            return;
+        };
+        let guard = super::external_launch::OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)),
+            lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(super::external_launch::EffectGate::default()),
+            visibility: self.root_visibility.clone(),
+            revision: self
+                .root_visibility
+                .request_revision
+                .load(Ordering::Acquire),
+            native,
+            admission: self.restart_admission.clone(),
+        };
+        self.start_stopwatch_search_run(
+            entry,
+            command,
+            query,
+            generation,
+            index,
+            input_epoch,
+            source,
+            guard,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn arm_stopwatch_search_refresh(
+        &mut self,
+        query: &str,
+        rows: &[SearchRow],
+        cx: &mut Context<Self>,
+    ) {
+        if self.query.read(cx).value().as_str() != query || self.launcher_results.query != query {
+            self.stopwatch_search_refresh.cancel();
+            return;
+        }
+        let Some(interval) = refresh_interval() else {
+            self.stopwatch_search_refresh.cancel();
+            return;
+        };
+        let running = running_show_watches(rows);
+        let Some(serial) = self.stopwatch_search_refresh.arm(query, &running) else {
+            return;
+        };
+        let query = query.to_owned();
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(interval).await;
+            let _ = root.update(cx, move |root, cx| {
+                if !root
+                    .stopwatch_search_refresh
+                    .is_current(serial, &query, &running)
+                {
+                    return;
+                }
+                if root.query.read(cx).value().as_str() != query
+                    || root.launcher_results.query != query
+                {
+                    root.stopwatch_search_refresh.settle(serial);
+                    return;
+                }
+                let Some(live) = root.live_stopwatch_search_rows(&query) else {
+                    root.stopwatch_search_refresh.settle(serial);
+                    return;
+                };
+                let live_running = running_show_watches(&live);
+                let published = root
+                    .launcher_results
+                    .actions
+                    .iter()
+                    .filter_map(|result| match &result.origin {
+                        LauncherResultOrigin::StopwatchSearch(entry) => Some(entry.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let clock_only = clock_only_refresh(&published, &live);
+                let labels_or_rows_changed = !same_targets(&published, &live) || clock_only;
+                let preserve = if clock_only
+                    && root.query.read(cx).value().as_str() == query
+                    && root.launcher_results.query == query
+                    && root.plugin_membership_pending.is_none()
+                    && enabled(
+                        root.enabled_plugins.as_ref(),
+                        root.enabled_capabilities.as_ref(),
+                    ) {
+                    root.launcher_results.selected.and_then(|index| {
+                        let generation = root.launcher_results.generation;
+                        let result = root
+                            .launcher_results
+                            .resolve_result(generation, index, &query)?;
+                        let LauncherResultOrigin::StopwatchSearch(selected) = result.origin else {
+                            return None;
+                        };
+                        capture_refresh_selection(
+                            &query, generation, generation, &selected, &published, &live, true,
+                        )
+                    })
+                } else {
+                    None
+                };
+                root.stopwatch_search_refresh.settle(serial);
+                if live_running != running || labels_or_rows_changed {
+                    root.refresh_launcher_results_with_viewport(query.clone(), false, cx);
+                    if let Some(preserve) = preserve
+                        && root.query.read(cx).value().as_str() == query
+                        && root.launcher_results.query == query
+                        && root.plugin_membership_pending.is_none()
+                        && enabled(
+                            root.enabled_plugins.as_ref(),
+                            root.enabled_capabilities.as_ref(),
+                        )
+                        && let Some(live) = root.live_stopwatch_search_rows(&query)
+                    {
+                        let refreshed_with_indices = root
+                            .launcher_results
+                            .actions
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, result)| match &result.origin {
+                                LauncherResultOrigin::StopwatchSearch(entry) => {
+                                    Some((index, entry.clone()))
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let refreshed = refreshed_with_indices
+                            .iter()
+                            .map(|(_, entry)| entry.clone())
+                            .collect::<Vec<_>>();
+                        if let Some(row_index) = restored_selection_index(
+                            &preserve,
+                            &query,
+                            root.launcher_results.generation,
+                            &refreshed,
+                            &live,
+                            true,
+                        ) && let Some((result_index, _)) = refreshed_with_indices.get(row_index)
+                        {
+                            root.launcher_results.selected = Some(*result_index);
+                            cx.notify();
+                        }
+                    }
+                } else {
+                    root.arm_stopwatch_search_refresh(&query, &live, cx);
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        SearchRow, WatchIdentity, project, routed_rows, row_is_current, running_show_watches,
+        selection_is_current,
+    };
+    use multi_launcher::actions::Action;
+    use std::{
+        collections::{HashMap, HashSet},
+        time::Duration,
+    };
+
+    fn action(label: &str, command: &str) -> Action {
+        Action {
+            label: label.into(),
+            desc: "Stopwatch".into(),
+            action: command.into(),
+            args: None,
+        }
+    }
+
+    fn watch(id: u64, generation: u64, paused: bool) -> WatchIdentity {
+        WatchIdentity {
+            id,
+            generation,
+            paused,
+        }
+    }
+
+    #[test]
+    fn stopwatch_projection_keeps_stock_operations_and_excludes_unsupported_actions() {
+        let watches = [watch(5, 3, false), watch(6, 4, true)];
+        let start = project(
+            "sw start Sprint",
+            &[action("Start stopwatch Sprint", "stopwatch:start:Sprint")],
+            &watches,
+        );
+        let show = project(
+            "sw list",
+            &[
+                action("Sprint (00:00:05.00)", "stopwatch:show:5"),
+                action("Long Run (00:00:08.00, paused)", "stopwatch:show:6"),
+            ],
+            &watches,
+        );
+        let pause = project(
+            "sw pause",
+            &[action("Pause Sprint", "stopwatch:pause:5")],
+            &watches,
+        );
+        let resume = project(
+            "sw resume",
+            &[action("Resume Long Run", "stopwatch:resume:6")],
+            &watches,
+        );
+        let stop = project(
+            "sw stop",
+            &[action("Stop Sprint", "stopwatch:stop:5")],
+            &watches,
+        );
+        let unsupported = [
+            action("Lap Sprint", "stopwatch:lap:5"),
+            action("Reset Sprint", "stopwatch:reset:5"),
+        ];
+
+        assert_eq!(start[0].action.action, "stopwatch:start:Sprint");
+        assert!(super::typed_action_matches(
+            "sw start Sprint",
+            &start[0].action
+        ));
+        assert!(!super::typed_action_matches(
+            "sw start Other",
+            &start[0].action
+        ));
+        assert_eq!(show.len(), 2);
+        assert_eq!(pause[0].action.action, "stopwatch:pause:5");
+        assert_eq!(resume[0].action.action, "stopwatch:resume:6");
+        assert_eq!(stop[0].action.action, "stopwatch:stop:5");
+        assert!(project("sw list", &unsupported, &watches).is_empty());
+        assert!(
+            project(
+                "sw pause 5x",
+                &[action("Pause Sprint", "stopwatch:pause:5")],
+                &watches,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn live_stock_routing_strips_filters_before_search_and_keeps_exact_action_filters() {
+        let plugin = multi_launcher::plugins::stopwatch::StopwatchPlugin::default();
+        let start =
+            super::routed_stock_rows("sw start Sprint !id:unrelated", &plugin, &[], None, None);
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0].action.action, "stopwatch:start:Sprint");
+        assert!(super::typed_action_matches(
+            "sw start Sprint !id:unrelated",
+            &start[0].action,
+        ));
+
+        let id = multi_launcher::plugins::stopwatch::start_stopwatch_named(Some(
+            "filtered mutation and show".into(),
+        ));
+        let watches = super::current_watches().expect("Stopwatch state is available");
+        let pause_query = format!("sw pause {id} !id:unrelated");
+        let pause = super::routed_stock_rows(&pause_query, &plugin, &watches, None, None);
+        assert_eq!(pause.len(), 1);
+        assert_eq!(pause[0].action.action, format!("stopwatch:pause:{id}"));
+        assert_eq!(
+            pause[0].watch,
+            Some(super::WatchIdentity {
+                id,
+                generation: 0,
+                paused: false
+            })
+        );
+
+        let show_query = format!("sw show {id} !id:unrelated");
+        let show = super::routed_stock_rows(&show_query, &plugin, &watches, None, None);
+        assert_eq!(show.len(), 1);
+        assert_eq!(show[0].action.action, format!("stopwatch:show:{id}"));
+        assert_eq!(
+            show[0].watch,
+            Some(super::WatchIdentity {
+                id,
+                generation: 0,
+                paused: false
+            })
+        );
+
+        let excluded = format!("sw pause {id} id:stopwatch:resume:{id}");
+        assert!(super::routed_stock_rows(&excluded, &plugin, &watches, None, None).is_empty());
+        assert_eq!(
+            multi_launcher::plugins::stopwatch::try_stop_stopwatch(id),
+            multi_launcher::plugins::stopwatch::StopwatchMutation::Updated,
+        );
+    }
+
+    #[test]
+    fn explicit_numeric_mutations_preserve_checked_missing_and_state_errors() {
+        let missing = action("Pause stopwatch 42", "stopwatch:pause:42");
+        let rows = project("sw pause 42", &[missing.clone()], &[]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].watch, None);
+
+        let already_paused = project(
+            "sw pause 6",
+            &[action("Pause stopwatch 6", "stopwatch:pause:6")],
+            &[watch(6, 8, true)],
+        );
+        assert_eq!(already_paused.len(), 1);
+        assert_eq!(already_paused[0].watch, Some(watch(6, 8, true)));
+
+        assert!(project("sw pause 42x", &[missing], &[]).is_empty());
+        assert!(
+            project(
+                "sw resume",
+                &[action("Resume Run", "stopwatch:resume:5")],
+                &[watch(5, 1, false)]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn elapsed_label_refresh_keeps_identity_without_transferring_watch_authority() {
+        let watches = [watch(5, 3, false), watch(6, 4, false)];
+        let before = project(
+            "sw list",
+            &[action("Run (00:00:05.01)", "stopwatch:show:5")],
+            &watches,
+        );
+        let refreshed = project(
+            "sw list",
+            &[action("Run (00:00:05.22)", "stopwatch:show:5")],
+            &watches,
+        );
+        assert!(selection_is_current(&before[0], &refreshed[0], &refreshed));
+        assert!(!selection_is_current(
+            &before[0],
+            &refreshed[0],
+            &project(
+                "sw list",
+                &[action("Other (00:00:05.22)", "stopwatch:show:6")],
+                &watches,
+            )
+        ));
+
+        let changed_state = project(
+            "sw list",
+            &[action("Run (00:00:05.22, paused)", "stopwatch:show:5")],
+            &[watch(5, 4, true)],
+        );
+        assert!(!selection_is_current(
+            &before[0],
+            &changed_state[0],
+            &changed_state
+        ));
+        assert!(rows_share_key_after_refresh(&before[0], &refreshed[0]));
+    }
+
+    #[test]
+    fn clock_refresh_preserves_only_the_exact_current_generation_bound_selection() {
+        let previous = project(
+            "sw list",
+            &[
+                action("Run (00:00:05.01)", "stopwatch:show:5"),
+                action("Other (00:00:07.01)", "stopwatch:show:7"),
+            ],
+            &[watch(5, 3, false), watch(7, 2, false)],
+        );
+        let live = project(
+            "sw list",
+            &[
+                action("Run (00:00:05.22)", "stopwatch:show:5"),
+                action("Other (00:00:07.22)", "stopwatch:show:7"),
+            ],
+            &[watch(5, 3, false), watch(7, 2, false)],
+        );
+        assert!(super::clock_only_refresh(&previous, &live));
+
+        let selected = &previous[1];
+        let carry =
+            super::capture_refresh_selection("sw list", 42, 42, selected, &previous, &live, true)
+                .expect("clock-only refresh retains the exact selected row");
+        let reordered = project(
+            "sw list",
+            &[
+                action("Other (00:00:07.22)", "stopwatch:show:7"),
+                action("Run (00:00:05.22)", "stopwatch:show:5"),
+            ],
+            &[watch(5, 3, false), watch(7, 2, false)],
+        );
+        assert_eq!(
+            super::restored_selection_index(&carry, "sw list", 43, &reordered, &live, true),
+            Some(0),
+        );
+
+        assert!(
+            super::capture_refresh_selection("sw list", 42, 41, selected, &previous, &live, true,)
+                .is_none()
+        );
+        assert!(
+            super::capture_refresh_selection("sw list", 42, 42, selected, &previous, &live, false,)
+                .is_none()
+        );
+        assert!(
+            super::restored_selection_index(&carry, "sw other", 43, &reordered, &live, true)
+                .is_none()
+        );
+        assert!(
+            super::restored_selection_index(&carry, "sw list", 42, &reordered, &live, true)
+                .is_none()
+        );
+        assert!(
+            super::restored_selection_index(&carry, "sw list", 43, &reordered, &live, false)
+                .is_none()
+        );
+
+        let changed_target = project(
+            "sw list",
+            &[action("Other (00:00:07.22, paused)", "stopwatch:show:7")],
+            &[watch(7, 3, true)],
+        );
+        assert!(!super::clock_only_refresh(
+            &[selected.clone()],
+            &changed_target
+        ));
+        assert!(
+            super::restored_selection_index(
+                &carry,
+                "sw list",
+                43,
+                &changed_target,
+                &changed_target,
+                true,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn stopwatch_search_origin_is_restricted_to_its_provider_row() {
+        let entry = project(
+            "sw start Sprint",
+            &[action("Start stopwatch Sprint", "stopwatch:start:Sprint")],
+            &[],
+        )
+        .pop()
+        .unwrap();
+        let entries = HashMap::from([(entry.action.action.clone(), entry.clone())]);
+
+        assert_eq!(
+            super::stopwatch_search_entry_for_origin(
+                &super::LauncherResultOrigin::Provider("stopwatch".into()),
+                &entry.action,
+                &entries,
+            ),
+            Some(entry.clone()),
+        );
+        assert!(
+            super::stopwatch_search_entry_for_origin(
+                &super::LauncherResultOrigin::Saved,
+                &entry.action,
+                &entries,
+            )
+            .is_none()
+        );
+        assert!(
+            super::stopwatch_search_entry_for_origin(
+                &super::LauncherResultOrigin::Provider("favorites".into()),
+                &entry.action,
+                &entries,
+            )
+            .is_none()
+        );
+
+        let different = action("Start stopwatch Sprint", "stopwatch:start:Different");
+        assert!(
+            super::stopwatch_search_entry_for_origin(
+                &super::LauncherResultOrigin::Provider("stopwatch".into()),
+                &different,
+                &entries,
+            )
+            .is_none()
+        );
+    }
+
+    fn rows_share_key_after_refresh(left: &SearchRow, right: &SearchRow) -> bool {
+        left.key == right.key && left.watch == right.watch
+    }
+
+    #[test]
+    fn stopwatch_rows_obey_provider_and_search_capability_admission() {
+        let query = "sw start Parity stopwatch";
+        let actions = [action(
+            "Start stopwatch Parity stopwatch",
+            "stopwatch:start:Parity stopwatch",
+        )];
+        let enabled = HashSet::from(["stopwatch".to_owned()]);
+        assert_eq!(
+            routed_rows(query, &actions, &[], Some(&enabled), None),
+            project(query, &actions, &[])
+        );
+        assert!(routed_rows(query, &actions, &[], Some(&HashSet::new()), None).is_empty());
+        let caps = HashMap::from([("stopwatch".into(), vec!["settings_ui".into()])]);
+        assert!(routed_rows(query, &actions, &[], None, Some(&caps)).is_empty());
+    }
+
+    #[test]
+    fn start_row_does_not_claim_a_watch_until_the_checked_start_finishes() {
+        let actions = [action("Start stopwatch Sprint", "stopwatch:start:Sprint")];
+        let row = project("sw start Sprint", &actions, &[]).pop().unwrap();
+        assert_eq!(row.watch, None);
+        assert!(matches!(
+            multi_launcher::commands::parse_action(&row.action),
+            Ok(multi_launcher::commands::Command::Timer(
+                multi_launcher::commands::TimerCommand::StopwatchStart(name)
+            )) if name == "Sprint"
+        ));
+    }
+
+    #[test]
+    fn stopwatch_live_refresh_is_scoped_to_running_show_rows() {
+        let actions = [
+            action("Run (00:00:05.01)", "stopwatch:show:5"),
+            action("Paused (00:00:08.00, paused)", "stopwatch:show:6"),
+        ];
+        let rows = project(
+            "sw list",
+            &actions,
+            &[watch(5, 3, false), watch(6, 4, true)],
+        );
+        assert_eq!(running_show_watches(&rows), vec![watch(5, 3, false)]);
+        assert!(running_show_watches(&project("sw pause", &[], &[])).is_empty());
+        assert!(super::interval_for(0.0).is_none());
+        assert!(
+            super::interval_for(0.05)
+                .unwrap()
+                .abs_diff(Duration::from_millis(50))
+                <= Duration::from_micros(1)
+        );
+        assert!(super::interval_for(f32::NAN).is_none());
+    }
+
+    #[test]
+    fn stopwatch_refresh_tokens_follow_query_and_exact_running_ids() {
+        let mut refresh = super::Refresh::default();
+        let one = [watch(5, 3, false)];
+        let serial = refresh.arm("sw list", &one).unwrap();
+        assert!(refresh.is_current(serial, "sw list", &one));
+        assert!(refresh.arm("sw list", &one).is_none());
+        assert!(!refresh.is_current(serial, "sw show", &one));
+        let two = [watch(5, 3, false), watch(8, 0, false)];
+        let next = refresh.arm("sw list", &two).unwrap();
+        assert!(!refresh.is_current(serial, "sw list", &two));
+        assert!(refresh.is_current(next, "sw list", &two));
+        refresh.settle(next);
+        assert!(!refresh.is_current(next, "sw list", &two));
+        refresh.arm("sw list", &two);
+        assert!(refresh.arm("sw list", &[]).is_none());
+    }
+
+    #[test]
+    fn stopwatch_restart_is_blocked_for_running_or_paused_watches() {
+        assert!(!super::restart_blocked(&[]));
+        assert!(super::restart_blocked(&[watch(5, 3, false)]));
+        assert!(super::restart_blocked(&[watch(6, 4, true)]));
+    }
+
+    #[test]
+    fn exact_current_row_check_rejects_state_and_admission_changes() {
+        let row = project(
+            "sw list",
+            &[action("Run (00:00:05.01)", "stopwatch:show:5")],
+            &[watch(5, 3, false)],
+        )[0]
+        .clone();
+        assert!(row_is_current(
+            &row,
+            "sw list",
+            &[watch(5, 3, false)],
+            None,
+            None
+        ));
+        assert!(!row_is_current(
+            &row,
+            "sw list",
+            &[watch(5, 4, true)],
+            None,
+            None
+        ));
+        let disabled = HashSet::new();
+        assert!(!row_is_current(
+            &row,
+            "sw list",
+            &[watch(5, 3, false)],
+            Some(&disabled),
+            None
+        ));
+        assert!(!row_is_current(
+            &row,
+            "sw pause",
+            &[watch(5, 3, false)],
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn stopwatch_real_store_snapshot_rejects_a_pause_row_after_state_changes() {
+        use multi_launcher::plugins::stopwatch::{
+            StopwatchMutation, start_stopwatch_named, try_pause_stopwatch, try_stop_stopwatch,
+        };
+
+        let id = start_stopwatch_named(Some("GPUI stale selection test".into()));
+        let action = action(
+            "Pause GPUI stale selection test",
+            &format!("stopwatch:pause:{id}"),
+        );
+        let before = super::current_watches().expect("stopwatch snapshot is available");
+        let entry = project("sw pause", &[action], &before)
+            .pop()
+            .expect("a running stock Stopwatch has a Pause row");
+        assert!(super::row_is_current(
+            &entry, "sw pause", &before, None, None
+        ));
+
+        assert_eq!(try_pause_stopwatch(id), StopwatchMutation::Updated);
+        let after = super::current_watches().expect("stopwatch snapshot is available");
+        assert!(!super::row_is_current(
+            &entry, "sw pause", &after, None, None
+        ));
+        assert_eq!(try_stop_stopwatch(id), StopwatchMutation::Updated);
+    }
+}

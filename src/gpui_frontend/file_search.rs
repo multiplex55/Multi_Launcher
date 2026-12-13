@@ -3107,7 +3107,7 @@ impl RootWindow {
     }
 
     pub(super) fn start_file_search_probe(&mut self, query: String, other: Vec<(String, Action)>, scroll: bool, cx: &mut Context<Self>) {
-        self.publish_launcher_provider_results(query.clone(), other.clone(), scroll);
+        self.publish_launcher_provider_results(query.clone(), other.clone(), scroll, cx);
         self.file_search_probe.pending = Some(ProbeRequest {
             query, generation: self.launcher_results.generation, revision: self.file_search_probe.revision, other,
             enabled: self.enabled_plugins.clone(), caps: self.enabled_capabilities.clone(),
@@ -3154,7 +3154,7 @@ impl RootWindow {
                         let position = names.iter().position(|name| name == "file_search").unwrap_or(names.len());
                         let index = rows.iter().position(|(name, _)| names.iter().position(|n| n == name).is_some_and(|i| i > position)).unwrap_or(rows.len());
                         rows.insert(index, ("file_search".into(), action.clone()));
-                        root.publish_launcher_provider_results(request.query.clone(), rows, false);
+                        root.publish_launcher_provider_results(request.query.clone(), rows, false, cx);
                         root.file_search_probe.receipt = Some(ScopedReceipt {
                             query: request.query, action, generation: root.launcher_results.generation, intent,
                         });
