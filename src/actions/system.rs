@@ -297,6 +297,21 @@ fn parse_powercfg_list(output: &str) -> Vec<PowerPlan> {
     plans
 }
 
+/// Run on the owning worker. Claim the effect immediately before calling the
+/// Windows Shell and return its terminal result to the caller for settlement.
+pub fn recycle_clean_checked(before_effect: impl FnOnce() -> bool) -> anyhow::Result<()> {
+    recycle_clean_with(before_effect, crate::launcher::clean_recycle_bin)
+}
+
+fn recycle_clean_with(
+    before_effect: impl FnOnce() -> bool,
+    empty: impl FnOnce() -> windows::core::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(before_effect(), "Recycle Bin cleanup request expired");
+    empty()?;
+    Ok(())
+}
+
 pub fn recycle_clean() {
     // Emptying the recycle bin can take a noticeable amount of time on
     // Windows. Running it on the current thread would block the UI and
@@ -490,6 +505,38 @@ pub fn browser_tab_switch(runtime_id: &[i32]) {
 mod tests {
     #[cfg(target_os = "windows")]
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn recycle_clean_checked_claims_once_and_returns_the_shell_result() {
+        use std::cell::Cell;
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+
+        let claimed = Cell::new(false);
+        let calls = Cell::new(0);
+        let run = || {
+            recycle_clean_with(
+                || !claimed.replace(true),
+                || {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+            )
+        };
+        run().unwrap();
+        assert!(run().is_err());
+        assert_eq!(calls.get(), 1);
+
+        let error = recycle_clean_with(
+            || true,
+            || Err(windows::core::Error::from_hresult(E_ACCESSDENIED)),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<windows::core::Error>().unwrap().code(),
+            E_ACCESSDENIED
+        );
+    }
 
     #[cfg(target_os = "windows")]
     #[test]
