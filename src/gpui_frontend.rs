@@ -10707,6 +10707,14 @@ impl RootWindow {
             return false;
         }
         let Some(mount) = self.settings_editor.mount_identity() else { return false; };
+        if self.settings_editor.is_current(mount)
+            && self.settings_color_picker.clone().is_some_and(|view| {
+                view.update(cx, |view, cx| view.dismiss_popup(window, cx))
+            })
+        {
+            self.pane_escape_latched = true;
+            return true;
+        }
         if self.settings_editor.shell_receipt().is_some_and(|shell| {
             shell.presentation == settings_editor::SettingsPresentation::Popout
         }) {

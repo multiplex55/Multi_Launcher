@@ -9,3 +9,7 @@ G18 owns `plugin-settings-color-picker` in the common Settings host. Feature eff
 Select `settings_keep_existing_rgba_shape_and_color32_channel_behavior` and `default_and_typed_color_queries_preserve_existing_three_results`. Use a synthetic color.
 
 GPUI Settings Search now opens the retained sRGBA swatch and exact channel controls. Windows verified draft rehosting through Pop Out and Dock, checked Save, persisted reopen, and stock Cancel semantics. The scoped writer preserves exact translucent channels and unrelated plugin settings. The Kit palette and HSLA popup has a distinct interaction model from stock. Native verification of stock-only color popup controls remains open. [Matched evidence](../evidence/visual/screen-color/README.md#gpui-color-picker-settings)
+
+### GPUI normal color popup
+
+The default color swatch now exposes saturation/value, hue and opacity in the normal color popup. The checked settings owner retains exact sRGBA through host changes and Save. Paired Windows verified opaque RGB agreement, swatch focus, native popup, dismissal and Cancel. Stock translucent channel handling, additional numeric modes, Copy and Additive remain open. [Evidence](../evidence/visual/screen-color/README.md#paired-normal-settings-popup)

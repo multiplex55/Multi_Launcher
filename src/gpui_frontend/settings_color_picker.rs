@@ -1,6 +1,6 @@
 //! Retained Screen Color Picker defaults inside the common Settings host.
 use super::*;
-use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
+mod popup;
 use multi_launcher::plugin::Plugin as _;
 use multi_launcher::plugins::color_picker::ColorPickerPlugin;
 use multi_launcher::settings::{
@@ -27,27 +27,6 @@ fn classify_save_error(error: ScopedSettingsError) -> SaveFailure {
     }
 }
 
-fn rgba_to_hsla([red, green, blue, alpha]: [u8; 4]) -> Hsla {
-    gpui::Rgba {
-        r: red as f32 / 255.0,
-        g: green as f32 / 255.0,
-        b: blue as f32 / 255.0,
-        a: alpha as f32 / 255.0,
-    }
-    .into()
-}
-
-fn hsla_to_rgba(color: Hsla) -> [u8; 4] {
-    let rgba = gpui::Rgba::from(color);
-    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-    [
-        channel(rgba.r),
-        channel(rgba.g),
-        channel(rgba.b),
-        channel(rgba.a),
-    ]
-}
-
 /// Applies the canonical sRGBA value through the stock provider's existing
 /// Color32 conversion exactly once. It never acquires or publishes clipboard data.
 pub(super) fn apply_provider_color(plugin: &mut ColorPickerPlugin, color: [u8; 4]) {
@@ -63,13 +42,11 @@ pub(super) struct ColorPickerSettings {
     baseline: Option<[u8; 4]>,
     draft: Option<[u8; 4]>,
     channels: [Entity<InputState>; 4],
-    color_picker: Entity<ColorPickerState>,
+    picker: popup::Picker,
     channel_subscriptions: Vec<Subscription>,
-    picker_subscription: Subscription,
     pending_channels: Option<[Entity<InputState>; 4]>,
     pending_channel_subscriptions: Option<Vec<Subscription>>,
-    pending_color_picker: Option<Entity<ColorPickerState>>,
-    pending_picker_subscription: Option<Subscription>,
+    pending_picker: Option<popup::Picker>,
     reading: bool,
     reconciliation: bool,
     pending: Option<SettingsBooleanSaveToken>,
@@ -89,10 +66,8 @@ impl ColorPickerSettings {
         let channels = std::array::from_fn(|index| {
             cx.new(|cx| InputState::new(window, cx).placeholder(CHANNELS[index]))
         });
-        let color_picker = cx
-            .new(|cx| ColorPickerState::new(window, cx).default_value(rgba_to_hsla(DEFAULT_COLOR)));
+        let picker = popup::Picker::new(window, cx);
         let channel_subscriptions = Self::subscribe_channels(&mount, &channels, window, cx);
-        let picker_subscription = Self::subscribe_picker(&color_picker, window, cx);
         Self {
             root,
             host,
@@ -102,13 +77,11 @@ impl ColorPickerSettings {
             baseline: None,
             draft: None,
             channels,
-            color_picker,
+            picker,
             channel_subscriptions,
-            picker_subscription,
             pending_channels: None,
             pending_channel_subscriptions: None,
-            pending_color_picker: None,
-            pending_picker_subscription: None,
+            pending_picker: None,
             reading: false,
             reconciliation,
             pending: None,
@@ -140,22 +113,6 @@ impl ColorPickerSettings {
                 )
             })
             .collect()
-    }
-
-    fn subscribe_picker(
-        color_picker: &Entity<ColorPickerState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Subscription {
-        cx.subscribe_in(
-            color_picker,
-            window,
-            |view, _, event: &ColorPickerEvent, window, cx| {
-                if let ColorPickerEvent::Change(Some(color)) = event {
-                    view.picker_changed(hsla_to_rgba(*color), window, cx);
-                }
-            },
-        )
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -202,22 +159,11 @@ impl ColorPickerSettings {
     }
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.color_picker.focus_handle(cx).is_focused(window)
-            || self
-                .color_picker
-                .read(cx)
-                .focus_handle(cx)
-                .contains_focused(window, cx)
+        self.picker.focus.is_focused(window)
             || self
                 .channels
                 .iter()
                 .any(|input| input.focus_handle(cx).is_focused(window))
-            || self
-                .color_picker
-                .read(cx)
-                .hex_input()
-                .focus_handle(cx)
-                .is_focused(window)
     }
 
     pub(super) fn focus_control(
@@ -229,7 +175,7 @@ impl ColorPickerSettings {
         if !self.can_focus() || target != settings_navigation::Target::ColorPickerColor {
             return false;
         }
-        self.color_picker.focus_handle(cx).focus(window, cx);
+        self.picker.focus.focus(window, cx);
         true
     }
 
@@ -258,36 +204,8 @@ impl ColorPickerSettings {
             .channels
             .each_ref()
             .map(|input| input.read(cx).presentation().is_readonly());
-        let (color, preview, open, active_tab, hex_text, readonly_hex) = {
-            let state = self.color_picker.read(cx);
-            let hex_input = state.hex_input();
-            (
-                state
-                    .value()
-                    .or_else(|| self.draft.map(rgba_to_hsla))
-                    .unwrap_or_else(|| rgba_to_hsla(DEFAULT_COLOR)),
-                state.preview(),
-                state.is_open(),
-                state.active_tab(),
-                hex_input.read(cx).value().to_string(),
-                hex_input.read(cx).presentation().is_readonly(),
-            )
-        };
-        let color_picker = cx.new(|cx| {
-            let mut state = ColorPickerState::new(window, cx).default_value(color);
-            state.set_active_tab(active_tab, cx);
-            state.set_open(open, cx);
-            if let Some(preview) = preview.filter(|preview| *preview != color) {
-                state.preview_color(preview, window, cx);
-            }
-            // The Kit hex input has its own typed-pattern policy. Recreate its
-            // raw draft with the picker instead of transferring it as generic text.
-            state.hex_input().update(cx, |input, cx| {
-                input.set_value(hex_text, window, cx);
-                input.set_readonly(readonly_hex, cx);
-            });
-            state
-        });
+        let mut picker = popup::Picker::new(window, cx);
+        picker.hsv = self.picker.hsv;
         let channels = std::array::from_fn(|index| {
             cx.new(|cx| {
                 let mut input = InputState::new(window, cx).placeholder(CHANNELS[index]);
@@ -297,11 +215,9 @@ impl ColorPickerSettings {
             })
         });
         let channel_subscriptions = Self::subscribe_channels(&self.mount, &channels, window, cx);
-        let picker_subscription = Self::subscribe_picker(&color_picker, window, cx);
         self.pending_channels = Some(channels.clone());
         self.pending_channel_subscriptions = Some(channel_subscriptions);
-        self.pending_color_picker = Some(color_picker.clone());
-        self.pending_picker_subscription = Some(picker_subscription);
+        self.pending_picker = Some(picker);
         channels
             .iter()
             .enumerate()
@@ -324,10 +240,6 @@ impl ColorPickerSettings {
         {
             return Err("Color Picker controls changed during Settings window transfer.".into());
         }
-        let color_picker = self
-            .pending_color_picker
-            .take()
-            .ok_or("Color Picker window transfer has no staged picker state.")?;
         let channels = std::array::from_fn(|index| controls[index].input.clone());
         if self.pending_channels.as_ref().is_none_or(|pending| {
             pending
@@ -335,19 +247,19 @@ impl ColorPickerSettings {
                 .zip(&channels)
                 .any(|(a, b)| a.entity_id() != b.entity_id())
         }) {
-            self.pending_color_picker = Some(color_picker);
             return Err("Color Picker channel inputs do not match the staged state.".into());
         }
-        self.channels = channels;
-        self.color_picker = color_picker;
-        self.channel_subscriptions = self
+        let picker = self
+            .pending_picker
+            .take()
+            .ok_or("Color Picker window transfer has no staged picker state.")?;
+        let subscriptions = self
             .pending_channel_subscriptions
             .take()
             .ok_or("Color Picker channel subscriptions were not staged.")?;
-        self.picker_subscription = self
-            .pending_picker_subscription
-            .take()
-            .ok_or("Color Picker event subscription was not staged.")?;
+        self.channels = channels;
+        self.picker = picker;
+        self.channel_subscriptions = subscriptions;
         self.pending_channels = None;
         Ok(())
     }
@@ -370,9 +282,7 @@ impl ColorPickerSettings {
                 input.set_value(color[index].to_string(), window, cx)
             });
         });
-        self.color_picker.update(cx, |picker, cx| {
-            picker.set_value(rgba_to_hsla(color), window, cx)
-        });
+        self.picker.sync(color);
     }
 
     fn channel_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -390,9 +300,7 @@ impl ColorPickerSettings {
             return;
         }
         self.draft = Some(color);
-        self.color_picker.update(cx, |picker, cx| {
-            picker.set_value(rgba_to_hsla(color), window, cx)
-        });
+        self.picker.sync(color);
         self.apply_live_color(color, window, cx);
         cx.notify();
     }
@@ -730,25 +638,8 @@ fn acknowledgement_matches(expected: [u8; 4], actual: &ScopedSettingsAcknowledge
 
 impl Render for ColorPickerSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = appearance::current(cx).palette;
         let enabled = self.input_enabled();
-        let color = self.draft.unwrap_or(DEFAULT_COLOR);
-        let picker = if enabled {
-            ColorPicker::new(&self.color_picker)
-                .label("Selected color")
-                .accessibility_label("Color Picker default sRGBA")
-                .into_any_element()
-        } else {
-            div()
-                .id("color-picker-settings-swatch")
-                .w(px(42.0))
-                .h(px(28.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(appearance::to_hsla(palette.control_border))
-                .bg(rgba(u32::from_be_bytes(color)))
-                .into_any_element()
-        };
+        let picker = self.swatch(window, cx);
         let mut panel = div()
             .id("settings-color-picker")
             .flex()
@@ -800,7 +691,6 @@ impl Render for ColorPickerSettings {
         if self.reading {
             panel = panel.child(Label::new("Loading Color Picker Settings…"));
         }
-        let _ = window;
         panel
     }
 }
@@ -850,16 +740,5 @@ impl RootWindow {
             self.publish_launcher_provider_results(query, rows, false);
         }
         cx.notify();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{hsla_to_rgba, rgba_to_hsla};
-
-    #[test]
-    fn translucent_srgba_round_trips_without_channel_premultiplication() {
-        let color = [40, 80, 120, 128];
-        assert_eq!(hsla_to_rgba(rgba_to_hsla(color)), color);
     }
 }

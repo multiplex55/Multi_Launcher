@@ -4019,3 +4019,7 @@ Selected match now presents exact scalar location, bytes, disclosures and captur
 ## G18 P1.14 retained Image Crop fit
 
 The first usable measured canvas now latches its fit. Resize retains scale and source coordinates. Reset fits the current canvas, recenters and clears active drag. The inline Zoom slot retains its size and gets one deferred initial refresh for the exact active mount. Six focused tests and paired Windows verified initial/default and compact fit, GPUI resize and reset, and exact paired PNG output. Continue P1.15 Color Picker Settings popup within the existing checked settings owner. [Validation](VALIDATION_LOG.md#p114-paired-image-crop-fit-and-reset)
+
+## G18 P1.15 normal Color Picker Settings popup
+
+The selected-color swatch now opens a native GPUI surface with saturation/value, hue and alpha controls. The Settings draft and checked Save owner are reused. GPUI keeps its exact sRGBA edits, including original RGB during alpha changes. Focus, same-host invocation and drag retirement passed independent review and targeted verification. The paired opaque controls matched exact RGB output, and both observed live Cancel semantics and host transfer. Translucent compatibility, remaining popup modes and protected effects stay open. Continue the eligible P1.16 Calculator Search history boundary. [Validation](VALIDATION_LOG.md#p115-paired-normal-color-picker-settings-popup)

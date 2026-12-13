@@ -13,3 +13,10 @@ Settings Search `color picker` found Color picker selected color and moved focus
 The matched Settings Search opened the swatch and four exact sRGBA channels. An unsaved red value of 72 reached the native Settings window. Green 100 then returned with it through Dock. Save persisted `[72, 100, 120, 255]` and Search reopened as `#486478`. A Kit palette choice changed live Search to `#f87171`; Cancel preserved that live value and left the saved array intact. [Docked channels](gpui/settings-srgba.jpg) · [Kit popup](gpui/settings-picker.jpg)
 
 The Kit popup uses Palette and HSLA tabs with a hex field. Stock uses a saturation/value plane, hue and alpha bars, numeric mode selection, a copy control, and Normal/Additive blending. The stock-only controls remain open for full visual and behavioral acceptance.
+
+## Paired normal Settings popup
+
+Artifact SHA-256 `39110FAC5049B807C79892373E7CB58AE3E7484890670B53162BAD3F7C1B55B6` was used for both explicit frontends. Starting from [40, 80, 120, 255], matched hue and saturation/value positions produced exactly [133, 164, 94, 255]. GPUI midpoint alpha left RGB intact and saved [133, 164, 94, 127]. Stock uses premultiplied channel reporting and produced different translucent RGB. Both Settings hosts retained the current color, and Cancel preserved the prior saved configuration while Search kept the latest live preview. The additional stock modes, Copy and translucent byte behavior remain open.
+
+- Stock [Initial popup](egui/p115-pop-egui-initial.jpg) · [Matched opaque edit](egui/p115-pop-egui-opaque-edit.jpg) · [Native Settings](egui/p115-pop-egui-native.jpg) · [Opacity](egui/p115-pop-egui-alpha.jpg) · [Live Search after Cancel](egui/p115-pop-egui-live-after-cancel.jpg)
+- GPUI [Initial popup](gpui/p115-pop-gpui-initial.jpg) · [Matched opaque edit](gpui/p115-pop-gpui-opaque-edit.jpg) · [Native Settings](gpui/p115-pop-gpui-native.jpg) · [Opacity](gpui/p115-pop-gpui-alpha.jpg) · [Live Search after Cancel](gpui/p115-pop-gpui-live-after-cancel.jpg)
