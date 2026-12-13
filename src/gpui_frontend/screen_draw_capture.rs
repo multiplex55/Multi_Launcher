@@ -305,6 +305,7 @@ impl RootWindow {
     /// Also check the GPUI operations that can own the desktop before a
     /// native selector publishes its global owner bit.
     pub(super) fn admit_screen_draw(&self, cx: &App) -> Result<EffectPermit, String> {
+        self.recording.admit_capture()?;
         if self.color_pick.is_busy()
             || self.ocr_session.is_some()
             || self.screenshot_countdown.is_busy()

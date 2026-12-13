@@ -152,6 +152,10 @@ impl Pane {
         let Some(root) = self.root.upgrade() else {
             return;
         };
+        if select && let Err(error) = root.read(cx).recording.admit_capture() {
+            self.region_error(error, cx);
+            return;
+        }
         if root.read(cx).ocr_session.is_some() {
             self.region_error(crate::gpui_frontend::ocr_selection::WAIT.to_owned(), cx);
             return;

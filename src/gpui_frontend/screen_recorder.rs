@@ -1,4 +1,4 @@
-//! Attached Window/GIF setup. No recorder or output is acquired by this host.
+//! Attached Window/GIF setup and one-shot handoff to the independent Recording controller.
 use super::*;
 use floating_workspace::{FloatingWindowKey, PointerKind};
 use multi_launcher::{
@@ -76,6 +76,10 @@ pub(super) struct Host {
 }
 
 impl Host {
+    pub(super) fn picker_pending(&self) -> bool {
+        self.picker.is_some()
+    }
+
     pub(super) fn retire(&mut self) {
         if let Some(live) = self.picker.take() {
             live.store(false, Ordering::Release);
@@ -137,7 +141,10 @@ impl RootWindow {
             return;
         };
         if command == RecordingCommand::Stop {
-            self.launcher_search_error = Some("No screen recording is active.".to_owned());
+            self.launcher_search_error = self
+                .recording
+                .stop_from_search(self.launcher_results.generation)
+                .err();
             cx.notify();
             return;
         }
@@ -168,7 +175,11 @@ impl RootWindow {
             .window_catalog()
             .snapshot_and_refresh();
         self.publish_recorder_windows(window, cx);
-        view.update(cx, |view, cx| view.focus_start(window, cx));
+        let (active, message) = self.recording.setup_status();
+        view.update(cx, |view, cx| {
+            view.set_run_status(active, message, cx);
+            view.focus_start(window, cx);
+        });
         cx.notify();
     }
 
@@ -473,7 +484,8 @@ impl RootWindow {
     }
 
     fn recorder_screen_available(&self, cx: &App) -> bool {
-        !self.screen_draw_host.is_busy()
+        self.recording.can_start()
+            && !self.screen_draw_host.is_busy()
             && !self.pinboard_host.is_busy()
             && self.ocr_session.is_none()
             && !self.color_pick.is_busy()
@@ -558,7 +570,12 @@ impl RootWindow {
             return;
         };
         let catalog = catalog.window_catalog();
-        let request = if options.format() != RecordingFormat::Gif {
+        let request = if !view
+            .read(cx)
+            .accepts_output(ticket, target, *options, *scale)
+        {
+            Err("The recording setup changed. Choose the output again.".to_owned())
+        } else if options.format() != RecordingFormat::Gif {
             Err("Only GIF output is available for this setup.".to_owned())
         } else if !self.recorder_screen_available(cx) {
             Err("Finish the current screen operation before choosing output.".to_owned())
@@ -621,11 +638,10 @@ impl RootWindow {
             if let Some(root) = root.upgrade() {
                 let _ = root_window.update(cx, |_, window, app| {
                     root.update(app, |root, cx| {
-                        root.finish_recorder_output(receipt, selected, window, cx)
+                        root.finish_recorder_output(receipt, selected, permit, window, cx)
                     });
                 });
             }
-            drop(permit);
         })
         .detach();
     }
@@ -634,6 +650,7 @@ impl RootWindow {
         &mut self,
         receipt: OutputChoice,
         path: Option<std::path::PathBuf>,
+        permit: EffectPermit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -655,8 +672,14 @@ impl RootWindow {
                 .load(Ordering::Acquire)
                 == receipt.visibility_revision
             && self.recorder_setup_current(receipt.view, &receipt.ticket, window, cx)
+            && view.read(cx).accepts_output(
+                &receipt.ticket,
+                &receipt.target,
+                receipt.request.options(),
+                receipt.request.scale(),
+            )
             && self.recorder_screen_available(cx);
-        let message = output_status(path, current, || {
+        let accepted = checked_output(path, current, || {
             let catalog = self.shared_window_catalog();
             if !target_current(
                 catalog.window_catalog(),
@@ -667,8 +690,17 @@ impl RootWindow {
             }
             recording::revalidate_window_recording_request(&receipt.request)
         });
+        let message = match accepted {
+            Ok(Some(path)) => self
+                .start_recording(receipt.request, path, permit, cx)
+                .err(),
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        let (active, outcome) = self.recording.setup_status();
         view.update(cx, |view, cx| {
-            view.set_picker(&receipt.ticket, false, message, cx)
+            view.set_picker(&receipt.ticket, false, message, cx);
+            view.set_run_status(active, outcome, cx);
         });
         self.publish_recorder_windows(window, cx);
     }
@@ -689,24 +721,22 @@ fn target_current(
         && generation == catalog.generation()
 }
 
-fn output_status(
+fn checked_output(
     path: Option<std::path::PathBuf>,
     current: bool,
     validate: impl FnOnce() -> Result<(), String>,
-) -> Option<String> {
-    path?;
+) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(path) = path else { return Ok(None) };
     if !current {
-        return Some("The recorder setup changed. No recording started.".to_owned());
+        return Err("The recorder setup changed. No recording started.".into());
     }
-    Some(match validate() {
-        Err(error) => error,
-        Ok(()) => "Recording is unavailable. No file was created.".to_owned(),
-    })
+    validate()?;
+    Ok(Some(path))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Host, output_status};
+    use super::{Host, checked_output};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -714,22 +744,18 @@ mod tests {
 
     #[test]
     fn recorder_chooser_cancel_and_stale_returns_do_not_validate_or_start_output() {
-        assert_eq!(output_status(None, true, || panic!("cancelled")), None);
+        assert_eq!(checked_output(None, true, || panic!("cancelled")), Ok(None));
         let path = || Some(std::path::PathBuf::from("unused.gif"));
         assert!(
-            output_status(path(), false, || panic!("stale"))
-                .unwrap()
+            checked_output(path(), false, || panic!("stale"))
+                .unwrap_err()
                 .contains("No recording")
         );
         assert_eq!(
-            output_status(path(), true, || Err("Target changed".into())).as_deref(),
-            Some("Target changed")
+            checked_output(path(), true, || Err("Target changed".into())),
+            Err("Target changed".into())
         );
-        assert!(
-            output_status(path(), true, || Ok(()))
-                .unwrap()
-                .contains("No file")
-        );
+        assert_eq!(checked_output(path(), true, || Ok(())), Ok(path()));
     }
 
     #[test]

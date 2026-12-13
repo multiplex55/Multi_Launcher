@@ -132,6 +132,7 @@ impl RootWindow {
         if self.color_pick.is_busy() {
             return Ok(());
         }
+        self.recording.admit_capture()?;
         if self.ocr_session.is_some() {
             return Err(ocr_selection::WAIT.into());
         }

@@ -67,6 +67,8 @@ mod date_search;
 mod date_time_studio;
 mod password_generator;
 mod screen_recorder;
+mod screen_recorder_controller;
+mod screen_recorder_run;
 mod screen_recorder_setup;
 mod calculator_search;
 mod calculation_pad;
@@ -2918,6 +2920,7 @@ struct RootWindow {
     date_time_studio: date_time_studio::Host,
     password_generator: password_generator::Host,
     screen_recorder: screen_recorder::Host,
+    recording: screen_recorder_controller::Host,
     table_resources: multi_launcher::settings::TableUtilityResourcePreferences,
     screenshot_editors: HashMap<u64, Entity<screenshot_editor::ScreenshotEditor>>,
     image_crop: Option<image_crop::ImageCrop>,
@@ -9619,6 +9622,7 @@ impl RootWindow {
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_omni::WAIT.to_owned()); }
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
         if self.screenshot_countdown.is_busy() { return Err(screenshot_countdown::WAIT.to_owned()); }
+        if self.recording.active() { return Err(screen_recorder_controller::WAIT.to_owned()); }
         if self.screen_draw_host.is_busy() { return Err(screen_draw_capture::WAIT.to_owned()); }
         if self.pinboard_host.is_busy() { return Err(pinboard_host::WAIT.to_owned()); }
         if self.ocr_session.is_some() { return Err(ocr_selection::WAIT.to_owned()); }
@@ -12155,6 +12159,7 @@ impl RootWindow {
         self.arm_stopwatch_search_refresh(&query, &stopwatch_rows, cx);
         if let Some(index) = ocr_selection { self.launcher_results.selected = Some(index); }
         self.screen_draw_host.observe_search_publication(self.launcher_results.generation);
+        self.recording.observe_search_publication(self.launcher_results.generation);
         self.reconcile_note_remove_results(&query);
         self.clipboard_modify_startup.published = self.clipboard_modify_startup.projection.take()
             .filter(|(projected, _, catalog)| projected == &query
@@ -16995,7 +17000,9 @@ impl RootWindow {
                 return true;
             }
         }
-        if self.dashboard_disclosure_exit_needed(cx)
+        if self.recording.active()
+            || self.screen_recorder.picker_pending()
+            || self.dashboard_disclosure_exit_needed(cx)
             || self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).recovery_needs_exit_route())
             || self.gesture_owner.is_some()
             || self.timer_session.is_some()
@@ -17052,6 +17059,7 @@ impl RootWindow {
         if self.xml_terminal_quit
             || self.begin_pad_recovery_exit_flush(cx)
             || self.begin_dashboard_disclosure_exit(cx)
+            || self.defer_recording_quit(cx)
         {
             return;
         }
@@ -21587,12 +21595,15 @@ pub(crate) fn run_foundation_window(
             let mut gesture = None;
             let mut pad_recovery = None;
             let mut screen_draw_shutdown = None;
+            let mut recording_shutdown = None;
             let mut pin_shutdown = None;
             if let Some(root) = root_for_quit_callback.borrow().clone() {
                 let _ = root.update(app, |root, cx| {
                     root.search_catalog.providers.browser_tabs.retire();
                     pad_recovery = root.calculation_pad_view.as_ref().map(|view| view.read(cx).recovery_shutdown_drain());
                     screen_draw_shutdown = root.screen_draw_host.shutdown_capture();
+                    root.screen_recorder.retire();
+                    recording_shutdown = root.recording.shutdown();
                     pin_shutdown = root.shutdown_pin_capture(cx);
                     if screen_draw_shutdown.is_none() && let Err(error) = root.screen_draw_host.close(cx) {
                         root.restart_failure.borrow_mut().replace(format!(
@@ -21677,6 +21688,7 @@ pub(crate) fn run_foundation_window(
             let recovery_task = pad_recovery.map(|recovery| app.background_executor().spawn(async move { recovery.finish(true) }));
             async move {
                 if let Some(shutdown) = screen_draw_shutdown { shutdown.await; }
+                if let Some(driver) = recording_shutdown { driver.await; }
                 if let Some(shutdown) = pin_shutdown { shutdown.await; }
                 if let Some(task) = timer_task { let _ = task.await; }
                 if let Some(task) = gesture_task { let _ = task.await; }
@@ -21921,6 +21933,7 @@ pub(crate) fn run_foundation_window(
                 date_time_studio: date_time_studio::Host::default(),
                 password_generator: password_generator::Host::new(generator_preferences),
                 screen_recorder: screen_recorder::Host::default(),
+                recording: screen_recorder_controller::Host::default(),
                 table_resources,
                 screenshot_editors: HashMap::new(),
                 image_crop: None,

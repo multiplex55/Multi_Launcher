@@ -21,3 +21,15 @@ Stock displayed the 466 × 313 frozen canvas in setup. GPUI freezes physical bou
 - Owned Window setup · [egui](egui/p308-recorder-egui-paired-window-gif.jpg) · [GPUI](gpui/p308-recorder-gpui-window-gif.jpg)
 - Invalid duration · [egui](egui/p308-recorder-egui-paired-window-invalid.jpg) · [GPUI](gpui/p308-recorder-gpui-window-invalid.jpg)
 - Cancel preserves Unlimited · [egui](egui/p308-recorder-egui-paired-window-gif-cancel.jpg) · [GPUI](gpui/p308-recorder-gpui-window-gif-cancel.jpg)
+
+## Paired Windows Window GIF Stop and Discard
+
+Both frontends ran on December 13, 2026 from stable SHA-256 `65F4382BFEC3D5BADD33649381BB66E4D46DB00AA01CCCE4A0EE1E3AC87048EC`. The same fixture binary and `RecorderOwned-C1-17ea` title and bounds from the setup replay were used. Only the owned synthetic window was selected. GPUI confirmed the exact fixture PID and HWND before choosing the output path. The Window route used the canonical Windows Graphics Capture item for that HWND. No display or region capture was used.
+
+Both modes opened their independent native Recording window and used its Stop button. Both produced 466 × 313 GIF files. The egui file had 98 frames and SHA-256 `C8005E17D517AEEF7AEE7F47F108298CEE018A199F3DFBDC0AA19D310959137A`. GPUI had 52 frames and SHA-256 `69ABC4DC9BD34BD825F71E23CE2E638944BBCB18BCE57C423A6FD8CAE8342385`. Different human stopping times account for the recorded run lengths. The first decoded frames had zero differing pixels. A separate active Discard in each frontend closed its controller, produced no destination or residual staging, and preserved the prior stopped output. GPUI also closed the attached setup during a third capture and saved a 466 × 313 GIF from the independent controller. The launcher remained listed during the attempted native hide, so the fake hidden-owner coverage is the current evidence for that boundary. All owned processes exited.
+
+GPUI capture retains the stock Window GIF scope and exact selected request. Native hidden launcher, timed expiry, Search Stop, compact geometry, countdown keyboard, restart/quit replay, additional targets, formats, and complete visual criteria remain open.
+
+- Active controller · [egui](egui/p308-recorder-egui-c2-active.jpg) · [GPUI](gpui/p308-recorder-gpui-c2-active.jpg)
+- Saved · [egui](egui/p308-recorder-egui-c2-saved.jpg) · [GPUI](gpui/p308-recorder-gpui-c2-saved.jpg)
+- Returned after Discard · [egui](egui/p308-recorder-egui-c2-discarded.jpg) · [GPUI](gpui/p308-recorder-gpui-c2-discarded.jpg)

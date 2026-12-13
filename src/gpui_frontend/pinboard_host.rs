@@ -789,6 +789,7 @@ impl RootWindow {
         if self.pinboard_host.is_busy() {
             return Ok(false);
         }
+        self.recording.admit_capture()?;
         let root = self
             .checked_pin_root(window)
             .ok_or("The screenshot pin launcher changed.")?;

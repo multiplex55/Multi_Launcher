@@ -138,6 +138,8 @@ pub(super) struct ScreenRecorderSetup {
     refresh_pending: bool,
     picker_ticket: Option<SetupTicket>,
     picker_message: Option<String>,
+    run_active: bool,
+    run_message: Option<String>,
     catalog_error: Option<String>,
 }
 
@@ -274,6 +276,8 @@ impl ScreenRecorderSetup {
             refresh_pending: false,
             picker_ticket: None,
             picker_message: None,
+            run_active: false,
+            run_message: None,
             catalog_error: None,
         }
     }
@@ -380,6 +384,35 @@ impl ScreenRecorderSetup {
                 state.set_selected_value(selected, window, cx);
             }
         });
+        cx.notify();
+    }
+
+    pub(super) fn accepts_output(
+        &self,
+        ticket: &SetupTicket,
+        target: &WindowTargetIdentity,
+        options: RecordingOptions,
+        scale: OutputScale,
+    ) -> bool {
+        self.accepts(ticket)
+            && self
+                .picker_ticket
+                .as_ref()
+                .is_some_and(|picker| picker.matches(ticket))
+            && !self.run_active
+            && self.draft.target.as_ref() == Some(target)
+            && self.draft.scale == scale
+            && self.options() == Ok(options)
+    }
+
+    pub(super) fn set_run_status(
+        &mut self,
+        active: bool,
+        message: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_active = active;
+        self.run_message = message;
         cx.notify();
     }
 
@@ -638,6 +671,7 @@ impl ScreenRecorderSetup {
         if !self.accepts(ticket)
             || !self.current(window, cx)
             || self.is_busy()
+            || self.run_active
             || self.has_active_composition(cx)
         {
             return;
@@ -698,7 +732,7 @@ impl Render for ScreenRecorderSetup {
         let ticket = self.ticket();
         let validation = self.validation_error();
         let has_window = self.window_choice().is_some();
-        let can_choose = !busy && validation.is_none() && has_window;
+        let can_choose = !busy && !self.run_active && validation.is_none() && has_window;
 
         let refresh_ticket = ticket.clone();
         let refresh = Button::new(REFRESH_ID)
@@ -869,24 +903,24 @@ impl Render for ScreenRecorderSetup {
             body =
                 body.child(Label::new(message.clone()).id("screen-recorder-setup-picker-message"));
         }
-        body = body
-            .child(
-                Label::new(
-                    "Recording is unavailable in this setup. Choosing an output will not create a file.",
-                )
-                .id("screen-recorder-setup-c1-notice")
-                .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                Button::new(START_ID)
-                    .label("Choose output and record…")
-                    .small()
-                    .compact()
-                    .disabled(!can_choose)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.request_output(&ticket, window, cx);
-                    })),
+        if self.run_active {
+            body = body.child(
+                Label::new("Recording is active. Use the Recording window to stop or discard.")
+                    .id("screen-recorder-setup-active"),
             );
+        } else if let Some(message) = &self.run_message {
+            body = body.child(Label::new(message.clone()).id("screen-recorder-setup-outcome"));
+        }
+        body = body.child(
+            Button::new(START_ID)
+                .label("Choose output and record…")
+                .small()
+                .compact()
+                .disabled(!can_choose)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.request_output(&ticket, window, cx);
+                })),
+        );
 
         if self.picker_ticket.is_some() {
             body = body.child(

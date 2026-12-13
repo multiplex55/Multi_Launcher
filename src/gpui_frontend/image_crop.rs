@@ -458,6 +458,7 @@ impl RootWindow {
         {
             return Err("Finish the current Image Crop operation first.".into());
         }
+        self.recording.admit_capture()?;
         if self.screenshot_countdown.is_busy() {
             return Err(screenshot_countdown::WAIT.into());
         }

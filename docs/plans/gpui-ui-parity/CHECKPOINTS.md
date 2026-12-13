@@ -4203,3 +4203,7 @@ The engaged setup and chooser Cancel passed eight focused launcher tests and pai
 ## P2.17 native QR PNG Save and Cancel follow-up
 
 The focused filename path was addressable by keyboard and exact High-correction PNG bytes matched across frontends. Both additionally canceled without creating another file. This evidence closes the QR native Save/Cancel blocker and requires no source change. Continue the active G19-C2 Recorder controller work. [Validation](VALIDATION_LOG.md#p217-native-qr-png-save-and-cancel-follow-up) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.08 G19-C2 checked Window GIF recording
+
+The exact owned Window acquisition, independent Stop, active Discard and GPUI continuation after setup Close passed native replay. Eleven launcher tests and the earlier six shared cases preserve generation, retirement and capture boundaries. Screen Recorder reaches Stage 2 for the scoped Window GIF workflow. Continue P3.09 G18 Image Comparison on the shared bounded file session. Stock loaded both owned PNG fixtures and produced the exact difference counts. [Validation](VALIDATION_LOG.md#p308-g19-c2-checked-window-gif-recording-and-retirement) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
