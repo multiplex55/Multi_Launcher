@@ -4199,3 +4199,7 @@ The reviewed library seam passed six targeted cases and can be retained independ
 ## P3.08 G19-C1 checked Window GIF setup
 
 The engaged setup and chooser Cancel passed eight focused launcher tests and paired Windows with the exact owned synthetic Window. Keep Stage 1 while capture remains unavailable. Continue G19-C2 with positive admission, the prepared canonical run owner, hidden-aware independent controller and exact Stop/Discard retirement. [Validation](VALIDATION_LOG.md#p308-g19-c1-checked-window-gif-setup-and-output-chooser-cancel) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.17 native QR PNG Save and Cancel follow-up
+
+The focused filename path was addressable by keyboard and exact High-correction PNG bytes matched across frontends. Both additionally canceled without creating another file. This evidence closes the QR native Save/Cancel blocker and requires no source change. Continue the active G19-C2 Recorder controller work. [Validation](VALIDATION_LOG.md#p217-native-qr-png-save-and-cancel-follow-up) · [Windowing](DAILY_DRIVER_WINDOWING.md)

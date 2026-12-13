@@ -19,3 +19,9 @@ The captures show a centered title, compact Advanced disclosure and matched corr
 ## PNG chooser
 
 An earlier candidate wrote the stock 232 × 232 `Final QR.PNG` with SHA-256 `94A6FC0297C1010CBA8AB134FCCE04BC96499024DFC155F77B993C54E8EBC42F`. Stock Cancel dismissed its chooser. On GPUI, Save PNG opened the expected parented Save As window. The controller could observe its filename, Save and Cancel controls through the launcher, but it could not activate the child or deliver input to those controls. GPUI native write and Cancel stay open. Focused tests used the actual PNG writer with an owned temporary path and exercised accepted, canceled, stale and invalid requests. [Validation](../../../VALIDATION_LOG.md#p217-qr-search-preview-and-checked-png)
+
+## Paired native PNG Save and Cancel
+
+December 13, 2026, stable launcher SHA-256 `8900FCF1697F84A5AF766651EA57703274CDB118649C2DD75BBA9E64D2ABC542` with matched disposable QR profiles and the same process-backed Computer Use identity. `qr  β` showed 2 characters and 3 UTF-8 bytes. Both frontends selected High correction. Keyboard entry into the already-focused filename field accepted the exact owned uppercase-extension PNG paths. GPUI Save As was parented; stock Save As was separately addressable. Both reported Saved QR PNG. Each High file was 232 × 232, 2,265 bytes and SHA-256 `94A6FC0297C1010CBA8AB134FCCE04BC96499024DFC155F77B993C54E8EBC42F`.
+
+Escape dismissed another save chooser in both modes without an additional output. Stock also produced a separate Medium result during the setup pass. The original GUI and clipboard/rehosting criteria remain open. [Stock saved High](egui/p217-qr-egui-native-png-saved.jpg) · [GPUI saved High](gpui/p217-qr-gpui-native-png-saved.jpg)
