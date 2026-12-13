@@ -4027,3 +4027,7 @@ The selected-color swatch now opens a native GPUI surface with saturation/value,
 ## G05 P1.16 Calculator Search history admission
 
 Both frontends share pure scalar projection. GPUI claims the normal automatic history write only after current query, result generation, capability, restart and live preference checks. The background lane serializes the accepted append ahead of History reads. Stock synchronous behavior and the existing explicit Save on Enter activation remain. All 11 focused cases and paired Windows result/history checks passed. Continue the already reviewed P2.01 Folder Size controls with the same linked candidate. [Validation](VALIDATION_LOG.md#p116-calculator-search-history-admission)
+
+## G10 P2.01 Folder Size Scan Refresh and Cancel
+
+The toolbar now uses separate Scan and Refresh controls against the exact admitted session and uses the stock status wording. Scoped tests and paired native replay verified staged idle controls, matched 8- and 12-byte reports, native rehosting and active Cancel. Fresh native geometry and separate cancellation notices remain open. Continue the independent File Lock Inspect and Refresh package while investigating the Folder Size native opening discrepancy. [Validation](VALIDATION_LOG.md#p201-paired-folder-size-scan-refresh-and-cancel)

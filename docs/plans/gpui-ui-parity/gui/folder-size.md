@@ -31,3 +31,5 @@ The row and tile actions now open in a pointer-anchored overlay. Escape dismissa
 The ordinary toolbar now groups scan controls, checked effects and Include subfolders on one wrapping row. Windows replay verified separate active scans across Pop Out and Dock, then cancellation in both destination hosts. Checked Copy and Explorer remain open. [Validation](../VALIDATION_LOG.md#g10-p201-folder-size-active-scan-rehosting)
 
 The Windows replay verified Reveal in Explorer from the anchored row menu after Dock. Explorer selected exactly the synthetic 5-byte file. Native Copy remains pending an isolated clipboard. [Validation](../VALIDATION_LOG.md#g10-p201-folder-size-checked-explorer-reveal)
+
+The Scan, Refresh and Cancel controls now have matched staged, completed and active Windows behavior. GPUI retains the canonical queued refresh and frozen subtotal. Fresh native dimensions and the separate stock cancellation banner remain open. [Paired evidence](../evidence/visual/folder-size/README.md#paired-scan-refresh-and-cancel)

@@ -27,3 +27,10 @@ December 3, 2026, owned dark-theme Windows fixtures at the shared 1516 × 937 ph
 ## Compact toolbar and active cancellation
 
 December 3, 2026, Windows GPUI attached after native Dock, dark disposable profile at the 1516 × 937 physical launcher baseline. Candidate `315A5EA015210DE2F8DD36E743B2E36E402245B653959718311FBB757D280535` was built atop `af143ce60`. The File Search prefill pointed to the synthetic `ActiveBatch` tree. The screenshot shows the compact wrapping toolbar and Cancelled status after the second scan was cancelled in its attached host. Stock grouped its ordinary controls on one row in the preceding comparison. [GPUI capture](gpui/compact-toolbar.jpg) · [Validation](../../../VALIDATION_LOG.md#g10-p201-folder-size-active-scan-rehosting)
+
+## Paired Scan Refresh and Cancel
+
+Both explicit frontends used artifact SHA-256 `EBC6B69B8C11FBDD5DE8B31C1C480A764EFED9BA003C04E677F15111B83C2FF5`. Staged idle controls matched, as did 8-byte Scan and 12-byte Refresh results. Both showed enabled active controls and the frozen subtotal after Cancel. GPUI also kept Scan and Refresh reachable at compact attached dimensions. Stock showed a separate cancellation banner and a smaller fresh native frame.
+
+- Stock [Idle controls](egui/p201-scan-egui-idle.jpg) · [Scan](egui/p201-scan-egui-complete.jpg) · [Refresh](egui/p201-scan-egui-refresh.jpg) · [Native report](egui/p201-scan-egui-native.jpg) · [Active scan](egui/p201-scan-egui-active.jpg) · [Cancelled](egui/p201-scan-egui-cancel.jpg)
+- GPUI [Idle controls](gpui/p201-scan-gpui-idle.jpg) · [Scan](gpui/p201-scan-gpui-complete.jpg) · [Refresh](gpui/p201-scan-gpui-refresh.jpg) · [Native report](gpui/p201-scan-gpui-native.jpg) · [Active scan](gpui/p201-scan-gpui-active.jpg) · [Cancelled](gpui/p201-scan-gpui-cancel.jpg) · [Compact attached controls](gpui/p201-scan-gpui-compact.jpg)

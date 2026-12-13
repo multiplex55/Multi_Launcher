@@ -38,6 +38,19 @@ fn scan_receipt_current(issued: &ScanDraft, current: Option<&ScanDraft>, issued_
     current == Some(issued) && issued_generation == generation
 }
 
+fn session_status_label(status: FolderSizeSessionStatus) -> &'static str {
+    match status {
+        FolderSizeSessionStatus::Idle => "Ready",
+        FolderSizeSessionStatus::Scanning => "Scanning…",
+        FolderSizeSessionStatus::RefreshQueued => "Refresh queued; current native call is settling…",
+        FolderSizeSessionStatus::Cancelled => "Cancelled — last verified subtotal is frozen.",
+        FolderSizeSessionStatus::Complete => "Complete",
+        FolderSizeSessionStatus::Partial => "Partial — some entries could not be measured.",
+        FolderSizeSessionStatus::Failed => "Failed — no complete result was produced.",
+        FolderSizeSessionStatus::Closed => "Session closed",
+    }
+}
+
 fn rehost_allowed(open: bool, rehosting: bool, picker: bool, fenced: bool, popout: bool, target: bool, mount: &utility_mount::MountReceipt) -> bool {
     open && !rehosting && !picker && !fenced && popout != target && mount.is_current()
 }
@@ -348,14 +361,19 @@ impl Render for FolderSizeView {
         panel = panel.child(div().flex().child(Button::new("folder-size-rehost").label(if self.popout { "Dock" } else { "Pop Out" }).disabled(self.picker || self.rehosting || self.effect_pending).on_click(cx.listener(move |view, _, window, cx| {
             if rehost_mount.is_current() && rehost_mount.matches(&view.mount) && view.gesture_current(window, cx) { view.request_rehost(target, cx); }
         }))));
+        let scan_enabled = self.root_choice.is_some() && !self.picker;
+        let scan_draft = draft.clone();
+        let refresh_draft = draft;
         panel = panel.child(div().flex().flex_wrap().items_center().gap_2()
             .child(Button::new("folder-size-choose").label("Choose folder").track_focus(&self.choose_focus).tab_stop(true).disabled(self.picker)
                 .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) && view.picker_attempt == picker_attempt { view.choose(window, cx); }
                 }) }))
-            .child(Button::new("folder-size-scan").label(if snapshot.is_busy() { "Refresh" } else { "Scan" }).disabled(self.root_choice.is_none() || self.picker)
-                .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| { if mount.is_current() && mount.matches(&view.mount) { if let Some(draft) = draft.clone() { view.scan(draft, generation, window, cx); } } }) }))
-            .child(Button::new("folder-size-cancel").label("Cancel scan").disabled(!snapshot.is_busy())
+            .child(Button::new("folder-size-scan").label("Scan").disabled(!scan_enabled)
+                .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| { if mount.is_current() && mount.matches(&view.mount) { if let Some(draft) = scan_draft.clone() { view.scan(draft, generation, window, cx); } } }) }))
+            .child(Button::new("folder-size-refresh").label("Refresh").disabled(!scan_enabled)
+                .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| { if mount.is_current() && mount.matches(&view.mount) { if let Some(draft) = refresh_draft.clone() { view.scan(draft, generation, window, cx); } } }) }))
+            .child(Button::new("folder-size-cancel").label("Cancel").disabled(!snapshot.is_busy())
                 .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| { if mount.is_current() && mount.matches(&view.mount) && view.session.view().generation() == generation && view.gesture_current(window, cx) { let _ = view.session.cancel(); cx.notify(); } }) }))
             .child(actions::toolbar(self, cx))
             .child(recursive_toggle)
@@ -365,7 +383,7 @@ impl Render for FolderSizeView {
         panel = panel.child(Label::new(self.root_choice.as_ref().map_or_else(|| "No folder selected".into(), |root| root.as_path().display().to_string())));
         if let Some(message) = &self.message { panel = panel.child(Label::new(message.clone())); }
         if show_report {
-            panel = panel.child(Label::new(format!("{:?} · {}", snapshot.status(),
+            panel = panel.child(Label::new(format!("{} · {}", session_status_label(snapshot.status()),
                 if self.report_recursive { "Including subfolders" } else { "Top folder only" })));
             if let Some(progress) = snapshot.progress().filter(|_| snapshot.result().is_none() || snapshot.status() == FolderSizeSessionStatus::Cancelled) {
                 panel = panel.child(Label::new(format!("{} bytes · {} files · {} directories scanned · {} inaccessible · {} excluded",
@@ -511,7 +529,7 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{current_provider, escape_disposition, inherited_prefers_popout, picker_current, prefill_changes_root, rehost_allowed, EscapeDisposition, ScanDraft};
+    use super::{current_provider, escape_disposition, inherited_prefers_popout, picker_current, prefill_changes_root, rehost_allowed, session_status_label, EscapeDisposition, ScanDraft};
     use multi_launcher::plugin::Plugin;
     #[test]
     fn exact_installed_folder_size_admission_and_forgery() {
@@ -572,5 +590,17 @@ mod tests {
         assert_eq!(escape_disposition(true, false), EscapeDisposition::DismissMenu);
         assert_eq!(escape_disposition(false, true), EscapeDisposition::Hold);
         assert_eq!(escape_disposition(false, false), EscapeDisposition::Close);
+    }
+    #[test]
+    fn session_status_labels_match_stock_wording() {
+        use multi_launcher::folder_size::FolderSizeSessionStatus as Status;
+        assert_eq!(session_status_label(Status::Idle), "Ready");
+        assert_eq!(session_status_label(Status::Scanning), "Scanning…");
+        assert_eq!(session_status_label(Status::RefreshQueued), "Refresh queued; current native call is settling…");
+        assert_eq!(session_status_label(Status::Cancelled), "Cancelled — last verified subtotal is frozen.");
+        assert_eq!(session_status_label(Status::Complete), "Complete");
+        assert_eq!(session_status_label(Status::Partial), "Partial — some entries could not be measured.");
+        assert_eq!(session_status_label(Status::Failed), "Failed — no complete result was produced.");
+        assert_eq!(session_status_label(Status::Closed), "Session closed");
     }
 }
