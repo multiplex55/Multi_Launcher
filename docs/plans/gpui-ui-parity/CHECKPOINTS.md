@@ -4087,3 +4087,7 @@ The Astra Medium implementer froze the checked attached manager and canonical di
 ## P2.12 Calendar Week agenda
 
 The Luna Max implementer retained exact Day/Week results and occurrence ownership. Sol Low review identified a rejected selector Confirm could leave the displayed mode inconsistent. It was corrected using exact mount/selector and live selected-value checks with prompt veto and restoration on refusal. Stock native replay then identified date re-anchoring on Details. The same worker corrected it and extended focused coverage. The grouped launcher run and matched Windows Day/Week/Details/re-anchoring passed with unchanged event data. Keep month grid, exact presentation, authoring and reminders open. Continue P2.13 standalone Todo Add. [Validation](VALIDATION_LOG.md#p212-calendar-week-agenda-and-occurrence-date) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.11 Hot Folder path wrapping
+
+Astra Medium corrected the clipped selected-directory suffix in the draft and saved rule. Windows verified the full long path at default and compact GPUI widths, and the stock comparison preserved the same directory. Both sanitized profiles kept the exact saved rule bytes and no execution receipt. [Validation](VALIDATION_LOG.md#p211-hot-folder-full-watched-directory) · [Windowing](DAILY_DRIVER_WINDOWING.md)

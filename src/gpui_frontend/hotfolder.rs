@@ -460,6 +460,10 @@ fn row(label: &'static str, content: impl IntoElement) -> impl IntoElement {
         .child(div().min_w(px(0.)).flex_1().child(content))
 }
 
+fn directory_label(text: String) -> Label {
+    Label::new(text).w_full().min_w(px(0.)).whitespace_normal()
+}
+
 fn rule_row(rule: &HotFolderRule) -> impl IntoElement + use<> {
     let state = if rule.enabled {
         "Enabled in saved rules"
@@ -504,10 +508,12 @@ fn rule_row(rule: &HotFolderRule) -> impl IntoElement + use<> {
         .id(SharedString::from(rule.id.as_str().to_owned()))
         .flex()
         .flex_col()
+        .min_w(px(0.))
+        .w_full()
         .flex_shrink_0()
         .p_1()
         .child(Label::new(format!("{}    {state}    {action}", rule.name)))
-        .child(Label::new(format!(
+        .child(directory_label(format!(
             "Watching: {}",
             rule.watched_root.display()
         )))
@@ -570,12 +576,26 @@ impl Render for HotFolderView {
             let watched = div()
                 .flex()
                 .flex_wrap()
+                .w_full()
+                .min_w(px(0.))
                 .items_center()
                 .gap_1()
-                .child(Label::new(editor.rule.watched_root.display().to_string()))
+                .when(!editor.rule.watched_root.as_os_str().is_empty(), |row| {
+                    row.child(
+                        div()
+                            .flex_basis(px(200.))
+                            .flex_grow(1.)
+                            .min_w(px(0.))
+                            .child(directory_label(
+                                editor.rule.watched_root.display().to_string(),
+                            )),
+                    )
+                })
                 .child(
-                    self.button("hotfolder-path", "Choose directory…", Intent::Choose, cx)
-                        .accessibility_label("Choose watched directory"),
+                    div().flex_shrink_0().child(
+                        self.button("hotfolder-path", "Choose directory…", Intent::Choose, cx)
+                            .accessibility_label("Choose watched directory"),
+                    ),
                 );
             let input = |field: &Entity<InputState>, label: &'static str| {
                 row(
