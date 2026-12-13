@@ -4423,6 +4423,7 @@ impl Render for NoteEditor {
         let floating_suffix = match self.floating_key {
             floating_workspace::FloatingWindowKey::NoteEditor(id) => id.0,
             floating_workspace::FloatingWindowKey::HashGenerator
+            | qr_generator::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)
@@ -5971,6 +5972,7 @@ impl RootWindow {
                 (host.window, host.native, host.receipt)
             }),
             floating_workspace::FloatingWindowKey::HashGenerator
+            | qr_generator::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)

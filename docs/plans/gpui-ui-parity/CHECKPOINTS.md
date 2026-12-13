@@ -4135,3 +4135,7 @@ Astra Medium exposed a narrow canonical snapshot and receipt path and integrated
 ## P2.17 shared Links query and projection
 
 Luna Max extracted the stock classifier and action projection. The exact anchor-building rule remains in the stock builder. Expose its Note projection for the existing versioned GPUI Notes cache, extend the single watcher demand and wake policy for independent Link capability, and bind only exact local Note rows to the checked Note owner. Continue the active QR preview and PNG package before the next root lease. [Validation](VALIDATION_LOG.md#p217-shared-standalone-links-query-contract) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.17 retained QR Generator
+
+Luna Max delivered and integrated the exact Search, retained preview and checked export. Sol Low reviewed focus, exact admission and picker return. Native replay first exposed missing root publication, then a reentrant root read during QR title layout. The corrected candidate passed paired Windows preview and Close, and all twelve focused launcher tests. Record the native child limitation separately. Continue the ready G05 local Note Link package using the canonical Notes watcher and checked editor open. Keep Todo downstream under its existing owner. [Validation](VALIDATION_LOG.md#p217-qr-search-preview-and-checked-png) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

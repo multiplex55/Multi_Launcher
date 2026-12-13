@@ -17,6 +17,7 @@ const POINTER_DRAG_THRESHOLD: f32 = 2.0;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum FloatingWindowKey {
     HashGenerator,
+    QrGenerator,
     QuickNotes(QuickNotesWindowId),
     NoteEditor(NoteEditorWindowId),
     NoteImageViewer(super::gpui::EntityId),
@@ -220,7 +221,8 @@ impl FloatingWorkspace {
     fn uses_client_coordinates(key: FloatingWindowKey) -> bool {
         matches!(
             key,
-            FloatingWindowKey::NoteEditor(_)
+            FloatingWindowKey::QrGenerator
+                | FloatingWindowKey::NoteEditor(_)
                 | FloatingWindowKey::QuickNotes(_)
                 | FloatingWindowKey::MultiManager
                 | FloatingWindowKey::MultiManagerPaths

@@ -84,6 +84,7 @@ mod json_utility;
 mod xml_utility;
 mod regex_tester;
 mod screenshot_editor;
+mod qr_generator;
 mod image_crop;
 mod ocr_results;
 mod ocr_selection;
@@ -2020,6 +2021,13 @@ fn provider_action_is_publishable(
             enabled_plugins,
             enabled_capabilities,
         )
+    } else if provider == "qr" {
+        enabled_plugins.is_none_or(|enabled| enabled.contains("qr"))
+            && multi_launcher::settings::provider_search_capability_enabled(
+                enabled_capabilities,
+                "qr",
+            )
+            && qr_generator::current_provider_payload(query, action).is_some()
     } else {
         is_supported_launcher_search_action(action)
     }
@@ -2860,6 +2868,7 @@ struct RootWindow {
     json_view: Option<Entity<json_utility::JsonWorkspace>>,
     xml_view: Option<Entity<xml_utility::XmlWorkspace>>,
     regex_view: Option<Entity<regex_tester::RegexWorkspace>>,
+    qr_generator_view: Option<Entity<qr_generator::QrGeneratorView>>,
     screenshot_editors: HashMap<u64, Entity<screenshot_editor::ScreenshotEditor>>,
     image_crop: Option<image_crop::ImageCrop>,
     image_crop_sequence: u64,
@@ -3219,6 +3228,29 @@ impl LauncherSearchResults {
         }
         self.actions.get(index).cloned()
     }
+}
+
+fn qr_search_payload_current(
+    results: &LauncherSearchResults,
+    generation: u64,
+    index: usize,
+    query: &str,
+    enabled_plugins: Option<&HashSet<String>>,
+    enabled_capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> Option<Option<String>> {
+    if enabled_plugins.is_some_and(|enabled| !enabled.contains("qr"))
+        || !multi_launcher::settings::provider_search_capability_enabled(
+            enabled_capabilities,
+            "qr",
+        )
+    {
+        return None;
+    }
+    let result = results.resolve_result(generation, index, query)?;
+    if result.origin != LauncherResultOrigin::Provider("qr".to_owned()) {
+        return None;
+    }
+    qr_generator::current_provider_payload(query, &result.action)
 }
 
 fn decorate_folder_descriptions(rows: &mut [LauncherSearchResult], grid: bool, show_full_path: bool, aliases: &HashMap<String, HashSet<String>>) {
@@ -6338,6 +6370,8 @@ impl RootWindow {
         self.floating_workspace.is_mounted(key, mount)
             && match key {
                 floating_workspace::FloatingWindowKey::HashGenerator => false,
+                qr_generator::FLOATING_KEY => self.qr_generator_view.as_ref()
+                    .is_some_and(|view| view.read(cx).is_current(mount)),
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
                     self.note_image_viewer_session(id).is_some_and(|session| session.attached_mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NotePrint(id) =>
@@ -6692,6 +6726,11 @@ impl RootWindow {
         }
         if self.floating_workspace.raise(key) {
             match key {
+                qr_generator::FLOATING_KEY => {
+                    if let Some(view) = &self.qr_generator_view {
+                        view.update(cx, |view, cx| view.focus(mount, window, cx));
+                    }
+                }
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) => self.focus_note_image_viewer(id, window, cx),
                 floating_workspace::FloatingWindowKey::NotePrint(id) => self.focus_note_print(id, false, window, cx),
                 floating_workspace::FloatingWindowKey::NoteForm(id) => self.focus_note_form(id, false, window, cx),
@@ -6923,7 +6962,8 @@ impl RootWindow {
     ) {
         if (!matches!(
             key,
-            floating_workspace::FloatingWindowKey::ClipboardModify(_)
+            qr_generator::FLOATING_KEY
+                | floating_workspace::FloatingWindowKey::ClipboardModify(_)
                 | floating_workspace::FloatingWindowKey::Snippets(_)
                 | floating_workspace::FloatingWindowKey::QuickNotes(_)
                 | floating_workspace::FloatingWindowKey::MultiManager
@@ -6980,6 +7020,15 @@ impl RootWindow {
             return;
         }
         match key {
+            qr_generator::FLOATING_KEY => {
+                if let Some(view) = &self.qr_generator_view {
+                    view.update(cx, |view, cx| {
+                        if !view.owns_focus(window, cx) {
+                            view.focus(mount, window, cx);
+                        }
+                    });
+                }
+            }
             floating_workspace::FloatingWindowKey::QuickNotes(_) => {
                 if let Some(view) = &self.quick_notes_view {
                     view.update(cx, |view, cx| {
@@ -7630,6 +7679,14 @@ impl RootWindow {
                 }
             }
             floating_workspace::FloatingWindowKey::TimerFinished => {}
+            qr_generator::FLOATING_KEY => {
+                if let Some(view) = &self.qr_generator_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.focus(payload.capture.mount, window, cx),
+                        floating_workspace::PointerKind::Resize => view.resize_focus.focus(window, cx),
+                    });
+                }
+            }
             floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
         cx.notify();
@@ -8000,6 +8057,12 @@ impl RootWindow {
                 note_image_viewer::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, note_image_viewer::DEFAULT_SIZE),
             )),
+            qr_generator::FLOATING_KEY => Some((
+                qr_generator::MIN_SIZE,
+                qr_generator::MAX_SIZE,
+                self.floating_workspace
+                    .preferred_size(key, qr_generator::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
     }
@@ -8144,6 +8207,8 @@ impl RootWindow {
             snippet_fill::KEY => self.snippet_fill.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::TimerFinished => false,
+            qr_generator::FLOATING_KEY => self.qr_generator_view.as_ref()
+                .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
         if !resize_focused {
@@ -8354,6 +8419,7 @@ impl RootWindow {
             | xml_utility::KEY
             | regex_tester::floating::KEY
             | floating_workspace::FloatingWindowKey::ScreenshotEditor(_)
+            | qr_generator::FLOATING_KEY
             | image_crop::KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
@@ -8386,6 +8452,11 @@ impl RootWindow {
             Some(key @ floating_workspace::FloatingWindowKey::NoteEditor(_)) => {
                 if let Some(view) = self.note_editors.editor_by_window_key(key, cx) {
                     view.update(cx, |view, cx| view.focus_content(window, cx));
+                }
+            }
+            Some(qr_generator::FLOATING_KEY) => {
+                if let Some(view) = &self.qr_generator_view {
+                    view.update(cx, |view, cx| view.focus(view.mount, window, cx));
                 }
             }
             Some(floating_workspace::FloatingWindowKey::HashGenerator) => {
@@ -12830,6 +12901,367 @@ impl RootWindow {
         Some((view, prefers_popup && focused))
     }
 
+    fn open_qr_generator(
+        &mut self,
+        initial_text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.floating_workspace_host_is_current()
+            || self.root_window.is_none_or(|root| {
+                root.window_id() != window.window_handle().window_id()
+            })
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        {
+            return;
+        }
+        let Some(_permit) = self.restart_admission.admit() else {
+            return;
+        };
+        let mount = if let Some(view) = &self.qr_generator_view {
+            view.update(cx, |view, cx| view.reset_fresh(initial_text.as_deref(), window, cx))
+        } else {
+            let root = cx.entity().downgrade();
+            let view = cx.new(|cx| qr_generator::QrGeneratorView::new(
+                initial_text.as_deref(),
+                root,
+                window,
+                cx,
+            ));
+            let mount = view.read(cx).mount;
+            self.qr_generator_view = Some(view);
+            mount
+        };
+        self.floating_workspace.mount(qr_generator::FLOATING_KEY, mount);
+        self.floating_workspace.raise(qr_generator::FLOATING_KEY);
+        if let Some(view) = &self.qr_generator_view {
+            view.update(cx, |view, cx| view.focus(mount, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn close_qr_generator(
+        &mut self,
+        view_id: gpui::EntityId,
+        mount: floating_workspace::MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.qr_generator_view.as_ref().filter(|view| view.entity_id() == view_id)
+        else {
+            return;
+        };
+        if !self.floating_workspace_mount_is_current(qr_generator::FLOATING_KEY, mount, cx)
+            || !view.update(cx, |view, _| view.close(mount))
+        {
+            return;
+        }
+        self.floating_workspace.retire(qr_generator::FLOATING_KEY);
+        self.focus_focused_floating_window(window, cx);
+        cx.notify();
+    }
+
+    fn qr_save_owner_is_current(
+        &self,
+        view_id: gpui::EntityId,
+        mount: floating_workspace::MountIdentity,
+        request: &qr_generator::QrPngSaveRequest,
+        root_window: AnyWindowHandle,
+        native: NativeWindow,
+        visibility_revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let qr_view_owns_focus = self.qr_generator_view.as_ref().is_some_and(|view| {
+            if view.entity_id() != view_id {
+                return false;
+            }
+            let view = view.read(cx);
+            view.save_is_current(request.receipt()) && view.owns_focus(window, cx)
+        });
+        qr_generator::save_scope_is_current(
+            mount,
+            self.floating_workspace.mounted_identity(qr_generator::FLOATING_KEY),
+            self.floating_workspace.focused_window(),
+            qr_view_owns_focus,
+            !window.has_active_dialog(cx) && !window.has_active_prompt(),
+            self.external_owner_is_current(window.focused(cx).as_ref(), window, cx),
+        ) && request.receipt().mount() == mount
+            && request.receipt().is_authorized()
+            && self.floating_workspace_mount_is_current(qr_generator::FLOATING_KEY, mount, cx)
+            && self.root_window.is_some_and(|root| root.window_id() == root_window.window_id())
+            && root_window.window_id() == window.window_handle().window_id()
+            && self.native_window == Some(native)
+            && checked_native_window(window).ok().flatten() == Some(native)
+            && !self.restart_admission.is_fenced()
+            && window.is_window_active()
+            && current_foreground_identity() == Some(native.identity)
+            && self.root_visibility.request_revision.load(Ordering::Acquire)
+                == visibility_revision
+            && json_utility::native_host_current(
+                &self.root_visibility,
+                visibility_revision,
+                Some(native),
+                false,
+            )
+    }
+
+    fn settle_qr_save_without_write(
+        &mut self,
+        view_id: gpui::EntityId,
+        request: &qr_generator::QrPngSaveRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let result = request.publish(None, |_| false);
+        if let Some(view) = self
+            .qr_generator_view
+            .as_ref()
+            .filter(|view| view.entity_id() == view_id)
+        {
+            view.update(cx, |view, cx| {
+                view.finish_save(request, result, cx);
+            });
+        }
+    }
+
+    fn begin_qr_png_picker(
+        &mut self,
+        view_id: gpui::EntityId,
+        mount: floating_workspace::MountIdentity,
+        request: qr_generator::QrPngSaveRequest,
+        root_window: AnyWindowHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !request.receipt().claim_picker() {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else {
+            self.settle_qr_save_without_write(view_id, &request, cx);
+            return;
+        };
+        let Some(native) = self.native_window else {
+            self.settle_qr_save_without_write(view_id, &request, cx);
+            drop(permit);
+            return;
+        };
+        let visibility_revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if !self.qr_save_owner_is_current(
+            view_id,
+            mount,
+            &request,
+            root_window,
+            native,
+            visibility_revision,
+            window,
+            cx,
+        ) {
+            self.settle_qr_save_without_write(view_id, &request, cx);
+            drop(permit);
+            return;
+        }
+
+        let picker = rfd::FileDialog::new()
+            .set_parent(&*window)
+            .add_filter("PNG image", &["png"])
+            .set_file_name("multi_launcher_qr.png");
+        let receipt = request.receipt().clone();
+        let admission = Arc::clone(&self.restart_admission);
+        let visibility = self.root_visibility.clone();
+        let picker_task = cx.background_executor().spawn(async move {
+            (receipt.is_authorized()
+                && !admission.is_fenced()
+                && native_window_is_valid(native)
+                && current_foreground_identity() == Some(native.identity)
+                && json_utility::native_host_current(
+                    &visibility,
+                    visibility_revision,
+                    Some(native),
+                    false,
+                ))
+            .then(|| picker.save_file())
+            .flatten()
+        });
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let selected = picker_task.await;
+            let Some(root) = root.upgrade() else {
+                drop(permit);
+                return;
+            };
+            let _ = root_window.update(cx, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    root.finish_qr_png_picker(
+                        view_id,
+                        mount,
+                        request,
+                        selected,
+                        permit,
+                        root_window,
+                        native,
+                        visibility_revision,
+                        window,
+                        cx,
+                    );
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_qr_png_picker(
+        &mut self,
+        view_id: gpui::EntityId,
+        mount: floating_workspace::MountIdentity,
+        request: qr_generator::QrPngSaveRequest,
+        selected: Option<std::path::PathBuf>,
+        permit: EffectPermit,
+        root_window: AnyWindowHandle,
+        native: NativeWindow,
+        visibility_revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.qr_save_owner_is_current(
+            view_id,
+            mount,
+            &request,
+            root_window,
+            native,
+            visibility_revision,
+            window,
+            cx,
+        ) {
+            self.settle_qr_save_without_write(view_id, &request, cx);
+            drop(permit);
+            return;
+        }
+        let Some(path) = selected else {
+            self.settle_qr_save_without_write(view_id, &request, cx);
+            drop(permit);
+            return;
+        };
+        self.start_qr_png_write(
+            view_id,
+            mount,
+            request,
+            path,
+            permit,
+            root_window,
+            native,
+            visibility_revision,
+            window,
+            cx,
+        );
+    }
+
+    fn start_qr_png_write(
+        &mut self,
+        view_id: gpui::EntityId,
+        mount: floating_workspace::MountIdentity,
+        request: qr_generator::QrPngSaveRequest,
+        path: std::path::PathBuf,
+        permit: EffectPermit,
+        root_window: AnyWindowHandle,
+        native: NativeWindow,
+        visibility_revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.qr_save_owner_is_current(
+            view_id,
+            mount,
+            &request,
+            root_window,
+            native,
+            visibility_revision,
+            window,
+            cx,
+        ) {
+            self.settle_qr_save_without_write(view_id, &request, cx);
+            drop(permit);
+            return;
+        }
+        let admission = Arc::clone(&self.restart_admission);
+        let visibility = self.root_visibility.clone();
+        let completion_request = request.clone();
+        let write_task = cx.background_executor().spawn(async move {
+            let result = request.publish(Some(&path), |receipt| {
+                receipt.is_authorized()
+                    && !admission.is_fenced()
+                    && native_window_is_valid(native)
+                    && current_foreground_identity() == Some(native.identity)
+                    && json_utility::native_host_current(
+                        &visibility,
+                        visibility_revision,
+                        Some(native),
+                        false,
+                    )
+            });
+            (completion_request, result)
+        });
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (request, result) = write_task.await;
+            let Some(root) = root.upgrade() else {
+                drop(permit);
+                return;
+            };
+            let _ = root_window.update(cx, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    root.finish_qr_png_save(
+                        view_id,
+                        mount,
+                        request,
+                        result,
+                        permit,
+                        root_window,
+                        native,
+                        window,
+                        cx,
+                    );
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_qr_png_save(
+        &mut self,
+        view_id: gpui::EntityId,
+        mount: floating_workspace::MountIdentity,
+        request: qr_generator::QrPngSaveRequest,
+        result: Result<qr_generator::QrPngPublishOutcome, qr_generator::QrPngPublishError>,
+        permit: EffectPermit,
+        root_window: AnyWindowHandle,
+        native: NativeWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request_current = self.qr_generator_view.as_ref().is_some_and(|view| {
+            view.entity_id() == view_id
+                && view.read(cx).save_is_current(request.receipt())
+                && request.receipt().mount() == mount
+                && self.floating_workspace_mount_is_current(qr_generator::FLOATING_KEY, mount, cx)
+        });
+        if request_current
+            && self.root_window.is_some_and(|root| root.window_id() == root_window.window_id())
+            && self.native_window == Some(native)
+            && window.window_handle().window_id() == root_window.window_id()
+        {
+            if let Some(view) = &self.qr_generator_view {
+                view.update(cx, |view, cx| {
+                    view.finish_save(&request, result, cx);
+                });
+            }
+        }
+        drop(permit);
+    }
+
     fn open_file_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(_permit) = self.restart_admission.admit() else { return; };
         if self.file_search_popup.is_some() { self.reveal_file_search_popup(None, cx); return; }
@@ -12887,6 +13319,19 @@ impl RootWindow {
         };
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name)) { return; }
         if !self.launcher_result_activation_is_live(origin, window, cx) {
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "qr") {
+            if let Some(initial_text) = qr_search_payload_current(
+                &self.launcher_results,
+                generation,
+                index,
+                &query,
+                self.enabled_plugins.as_ref(),
+                self.enabled_capabilities.as_ref(),
+            ) {
+                self.open_qr_generator(initial_text, window, cx);
+            }
             return;
         }
         let search_command_epoch = self.claim_search_command_epoch();
@@ -16742,6 +17187,16 @@ impl Render for RootWindow {
         };
         let scale = window.scale_factor();
         let floating_note_views = self.note_editors.floating_views(cx);
+        let floating_qr = self.qr_generator_view.clone().and_then(|view| {
+            let mount = view.read(cx).mount;
+            if view.read(cx).is_current(mount) {
+                self.floating_workspace.mount(qr_generator::FLOATING_KEY, mount);
+                Some((view, mount))
+            } else {
+                self.floating_workspace.unmount(qr_generator::FLOATING_KEY);
+                None
+            }
+        });
         let floating_quick_notes = self.quick_notes_view.clone().and_then(|view| {
             let (key, mount) = {
                 let view_state = view.read(cx);
@@ -17493,6 +17948,23 @@ impl Render for RootWindow {
         let mut floating_unused_assets_frame = unused_note_assets::render_frame(self, cx, metrics, palette);
         let floating_gesture_settings_frame =
             gesture_settings::render_current_frame(self, cx, metrics, palette);
+        let floating_qr_frame = floating_qr.as_ref().and_then(|(view, mount)| {
+            let key = qr_generator::FLOATING_KEY;
+            let (_, _, preferred) = self.floating_workspace_size_policy(key, cx)?;
+            let rect = self
+                .floating_workspace
+                .fitted_rect(key, preferred, self.floating_move_viewport(key))?;
+            let movement = self
+                .floating_workspace
+                .reserve_capture(key, *mount, floating_workspace::PointerKind::Move)?;
+            let resize = self
+                .floating_workspace
+                .reserve_capture(key, *mount, floating_workspace::PointerKind::Resize)?;
+            let focused = self.floating_workspace.focused_window() == Some(key);
+            qr_generator::render_frame(
+                view, key, *mount, rect, movement, resize, focused, metrics, palette, cx,
+            )
+        });
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
             root: cx.entity().downgrade(),
             rows: self.toast_log_viewer.rows.clone(),
@@ -18099,6 +18571,7 @@ impl Render for RootWindow {
             ));
         }
         workspace = workspace.child(root_scroll);
+        let mut floating_qr_frame = floating_qr_frame;
         let mut floating_hash_frame = floating_hash_frame;
         let mut floating_quick_notes_frame = floating_quick_notes_frame;
         let mut floating_multi_manager_frame = floating_multi_manager_frame;
@@ -18158,7 +18631,11 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
                 continue;
             }
-            if key == floating_workspace::HASH_GENERATOR_WINDOW
+            if key == qr_generator::FLOATING_KEY
+                && let Some(frame) = floating_qr_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == floating_workspace::HASH_GENERATOR_WINDOW
                 && let Some(frame) = floating_hash_frame.take()
             {
                 workspace = workspace.child(frame);
@@ -21124,6 +21601,7 @@ pub(crate) fn run_foundation_window(
                 json_view: None,
                 xml_view: None,
                 regex_view: None,
+                qr_generator_view: None,
                 screenshot_editors: HashMap::new(),
                 image_crop: None,
                 image_crop_sequence: 0,
@@ -23866,6 +24344,254 @@ pub(crate) fn run_foundation_window(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn qr_search_activation_requires_exact_current_row_and_search_admission() {
+        use super::{
+            LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults,
+            ResolvedQueryResultsLayout, qr_search_payload_current,
+        };
+        use multi_launcher::plugin::Plugin;
+        use std::collections::{HashMap, HashSet};
+
+        let enabled = HashSet::from(["qr".to_owned()]);
+        let search = HashMap::from([("qr".to_owned(), vec!["search".to_owned()])]);
+        let mut results = LauncherSearchResults::default();
+        let query = "qr  β";
+        let action = multi_launcher::plugins::qr::QrPlugin
+            .search(query)
+            .into_iter()
+            .next()
+            .expect("stock QR route");
+        results.replace(
+            query.to_owned(),
+            vec![LauncherSearchResult {
+                action,
+                origin: LauncherResultOrigin::Provider("qr".to_owned()),
+                display_label: None,
+                hide_description: false,
+            }],
+            ResolvedQueryResultsLayout::default(),
+            0,
+        );
+        let generation = results.generation;
+        assert_eq!(
+            qr_search_payload_current(
+                &results,
+                generation,
+                0,
+                query,
+                Some(&enabled),
+                Some(&search),
+            ),
+            Some(Some(" β".to_owned()))
+        );
+        assert_eq!(
+            qr_search_payload_current(
+                &results,
+                generation.wrapping_sub(1),
+                0,
+                query,
+                Some(&enabled),
+                Some(&search),
+            ),
+            None
+        );
+        assert_eq!(
+            qr_search_payload_current(
+                &results,
+                generation,
+                1,
+                query,
+                Some(&enabled),
+                Some(&search),
+            ),
+            None
+        );
+        assert_eq!(
+            qr_search_payload_current(
+                &results,
+                generation,
+                0,
+                "qr β",
+                Some(&enabled),
+                Some(&search),
+            ),
+            None
+        );
+        assert_eq!(
+            qr_search_payload_current(
+                &results,
+                generation,
+                0,
+                query,
+                Some(&HashSet::new()),
+                Some(&search),
+            ),
+            None
+        );
+        assert_eq!(
+            qr_search_payload_current(
+                &results,
+                generation,
+                0,
+                query,
+                Some(&enabled),
+                Some(&HashMap::from([("qr".to_owned(), Vec::new())])),
+            ),
+            None
+        );
+
+        let bare = "qr";
+        let action = multi_launcher::plugins::qr::QrPlugin
+            .search(bare)
+            .into_iter()
+            .next()
+            .expect("bare QR route");
+        results.replace(
+            bare.to_owned(),
+            vec![LauncherSearchResult {
+                action: action.clone(),
+                origin: LauncherResultOrigin::Provider("qr".to_owned()),
+                display_label: None,
+                hide_description: false,
+            }],
+            ResolvedQueryResultsLayout::default(),
+            0,
+        );
+        assert_eq!(
+            qr_search_payload_current(
+                &results,
+                results.generation,
+                0,
+                bare,
+                Some(&enabled),
+                Some(&search),
+            ),
+            Some(None)
+        );
+        results.replace(
+            bare.to_owned(),
+            vec![LauncherSearchResult {
+                action,
+                origin: LauncherResultOrigin::Provider("history".to_owned()),
+                display_label: None,
+                hide_description: false,
+            }],
+            ResolvedQueryResultsLayout::default(),
+            0,
+        );
+        assert_eq!(
+            qr_search_payload_current(
+                &results,
+                results.generation,
+                0,
+                bare,
+                Some(&enabled),
+                Some(&search),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn qr_stock_rows_pass_root_publication_and_current_result_composition() {
+        use super::{
+            LauncherResultOrigin, LauncherSearchResults, ResolvedQueryResultsLayout,
+            provider_action_is_publishable, qr_search_payload_current,
+        };
+        use std::collections::{HashMap, HashSet};
+
+        let enabled = HashSet::from(["qr".to_owned()]);
+        let capabilities = HashMap::from([("qr".to_owned(), vec!["search".to_owned()])]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+
+        for (query, expected_payload) in [("qr", None), ("qr  β", Some(" β"))] {
+            let stock_rows = super::search_providers::search_routed(
+                catalog.providers.plugins(),
+                query,
+                Some(&enabled),
+                Some(&capabilities),
+            );
+            assert_eq!(stock_rows.len(), 1, "stock QR route for {query:?}");
+            assert_eq!(stock_rows[0].0, "qr");
+
+            let published_rows: Vec<_> = stock_rows
+                .iter()
+                .filter(|(provider, action)| {
+                    provider_action_is_publishable(
+                        provider,
+                        query,
+                        action,
+                        Some(&enabled),
+                        Some(&capabilities),
+                    )
+                })
+                .cloned()
+                .collect();
+            assert_eq!(published_rows, stock_rows);
+            let composed = catalog.compose(query, published_rows, false);
+            assert_eq!(composed.len(), 1);
+            assert_eq!(
+                composed[0].origin,
+                LauncherResultOrigin::Provider("qr".to_owned())
+            );
+            assert_eq!(composed[0].action.args.as_deref(), expected_payload);
+
+            let mut current = LauncherSearchResults::default();
+            current.replace(
+                query.to_owned(),
+                composed,
+                ResolvedQueryResultsLayout::default(),
+                0,
+            );
+            assert_eq!(
+                qr_search_payload_current(
+                    &current,
+                    current.generation,
+                    0,
+                    query,
+                    Some(&enabled),
+                    Some(&capabilities),
+                ),
+                Some(expected_payload.map(str::to_owned)),
+            );
+
+            let disabled_plugin = HashSet::new();
+            assert!(!provider_action_is_publishable(
+                "qr",
+                query,
+                &stock_rows[0].1,
+                Some(&disabled_plugin),
+                Some(&capabilities),
+            ));
+            let disabled_capability = HashMap::from([("qr".to_owned(), Vec::new())]);
+            assert!(!provider_action_is_publishable(
+                "qr",
+                query,
+                &stock_rows[0].1,
+                Some(&enabled),
+                Some(&disabled_capability),
+            ));
+        }
+    }
+
+    #[test]
+    fn qr_png_picker_permit_blocks_restart_until_effect_settles() {
+        use super::{HashWork, RestartAdmission, RestartBlocker};
+        use std::sync::Arc;
+
+        let admission = Arc::new(RestartAdmission::default());
+        assert!(admission.begin_confirmation());
+        let picker_and_write = admission.admit().expect("QR picker admission");
+        assert_eq!(
+            admission.try_accept(HashWork::Idle),
+            Err(RestartBlocker::PendingEffects(1))
+        );
+        drop(picker_and_write);
+        assert_eq!(admission.pending_effects(), 0);
+        assert_eq!(admission.try_accept(HashWork::Idle), Ok(()));
+    }
+
     #[test]
     fn hash_editor_transition_preflight_rejects_picker_copy_and_composition() {
         use super::{HashTransitionBlocker, hash_transition_blocker};

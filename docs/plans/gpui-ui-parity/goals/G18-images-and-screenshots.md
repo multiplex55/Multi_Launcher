@@ -60,7 +60,7 @@ QR includes exact source text, correction-level selection, cached preview, capac
 
 ### G18-C — Recreate comparison, color, and QR
 
-**Status: in implementation for Screen Color Picker.** **Owner:** GPUI utility adapters, with existing computation services authoritative.
+**Status: in implementation for Screen Color Picker and QR Generator.** **Owner:** GPUI utility adapters, with existing computation services authoritative. [QR preview and export evidence](../VALIDATION_LOG.md#p217-qr-search-preview-and-checked-png)
 
 **Work:** implement all controls, failure states, textures, source editing, color results, QR correction, settings, and explicit export actions.
 

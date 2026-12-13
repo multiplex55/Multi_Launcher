@@ -723,6 +723,7 @@ pub(super) struct InstalledLauncherProviders {
     json_utility: multi_launcher::plugins::json_utility::JsonUtilityPlugin,
     xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
     regex_tester: multi_launcher::plugins::regex_tester::RegexTesterPlugin,
+    qr: multi_launcher::plugins::qr::QrPlugin,
     screenshot: ScreenshotProvider,
     pinboard: StaticPinboard,
     image_crop: multi_launcher::plugins::crop::CropPlugin,
@@ -944,6 +945,7 @@ impl InstalledLauncherProviders {
             json_utility: multi_launcher::plugins::json_utility::JsonUtilityPlugin,
             xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
             regex_tester: multi_launcher::plugins::regex_tester::RegexTesterPlugin,
+            qr: multi_launcher::plugins::qr::QrPlugin,
             screenshot: ScreenshotProvider,
             pinboard: StaticPinboard,
             image_crop: multi_launcher::plugins::crop::CropPlugin,
@@ -1021,6 +1023,7 @@ impl InstalledLauncherProviders {
             Some(&self.json_utility as &dyn multi_launcher::plugin::Plugin),
             Some(&self.xml_toolkit as &dyn multi_launcher::plugin::Plugin),
             Some(&self.regex_tester as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.qr as &dyn multi_launcher::plugin::Plugin),
             Some(&self.screenshot as &dyn multi_launcher::plugin::Plugin),
             Some(&self.pinboard as &dyn multi_launcher::plugin::Plugin),
             Some(&self.image_crop as &dyn multi_launcher::plugin::Plugin),
@@ -1782,6 +1785,29 @@ mod tests {
         }
         let caps = HashMap::from([("screenshot".to_owned(), Vec::new())]);
         assert!(super::search_routed(providers.plugins(), "ss", Some(&enabled), Some(&caps)).is_empty());
+    }
+
+    #[test]
+    fn installed_qr_provider_preserves_literal_payload_and_search_gates() {
+        let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
+        let enabled = HashSet::from(["qr".to_owned()]);
+        for (query, expected) in [("qr", None), ("qr  β", Some(" β"))] {
+            let rows = super::search_routed(providers.plugins(), query, Some(&enabled), None);
+            assert_eq!(rows.len(), 1, "{query:?}");
+            let (provider, action) = &rows[0];
+            assert_eq!(provider, "qr");
+            assert_eq!(action.action, "qr:open");
+            assert_eq!(action.args.as_deref(), expected);
+            assert!(!action.label.contains('β'));
+            assert!(!action.desc.contains('β'));
+            assert_eq!(
+                multi_launcher::plugin::Plugin::capabilities(&providers.qr),
+                &["search"],
+            );
+        }
+        assert!(super::search_routed(providers.plugins(), "qr  β", Some(&HashSet::new()), None).is_empty());
+        let caps = HashMap::from([("qr".to_owned(), Vec::new())]);
+        assert!(super::search_routed(providers.plugins(), "qr", Some(&enabled), Some(&caps)).is_empty());
     }
 
     #[test]

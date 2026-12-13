@@ -1735,6 +1735,8 @@ fn floating_owner_has_focus(
         floating_workspace::FloatingWindowKey::MouseGestureSettings => root.gesture_settings.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         floating_workspace::FloatingWindowKey::PinboardList | floating_workspace::FloatingWindowKey::NotificationInbox => false,
         floating_workspace::FloatingWindowKey::ScreenshotEditor(_) | image_crop::KEY => false,
+        qr_generator::FLOATING_KEY => root.qr_generator_view.as_ref()
+            .is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         snippet_fill::KEY => root.snippet_fill.as_ref().is_some_and(|view| view.read(cx).contains_focus(window, cx)),
         floating_workspace::FloatingWindowKey::TimerFinished => {
             root.timer_finished.owns_focus(window, cx)
