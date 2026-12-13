@@ -21,3 +21,10 @@ The owned GPUI launcher opened a disposable copy using `crop file`, resized it t
 ## GPUI Screenshot-to-Crop cancellation
 
 Starting Screenshot and Clip disabled the existing file editor's actions. Launcher close canceled native selection, and Save As and Close Crop became available again with the original file and the 75 × 72 selection. No live rectangle pixels were selected. [Retained file Crop](gpui/screenshot-cancel-retained.jpg) · [Validation](../../../VALIDATION_LOG.md#g18-p114-gpui-screenshot-to-crop)
+
+## Paired fit, resize and Reset
+
+Both modes used the same linked SHA-256 `8F7AF0A78AA8579EC077A90AE6FBEF71A7D24174CC7C21543FD92849831F6891` and the synthetic 96 × 72 staircase source. GPUI showed 717% on opening and retained it through an attached frame resize. Reset refit at 461%. Stock started at 675%, reached 797% by wheel and returned to 675% on Reset. The stock grip attempt did not move its frame. Save As produced byte-identical PNGs with every source pixel preserved. At compact launcher size, both showed the full source and reachable output controls. The smaller GPUI canvas and narrow metadata clipping remain visible differences.
+
+- Stock [Initial fit](egui/p114-fit-egui-initial.jpg) · [Reset](egui/p114-fit-egui-reset.jpg) · [Compact fit](egui/p114-fit-egui-compact.jpg)
+- GPUI [Initial fit](gpui/p114-fit-gpui-initial.jpg) · [Retained scale](gpui/p114-fit-gpui-retained.jpg) · [Reset](gpui/p114-fit-gpui-reset.jpg) · [Compact fit](gpui/p114-fit-gpui-compact.jpg)

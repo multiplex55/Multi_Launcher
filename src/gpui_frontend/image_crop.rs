@@ -28,6 +28,8 @@ pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
 };
 const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp"];
 const HANDLE_SIZE: f32 = 10.0;
+// Reserve room for the bounded 1600% readout before the first canvas measurement.
+const ZOOM_READOUT_WIDTH_EM: f32 = 8.0;
 
 #[derive(Clone, Copy)]
 enum SelectionDrag {
@@ -144,31 +146,45 @@ impl ImageCrop {
 
     fn reset(&mut self) {
         self.selection = full_selection(self.source.pixels.dimensions());
-        self.zoom = None;
+        self.zoom = fit_zoom_for_viewport(self.viewport, self.source.pixels.dimensions());
         self.pan = CropPoint::default();
         self.drag = None;
     }
 
     fn transform(&self, bounds: Bounds<Pixels>) -> CropTransform {
-        let (width, height) = self.source.pixels.dimensions();
-        let zoom = self.zoom.unwrap_or_else(|| {
-            ((bounds.size.width.as_f32() - 24.0) / width as f32)
-                .min((bounds.size.height.as_f32() - 24.0) / height as f32)
-                .clamp(MIN_CROP_ZOOM, MAX_CROP_ZOOM)
-        });
-        let horizontal_space = (bounds.size.width.as_f32() - width as f32 * zoom) / 2.0;
-        let vertical_space = (bounds.size.height.as_f32() - height as f32 * zoom) / 2.0;
-        let max_x = (-horizontal_space + 12.0).max(0.0);
-        let max_y = (-vertical_space + 12.0).max(0.0);
-        CropTransform {
-            zoom,
-            origin: CropPoint {
-                x: bounds.origin.x.as_f32() + horizontal_space + self.pan.x.clamp(-max_x, max_x),
-                y: bounds.origin.y.as_f32() + vertical_space + self.pan.y.clamp(-max_y, max_y),
-            },
-        }
+        crop_transform(bounds, self.source.pixels.dimensions(), self.zoom, self.pan)
     }
 
+    fn zoom_for_viewport(&self, bounds: Bounds<Pixels>) -> f32 {
+        self.zoom
+            .or_else(|| fit_zoom(bounds, self.source.pixels.dimensions()))
+            .unwrap_or(MIN_CROP_ZOOM)
+    }
+}
+
+fn crop_transform(
+    bounds: Bounds<Pixels>,
+    (width, height): (u32, u32),
+    zoom: Option<f32>,
+    pan: CropPoint,
+) -> CropTransform {
+    let zoom = zoom
+        .or_else(|| fit_zoom(bounds, (width, height)))
+        .unwrap_or(MIN_CROP_ZOOM);
+    let horizontal_space = (bounds.size.width.as_f32() - width as f32 * zoom) / 2.0;
+    let vertical_space = (bounds.size.height.as_f32() - height as f32 * zoom) / 2.0;
+    let max_x = (-horizontal_space + 12.0).max(0.0);
+    let max_y = (-vertical_space + 12.0).max(0.0);
+    CropTransform {
+        zoom,
+        origin: CropPoint {
+            x: bounds.origin.x.as_f32() + horizontal_space + pan.x.clamp(-max_x, max_x),
+            y: bounds.origin.y.as_f32() + vertical_space + pan.y.clamp(-max_y, max_y),
+        },
+    }
+}
+
+impl ImageCrop {
     fn zoom_at(&mut self, bounds: Bounds<Pixels>, pointer: Point<Pixels>, factor: f32) {
         let previous = self.transform(bounds);
         let anchor = display_to_source(crop_point(pointer), previous);
@@ -259,6 +275,35 @@ impl ImageCrop {
         }
         true
     }
+}
+
+fn fit_zoom(bounds: Bounds<Pixels>, (width, height): (u32, u32)) -> Option<f32> {
+    let viewport_width = bounds.size.width.as_f32();
+    let viewport_height = bounds.size.height.as_f32();
+    if viewport_width <= 0.0 || viewport_height <= 0.0 || width == 0 || height == 0 {
+        return None;
+    }
+    Some(
+        (viewport_width / width as f32)
+            .min(viewport_height / height as f32)
+            .clamp(MIN_CROP_ZOOM, MAX_CROP_ZOOM),
+    )
+}
+
+fn fit_zoom_for_viewport(viewport: Option<Bounds<Pixels>>, dimensions: (u32, u32)) -> Option<f32> {
+    viewport.and_then(|bounds| fit_zoom(bounds, dimensions))
+}
+
+fn fit_zoom_if_uninitialized(
+    zoom: &mut Option<f32>,
+    bounds: Bounds<Pixels>,
+    dimensions: (u32, u32),
+) -> bool {
+    if zoom.is_some() {
+        return false;
+    }
+    *zoom = fit_zoom(bounds, dimensions);
+    zoom.is_some()
 }
 
 fn full_selection((width, height): (u32, u32)) -> ImageCropRect {
@@ -844,25 +889,52 @@ fn render_viewport(mount: MountIdentity, cx: &mut Context<RootWindow>) -> impl I
     let root = cx.weak_entity();
     let draw_root = root.clone();
     let paint = canvas(
-        move |bounds, _, app| {
-            root.update(app, |root, _| {
-                let crop = root
-                    .image_crop
-                    .as_mut()
-                    .filter(|crop| crop.mount == mount)?;
-                if crop.viewport.is_some_and(|previous| previous != bounds) {
-                    crop.drag = None;
+        move |bounds, window, app| {
+            let draw = root
+                .update(app, |root, _cx| {
+                    let crop = root
+                        .image_crop
+                        .as_mut()
+                        .filter(|crop| crop.mount == mount)?;
+                    if crop.viewport.is_some_and(|previous| previous != bounds) {
+                        crop.drag = None;
+                    }
+                    crop.viewport = Some(bounds);
+                    let fit_initialized = fit_zoom_if_uninitialized(
+                        &mut crop.zoom,
+                        bounds,
+                        crop.source.pixels.dimensions(),
+                    );
+                    let transform = crop.transform(bounds);
+                    Some((
+                        display_bounds(full_selection(crop.source.pixels.dimensions()), transform),
+                        display_bounds(crop.selection, transform),
+                        crop.source.preview.clone(),
+                        fit_initialized,
+                    ))
+                })
+                .ok()
+                .flatten();
+            if let Some((image_bounds, selection, preview, fit_initialized)) = draw {
+                if fit_initialized {
+                    // Prepaint has already built metadata, so publish the measured zoom after this frame.
+                    let notify_root = root.clone();
+                    window.defer(app, move |_, app| {
+                        let _ = notify_root.update(app, |root, cx| {
+                            if root
+                                .image_crop
+                                .as_ref()
+                                .is_some_and(|crop| crop.mount == mount && crop.zoom.is_some())
+                            {
+                                cx.notify();
+                            }
+                        });
+                    });
                 }
-                crop.viewport = Some(bounds);
-                let transform = crop.transform(bounds);
-                Some((
-                    display_bounds(full_selection(crop.source.pixels.dimensions()), transform),
-                    display_bounds(crop.selection, transform),
-                    crop.source.preview.clone(),
-                ))
-            })
-            .ok()
-            .flatten()
+                Some((image_bounds, selection, preview))
+            } else {
+                None
+            }
         },
         move |bounds, draw, window, _| {
             let move_root = draw_root.clone();
@@ -1075,6 +1147,11 @@ fn build_frame(
         );
     let (width, height) = crop.source.pixels.dimensions();
     let selection = crop.selection;
+    let zoom = crop.viewport.map(|bounds| crop.zoom_for_viewport(bounds));
+    let zoom_label = zoom
+        .map(|zoom| format!(" · Zoom {:.0}%", zoom * 100.0))
+        .unwrap_or_default();
+    let zoom_readout_width = px(metrics.body_text_size * ZOOM_READOUT_WIDTH_EM);
     let source = crop
         .source
         .context
@@ -1088,10 +1165,27 @@ fn build_frame(
         .overflow_y_scroll()
         .text_size(px(metrics.body_text_size))
         .child(div().child(format!("Source: {source}")))
-        .child(div().child(format!(
-            "Image: {width} × {height} px · Selection: {}, {} · {} × {} px",
-            selection.x, selection.y, selection.width, selection.height,
-        )))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .child(
+                    div().flex_1().min_w(px(0.0)).child(
+                        Label::new(format!(
+                            "Image: {width} × {height} px · Selection: {}, {} · {} × {} px",
+                            selection.x, selection.y, selection.width, selection.height,
+                        ))
+                        .whitespace_normal(),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(zoom_readout_width)
+                        .flex_shrink_0()
+                        .child(Label::new(zoom_label).whitespace_nowrap()),
+                ),
+        )
         .child(div().child("Left drag creates, moves or resizes · Middle drag pans · Wheel zooms"));
     let footer =
         if let Some(path) = crop.confirmation.clone() {
@@ -1314,9 +1408,101 @@ fn build_frame(
 #[cfg(test)]
 mod tests {
     use super::{
-        ActivationSource, CropPoint, CropTransform, ImageCropRect, InstalledSearchRoute,
-        full_selection, parse_installed_search_invocation, selection_action, source_to_display,
+        ActivationSource, Bounds, CropPoint, CropTransform, ImageCropRect, InstalledSearchRoute,
+        Pixels, crop_transform, display_bounds, display_to_source, fit_zoom, fit_zoom_for_viewport,
+        fit_zoom_if_uninitialized, full_selection, parse_installed_search_invocation, point, px,
+        selection_action, size, source_to_display,
     };
+
+    fn viewport(width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(height)))
+    }
+
+    fn assert_selection_at_source_bounds(selection: ImageCropRect, transform: CropTransform) {
+        let display = display_bounds(selection, transform);
+        let start = display_to_source(
+            CropPoint {
+                x: display.origin.x.as_f32(),
+                y: display.origin.y.as_f32(),
+            },
+            transform,
+        );
+        let end = display_to_source(
+            CropPoint {
+                x: (display.origin.x + display.size.width).as_f32(),
+                y: (display.origin.y + display.size.height).as_f32(),
+            },
+            transform,
+        );
+        assert!((start.x - selection.x as f32).abs() < 0.001);
+        assert!((start.y - selection.y as f32).abs() < 0.001);
+        assert!((end.x - (selection.x + selection.width) as f32).abs() < 0.001);
+        assert!((end.y - (selection.y + selection.height) as f32).abs() < 0.001);
+    }
+
+    #[test]
+    fn initial_fit_uses_first_usable_viewport_and_resize_retains_it_until_reset() {
+        let dimensions = (96, 72);
+        let first_viewport = viewport(648.0, 486.0);
+        let resized_viewport = viewport(400.0, 300.0);
+        let mut zoom = None;
+
+        assert!(!fit_zoom_if_uninitialized(
+            &mut zoom,
+            viewport(0.0, 0.0),
+            dimensions,
+        ));
+        assert!(zoom.is_none());
+        assert!(fit_zoom_if_uninitialized(
+            &mut zoom,
+            first_viewport,
+            dimensions,
+        ));
+        let initial_fit = zoom.unwrap();
+        assert_eq!(initial_fit, 6.75);
+
+        assert!(!fit_zoom_if_uninitialized(
+            &mut zoom,
+            resized_viewport,
+            dimensions,
+        ));
+        assert_eq!(zoom, Some(initial_fit));
+
+        let reset_zoom = fit_zoom_for_viewport(Some(resized_viewport), dimensions).unwrap();
+        assert_eq!(reset_zoom, 400.0 / 96.0);
+        assert!(reset_zoom < initial_fit);
+        assert_eq!(fit_zoom(viewport(0.0, 300.0), dimensions), None);
+    }
+
+    #[test]
+    fn fit_and_resize_keep_source_selection_coordinates_unchanged() {
+        let dimensions = (96, 72);
+        let selection = ImageCropRect {
+            x: 13,
+            y: 9,
+            width: 48,
+            height: 37,
+        };
+        let first_viewport = viewport(648.0, 486.0);
+        let resized_viewport = viewport(400.0, 300.0);
+        let zoom = fit_zoom_for_viewport(Some(first_viewport), dimensions);
+        let first = crop_transform(first_viewport, dimensions, zoom, CropPoint::default());
+        let resized = crop_transform(resized_viewport, dimensions, zoom, CropPoint::default());
+        let reset_zoom = fit_zoom_for_viewport(Some(resized_viewport), dimensions);
+        let reset = crop_transform(
+            resized_viewport,
+            dimensions,
+            reset_zoom,
+            CropPoint::default(),
+        );
+
+        assert_eq!(first.zoom, 6.75);
+        assert_eq!(resized.zoom, first.zoom);
+        assert_eq!(reset.zoom, 400.0 / 96.0);
+        assert_selection_at_source_bounds(selection, first);
+        assert_selection_at_source_bounds(selection, resized);
+        assert_selection_at_source_bounds(selection, reset);
+    }
 
     #[test]
     fn stock_file_queries_route_to_the_installed_crop_picker() {

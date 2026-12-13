@@ -4015,3 +4015,7 @@ The retained Regex workspace now owns one of eleven information modes. The selec
 ## G14 P1.12 Selected match details
 
 Selected match now presents exact scalar location, bytes, disclosures and capture choices. The capture selector verifies the current mount, section generation, evaluation and exact match before updating. Local Copy uses the existing checked effect owner. Both frontends preserved the capture choice through navigation and Dock/Pop Out. Grouped locked tests and paired Windows passed for the recorded behaviors. Additional Jump targets, full preview interaction, protected clipboard and chrome differences remain open. [Validation](VALIDATION_LOG.md#p112-paired-regex-selected-match-details)
+
+## G18 P1.14 retained Image Crop fit
+
+The first usable measured canvas now latches its fit. Resize retains scale and source coordinates. Reset fits the current canvas, recenters and clears active drag. The inline Zoom slot retains its size and gets one deferred initial refresh for the exact active mount. Six focused tests and paired Windows verified initial/default and compact fit, GPUI resize and reset, and exact paired PNG output. Continue P1.15 Color Picker Settings popup within the existing checked settings owner. [Validation](VALIDATION_LOG.md#p114-paired-image-crop-fit-and-reset)
