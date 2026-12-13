@@ -19,3 +19,7 @@ December 3, 2026, same dark 1516 × 937 physical Windows launcher baseline. Cand
 ## Paired Inspect, Refresh and snapshot readiness
 
 December 13, 2026, candidate `49D09F267B1C63A29960C30C64C9D472D264DFDEC490495CF1F9F230EA51BF98`. [Stock holder](egui/p202-controls-egui-holder.jpg) and [GPUI holder](gpui/p202-controls-gpui-holder.jpg) both show separate Inspect and Refresh, enabled Copy snapshot and the same PID and FILETIME. [Stock released](egui/p202-controls-egui-released.jpg) and [GPUI released](gpui/p202-controls-gpui-released.jpg) show the empty current report after Refresh. Clipboard access was not invoked. [Validation](../../../VALIDATION_LOG.md#p202-file-lock-inspect-refresh-and-snapshot-readiness)
+
+## Paired fresh native geometry
+
+December 13, 2026. [Stock](egui/p202-geometry-egui-native.jpg) and [GPUI](gpui/p202-geometry-gpui-native.jpg) both opened at 762 × 552. The [saved-bounds case](gpui/p202-geometry-gpui-saved.jpg) retained its different frame. [Validation](../../../VALIDATION_LOG.md#p202-file-lock-fresh-native-geometry)

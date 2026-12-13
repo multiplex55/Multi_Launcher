@@ -2511,6 +2511,7 @@ fn initial_native_popup_geometry<T: HostedUtility>(
                 T::KIND,
                 UtilityKind::FileSearch
                     | UtilityKind::FolderSize
+                    | UtilityKind::FileLock
                     | UtilityKind::Json
                     | UtilityKind::QuickNotes
                     | UtilityKind::Timer
@@ -4754,9 +4755,10 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn folder_size_popup_uses_stock_client_size_unless_bounds_are_saved() {
-        use super::super::folder_size::FolderSizeView;
+    fn assert_file_popup_geometry<T: super::HostedUtility>(
+        outer_size: (f32, f32),
+        position: (f32, f32),
+    ) {
         use super::{
             NativeWindowMetrics, NativeWindowRect, default_popup_geometry, initial_native_popup_geometry,
         };
@@ -4767,24 +4769,37 @@ mod tests {
             client_height: 1020,
             scale_factor: 1.0,
         };
-        let fresh = initial_native_popup_geometry::<FolderSizeView>(None, || Some(metrics)).unwrap();
-        assert_eq!((fresh.size.width, fresh.size.height), (902.0, 652.0));
-        assert_eq!((fresh.position.x, fresh.position.y), (502.0, 200.0));
+        let fresh = initial_native_popup_geometry::<T>(None, || Some(metrics)).unwrap();
+        assert_eq!((fresh.size.width, fresh.size.height), outer_size);
+        assert_eq!((fresh.position.x, fresh.position.y), position);
 
         let saved = default_popup_geometry(metrics, (1100.0, 720.0)).unwrap();
         assert_eq!(
-            initial_native_popup_geometry::<FolderSizeView>(Some(saved), || unreachable!()),
+            initial_native_popup_geometry::<T>(Some(saved), || unreachable!()),
             Some(saved)
         );
     }
 
     #[test]
+    fn folder_size_popup_uses_stock_client_size_unless_bounds_are_saved() {
+        use super::super::folder_size::FolderSizeView;
+        assert_file_popup_geometry::<FolderSizeView>((902.0, 652.0), (502.0, 200.0));
+    }
+
+    #[test]
+    fn file_lock_popup_uses_stock_client_size_unless_bounds_are_saved() {
+        use super::super::file_lock::FileLockView;
+        assert_file_popup_geometry::<FileLockView>((762.0, 552.0), (572.0, 250.0));
+    }
+
+    #[test]
     fn folder_size_placement_keeps_existing_native_host_policies() {
-        use super::super::{file_lock::FileLockView, file_search::FileSearchView};
+        use super::super::{file_search::FileSearchView, snippets::SnippetsView};
         use super::{initial_native_popup_geometry, requires_checked_native_host};
 
         assert!(!requires_checked_native_host(utility_mount::UtilityKind::FolderSize));
-        assert!(initial_native_popup_geometry::<FileLockView>(None, || unreachable!()).is_none());
+        assert!(!requires_checked_native_host(utility_mount::UtilityKind::FileLock));
+        assert!(initial_native_popup_geometry::<SnippetsView>(None, || unreachable!()).is_none());
         let mut queried = false;
         let missing = initial_native_popup_geometry::<FileSearchView>(None, || {
             queried = true;

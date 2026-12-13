@@ -4051,3 +4051,7 @@ The GPUI Extract preview virtualizes the whole output plan and supports two-axis
 ## P2.05 Diff per-side Browse
 
 Attached GPUI Diff now stages each file or folder through a native owned picker. Exact mount, owner, paired draft and restart receipts guard delivery. Three grouped tests, independent review and paired Windows confirm on-demand Text and Folder comparison plus Cancel. Standalone GPUI Diff hosting, editable Text and remaining G08 operations are open. [Validation](VALIDATION_LOG.md#p205-diff-file-and-folder-browse) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.02 File Lock fresh native geometry
+
+File Lock applies stock client size before native reveal and preserves saved placement. Focused tests and paired Windows verify 762 × 552 fresh dimensions, idle Dock state and saved bounds. Exact origin and clipboard stay open. [Validation](VALIDATION_LOG.md#p202-file-lock-fresh-native-geometry) · [Windowing](DAILY_DRIVER_WINDOWING.md)
