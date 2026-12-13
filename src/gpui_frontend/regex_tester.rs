@@ -1,8 +1,10 @@
 //! Retained Regex Tester editor backed by the shared matching session.
 use super::*;
+use gpui_kit::FontWeight;
 use gpui_kit::base::Selectable;
+use gpui_kit::component::select::SelectItem;
 use multi_launcher::regex_tester::{
-    CaptureValue, EvaluationResult, MatchCompleteness, RegexSession,
+    CaptureValue, EvaluationResult, MatchCompleteness, MatchId, RegexMatch, RegexSession,
 };
 use std::time::Instant;
 
@@ -11,6 +13,366 @@ mod information;
 pub(super) use information::Section;
 pub(super) mod floating;
 mod transfer;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaptureChoiceValue {
+    revision: u64,
+    information_generation: u64,
+    match_id: MatchId,
+    capture_index: usize,
+}
+
+impl CaptureChoiceValue {
+    fn belongs_to(self, revision: u64, information_generation: u64, match_id: MatchId) -> bool {
+        self.revision == revision
+            && self.information_generation == information_generation
+            && self.match_id == match_id
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CaptureChoice {
+    value: CaptureChoiceValue,
+    title: SharedString,
+}
+
+impl SelectItem for CaptureChoice {
+    type Value = CaptureChoiceValue;
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+}
+
+fn capture_choices(
+    revision: u64,
+    information_generation: u64,
+    matched: &RegexMatch,
+) -> Vec<CaptureChoice> {
+    matched
+        .captures
+        .iter()
+        .enumerate()
+        .map(|(capture_index, capture)| {
+            let label = match &capture.name {
+                Some(name) => format!("Capture #{} ({name})", capture.group_index),
+                None => format!("Capture #{}", capture.group_index),
+            };
+            CaptureChoice {
+                value: CaptureChoiceValue {
+                    revision,
+                    information_generation,
+                    match_id: matched.id,
+                    capture_index,
+                },
+                title: label.into(),
+            }
+        })
+        .collect()
+}
+
+fn clamp_capture_index(selected: usize, capture_count: usize) -> usize {
+    selected.min(capture_count.saturating_sub(1))
+}
+
+fn selected_detail_current(
+    view: &RegexWorkspace,
+    receipt: &utility_mount::MountReceipt,
+    revision: u64,
+    information_generation: u64,
+    match_id: MatchId,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    receipt.is_current()
+        && receipt.matches(&view.mount.receipt)
+        && view.showing(Section::SelectedMatch)
+        && view.information_change_current(window, cx)
+        && view.session.revision() == revision
+        && view.information_generation == information_generation
+        && view
+            .session
+            .selected_index()
+            .and_then(|index| view.session.matches().get(index))
+            .is_some_and(|matched| matched.id == match_id)
+}
+
+fn full_text_preview(id: SharedString, text: &str) -> AnyElement {
+    div()
+        .id(id)
+        .min_w(px(0.))
+        .min_h(px(60.))
+        .max_h(px(120.))
+        .overflow_x_scroll()
+        .overflow_y_scroll()
+        .child(Label::new(text.to_owned()).font_family("monospace"))
+        .into_any_element()
+}
+
+#[inline(never)]
+fn render_match_copy_and_disclosure(
+    view: &RegexWorkspace,
+    matched: &RegexMatch,
+    revision: u64,
+    information_generation: u64,
+    cx: &mut Context<RegexWorkspace>,
+) -> (AnyElement, AnyElement, Option<AnyElement>) {
+    let match_id = matched.id;
+    let match_key = (revision, match_id);
+    let expanded = view.expanded_match_text.contains(&match_key);
+    let receipt = view.mount.receipt.clone();
+    let owner = cx.entity().downgrade();
+    let copy_receipt = receipt.clone();
+    let copy_owner = owner.clone();
+    let copy = Button::new(SharedString::from(format!(
+        "regex-selected-match-copy-{revision}-{}",
+        match_id.index()
+    )))
+    .label("Copy match")
+    .disabled(!view.can_change_information() || view.clipboard_pending)
+    .on_click(move |_, window, app| {
+        let _ = copy_owner.update(app, |view, cx| {
+            if selected_detail_current(
+                view,
+                &copy_receipt,
+                revision,
+                information_generation,
+                match_id,
+                window,
+                cx,
+            ) {
+                view.clipboard_action(super::regex_clipboard::Action::Match, window, cx);
+            }
+        });
+    })
+    .into_any_element();
+
+    let disclosure_receipt = receipt.clone();
+    let disclosure_owner = owner;
+    let disclosure = Button::new(SharedString::from(format!(
+        "regex-selected-match-text-{revision}-{}",
+        match_id.index()
+    )))
+    .label(if expanded {
+        "▾ Full match text"
+    } else {
+        "▸ Full match text"
+    })
+    .disabled(!view.can_change_information())
+    .on_click(move |_, window, app| {
+        let _ = disclosure_owner.update(app, |view, cx| {
+            if selected_detail_current(
+                view,
+                &disclosure_receipt,
+                revision,
+                information_generation,
+                match_id,
+                window,
+                cx,
+            ) {
+                if !view.expanded_match_text.remove(&(revision, match_id)) {
+                    view.expanded_match_text.insert((revision, match_id));
+                }
+                cx.notify();
+            }
+        });
+    })
+    .into_any_element();
+    let preview = expanded.then(|| {
+        full_text_preview(
+            SharedString::from(format!(
+                "regex-selected-match-full-text-{revision}-{}",
+                match_id.index()
+            )),
+            &matched.text,
+        )
+    });
+    (copy, disclosure, preview)
+}
+
+#[inline(never)]
+fn render_selected_capture(
+    view: &RegexWorkspace,
+    matched: &RegexMatch,
+    revision: u64,
+    information_generation: u64,
+    cx: &mut Context<RegexWorkspace>,
+) -> AnyElement {
+    let match_id = matched.id;
+    let capture_index = view.selected_capture;
+    let capture = &matched.captures[capture_index];
+    let capture_group = capture.group_index;
+    let copy_enabled = matches!(&capture.value, CaptureValue::Matched { .. });
+    let receipt = view.mount.receipt.clone();
+    let owner = cx.entity().downgrade();
+    let copy_receipt = receipt.clone();
+    let copy_owner = owner.clone();
+    let copy = Button::new(SharedString::from(format!(
+        "regex-selected-capture-copy-{revision}-{}-{capture_group}",
+        match_id.index()
+    )))
+    .label("Copy capture")
+    .disabled(!copy_enabled || view.clipboard_pending || !view.can_change_information())
+    .on_click(move |_, window, app| {
+        let _ = copy_owner.update(app, |view, cx| {
+            if selected_detail_current(
+                view,
+                &copy_receipt,
+                revision,
+                information_generation,
+                match_id,
+                window,
+                cx,
+            ) && view.selected_capture == capture_index
+                && view
+                    .session
+                    .selected_index()
+                    .and_then(|index| view.session.matches().get(index))
+                    .and_then(|matched| matched.captures.get(capture_index))
+                    .is_some_and(|capture| {
+                        capture.group_index == capture_group
+                            && matches!(&capture.value, CaptureValue::Matched { .. })
+                    })
+            {
+                view.clipboard_action(super::regex_clipboard::Action::Capture, window, cx);
+            }
+        });
+    })
+    .into_any_element();
+
+    let mut details = div()
+        .id("regex-selected-capture-details")
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .id("regex-selected-capture-selector")
+                .w(px(220.))
+                .max_w_full()
+                .child(
+                    Select::new(&view.mount.capture_selector)
+                        .id("regex-selected-capture")
+                        .accessibility_label("Capture group")
+                        .menu_max_h(px(210.))
+                        .disabled(!view.can_change_information()),
+                ),
+        );
+
+    match &capture.value {
+        CaptureValue::Unmatched => {
+            details = details.child(Label::new("Unmatched optional capture"));
+        }
+        CaptureValue::Matched { text, span } => {
+            details = details.child(Label::new(format!(
+                "UTF-8 bytes {}..{} (end exclusive)",
+                span.start_byte(),
+                span.end_byte()
+            )));
+            if text.is_empty() {
+                details = details.child(Label::new("Matched empty capture"));
+            }
+
+            let expanded =
+                view.expanded_capture_text
+                    .contains(&(revision, match_id, capture_group));
+            let disclosure_receipt = receipt;
+            let disclosure_owner = owner;
+            let disclosure = Button::new(SharedString::from(format!(
+                "regex-selected-capture-text-{revision}-{}-{capture_group}",
+                match_id.index()
+            )))
+            .label(if expanded {
+                "▾ Full capture text"
+            } else {
+                "▸ Full capture text"
+            })
+            .disabled(!view.can_change_information())
+            .on_click(move |_, window, app| {
+                let _ = disclosure_owner.update(app, |view, cx| {
+                    if selected_detail_current(
+                        view,
+                        &disclosure_receipt,
+                        revision,
+                        information_generation,
+                        match_id,
+                        window,
+                        cx,
+                    ) && view.selected_capture == capture_index
+                    {
+                        let key = (revision, match_id, capture_group);
+                        if !view.expanded_capture_text.remove(&key) {
+                            view.expanded_capture_text.insert(key);
+                        }
+                        cx.notify();
+                    }
+                });
+            });
+            details = details.child(disclosure);
+            if expanded {
+                details = details.child(full_text_preview(
+                    SharedString::from(format!(
+                        "regex-selected-capture-full-text-{revision}-{}-{capture_group}",
+                        match_id.index()
+                    )),
+                    text,
+                ));
+            }
+        }
+    }
+
+    details.child(copy).into_any_element()
+}
+
+#[inline(never)]
+fn render_selected_match_details(
+    view: &RegexWorkspace,
+    matched: &RegexMatch,
+    revision: u64,
+    information_generation: u64,
+    cx: &mut Context<RegexWorkspace>,
+) -> AnyElement {
+    let (copy, disclosure, preview) =
+        render_match_copy_and_disclosure(view, matched, revision, information_generation, cx);
+    let mut details = div()
+        .id("regex-selected-match")
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            Label::new(format!("Match {}", matched.id.index() + 1)).font_weight(FontWeight::BOLD),
+        )
+        .child(Label::new(format!(
+            "Line {}, column {} (Unicode scalars)",
+            matched.location.line, matched.location.column
+        )))
+        .child(Label::new(format!(
+            "UTF-8 bytes {}..{} (end exclusive)",
+            matched.span.start_byte(),
+            matched.span.end_byte()
+        )))
+        .when(matched.text.is_empty(), |details| {
+            details.child(Label::new("Zero-width match (empty text)"))
+        })
+        .child(copy)
+        .child(disclosure)
+        .children(preview);
+
+    if !matched.captures.is_empty() {
+        details = details.child(render_selected_capture(
+            view,
+            matched,
+            revision,
+            information_generation,
+            cx,
+        ));
+    }
+    details.into_any_element()
+}
 
 use multi_launcher::regex_tester::RegexTestCaseId;
 const TITLE: &str = "Regex Tester";
@@ -124,6 +486,8 @@ pub(super) struct RegexMount {
     pub(super) outer_scroll: ScrollHandle,
     information_scroll: ScrollHandle,
     pub(super) selector: Entity<SelectState<Vec<Section>>>,
+    capture_selector: Entity<SelectState<Vec<CaptureChoice>>>,
+    capture_choices: Vec<CaptureChoice>,
     pub(super) pattern_geometry: std::rc::Rc<std::cell::Cell<Option<(Bounds<Pixels>, Point<Pixels>)>>>,
     pub(super) case_owner: utility_mount::MountOwner,
     pub(super) case_receipt: utility_mount::MountReceipt,
@@ -153,6 +517,9 @@ pub(super) struct RegexWorkspace {
     pub(super) clipboard_epochs: super::regex_clipboard::Epochs,
     pub(super) clipboard_feedback: Option<String>,
     pub(super) selected_capture: usize,
+    expanded_match_text: HashSet<(u64, MatchId)>,
+    expanded_capture_text: HashSet<(u64, MatchId, usize)>,
+    information_generation: u64,
     information_open: bool,
     section: Section,
     mount_owner: utility_mount::MountOwner,
@@ -204,6 +571,54 @@ impl RegexMount {
     ) -> Self {
         let receipt = owner.attach();
         let (selector, selector_sub) = information::selector(section, &receipt, window, cx);
+        let capture_selector =
+            cx.new(|cx| SelectState::new(Vec::<CaptureChoice>::new(), None, window, cx));
+        let capture_receipt = receipt.clone();
+        let capture_sub = cx.subscribe_in(
+            &capture_selector,
+            window,
+            move |view: &mut RegexWorkspace,
+                  selector: &Entity<SelectState<Vec<CaptureChoice>>>,
+                  event: &SelectEvent<Vec<CaptureChoice>>,
+                  window: &mut Window,
+                  cx: &mut Context<RegexWorkspace>| {
+                if !capture_receipt.is_current()
+                    || !capture_receipt.matches(&view.mount.receipt)
+                    || view.mount.window.window_id() != window.window_handle().window_id()
+                {
+                    return;
+                }
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    let value = *value;
+                    let current = view
+                        .session
+                        .selected_index()
+                        .and_then(|index| view.session.matches().get(index))
+                        .filter(|matched| {
+                            value.belongs_to(
+                                view.session.revision(),
+                                view.information_generation,
+                                matched.id,
+                            )
+                        })
+                        .and_then(|matched| matched.captures.get(value.capture_index))
+                        .is_some();
+                    if selector.read(cx).selected_value() == Some(&value)
+                        && view.showing(Section::SelectedMatch)
+                        && view.information_change_current(window, cx)
+                        && current
+                    {
+                        if view.selected_capture != value.capture_index {
+                            view.selected_capture = value.capture_index;
+                            view.clipboard_epochs.capture.fetch_add(1, Ordering::AcqRel);
+                            cx.notify();
+                        }
+                    } else {
+                        view.sync_capture_selector_for_current_match(window, cx);
+                    }
+                }
+            },
+        );
         let case_owner = utility_mount::MountOwner::default();
         let case_receipt = case_owner.attach();
         let pattern =
@@ -338,7 +753,7 @@ impl RegexMount {
         let focus_receipt = receipt.clone();
         let focus_sub = cx.on_focus_out(&focus, window, move |view: &mut RegexWorkspace, _, _, cx| { if focus_receipt.is_current() { view.retire_jump(cx); } });
         let jump = super::regex_jump::RegexJump::new(jump_controller, cx);
-        let mut subscriptions = vec![selector_sub, pattern_sub, text_sub, replacement_sub, preset_sub, reference_sub, examples_sub, selection_observer, focus_sub];
+        let mut subscriptions = vec![selector_sub, capture_sub, pattern_sub, text_sub, replacement_sub, preset_sub, reference_sub, examples_sub, selection_observer, focus_sub];
         for (handle, editor) in [
             (pattern.focus_handle(cx), EditorFocus::Pattern),
             (text.focus_handle(cx), EditorFocus::Text),
@@ -364,6 +779,8 @@ impl RegexMount {
             outer_scroll: ScrollHandle::default(),
             information_scroll: ScrollHandle::default(),
             selector,
+            capture_selector,
+            capture_choices: Vec::new(),
             pattern_geometry: Default::default(),
             case_owner,
             case_receipt,
@@ -376,6 +793,55 @@ impl RegexMount {
     }
 }
 impl RegexWorkspace {
+    fn sync_capture_selector(
+        &mut self,
+        choices: Vec<CaptureChoice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let choices_changed = self.mount.capture_choices != choices;
+        let selected = choices
+            .get(self.selected_capture)
+            .map(|choice| choice.value);
+        let current_selection = self
+            .mount
+            .capture_selector
+            .read(cx)
+            .selected_value()
+            .copied();
+        let selection_changed = current_selection != selected;
+        let clear_selection = selected.is_none() && current_selection.is_some();
+        if !choices_changed && !selection_changed {
+            return;
+        }
+
+        self.mount.capture_choices = choices.clone();
+        self.mount.capture_selector.update(cx, |selector, cx| {
+            if choices_changed || clear_selection {
+                selector.set_items(choices, window, cx);
+            }
+            if let Some(selected) = selected {
+                selector.set_selected_value(&selected, window, cx);
+            }
+        });
+    }
+
+    fn sync_capture_selector_for_current_match(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = self.session.revision();
+        let information_generation = self.information_generation;
+        let choices = self
+            .session
+            .selected_index()
+            .and_then(|index| self.session.matches().get(index))
+            .map(|matched| capture_choices(revision, information_generation, matched))
+            .unwrap_or_default();
+        self.sync_capture_selector(choices, window, cx);
+    }
+
     fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -408,6 +874,9 @@ impl RegexWorkspace {
             clipboard_epochs: super::regex_clipboard::Epochs::default(),
             clipboard_feedback: None,
             selected_capture: 0,
+            expanded_match_text: HashSet::new(),
+            expanded_capture_text: HashSet::new(),
+            information_generation: 0,
             information_open: true,
             section: Section::default(),
             mount_owner,
@@ -601,6 +1070,15 @@ impl RegexWorkspace {
                             view.clipboard_epochs.matches.fetch_add(1, Ordering::AcqRel);
                             view.clipboard_epochs.selection.fetch_add(1, Ordering::AcqRel);
                             view.clipboard_epochs.capture.fetch_add(1, Ordering::AcqRel);
+                            view.expanded_match_text.clear();
+                            view.expanded_capture_text.clear();
+                            let capture_count = view
+                                .session
+                                .selected_index()
+                                .and_then(|index| view.session.matches().get(index))
+                                .map_or(0, |matched| matched.captures.len());
+                            view.selected_capture =
+                                clamp_capture_index(view.selected_capture, capture_count);
                             super::regex_syntax::reconcile(view, cx);
                             view.record_accepted_history(cx);
                         }
@@ -704,7 +1182,6 @@ impl RegexWorkspace {
     fn selection_changed(&mut self) {
         self.clipboard_epochs.selection.fetch_add(1, Ordering::AcqRel);
         self.clipboard_epochs.capture.fetch_add(1, Ordering::AcqRel);
-        self.selected_capture = 0;
     }
     pub(super) fn select_exact_match(&mut self, revision: u64, id: multi_launcher::regex_tester::MatchId, cx: &mut Context<Self>) -> bool {
         if !self.open || !self.showing(Section::Matches) || self.rehosting || self.admission.is_fenced() || self.presets.has_confirmation() || self.session.evaluated_revision() != Some(revision) { return false; }
@@ -1104,108 +1581,41 @@ impl RegexWorkspace {
     }
 
     #[inline(never)]
-    fn render_selected_match(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_selected_match(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let revision = self.session.revision();
-        let render_receipt = self.mount.receipt.clone();
-        let selected_match = self
-            .session
-            .selected_index()
-            .and_then(|index| self.session.matches().get(index).map(|item| (index, item)));
-        let details = selected_match.map(|(index, item)| {
-            let mut rows = vec![(
-                0usize,
-                format!(
-                    "Match {} · bytes {}..{}: {}",
-                    index + 1,
-                    item.span.start_byte(),
-                    item.span.end_byte(),
-                    preview(&item.text)
-                ),
-            )];
-            rows.extend(item.captures.iter().map(|capture| {
-                let value = match &capture.value {
-                    CaptureValue::Unmatched => "(unmatched)".to_owned(),
-                    CaptureValue::Matched { text, span } => format!(
-                        "bytes {}..{}: {}",
-                        span.start_byte(),
-                        span.end_byte(),
-                        preview(text)
-                    ),
-                };
-                (
-                    capture.group_index,
-                    format!(
-                        "Capture {}{}: {value}",
-                        capture.group_index,
-                        capture
-                            .name
-                            .as_ref()
-                            .map(|name| format!(" ({name})"))
-                            .unwrap_or_default()
-                    ),
-                )
-            }));
-            (index, rows)
+        let information_generation = self.information_generation;
+        let selected_stamp = self.session.selected_index().and_then(|index| {
+            self.session
+                .matches()
+                .get(index)
+                .map(|matched| (index, matched.id, matched.captures.len()))
         });
-        div()
-            .id("regex-selected-match")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .when(details.is_none(), |panel| panel.child(Label::new(self.match_summary())))
-            .children(details.map(|(index, rows)| {
-                let match_id = self.session.matches()[index].id;
-                let receipt = render_receipt.clone();
-                let owner = cx.entity().downgrade();
-                let selected = self.selected_capture;
-                div()
-                    .id("regex-capture-details")
-                    .flex()
-                    .flex_col()
-                    .children(rows.into_iter().map(move |(group, text)| {
-                        if group == 0 {
-                            return Label::new(text)
-                                .id(SharedString::from(format!(
-                                    "regex-match-detail-{revision}-{index}"
-                                )))
-                                .into_any_element();
-                        }
-                        let owner = owner.clone();
-                        let receipt = receipt.clone();
-                        Button::new(SharedString::from(format!(
-                            "regex-capture-{revision}-{index}-{group}"
-                        )))
-                        .label(text)
-                        .selected(selected == group - 1)
-                        .on_click(move |_, _, cx| {
-                            let _ = owner.update(cx, |view, cx| {
-                                if receipt.is_current()
-                                    && view.open
-                                    && !view.rehosting
-                                    && !view.admission.is_fenced()
-                                    && view.showing(Section::SelectedMatch)
-                                    && view.session.revision() == revision
-                                    && view
-                                        .session
-                                        .selected_index()
-                                        .and_then(|selected| view.session.matches().get(selected))
-                                        .is_some_and(|item| {
-                                            item.id == match_id
-                                                && item.captures.get(group - 1).is_some_and(
-                                                    |capture| capture.group_index == group,
-                                                )
-                                        })
-                                {
-                                    view.selected_capture = group - 1;
-                                    view.clipboard_epochs.capture.fetch_add(1, Ordering::AcqRel);
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .into_any_element()
-                    }))
-            }))
-            .into_any_element()
+        if let Some((_, _, capture_count)) = selected_stamp {
+            let next = clamp_capture_index(self.selected_capture, capture_count);
+            if next != self.selected_capture {
+                self.selected_capture = next;
+                self.clipboard_epochs.capture.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let choices = selected_stamp
+            .and_then(|(index, _, _)| self.session.matches().get(index))
+            .map(|matched| capture_choices(revision, information_generation, matched))
+            .unwrap_or_default();
+        self.sync_capture_selector(choices, window, cx);
+
+        let Some((index, _, _)) = selected_stamp else {
+            return div()
+                .id("regex-selected-match")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(Label::new(self.match_summary()))
+                .into_any_element();
+        };
+        let Some(matched) = self.session.matches().get(index) else {
+            return Label::new(self.match_summary()).into_any_element();
+        };
+        render_selected_match_details(self, matched, revision, information_generation, cx)
     }
 
     fn match_summary(&self) -> String {
@@ -1603,8 +2013,8 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        Modifiers, advance_due, pending_timer, preview, provider_is_current, standalone_close_key,
-        timer_current,
+        Modifiers, advance_due, capture_choices, clamp_capture_index, pending_timer, preview,
+        provider_is_current, standalone_close_key, timer_current,
     };
     use multi_launcher::plugin::Plugin;
     use multi_launcher::plugins::regex_tester::RegexTesterPlugin;
@@ -1663,6 +2073,53 @@ mod tests {
         assert!(session.tick(now + Duration::from_millis(200)));
         assert_eq!(session.matches()[0].text, "é");
         assert_eq!(session.draft.pattern, "(é)");
+    }
+    #[test]
+    fn selected_match_capture_choice_is_labeled_scoped_and_retained_when_valid() {
+        let mut session = RegexSession::default();
+        session.draft.pattern = "(a)?(?P<empty>b*)".into();
+        session.draft.test_text = String::new();
+        let now = Instant::now();
+        session.mark_changed(now);
+        assert!(session.tick(now + Duration::from_millis(200)));
+        let matched = &session.matches()[0];
+        let revision = session.revision();
+        let information_generation = 17;
+        let choices = capture_choices(revision, information_generation, matched);
+
+        assert_eq!(choices[0].title.as_ref(), "Capture #1");
+        assert_eq!(choices[1].title.as_ref(), "Capture #2 (empty)");
+        assert!(
+            choices[0]
+                .value
+                .belongs_to(revision, information_generation, matched.id)
+        );
+        assert!(!choices[0].value.belongs_to(
+            revision,
+            information_generation,
+            multi_launcher::regex_tester::MatchId::new(matched.id.index() + 1)
+        ));
+        assert!(!choices[0].value.belongs_to(
+            revision,
+            information_generation.wrapping_add(1),
+            matched.id
+        ));
+        assert!(!choices[0].value.belongs_to(
+            revision.wrapping_add(1),
+            information_generation,
+            matched.id
+        ));
+        assert!(matches!(
+            &matched.captures[0].value,
+            CaptureValue::Unmatched
+        ));
+        assert!(matches!(
+            &matched.captures[1].value,
+            CaptureValue::Matched { text, span } if text.is_empty() && span.is_empty()
+        ));
+        assert_eq!(clamp_capture_index(1, 2), 1);
+        assert_eq!(clamp_capture_index(1, 1), 0);
+        assert_eq!(clamp_capture_index(1, 0), 0);
     }
     #[test]
     fn exact_regex_provider_respects_query_action_and_capabilities() {

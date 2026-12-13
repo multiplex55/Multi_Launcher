@@ -127,7 +127,7 @@ impl RegexWorkspace {
             && self.mount.receipt.is_current()
     }
 
-    fn information_change_current(&self, window: &mut Window, cx: &mut App) -> bool {
+    pub(super) fn information_change_current(&self, window: &mut Window, cx: &mut App) -> bool {
         self.can_change_information()
             && self.mount.window.window_id() == window.window_handle().window_id()
             && !window.has_active_dialog(cx)
@@ -155,6 +155,7 @@ impl RegexWorkspace {
         if !self.showing(section) {
             self.retire_jump(cx);
             self.inspectors.revoke(&self.clipboard_epochs);
+            self.information_generation = self.information_generation.wrapping_add(1);
             if self.section != section {
                 self.mount.information_scroll.set_offset(Point::default());
             }
@@ -179,6 +180,7 @@ impl RegexWorkspace {
             self.retire_jump(cx);
             self.inspectors.revoke(&self.clipboard_epochs);
             self.information_open = false;
+            self.information_generation = self.information_generation.wrapping_add(1);
             cx.notify();
         } else {
             self.show_information(self.section, window, cx);
@@ -189,7 +191,7 @@ impl RegexWorkspace {
     pub(super) fn render_editor(
         &mut self,
         jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let width = if self.popout {
@@ -235,7 +237,7 @@ impl RegexWorkspace {
                 jump_draft.clone(),
                 cx,
             );
-            let contents = self.render_section(jump_draft, cx);
+            let contents = self.render_section(jump_draft, window, cx);
             let panel = div()
                 .id("regex-information")
                 .flex()
@@ -284,11 +286,12 @@ impl RegexWorkspace {
     fn render_section(
         &mut self,
         jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let contents = match self.section {
             Section::Matches => return self.render_matches(jump_draft, cx),
-            Section::SelectedMatch => self.render_selected_match(cx),
+            Section::SelectedMatch => self.render_selected_match(window, cx),
             Section::Syntax => regex_syntax::render(self, cx),
             Section::Explanation | Section::Reference | Section::Examples => {
                 regex_inspectors::render(self, cx)

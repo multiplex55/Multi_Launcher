@@ -61,3 +61,7 @@ Saved Regex pins restore in the remembered attached or native host with launcher
 ### GPUI retained information selector
 
 Both placements show one of the eleven stock sections through a single selector. The editor and information content scroll independently. Paired Windows verified default and compact geometry, the selector order, Visualize, retained Selected match, and the narrow diagnostic scroll. Exact Selected match disclosures, capture controls, and protected clipboard remain open. [Evidence](../evidence/visual/regex-tester/README.md#paired-information-selector)
+
+### GPUI Selected match details
+
+The stock capture choices, scalar position, exact ranges, local Copy controls and disclosures now have paired default and compact Windows evidence. The retained capture choice survives navigation and rehosting. Native clipboard effects and remaining preview and Jump details are open. [Evidence](../evidence/visual/regex-tester/README.md#paired-selected-match-details)

@@ -4011,3 +4011,7 @@ The retained editor and shared session now present the stock disabled state, adm
 ## G14 P1.12 Regex information selector
 
 The retained Regex workspace now owns one of eleven information modes. The selector is local to each current host, rejects stale or modal-owned callbacks and mounts only the selected renderer. The compact pane stacks under Test Text, with a fixed selector and footer around independently scrolled content. Independent review and 31 focused cases passed, followed by paired native and attached replay. Continue with stock Selected match controls and checked local clipboard affordances. Protected clipboard and remaining exact pane styling stay open. [Paired Windows](VALIDATION_LOG.md#p112-paired-regex-information-selector)
+
+## G14 P1.12 Selected match details
+
+Selected match now presents exact scalar location, bytes, disclosures and capture choices. The capture selector verifies the current mount, section generation, evaluation and exact match before updating. Local Copy uses the existing checked effect owner. Both frontends preserved the capture choice through navigation and Dock/Pop Out. Grouped locked tests and paired Windows passed for the recorded behaviors. Additional Jump targets, full preview interaction, protected clipboard and chrome differences remain open. [Validation](VALIDATION_LOG.md#p112-paired-regex-selected-match-details)
