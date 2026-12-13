@@ -1,5 +1,5 @@
 //! Window-local case editors backed by the retained RegexSession.
-use super::regex_tester::{EditorFocus, RegexWorkspace, observe_editor_focus};
+use super::regex_tester::{EditorFocus, RegexWorkspace, Section, observe_editor_focus};
 use super::*;
 use gpui_kit::component::Sizable as _;
 use multi_launcher::regex_tester::{
@@ -88,6 +88,7 @@ fn case_live(
     id: RegexTestCaseId,
 ) -> bool {
     receipt.is_current() && case_receipt.is_current()
+        && view.showing(Section::TestCases)
         && view.open
         && !view.rehosting
         && !view.admission.is_fenced()
@@ -281,6 +282,7 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                         .disabled(!enabled)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if toggle_receipt.is_current()
+                                && view.showing(Section::TestCases)
                                 && view.open
                                 && !view.rehosting
                                 && !view.admission.is_fenced()
@@ -296,6 +298,7 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                         .disabled(!enabled || at_limit)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if !add_receipt.is_current() || !add_cases.is_current()
+                                || !view.showing(Section::TestCases)
                                 || !view.open
                                 || view.rehosting
                                 || view.admission.is_fenced()
@@ -330,6 +333,7 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                         .disabled(!enabled || !has_cases)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if run_receipt.is_current() && run_cases.is_current()
+                                && view.showing(Section::TestCases)
                                 && view.open
                                 && !view.rehosting
                                 && !view.admission.is_fenced()
@@ -344,7 +348,7 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                         .label("Copy summary")
                         .disabled(!enabled || view.clipboard_pending)
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if copy_receipt.is_current() && copy_cases.is_current() {
+                            if copy_receipt.is_current() && copy_cases.is_current() && view.showing(Section::TestCases) {
                                 view.clipboard_action(super::regex_clipboard::Action::Cases, window, cx);
                             }
                         })),
@@ -377,8 +381,6 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
         );
     let mut body = div()
         .id("regex-cases-scroll")
-        .max_h(px(420.0))
-        .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap_2();

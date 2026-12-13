@@ -4007,3 +4007,7 @@ Native Source now fills its own bounded window body and uses the existing fill-a
 ## G14 P1.12 Regex Substitution controls
 
 The retained editor and shared session now present the stock disabled state, admitted warning and over-limit-only recovery. Clear checks the current draft and policy before mutating. The result preview is read-only and bounded to 16 KiB on UTF-8 boundaries. The focused tests cover limit boundaries, bounded preview and replacement jobs preserving primary matching. Paired Windows verified the ordinary result, admitted warning and GPUI rehosting. The information selector, compact layout and protected clipboard criteria remain open. Continue P1.12 with the retained information selector and independently scrolled content. [P1.12 paired Regex Substitution controls](VALIDATION_LOG.md#p112-paired-regex-substitution-controls)
+
+## G14 P1.12 Regex information selector
+
+The retained Regex workspace now owns one of eleven information modes. The selector is local to each current host, rejects stale or modal-owned callbacks and mounts only the selected renderer. The compact pane stacks under Test Text, with a fixed selector and footer around independently scrolled content. Independent review and 31 focused cases passed, followed by paired native and attached replay. Continue with stock Selected match controls and checked local clipboard affordances. Protected clipboard and remaining exact pane styling stay open. [Paired Windows](VALIDATION_LOG.md#p112-paired-regex-information-selector)

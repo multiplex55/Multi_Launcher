@@ -1,5 +1,5 @@
 //! Explicit protected clipboard actions for the retained Regex workspace.
-use super::regex_tester::RegexWorkspace;
+use super::regex_tester::{RegexWorkspace, Section};
 use super::*;
 use multi_launcher::regex_tester::{CaptureValue, MatchCompleteness, EvaluationResult, SubstitutionEvaluationResult};
 
@@ -299,12 +299,10 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                         .is_some_and(|item| item.id == match_id && item.captures.get(view.selected_capture)
                             .is_some_and(|capture| capture.group_index == group))
                 });
-                if current.is_current() && capture_current { view.clipboard_action(action, window, cx); }
+                if current.is_current() && view.showing(Section::Clipboard) && capture_current { view.clipboard_action(action, window, cx); }
             })));
     }
     div().id("regex-clipboard").flex().flex_col().gap_2()
-        .child(Label::new("Clipboard"))
         .child(buttons)
-        .children(view.clipboard_feedback.as_ref().map(|message| Label::new(message.clone()).id("regex-clipboard-feedback")))
         .into_any_element()
 }

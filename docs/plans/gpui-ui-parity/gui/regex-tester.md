@@ -57,3 +57,7 @@ Pattern, editable Test Text, Previous and Next hints focus their controls. A vis
 ## GPUI saved pin and parser diagnostic
 
 Saved Regex pins restore in the remembered attached or native host with launcher Search focused. Title Close protects the pin. The toolbar unpins through canonical Settings, and native Dock keeps the same editor draft. Invalid patterns expose the full Rust parser message in a scrollable alert near Pattern. Windows replay covered both saved presentations, Close, docked unpin, and exact look-around diagnostics through Dock. Native clipboard and broader secondary workflows still need evidence. [Checkpoint](../CHECKPOINTS.md#g14-p112-saved-regex-pin-and-parser-diagnostic)
+
+### GPUI retained information selector
+
+Both placements show one of the eleven stock sections through a single selector. The editor and information content scroll independently. Paired Windows verified default and compact geometry, the selector order, Visualize, retained Selected match, and the narrow diagnostic scroll. Exact Selected match disclosures, capture controls, and protected clipboard remain open. [Evidence](../evidence/visual/regex-tester/README.md#paired-information-selector)

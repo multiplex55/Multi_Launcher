@@ -119,6 +119,18 @@ impl RegexWorkspace {
         self.mount
             .outer_scroll
             .set_offset(source.outer_scroll.offset());
+        // GPUI clamps transferred offsets to the destination bounds during layout.
+        self.mount
+            .information_scroll
+            .set_offset(source.information_scroll.offset());
+        let source_rows = source.scroll.0.borrow();
+        self.mount
+            .scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(source_rows.base_handle.offset());
+        drop(source_rows);
         self.abandon_transfer();
         cx.notify();
         Ok(())

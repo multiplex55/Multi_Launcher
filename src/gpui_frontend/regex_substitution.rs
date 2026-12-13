@@ -1,12 +1,12 @@
 //! Retained controls for the shared RegexSession substitution result.
-use super::regex_tester::RegexWorkspace;
+use super::regex_tester::{RegexWorkspace, Section};
 use super::*;
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::regex_tester::SubstitutionEvaluationResult;
 use multi_launcher::regex_tester::policy::NORMAL_REPLACEMENT_BYTES;
 use std::time::Instant;
 const PREVIEW_BYTES: usize = 16 * 1024;
-fn utf8_prefix(text: &str, maximum: usize) -> &str {
+pub(super) fn utf8_prefix(text: &str, maximum: usize) -> &str {
     if text.len() <= maximum {
         return text;
     }
@@ -108,6 +108,7 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
             .on_click(cx.listener(move |view, _, window, cx| {
                 if !clear_receipt.is_current()
                     || !view.open
+                    || !view.showing(Section::Substitution)
                     || view.rehosting
                     || view.admission.is_fenced()
                 {
@@ -136,7 +137,6 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
         .flex()
         .flex_col()
         .gap_2()
-        .child(Label::new("Substitution"))
         .child(toggle)
         .child(Label::new("Replacement"))
         .child(Label::new(
@@ -183,6 +183,7 @@ fn render_toggle(
             let _ = owner.update(app, |view, cx| {
                 if !toggle_receipt.is_current()
                     || !view.open
+                    || !view.showing(Section::Substitution)
                     || view.rehosting
                     || view.admission.is_fenced()
                 {

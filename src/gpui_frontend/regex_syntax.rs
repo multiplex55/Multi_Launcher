@@ -1,5 +1,5 @@
 //! Bounded syntax tree and checked constructor controls.
-use super::regex_tester::RegexWorkspace;
+use super::regex_tester::{RegexWorkspace, Section};
 use super::*;
 use gpui_kit::base::Selectable;
 use multi_launcher::regex_tester::{
@@ -63,7 +63,7 @@ fn current(view: &RegexWorkspace, receipt: &utility_mount::MountReceipt, revisio
         && !view.rehosting
         && !view.admission.is_fenced()
         && !view.presets.has_confirmation()
-        && view.inspectors.is_syntax()
+        && view.showing(Section::Syntax)
         && view.inspectors.revision == revision
 }
 pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>) -> AnyElement {
@@ -313,7 +313,7 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                     panel = panel.child(
                         Button::new("regex-syntax-open-explanation")
                             .label("Open explanation list")
-                            .on_click(cx.listener(move |view, _, _, cx| {
+                            .on_click(cx.listener(move |view, _, window, cx| {
                                 if current(view, &mount, revision)
                                     && tree_current(view, cx)
                                     && view.syntax.selected.as_ref() == Some(&expected)
@@ -324,8 +324,7 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                                         .and_then(|tree| tree.resolve(&expected))
                                         .is_some()
                                 {
-                                    view.inspectors.open_explanation(&view.clipboard_epochs);
-                                    cx.notify();
+                                    view.show_information(Section::Explanation, window, cx);
                                 }
                             })),
                     );

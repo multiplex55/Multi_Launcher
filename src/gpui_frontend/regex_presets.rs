@@ -1,5 +1,5 @@
 //! Saved Regex presets and their serialized canonical store.
-use super::regex_tester::RegexWorkspace;
+use super::regex_tester::{RegexWorkspace, Section};
 use super::*;
 use gpui_kit::base::Selectable;
 use multi_launcher::regex_tester::{
@@ -31,7 +31,6 @@ pub(super) struct PresetLane {
     entries: Arc<Vec<RegexPreset>>,
     writable: bool,
     diagnostic: Option<String>,
-    expanded: bool,
     selected: Option<PresetId>,
     pub(super) name: String,
     include_sample: bool,
@@ -50,7 +49,6 @@ impl PresetLane {
             entries: Arc::new(Vec::new()),
             writable: false,
             diagnostic: None,
-            expanded: false,
             selected: None,
             name: String::new(),
             include_sample: false,
@@ -66,7 +64,7 @@ impl PresetLane {
         self.confirmation.is_some()
     }
     pub(super) fn can_edit_name(&self) -> bool {
-        self.expanded && !self.busy && self.confirmation.is_none()
+        !self.busy && self.confirmation.is_none()
     }
     pub(super) fn blocks_host(&self) -> bool {
         self.busy || self.confirmation.is_some()
@@ -126,6 +124,13 @@ fn perform(
 }
 
 impl RegexWorkspace {
+    pub(super) fn inspect_presets(&mut self, cx: &mut Context<Self>) {
+        self.presets.generation = self.presets.generation.wrapping_add(1);
+        if !self.presets.initialized {
+            self.preset_operation(Operation::Inspect, cx);
+        }
+    }
+
     fn preset_operation(&mut self, operation: Operation, cx: &mut Context<Self>) {
         if self.presets.busy || !self.open || self.rehosting || self.admission.is_fenced() {
             return;
@@ -247,7 +252,7 @@ impl RegexWorkspace {
     }
 }
 
-fn base_current(
+fn current(
     view: &RegexWorkspace,
     receipt: &utility_mount::MountReceipt,
     generation: u64,
@@ -256,41 +261,14 @@ fn base_current(
         && view.open
         && !view.rehosting
         && !view.admission.is_fenced()
+        && view.showing(Section::Presets)
         && view.presets.generation == generation
         && !view.presets.busy
 }
-fn current(view: &RegexWorkspace, receipt: &utility_mount::MountReceipt, generation: u64) -> bool {
-    base_current(view, receipt, generation) && view.presets.expanded
-}
 #[inline(never)]
 pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>) -> AnyElement {
-    let receipt = view.mount.receipt.clone();
-    let generation = view.presets.generation;
     let enabled = view.open && !view.rehosting && !view.admission.is_fenced() && !view.presets.busy;
-    let expanded = view.presets.expanded;
-    let toggle = receipt.clone();
-    let panel = div().id("regex-presets").flex().flex_col().gap_2().child(
-        Button::new("regex-presets-disclosure")
-            .label(if expanded {
-                "▾ Presets"
-            } else {
-                "▸ Presets"
-            })
-            .disabled(!enabled || view.presets.has_confirmation())
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if base_current(view, &toggle, generation) && !view.presets.has_confirmation() {
-                    view.presets.expanded = !view.presets.expanded;
-                    view.presets.generation = view.presets.generation.wrapping_add(1);
-                    if view.presets.expanded && !view.presets.initialized {
-                        view.preset_operation(Operation::Inspect, cx);
-                    }
-                    cx.notify();
-                }
-            })),
-    );
-    if !expanded {
-        return panel.into_any_element();
-    }
+    let panel = div().id("regex-presets").flex().flex_col().gap_2();
     let panel = render_preset_list(view, panel, enabled, cx);
     let panel = render_preset_editor(view, panel, enabled, cx);
     let panel = render_preset_actions(view, panel, enabled, cx);

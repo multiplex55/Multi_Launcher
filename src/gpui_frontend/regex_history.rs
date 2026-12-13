@@ -1,5 +1,6 @@
 //! Serialized accepted Regex history writes, owned independently of a mount.
 use super::*;
+use super::regex_tester::Section;
 use multi_launcher::regex_tester::{AcceptedHistory, EvaluationResult, HistoryEntry, HistoryStore, RegexSession};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -108,7 +109,6 @@ pub(super) struct HistoryLane {
     queue: OrderedLane<Queued>,
     snapshot: Snapshot,
     inspect_queued: bool,
-    expanded: bool,
     pub(super) diagnostic: Option<String>,
 }
 impl HistoryLane {
@@ -120,7 +120,6 @@ impl HistoryLane {
             queue: OrderedLane::default(),
             snapshot: Snapshot::default(),
             inspect_queued: false,
-            expanded: false,
             diagnostic: None,
         }
     }
@@ -142,7 +141,7 @@ impl super::regex_tester::RegexWorkspace {
         self.history.queue.push(Queued { operation: Operation::Record(entry), permit });
         self.start_history_write(cx);
     }
-    fn inspect_history(&mut self, reload: bool, cx: &mut Context<Self>) {
+    pub(super) fn inspect_history(&mut self, reload: bool, cx: &mut Context<Self>) {
         if self.history.path.is_none() || (!reload && (self.history.snapshot.initialized || self.history.inspect_queued)) {
             return;
         }
@@ -215,38 +214,25 @@ impl super::regex_tester::RegexWorkspace {
 
 pub(super) fn render(view: &mut super::regex_tester::RegexWorkspace, cx: &mut Context<super::regex_tester::RegexWorkspace>) -> AnyElement {
     let enabled = view.open && !view.rehosting && !view.admission.is_fenced();
-    let expanded = view.history.expanded;
     let busy = view.history.busy();
     let receipt = view.mount.receipt.clone();
-    let toggle = receipt.clone();
     let reload = receipt.clone();
     let retry = receipt.clone();
     let can_retry = enabled && !busy && view.history.snapshot.initialized
         && view.history.snapshot.writable && retryable(&view.session);
-    let mut panel = div().id("regex-history").flex().flex_col().gap_2()
-        .child(Button::new("regex-history-disclosure")
-            .label(if expanded { "▾ History" } else { "▸ History" })
-            .disabled(!enabled)
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if toggle.is_current() && view.open && !view.rehosting && !view.admission.is_fenced() {
-                    view.history.expanded = !view.history.expanded;
-                    if view.history.expanded { view.inspect_history(false, cx); }
-                    cx.notify();
-                }
-            })));
-    if !expanded { return panel.into_any_element(); }
+    let mut panel = div().id("regex-history").flex().flex_col().gap_2();
     panel = panel.child(div().flex().flex_wrap().gap_2()
         .child(Button::new("regex-history-reload").label("Reload history")
             .disabled(!enabled || busy || view.history.path.is_none())
             .on_click(cx.listener(move |view, _, _, cx| {
-                if reload.is_current() && view.open && !view.rehosting && !view.admission.is_fenced() && !view.history.busy() {
+                if reload.is_current() && view.showing(Section::History) && view.open && !view.rehosting && !view.admission.is_fenced() && !view.history.busy() {
                     view.inspect_history(true, cx);
                 }
             })))
         .child(Button::new("regex-history-retry").label("Retry record")
             .disabled(!can_retry)
             .on_click(cx.listener(move |view, _, _, cx| {
-                if retry.is_current() && view.open && !view.rehosting && !view.admission.is_fenced() {
+                if retry.is_current() && view.showing(Section::History) && view.open && !view.rehosting && !view.admission.is_fenced() {
                     view.retry_history(cx);
                 }
             }))));
@@ -260,7 +246,7 @@ pub(super) fn render(view: &mut super::regex_tester::RegexWorkspace, cx: &mut Co
         panel = panel.child(Label::new("No recent expressions.").id("regex-history-empty"));
     }
     let generation = view.history.snapshot.generation;
-    let mut rows = div().id("regex-history-rows").max_h(px(300.0)).overflow_y_scroll().flex().flex_col().gap_2();
+    let mut rows = div().id("regex-history-rows").flex().flex_col().gap_2();
     for (index, entry) in view.history.snapshot.entries.iter().enumerate() {
         let mut end = entry.pattern.len().min(160);
         while !entry.pattern.is_char_boundary(end) { end -= 1; }
@@ -271,7 +257,7 @@ pub(super) fn render(view: &mut super::regex_tester::RegexWorkspace, cx: &mut Co
         rows = rows.child(Button::new(SharedString::from(format!("regex-history-load-{generation}-{index}")))
             .label(label).disabled(!enabled)
             .on_click(cx.listener(move |view, _, window, cx| {
-                if !current.is_current() || !view.open || view.rehosting || view.admission.is_fenced()
+                if !current.is_current() || !view.showing(Section::History) || !view.open || view.rehosting || view.admission.is_fenced()
                     || !row_current(&view.history.snapshot, generation, index, &expected) { return; }
                 let pattern_changed = view.session.draft.pattern != entry.pattern;
                 if pattern_changed { view.clipboard_epochs.pattern.fetch_add(1, Ordering::AcqRel); }

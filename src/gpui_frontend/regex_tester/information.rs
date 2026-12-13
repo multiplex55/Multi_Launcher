@@ -1,0 +1,353 @@
+//! The retained information choice and its window-local selector.
+use super::*;
+use crate::gpui_frontend::{
+    regex_cases, regex_clipboard, regex_history, regex_inspectors, regex_jump, regex_presets,
+    regex_substitution, regex_syntax,
+};
+use gpui_kit::component::select::SelectItem;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpui_frontend) enum Section {
+    #[default]
+    Matches,
+    SelectedMatch,
+    Explanation,
+    Syntax,
+    Reference,
+    Examples,
+    History,
+    Presets,
+    Substitution,
+    Clipboard,
+    TestCases,
+}
+
+impl Section {
+    const ALL: [Self; 11] = [
+        Self::Matches,
+        Self::SelectedMatch,
+        Self::Explanation,
+        Self::Syntax,
+        Self::Reference,
+        Self::Examples,
+        Self::History,
+        Self::Presets,
+        Self::Substitution,
+        Self::Clipboard,
+        Self::TestCases,
+    ];
+}
+
+impl SelectItem for Section {
+    type Value = Self;
+    fn value(&self) -> &Self {
+        self
+    }
+    fn title(&self) -> SharedString {
+        match self {
+            Self::Matches => "Matches",
+            Self::SelectedMatch => "Selected match",
+            Self::Explanation => "Explanation",
+            Self::Syntax => "Syntax structure",
+            Self::Reference => "Reference",
+            Self::Examples => "Examples",
+            Self::History => "History",
+            Self::Presets => "Presets",
+            Self::Substitution => "Substitution",
+            Self::Clipboard => "Clipboard",
+            Self::TestCases => "Test Cases",
+        }
+        .into()
+    }
+}
+
+pub(super) fn selector(
+    section: Section,
+    receipt: &utility_mount::MountReceipt,
+    window: &mut Window,
+    cx: &mut Context<RegexWorkspace>,
+) -> (Entity<SelectState<Vec<Section>>>, Subscription) {
+    let index = Section::ALL.iter().position(|item| *item == section);
+    let state =
+        cx.new(|cx| SelectState::new(Section::ALL.to_vec(), index.map(IndexPath::new), window, cx));
+    let receipt = receipt.clone();
+    let subscription = cx.subscribe_in(
+        &state,
+        window,
+        move |view, selector, event: &SelectEvent<Vec<Section>>, window, cx| {
+            if !receipt.is_current()
+                || !receipt.matches(&view.mount.receipt)
+                || view.mount.window.window_id() != window.window_handle().window_id()
+            {
+                return;
+            }
+            if let SelectEvent::Confirm(Some(section)) = event
+                && view.information_open
+                && selector.read(cx).selected_value() == Some(section)
+                && view.information_change_current(window, cx)
+            {
+                view.show_information(*section, window, cx);
+            } else {
+                // A queued confirmation can arrive after a modal took ownership.
+                view.sync_information_selector(window, cx);
+            }
+        },
+    );
+    (state, subscription)
+}
+
+#[derive(Debug, PartialEq)]
+enum Layout {
+    Beside(f32),
+    Stacked(f32),
+}
+
+fn layout(width: f32, invalid: bool) -> Layout {
+    if width >= 680. {
+        Layout::Beside((width * 0.3).clamp(220., 300.))
+    } else {
+        Layout::Stacked(if invalid { 0.3 } else { 0.5 })
+    }
+}
+
+impl RegexWorkspace {
+    pub(in crate::gpui_frontend) fn active_section(&self) -> Option<Section> {
+        self.information_open.then_some(self.section)
+    }
+
+    pub(in crate::gpui_frontend) fn showing(&self, section: Section) -> bool {
+        self.active_section() == Some(section)
+    }
+
+    pub(super) fn can_change_information(&self) -> bool {
+        self.open
+            && !self.rehosting
+            && !self.admission.is_fenced()
+            && !self.presets.has_confirmation()
+            && self.mount.receipt.is_current()
+    }
+
+    fn information_change_current(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.can_change_information()
+            && self.mount.window.window_id() == window.window_handle().window_id()
+            && !window.has_active_dialog(cx)
+            && !window.has_active_prompt()
+    }
+
+    fn sync_information_selector(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selector.read(cx).selected_value() != Some(&self.section) {
+            self.selector.update(cx, |state, cx| {
+                state.set_selected_value(&self.section, window, cx);
+                cx.notify();
+            });
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn show_information(
+        &mut self,
+        section: Section,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.information_change_current(window, cx) {
+            return;
+        }
+        if !self.showing(section) {
+            self.retire_jump(cx);
+            self.inspectors.revoke(&self.clipboard_epochs);
+            if self.section != section {
+                self.mount.information_scroll.set_offset(Point::default());
+            }
+            self.section = section;
+            self.information_open = true;
+            self.sync_information_selector(window, cx);
+            match section {
+                Section::History => self.inspect_history(false, cx),
+                Section::Presets => self.inspect_presets(cx),
+                Section::Syntax => regex_syntax::reconcile(self, cx),
+                _ => {}
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_information(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.information_change_current(window, cx) {
+            return;
+        }
+        if self.information_open {
+            self.retire_jump(cx);
+            self.inspectors.revoke(&self.clipboard_epochs);
+            self.information_open = false;
+            cx.notify();
+        } else {
+            self.show_information(self.section, window, cx);
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn render_editor(
+        &mut self,
+        jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let width = if self.popout {
+            window.viewport_size().width.as_f32()
+        } else {
+            self.root
+                .upgrade()
+                .and_then(|root| {
+                    let root = root.read(cx);
+                    let available = root
+                        .root_body_viewport
+                        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+                    root.floating_workspace
+                        .fitted_rect(floating::KEY, floating::DEFAULT_SIZE, available)
+                        .map(|rect| rect.fitted.width)
+                })
+                .unwrap_or(floating::DEFAULT_SIZE.width)
+        };
+        let layout = layout(
+            width - 16.,
+            matches!(
+                self.session.result(),
+                Some(EvaluationResult::InvalidPattern(_))
+            ),
+        );
+        let stacked = self.information_open && matches!(layout, Layout::Stacked(_));
+        let mut area = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(if stacked { 180. } else { 100. }))
+            .gap_2()
+            .when(stacked, |area| area.flex_col())
+            .child(self.render_test_editor(jump_draft.clone(), cx));
+        if self.information_open {
+            let selector = self.mount.jump.wrap(
+                Select::new(&self.selector)
+                    .id("regex-information-section")
+                    .accessibility_label("Information section")
+                    .menu_max_h(px(210.))
+                    .disabled(!self.can_change_information()),
+                regex_jump::Role::Information,
+                jump_draft.clone(),
+                cx,
+            );
+            let contents = self.render_section(jump_draft, cx);
+            let panel = div()
+                .id("regex-information")
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .gap_1()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(220.))
+                        .max_w_full()
+                        .child(selector),
+                )
+                .when(self.section == Section::Matches, |panel| {
+                    // Keep the virtualized match list as the sole scrolling region.
+                    panel.children(self.clipboard_feedback.as_ref().map(|message| {
+                        Label::new(message.clone())
+                            .id("regex-clipboard-feedback")
+                            .truncate()
+                    }))
+                })
+                .child(contents);
+            area = area.child(match layout {
+                Layout::Beside(width) => panel.w(px(width)),
+                Layout::Stacked(fraction) => {
+                    let minimum =
+                        if self.section == Section::Matches && self.clipboard_feedback.is_some() {
+                            104.
+                        } else {
+                            80.
+                        };
+                    panel
+                        .w_full()
+                        .h(gpui::relative(fraction))
+                        .min_h(px(minimum))
+                        .max_h(px(160.))
+                }
+            });
+        }
+        area.into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_section(
+        &mut self,
+        jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let contents = match self.section {
+            Section::Matches => return self.render_matches(jump_draft, cx),
+            Section::SelectedMatch => self.render_selected_match(cx),
+            Section::Syntax => regex_syntax::render(self, cx),
+            Section::Explanation | Section::Reference | Section::Examples => {
+                regex_inspectors::render(self, cx)
+            }
+            Section::History => regex_history::render(self, cx),
+            Section::Presets => regex_presets::render(self, cx),
+            Section::Substitution => regex_substitution::render(self, cx),
+            Section::Clipboard => regex_clipboard::render(self, cx),
+            Section::TestCases => regex_cases::render(self, cx),
+        };
+        div()
+            .id("regex-information-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.mount.information_scroll)
+            .children(
+                self.clipboard_feedback
+                    .as_ref()
+                    .map(|message| Label::new(message.clone()).id("regex-clipboard-feedback")),
+            )
+            .child(contents)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Layout, Section, layout};
+    use gpui_kit::component::select::SelectItem;
+
+    #[test]
+    fn information_choices_follow_stock_order() {
+        assert_eq!(Section::default(), Section::Matches);
+        assert_eq!(
+            Section::ALL.map(|section| section.title().to_string()),
+            [
+                "Matches",
+                "Selected match",
+                "Explanation",
+                "Syntax structure",
+                "Reference",
+                "Examples",
+                "History",
+                "Presets",
+                "Substitution",
+                "Clipboard",
+                "Test Cases",
+            ]
+        );
+    }
+
+    #[test]
+    fn information_layout_tracks_available_width_and_validation() {
+        assert_eq!(layout(650., false), Layout::Stacked(0.5));
+        assert_eq!(layout(650., true), Layout::Stacked(0.3));
+        assert_eq!(layout(680., false), Layout::Beside(220.));
+        assert_eq!(layout(940., false), Layout::Beside(282.));
+        assert_eq!(layout(1500., false), Layout::Beside(300.));
+    }
+}

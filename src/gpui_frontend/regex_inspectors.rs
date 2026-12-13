@@ -1,5 +1,5 @@
 //! Retained Regex learning inspectors backed by the shared catalog and session.
-use super::regex_tester::RegexWorkspace;
+use super::regex_tester::{RegexWorkspace, Section};
 use super::*;
 use gpui_kit::base::Selectable;
 use multi_launcher::regex_tester::{
@@ -7,39 +7,14 @@ use multi_launcher::regex_tester::{
     search_reference,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Section {
-    Explanation,
-    Reference,
-    Examples,
-    Syntax,
-}
 #[derive(Default)]
 pub(super) struct InspectorState {
-    section: Option<Section>,
     pub reference_query: String,
     pub examples_query: String,
     category: Option<ReferenceCategory>,
     pub revision: u64,
 }
 impl InspectorState {
-    pub fn is_reference(&self) -> bool {
-        self.section == Some(Section::Reference)
-    }
-    pub fn is_examples(&self) -> bool {
-        self.section == Some(Section::Examples)
-    }
-    pub fn open_explanation(&mut self, epochs: &super::regex_clipboard::Epochs) {
-        self.revoke(epochs);
-        self.section = Some(Section::Explanation);
-    }
-    pub fn open_syntax(&mut self, epochs: &super::regex_clipboard::Epochs) {
-        self.revoke(epochs);
-        self.section = Some(Section::Syntax);
-    }
-    pub fn is_syntax(&self) -> bool {
-        self.section == Some(Section::Syntax)
-    }
     pub fn revoke(&mut self, epochs: &super::regex_clipboard::Epochs) {
         self.revision = self.revision.wrapping_add(1);
         epochs.reference.fetch_add(1, Ordering::AcqRel);
@@ -63,7 +38,7 @@ fn current(
         && !view.rehosting
         && !view.admission.is_fenced()
         && !view.presets.has_confirmation()
-        && view.inspectors.section == Some(section)
+        && view.showing(section)
         && view.inspectors.revision == revision
 }
 fn bounded(text: &str, maximum: usize) -> &str {
@@ -75,86 +50,22 @@ fn bounded(text: &str, maximum: usize) -> &str {
 }
 #[inline(never)]
 pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>) -> AnyElement {
-    let mount = view.mount.receipt.clone();
-    let revision = view.inspectors.revision;
     let enabled = view.open
         && !view.rehosting
         && !view.admission.is_fenced()
         && !view.presets.has_confirmation();
-    let mut panel = div().id("regex-inspectors").flex().flex_col().gap_2();
-    let mut tabs = div().flex().gap_2();
-    for (section, label, key) in [
-        (Section::Explanation, "Explanation", "explanation"),
-        (Section::Reference, "Reference", "reference"),
-        (Section::Examples, "Examples", "examples"),
-        (Section::Syntax, "Syntax Structure", "syntax"),
-    ] {
-        let receipt = mount.clone();
-        let prefix = if view.inspectors.section == Some(section) {
-            "▾"
-        } else {
-            "▸"
-        };
-        tabs = tabs.child(
-            Button::new(SharedString::from(format!("regex-inspector-{key}")))
-                .label(format!("{prefix} {label}"))
-                .disabled(!enabled)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if receipt.is_current()
-                        && view.open
-                        && !view.rehosting
-                        && !view.admission.is_fenced()
-                        && !view.presets.has_confirmation()
-                        && view.inspectors.revision == revision
-                    {
-                        view.inspectors.revoke(&view.clipboard_epochs);
-                        if view
-                            .mount
-                            .reference_filter
-                            .focus_handle(cx)
-                            .is_focused(window)
-                            || view
-                                .mount
-                                .examples_filter
-                                .focus_handle(cx)
-                                .is_focused(window)
-                        {
-                            view.focus_anchor(window, cx);
-                        }
-                        view.inspectors.section = if view.inspectors.section == Some(section) {
-                            None
-                        } else {
-                            Some(section)
-                        };
-                        if view.inspectors.is_syntax() {
-                            super::regex_syntax::reconcile(view, cx);
-                        }
-                        cx.notify();
-                    }
-                })),
-        );
-    }
-    panel = panel.child(tabs);
-    match view.inspectors.section {
-        None => panel.into_any_element(),
-        Some(Section::Syntax) => panel
-            .child(super::regex_syntax::render(view, cx))
-            .into_any_element(),
+    let panel = div().id("regex-inspectors").flex().flex_col().gap_2();
+    match view.active_section() {
         Some(Section::Explanation) => render_explanation(view, panel).into_any_element(),
         Some(Section::Reference) => render_reference(view, panel, enabled, cx).into_any_element(),
         Some(Section::Examples) => render_examples(view, panel, enabled, cx).into_any_element(),
+        _ => Empty.into_any_element(),
     }
 }
 
 #[inline(never)]
 fn render_explanation(view: &RegexWorkspace, panel: Stateful<Div>) -> Stateful<Div> {
-    let mut content = div()
-        .id("regex-explanation")
-        .flex()
-        .flex_col()
-        .gap_1()
-        .max_h(px(250.))
-        .overflow_y_scroll();
+    let mut content = div().id("regex-explanation").flex().flex_col().gap_1();
     match view.session.explanation() {
         Some(ExplanationResult::Success { explanations }) if explanations.is_empty() => {
             content = content.child(Label::new("No syntax to explain."));
@@ -229,13 +140,7 @@ fn render_reference(
         );
     }
     panel = panel.child(categories);
-    let mut list = div()
-        .id("regex-reference-list")
-        .flex()
-        .flex_col()
-        .gap_2()
-        .max_h(px(300.))
-        .overflow_y_scroll();
+    let mut list = div().id("regex-reference-list").flex().flex_col().gap_2();
     let mut found = false;
     for entry in search_reference(&view.inspectors.reference_query, view.inspectors.category) {
         found = true;
@@ -340,13 +245,7 @@ fn render_examples(
             .disabled(!enabled)
             .aria_label("Search examples"),
     );
-    let mut list = div()
-        .id("regex-examples-list")
-        .flex()
-        .flex_col()
-        .gap_2()
-        .max_h(px(300.))
-        .overflow_y_scroll();
+    let mut list = div().id("regex-examples-list").flex().flex_col().gap_2();
     let mut found = false;
     for example in BUILT_IN_EXAMPLES
         .iter()

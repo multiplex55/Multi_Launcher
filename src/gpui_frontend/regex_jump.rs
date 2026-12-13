@@ -1,5 +1,5 @@
 //! Regex workspace Jump scope, with exact evaluated match targets.
-use super::regex_tester::RegexWorkspace;
+use super::regex_tester::{RegexWorkspace, Section};
 use super::*;
 use multi_launcher::launcher::jump_mode::{SemanticTargetId, TargetId, TargetKind};
 use multi_launcher::regex_tester::MatchId;
@@ -13,12 +13,14 @@ pub(super) struct Scope {
     revision: Option<u64>,
     count: usize,
     text: bool,
+    section: Option<Section>,
     blocked: bool,
 }
 impl Scope {
     pub fn new(view: &RegexWorkspace) -> Self {
         Self {
             revision: view.session.evaluated_revision(),
+            section: view.active_section(),
             count: view.session.matches().len(),
             text: view.session.draft.test_text.len() <= view.session.policy().text_bytes,
             blocked: !view.open
@@ -32,6 +34,7 @@ impl Scope {
 pub(super) enum Role {
     Pattern,
     Text,
+    Information,
     Previous,
     Next,
     Match(u64, MatchId),
@@ -41,6 +44,7 @@ impl Role {
         match self {
             Self::Pattern => "pattern".into(),
             Self::Text => "text".into(),
+            Self::Information => "information-section".into(),
             Self::Previous => "previous".into(),
             Self::Next => "next".into(),
             Self::Match(revision, id) => format!("match-{revision}-{}", id.index()),
@@ -50,8 +54,9 @@ impl Role {
         match self {
             Self::Pattern => ("Pattern", TargetKind::TextEntry, 0),
             Self::Text => ("Test Text", TargetKind::TextEntry, 1),
-            Self::Previous => ("Previous match", TargetKind::Button, 2),
-            Self::Next => ("Next match", TargetKind::Button, 3),
+            Self::Information => ("Information section", TargetKind::ComboBox, 2),
+            Self::Previous => ("Previous match", TargetKind::Button, 3),
+            Self::Next => ("Next match", TargetKind::Button, 4),
             Self::Match(_, id) => ("Regex match", TargetKind::Button, 100 + id.index() as u64),
         }
     }
@@ -60,8 +65,13 @@ impl Role {
             && match self {
                 Self::Pattern => true,
                 Self::Text => scope.text,
+                Self::Information => scope.section.is_some(),
                 Self::Previous | Self::Next => scope.revision.is_some() && scope.count > 0,
-                Self::Match(revision, _) => scope.revision == Some(revision) && scope.count > 0,
+                Self::Match(revision, _) => {
+                    scope.section == Some(Section::Matches)
+                        && scope.revision == Some(revision)
+                        && scope.count > 0
+                }
             }
     }
 }
@@ -133,15 +143,14 @@ impl RegexJump {
         app: &App,
     ) -> AnyElement {
         let (label, kind, order) = role.metadata();
-        self.core.wrap(
-            element,
-            role.name(),
-            label,
-            kind,
-            order,
-            draft.filter(|_| self.scope.is_some_and(|scope| role.allowed(scope))),
-            app,
-        )
+        let draft = draft.filter(|_| self.scope.is_some_and(|scope| role.allowed(scope)));
+        if matches!(role, Role::Text) {
+            self.core
+                .wrap_filling(element, role.name(), label, kind, order, draft, app)
+        } else {
+            self.core
+                .wrap(element, role.name(), label, kind, order, draft, app)
+        }
     }
     pub fn row_focus(&self, revision: u64, id: MatchId, app: &App) -> FocusHandle {
         let key = (revision, id);
@@ -244,6 +253,7 @@ impl RegexWorkspace {
         }
         let live = Scope::new(self);
         if live.blocked
+            || context_stack_has_primary(&window.context_stack(), "List")
             || !self.mount.receipt.is_current()
             || self.mount.window.window_id() != window.window_handle().window_id()
             || !self.contains_focus(window, cx)
@@ -305,6 +315,15 @@ impl RegexWorkspace {
                 SemanticTargetId::Named(name) if name == "text" && live.text => {
                     self.mount.text.focus_handle(cx).focus(window, cx)
                 }
+                SemanticTargetId::Named(name)
+                    if name == "information-section" && live.section.is_some() =>
+                {
+                    self.mount
+                        .selector
+                        .read(cx)
+                        .focus_handle(cx)
+                        .focus(window, cx)
+                }
                 SemanticTargetId::Named(name) if name == "previous" && live.count > 0 => {
                     self.mount.jump.previous.focus(window, cx)
                 }
@@ -329,7 +348,7 @@ impl RegexWorkspace {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Role, Scope, exact_match_index, review_held_activation};
+    use super::{Role, Scope, Section, exact_match_index, review_held_activation};
     use multi_launcher::regex_tester::MatchId;
     #[test]
     fn review_blocks_only_held_unmodified_activation_in_its_focus_scope() {
@@ -368,12 +387,27 @@ mod tests {
     fn stale_and_reviewed_matches_are_not_eligible() {
         let live = Scope {
             revision: Some(7),
+            section: Some(Section::Matches),
             count: 2,
             text: true,
             blocked: false,
         };
         assert!(Role::Match(7, MatchId::new(1)).allowed(live));
         assert!(!Role::Match(6, MatchId::new(1)).allowed(live));
+        assert!(Role::Information.allowed(live));
+        let details = Scope {
+            section: Some(Section::SelectedMatch),
+            ..live
+        };
+        assert!(!Role::Match(7, MatchId::new(1)).allowed(details));
+        assert!(Role::Information.allowed(details));
+        let hidden = Scope {
+            section: None,
+            ..live
+        };
+        assert!(!Role::Information.allowed(hidden));
+        assert!(!Role::Match(7, MatchId::new(1)).allowed(hidden));
+        assert!(Role::Next.allowed(hidden));
         let reviewed = Scope {
             blocked: true,
             ..live
