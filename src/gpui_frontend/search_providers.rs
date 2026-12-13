@@ -768,6 +768,7 @@ pub(super) struct InstalledLauncherProviders {
     #[cfg(windows)]
     windows: WindowsMetadata,
     date_arithmetic: multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin,
+    pub(super) password_opener: super::password_generator::PasswordOpener,
     base_convert: multi_launcher::plugins::base_convert::BaseConvertPlugin,
     unit_convert: multi_launcher::plugins::unit_convert::UnitConvertPlugin,
     convert_panel: multi_launcher::plugins::convert_panel::ConvertPanelPlugin,
@@ -1013,6 +1014,7 @@ impl InstalledLauncherProviders {
             #[cfg(windows)]
             windows: WindowsMetadata,
             date_arithmetic: multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin,
+            password_opener: super::password_generator::PasswordOpener::default(),
             base_convert: multi_launcher::plugins::base_convert::BaseConvertPlugin,
             unit_convert: multi_launcher::plugins::unit_convert::UnitConvertPlugin,
             convert_panel: multi_launcher::plugins::convert_panel::ConvertPanelPlugin,
@@ -1095,6 +1097,7 @@ impl InstalledLauncherProviders {
             #[cfg(windows)]
             Some(&self.windows as &dyn multi_launcher::plugin::Plugin),
             Some(&self.date_arithmetic as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.password_opener as &dyn multi_launcher::plugin::Plugin),
             Some(&self.unit_convert as &dyn multi_launcher::plugin::Plugin),
             Some(&self.base_convert as &dyn multi_launcher::plugin::Plugin),
             Some(&self.convert_panel as &dyn multi_launcher::plugin::Plugin),

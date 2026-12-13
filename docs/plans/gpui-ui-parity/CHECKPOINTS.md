@@ -4187,3 +4187,7 @@ The stock probability provider now publishes exact GPUI Search rows and admits e
 ## P3.06 retained Date & Time Studio Between
 
 Paired Windows and eight launcher tests passed for exact attached Between, date and optional time evaluation, invalid-input recovery and warm retention. Keep other modes and host/effect criteria open. Continue the prepared P3.07 Password Generator's exact Search route, attached mount and checked concealed local generation. [Validation](VALIDATION_LOG.md#p306-retained-date--time-studio-between) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.07 concealed Password Generator
+
+Exact stock admission, attached focus, canonical concealed generation and true retirement passed six launcher tests and paired Windows. Continue P3.08 across original G19-C Screen Recorder setup and current controller, with owned target admission and no acquisition on chooser cancellation. [Validation](VALIDATION_LOG.md#p307-concealed-password-generator) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

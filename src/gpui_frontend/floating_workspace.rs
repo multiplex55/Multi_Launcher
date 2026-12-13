@@ -21,6 +21,7 @@ pub(super) enum FloatingWindowKey {
     TableUtility,
     ConvertPanel,
     DateTimeStudio,
+    PasswordGenerator,
     QuickNotes(QuickNotesWindowId),
     NoteEditor(NoteEditorWindowId),
     NoteImageViewer(super::gpui::EntityId),
@@ -229,6 +230,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::TableUtility
                 | FloatingWindowKey::ConvertPanel
                 | FloatingWindowKey::DateTimeStudio
+                | FloatingWindowKey::PasswordGenerator
                 | FloatingWindowKey::NoteEditor(_)
                 | FloatingWindowKey::QuickNotes(_)
                 | FloatingWindowKey::MultiManager

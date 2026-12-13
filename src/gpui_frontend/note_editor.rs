@@ -4433,6 +4433,7 @@ impl Render for NoteEditor {
             | table_utility::FLOATING_KEY
             | convert_panel::KEY
             | date_time_studio::KEY
+            | password_generator::KEY
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)
@@ -5986,6 +5987,7 @@ impl RootWindow {
             | table_utility::FLOATING_KEY
             | convert_panel::KEY
             | date_time_studio::KEY
+            | password_generator::KEY
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)
