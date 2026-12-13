@@ -84,6 +84,8 @@ mod xml_utility;
 mod regex_tester;
 mod screenshot_editor;
 mod image_crop;
+mod ocr_results;
+mod ocr_selection;
 mod color_pick;
 mod screenshot_countdown;
 mod regex_substitution;
@@ -2772,6 +2774,8 @@ struct RootWindow {
     image_crop_busy: bool,
     image_crop_screenshot_picker: multi_launcher::gui::crop_screenshot::CropScreenshotPicker,
     image_crop_screenshot: Option<Arc<AtomicBool>>,
+    ocr_session: Option<ocr_selection::Session>,
+    ocr_results: ocr_results::OcrResults,
     color_pick: color_pick::ColorPick,
     screenshot_editor_sequence: u64,
     screenshot_countdown: screenshot_countdown::DelayedScreenshot,
@@ -3862,6 +3866,7 @@ fn intercept_root_pane_escape(
     let search_replace = context_stack_has_primary(&event.context_stack, "SearchReplacePane");
     let file_operations_center = context_stack_has_primary(&event.context_stack, "FileOperationsCenterPane");
     let explorer_tabs = context_stack_has_primary(&event.context_stack, "ExplorerTabsPane");
+    let ocr_results = context_stack_has_primary(&event.context_stack, "OcrResultPane");
     let todo_list = context_stack_has_primary(&event.context_stack, "TodoListPane");
     let hotfolder = context_stack_has_primary(&event.context_stack, "HotFolderPane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
@@ -3876,7 +3881,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !todo_list && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4040,6 +4045,9 @@ fn intercept_root_pane_escape(
     if explorer_tabs {
         return root.update(cx, |root, cx| root.handle_explorer_tabs_escape(window, cx, receipt.held));
     }
+    if ocr_results {
+        return root.update(cx, |root, cx| root.handle_ocr_escape(window, cx, receipt.held));
+    }
     if todo_list {
         return root.update(cx, |root, cx| root.handle_todo_list_escape(window, cx, receipt.held));
     }
@@ -4113,6 +4121,7 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "SearchReplacePane")
         && !context_stack_has_primary(context_stack, "FileOperationsCenterPane")
         && !context_stack_has_primary(context_stack, "ExplorerTabsPane")
+        && !context_stack_has_primary(context_stack, "OcrResultPane")
         && !context_stack_has_primary(context_stack, "TodoListPane")
         && !context_stack_has_primary(context_stack, "HotFolderPane")
         && !context_stack_has_primary(context_stack, "ZipExtractorPane")
@@ -4309,6 +4318,7 @@ enum RootCloseBlocker {
     ScreenshotCapture,
     ImageCropOperation,
     ColorPick,
+    Ocr,
     SettingsScreenshotDraft,
     SettingsColorPickerDraft,
     SettingsCalculatorDraft,
@@ -6191,6 +6201,7 @@ impl RootWindow {
                     let view = view.read(cx);
                     view.open && view.mount == mount
                 }),
+                ocr_results::KEY => self.ocr_results.mount() == Some(mount) && self.live_ocr_source(cx),
                 todo_list::KEY => self.todo_list_view.as_ref().is_some_and(|view| {
                     let view = view.read(cx);
                     view.open && view.mount == mount
@@ -6616,6 +6627,7 @@ impl RootWindow {
                 #[cfg(windows)]
                 file_operations_center::KEY => { if let Some(view) = &self.file_operations_center_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 explorer_tabs::KEY => { if let Some(view) = &self.explorer_tabs_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+                ocr_results::KEY => self.ocr_results.focus(floating_workspace::PointerKind::Move, window, cx),
                 todo_list::KEY => { if let Some(view) = &self.todo_list_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 hotfolder::KEY => { if let Some(view) = &self.hotfolder_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
@@ -6669,6 +6681,7 @@ impl RootWindow {
                 | batch_rename::KEY
                 | search_replace::KEY
                 | explorer_tabs::KEY
+                | ocr_results::KEY
                 | todo_list::KEY
                 | hotfolder::KEY
                 | unused_note_assets::KEY
@@ -6910,6 +6923,7 @@ impl RootWindow {
             #[cfg(windows)]
             file_operations_center::KEY => { if let Some(view) = &self.file_operations_center_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             explorer_tabs::KEY => { if let Some(view) = &self.explorer_tabs_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+            ocr_results::KEY => self.ocr_results.focus(floating_workspace::PointerKind::Move, window, cx),
             todo_list::KEY => { if let Some(view) = &self.todo_list_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             hotfolder::KEY => { if let Some(view) = &self.hotfolder_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
@@ -7280,6 +7294,7 @@ impl RootWindow {
                     });
                 }
             }
+            ocr_results::KEY => self.ocr_results.focus(payload.capture.kind, window, cx),
             todo_list::KEY => {
                 if let Some(view) = &self.todo_list_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -7633,6 +7648,11 @@ impl RootWindow {
                 explorer_tabs::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, explorer_tabs::DEFAULT_SIZE),
             )),
+            ocr_results::KEY => Some((
+                ocr_results::MIN_SIZE,
+                ocr_results::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, ocr_results::DEFAULT_SIZE),
+            )),
             todo_list::KEY => Some((
                 todo_list::MIN_SIZE,
                 todo_list::MAX_SIZE,
@@ -7818,6 +7838,7 @@ impl RootWindow {
             #[cfg(windows)]
             file_operations_center::KEY => self.file_operations_center_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             explorer_tabs::KEY => self.explorer_tabs_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            ocr_results::KEY => self.ocr_results.resize_focused(window),
             todo_list::KEY => self.todo_list_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             hotfolder::KEY => self.hotfolder_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             unused_note_assets::KEY => self.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
@@ -8014,6 +8035,7 @@ impl RootWindow {
             | batch_rename::KEY
             | search_replace::KEY
             | explorer_tabs::KEY
+            | ocr_results::KEY
             | todo_list::KEY
             | hotfolder::KEY
             | unused_note_assets::KEY
@@ -8268,6 +8290,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus(window, cx));
                 }
             }
+            Some(ocr_results::KEY) => self.ocr_results.focus(floating_workspace::PointerKind::Move, window, cx),
             Some(todo_list::KEY) => {
                 if let Some(view) = &self.todo_list_view {
                     view.update(cx, |view, cx| view.focus(window, cx));
@@ -9051,6 +9074,7 @@ impl RootWindow {
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_omni::WAIT.to_owned()); }
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
         if self.screenshot_countdown.is_busy() { return Err(screenshot_countdown::WAIT.to_owned()); }
+        if self.ocr_session.is_some() { return Err(ocr_selection::WAIT.to_owned()); }
         if self.color_pick.is_busy() { return Err(color_pick::WAIT.to_owned()); }
         if self.screenshot_reconciliation { return Err("Screenshot Settings need reconciliation. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()); }
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_screenshot::WAIT.to_owned()); }
@@ -10430,6 +10454,7 @@ impl RootWindow {
             || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.todo_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.todo_quick_add.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.ocr_results.owns_focus(window, cx)
             || self.todo_list_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.zip_extractor_owns_focus(window, cx)
@@ -11193,6 +11218,7 @@ impl RootWindow {
     /// Publish one editor change through the same retained Search owner for
     /// interactive edits and synchronously claimed macro and Dashboard commands.
     fn apply_launcher_query_change(&mut self, query: String, cx: &mut Context<Self>) -> bool {
+        self.reconcile_ocr_source(cx);
         self.note_remove.revoke_if_query_changed(&query);
         self.external_launch.retire_timer_before_effect();
         self.tempfile_clear.retire();
@@ -11378,6 +11404,8 @@ impl RootWindow {
                     date_search::classify(provider, action).is_some()
                 } else if provider == "base_convert" {
                     base_convert_search::classify(provider, action).is_some()
+                } else if provider == "ocr" {
+                    ocr_selection::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "color_picker" {
                     color_pick::current_provider(&self.search_catalog.providers.color_picker, &query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "unit_convert" {
@@ -11507,8 +11535,10 @@ impl RootWindow {
             let aliases = self.search_catalog.providers.aliased_folder_rows();
             decorate_folder_descriptions(&mut actions, layout.grid, show_full_path, &aliases);
         }
+        let ocr_selection = self.retained_ocr_selection(&query, &actions);
         self.launcher_results
             .replace(query.clone(), actions, layout, self.search_catalog.page_jump);
+        if let Some(index) = ocr_selection { self.launcher_results.selected = Some(index); }
         self.reconcile_note_remove_results(&query);
         self.clipboard_modify_startup.published = self.clipboard_modify_startup.projection.take()
             .filter(|(projected, _, catalog)| projected == &query
@@ -11856,6 +11886,7 @@ impl RootWindow {
         } else {
             self.launcher_results.move_selection(movement)
         };
+        if changed { self.reconcile_ocr_source(cx); }
         if changed { self.folder_authoring.revoke(); self.bookmark_authoring.revoke(); self.external_drop.revoke(); }
         if changed && let Some(row) = self.launcher_results.selected_scroll_child() {
             self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
@@ -12126,6 +12157,7 @@ impl RootWindow {
         ) else {
             return false;
         };
+        self.reconcile_ocr_source(cx);
         self.folder_authoring.revoke();
         self.bookmark_authoring.revoke();
         self.external_drop.revoke();
@@ -12946,6 +12978,10 @@ impl RootWindow {
                 self.start_copy_launch(result.action, text, query, source, window, cx);
                 return;
             }
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "ocr") {
+            self.activate_ocr_row(index, result.action, query, source, window, cx);
+            return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "color_picker") {
             if !color_pick::current_provider(
@@ -15668,6 +15704,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsOmniDraft) => { self.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::ScreenshotCapture) => { let _ = self.cancel_delayed_screenshot_editor(); self.restart_status = Some(screenshot_countdown::WAIT.to_owned()); }
             Some(RootCloseBlocker::ImageCropOperation) => { self.cancel_screenshot_crop(); self.restart_status = Some(image_crop::WAIT.to_owned()); }
+            Some(RootCloseBlocker::Ocr) => self.cancel_ocr_for_close(cx),
             Some(RootCloseBlocker::ColorPick) => { self.color_pick.cancel(); self.restart_status = Some(color_pick::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotSave) => { self.restart_status = Some(settings_screenshot::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotDraft) => { self.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); }
@@ -16076,6 +16113,7 @@ impl RootWindow {
     ) -> Option<RootCloseBlocker> {
         if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
         if self.image_crop_busy { return Some(RootCloseBlocker::ImageCropOperation); }
+        if self.ocr_session.is_some() { return Some(RootCloseBlocker::Ocr); }
         if self.color_pick.is_busy() { return Some(RootCloseBlocker::ColorPick); }
         if self.timer_busy.load(Ordering::Acquire) { return Some(RootCloseBlocker::TimerOperation); }
         if self.timer_view.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).recovery_pending())
@@ -16198,6 +16236,7 @@ impl RootWindow {
 
 impl Render for RootWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reconcile_ocr_source(cx);
         let viewport = window.viewport_size();
         self.floating_workspace.set_client_viewport(AppliedWindowSize {
             width: viewport.width.as_f32(),
@@ -16985,6 +17024,7 @@ impl Render for RootWindow {
         #[cfg(not(windows))]
         let floating_file_operations_center_frame: Option<AnyElement> = None;
         let mut floating_explorer_tabs_frame = explorer_tabs::render_frame(self, cx, metrics, palette);
+        let mut floating_ocr_frame = ocr_results::render_frame(self, cx, metrics, palette);
         let mut floating_todo_list_frame = todo_list::render_frame(self, cx, metrics, palette);
         let mut floating_hotfolder_frame = hotfolder::render_frame(self, cx, metrics, palette);
         let mut floating_unused_assets_frame = unused_note_assets::render_frame(self, cx, metrics, palette);
@@ -17231,6 +17271,7 @@ impl Render for RootWindow {
                     || root.handle_batch_rename_escape(window, cx, event.is_held)
                     || root.handle_search_replace_escape(window, cx, event.is_held)
                     || root.handle_explorer_tabs_escape(window, cx, event.is_held)
+                    || root.handle_ocr_escape(window, cx, event.is_held)
                     || root.handle_todo_list_escape(window, cx, event.is_held)
                     || root.handle_hotfolder_escape(window, cx, event.is_held)
                 {
@@ -17272,6 +17313,9 @@ impl Render for RootWindow {
                     )
                 {
                     root.close_command_help(window, cx, true);
+                    cx.stop_propagation();
+                } else if root.ocr_session.is_some() && root.ocr_results.mount().is_none() {
+                    root.cancel_ocr_selection(cx);
                     cx.stop_propagation();
                 } else if root.color_pick.is_busy() {
                     root.color_pick.cancel();
@@ -17482,6 +17526,7 @@ impl Render for RootWindow {
             || floating_search_replace_frame.is_some()
             || floating_file_operations_center_frame.is_some()
             || floating_explorer_tabs_frame.is_some()
+            || floating_ocr_frame.is_some()
             || floating_todo_list_frame.is_some()
             || floating_hotfolder_frame.is_some()
             || floating_unused_assets_frame.is_some()
@@ -17773,6 +17818,8 @@ impl Render for RootWindow {
             } else if key == search_replace::KEY && let Some(frame) = floating_search_replace_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == explorer_tabs::KEY && let Some(frame) = floating_explorer_tabs_frame.take() {
+                workspace = workspace.child(frame);
+            } else if key == ocr_results::KEY && let Some(frame) = floating_ocr_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == todo_list::KEY && let Some(frame) = floating_todo_list_frame.take() {
                 workspace = workspace.child(frame);
@@ -20575,6 +20622,8 @@ pub(crate) fn run_foundation_window(
                 image_crop_busy: false,
                 image_crop_screenshot_picker: Default::default(),
                 image_crop_screenshot: None,
+                ocr_session: None,
+                ocr_results: Default::default(),
                 color_pick: color_pick::ColorPick::default(),
                 screenshot_editor_sequence: 0,
                 screenshot_countdown: screenshot_countdown::DelayedScreenshot::default(),
@@ -21251,6 +21300,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsOmniDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenshotCapture) => { let _ = root_for_window_close.update(app, |root, cx| { let _ = root.cancel_delayed_screenshot_editor(); root.restart_status = Some(screenshot_countdown::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.cancel_screenshot_crop(); root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::Ocr) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_ocr_for_close(cx)); false }
                     Some(RootCloseBlocker::ColorPick) => { let _ = root_for_window_close.update(app, |root, cx| { root.color_pick.cancel(); root.restart_status = Some(color_pick::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_screenshot::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
@@ -24556,6 +24606,30 @@ mod tests {
                 .any(|row| row.action == fallback)
         );
         assert!(catalog.compose("G Café+Tea", Vec::new(), true).is_empty());
+    }
+
+    #[test]
+    fn ocr_search_installs_only_the_exact_typed_provider_row() {
+        let enabled = HashSet::from(["ocr".to_owned()]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        for query in ["ocr", "OCR"] {
+            let rows = super::search_providers::search_routed(
+                catalog.providers.plugins(), query, Some(&enabled), None,
+            );
+            let projected = catalog.compose(query, rows, false);
+            let [row] = projected.as_slice() else { panic!("expected only the OCR provider row") };
+            assert_eq!(row.origin, super::LauncherResultOrigin::Provider("ocr".into()));
+            assert!(super::ocr_selection::current_provider(query, &row.action, Some(&enabled), None));
+            assert!(matches!(
+                super::parse_action(&row.action),
+                Ok(super::Command::Ocr(multi_launcher::commands::OcrCommand::Start))
+            ));
+            assert!(!super::is_supported_launcher_search_action(&row.action),
+                "a cached or arbitrary saved command must not bypass live provider admission");
+        }
+        assert!(super::search_providers::search_routed(
+            catalog.providers.plugins(), "ocr start", Some(&enabled), None,
+        ).is_empty());
     }
 
     #[test]

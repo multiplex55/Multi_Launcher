@@ -461,6 +461,9 @@ impl RootWindow {
         if self.screenshot_countdown.is_busy() {
             return Err(screenshot_countdown::WAIT.into());
         }
+        if self.ocr_session.is_some() {
+            return Err(ocr_selection::WAIT.into());
+        }
         if self.color_pick.is_busy() {
             return Err(color_pick::WAIT.into());
         }

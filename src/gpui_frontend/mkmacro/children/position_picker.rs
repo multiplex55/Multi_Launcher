@@ -195,6 +195,11 @@ impl Pane {
         else {
             return;
         };
+        if self.root.upgrade().is_none_or(|root| root.read(cx).ocr_session.is_some()) {
+            self.position_capture_error = Some(crate::gpui_frontend::ocr_selection::WAIT.into());
+            cx.notify();
+            return;
+        }
         let space = match target {
             ClickTarget::Screen => CoordinateSpace::Screen,
             ClickTarget::ActiveWindow => CoordinateSpace::ActiveWindow(native),

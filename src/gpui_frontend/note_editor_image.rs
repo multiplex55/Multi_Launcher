@@ -2088,7 +2088,7 @@ impl NoteEditor {
         let capture = if picker.is_none() {
             let capture = self.root.update(cx, |root, _| {
                 root.ensure_screenshot_settings_reconciled()?;
-                if root.color_pick.is_busy() || root.image_crop_screenshot.is_some() {
+                if root.ocr_session.is_some() || root.color_pick.is_busy() || root.image_crop_screenshot.is_some() {
                     return Err("Another capture is active. Wait for it to finish.".into());
                 }
                 root.screenshot_countdown.begin_note_region()

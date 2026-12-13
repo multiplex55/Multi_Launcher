@@ -8,23 +8,23 @@ use std::time::{Duration, Instant};
 const PARK_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct OcrGeneration(u64);
+pub struct OcrGeneration(u64);
 
 impl OcrGeneration {
-    pub(crate) const fn get(self) -> u64 {
+    pub const fn get(self) -> u64 {
         self.0
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SelectionOutcome {
+pub enum SelectionOutcome {
     Cancelled,
     Failed(String),
     Continue,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum OcrPresentation {
+pub enum OcrPresentation {
     Recognizing,
     Result(String),
     NoText,
@@ -52,19 +52,19 @@ enum Phase {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SelectionEffect {
+pub enum SelectionEffect {
     Park(OcrGeneration),
     Verify(OcrGeneration),
 }
 
 #[derive(Default)]
-pub(crate) struct OcrSelectionController {
+pub struct OcrSelectionController {
     next_generation: u64,
     session: Option<(OcrGeneration, Instant, Phase)>,
 }
 
 impl OcrSelectionController {
-    pub(crate) fn request(&mut self, now: Instant) -> Result<Option<OcrGeneration>, String> {
+    pub fn request(&mut self, now: Instant) -> Result<Option<OcrGeneration>, String> {
         if self.session.is_some() {
             return Ok(None);
         }
@@ -77,7 +77,7 @@ impl OcrSelectionController {
         Ok(Some(generation))
     }
 
-    pub(crate) fn poll(&mut self, now: Instant, native_ready: bool) -> Option<SelectionEffect> {
+    pub fn poll(&mut self, now: Instant, native_ready: bool) -> Option<SelectionEffect> {
         let (generation, started, phase) = self.session.as_mut()?;
         if matches!(
             phase,
@@ -105,11 +105,7 @@ impl OcrSelectionController {
         }
     }
 
-    pub(crate) fn parking_applied(
-        &mut self,
-        generation: OcrGeneration,
-        result: Result<(), String>,
-    ) {
+    pub fn parking_applied(&mut self, generation: OcrGeneration, result: Result<(), String>) {
         if let Some((current, _, phase)) = &mut self.session
             && *current == generation
             && matches!(phase, Phase::ApplyingParking)
@@ -124,7 +120,7 @@ impl OcrSelectionController {
     }
 
     /// Returns true only after a later poll has requested verification.
-    pub(crate) fn parking_verified(
+    pub fn parking_verified(
         &mut self,
         generation: OcrGeneration,
         result: Result<bool, String>,
@@ -146,11 +142,7 @@ impl OcrSelectionController {
         false
     }
 
-    pub(crate) fn selector_started(
-        &mut self,
-        generation: OcrGeneration,
-        result: Result<u64, String>,
-    ) {
+    pub fn selector_started(&mut self, generation: OcrGeneration, result: Result<u64, String>) {
         if let Some((current, _, phase)) = &mut self.session
             && *current == generation
             && matches!(phase, Phase::VerifyingParking)
@@ -162,7 +154,7 @@ impl OcrSelectionController {
         }
     }
 
-    pub(crate) fn operation(&self) -> Option<(OcrGeneration, u64)> {
+    pub fn operation(&self) -> Option<(OcrGeneration, u64)> {
         self.session
             .as_ref()
             .and_then(|(generation, _, phase)| match phase {
@@ -173,7 +165,7 @@ impl OcrSelectionController {
 
     /// Invalidates success immediately, but keeps native identity until terminal
     /// acknowledgement. A racing confirmation can only acknowledge cancellation.
-    pub(crate) fn cancel(&mut self) -> Option<u64> {
+    pub fn cancel(&mut self) -> Option<u64> {
         let (_, _, phase) = self.session.as_mut()?;
         match phase {
             Phase::Selecting(id) => {
@@ -197,7 +189,7 @@ impl OcrSelectionController {
         }
     }
 
-    pub(crate) fn terminal(
+    pub fn terminal(
         &mut self,
         generation: OcrGeneration,
         id: u64,
@@ -222,7 +214,7 @@ impl OcrSelectionController {
         }
     }
 
-    pub(crate) fn restore_outcome(&self) -> Option<&SelectionOutcome> {
+    pub fn restore_outcome(&self) -> Option<&SelectionOutcome> {
         self.session.as_ref().and_then(|(_, _, phase)| match phase {
             Phase::Restoring(outcome) => Some(outcome),
             Phase::RestoringJob {
@@ -232,7 +224,7 @@ impl OcrSelectionController {
             _ => None,
         })
     }
-    pub(crate) fn confirmed(&self) -> Option<(OcrGeneration, ScreenRect)> {
+    pub fn confirmed(&self) -> Option<(OcrGeneration, ScreenRect)> {
         self.session
             .as_ref()
             .and_then(|(generation, _, phase)| match phase {
@@ -244,18 +236,18 @@ impl OcrSelectionController {
         self.session = None;
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.session.is_some()
     }
 
     /// Consumes confirmation exactly once, before the GUI starts a worker.
-    pub(crate) fn take_capture(&mut self) -> Option<(OcrGeneration, ScreenRect)> {
+    pub fn take_capture(&mut self) -> Option<(OcrGeneration, ScreenRect)> {
         let (generation, rect) = self.confirmed()?;
         self.session.as_mut()?.2 = Phase::Capturing { cancelled: false };
         Some((generation, rect))
     }
 
-    pub(crate) fn worker_event(&mut self, event: OcrJobEvent) {
+    pub fn worker_event(&mut self, event: OcrJobEvent) {
         let Some((generation, _, phase)) = &mut self.session else {
             return;
         };
@@ -299,7 +291,7 @@ impl OcrSelectionController {
         }
     }
 
-    pub(crate) fn restored(&mut self) {
+    pub fn restored(&mut self) {
         if let Some((
             _,
             _,
@@ -316,19 +308,19 @@ impl OcrSelectionController {
         }
     }
 
-    pub(crate) fn presentation(&self) -> Option<&OcrPresentation> {
+    pub fn presentation(&self) -> Option<&OcrPresentation> {
         match &self.session.as_ref()?.2 {
             Phase::Presented(state) => Some(state),
             _ => None,
         }
     }
 
-    pub(crate) fn presented_generation(&self) -> Option<OcrGeneration> {
+    pub fn presented_generation(&self) -> Option<OcrGeneration> {
         self.presentation()?;
         Some(self.session.as_ref()?.0)
     }
 
-    pub(crate) fn presentation_mut(&mut self) -> Option<&mut OcrPresentation> {
+    pub fn presentation_mut(&mut self) -> Option<&mut OcrPresentation> {
         match &mut self.session.as_mut()?.2 {
             Phase::Presented(state) => Some(state),
             _ => None,

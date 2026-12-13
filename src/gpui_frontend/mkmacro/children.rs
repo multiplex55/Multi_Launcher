@@ -2178,6 +2178,11 @@ impl RootWindow {
         }
     }
 
+    pub(in crate::gpui_frontend) fn mkmacro_position_picker_active(&self, cx: &App) -> bool {
+        self.mkmacro_child(EDITOR_KEY, cx)
+            .is_some_and(|pane| pane.read(cx).position_picker.is_some())
+    }
+
     pub(in crate::gpui_frontend) fn capture_attached_mkmacro_position(
         &self,
         event: &MouseDownEvent,

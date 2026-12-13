@@ -1,6 +1,6 @@
 //! Presentation metadata only. The workflow remains the sole result-text owner.
 use crate::gui::utility_dialog_size::UtilityDialogSizeWindowExt as _;
-use crate::mkmacro::{DiagnosticKind, ExecutionDiagnostic};
+use crate::ocr::error_guidance;
 use crate::ocr::selection::{OcrGeneration, OcrPresentation};
 use eframe::egui;
 
@@ -26,31 +26,6 @@ pub(super) struct OcrView {
 
 pub(super) fn editor_id(generation: OcrGeneration) -> egui::Id {
     egui::Id::new(("screen_ocr_editor", generation))
-}
-
-fn error_guidance(error: &ExecutionDiagnostic) -> &'static str {
-    // These contexts come from the shared pipeline/policy boundaries. Keep the
-    // original diagnostic in the workflow; never classify its message text.
-    if error
-        .context
-        .get("ocr_pipeline_operation")
-        .map(String::as_str)
-        == Some("capture region")
-    {
-        "Could not capture the selected region. Re-capture the region and try again."
-    } else if error.kind == DiagnosticKind::UnsupportedOperation
-        && error.context.get("operation").map(String::as_str)
-            == Some("resolve English OCR language")
-    {
-        "No English OCR language is installed. Install an English language pack in Windows Settings > Time & language > Language & region, then try again."
-    } else if matches!(
-        error.kind,
-        DiagnosticKind::UnsupportedOperation | DiagnosticKind::RuntimeUnavailable
-    ) {
-        "Local OCR is unavailable. Check Windows OCR support, then try again."
-    } else {
-        "Could not recognize text in the selected region. Re-capture a clear, readable region and try again."
-    }
 }
 
 impl OcrView {
@@ -180,6 +155,7 @@ impl OcrView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mkmacro::{DiagnosticKind, ExecutionDiagnostic};
     use crate::ocr::selection::OcrSelectionController;
     use std::time::Instant;
     fn generation() -> OcrGeneration {

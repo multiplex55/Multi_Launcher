@@ -317,6 +317,9 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.ensure_screenshot_settings_reconciled()?;
+        if self.ocr_session.is_some() {
+            return Err(super::ocr_selection::WAIT.into());
+        }
         if self.color_pick.is_busy() {
             return Err(super::color_pick::WAIT.into());
         }

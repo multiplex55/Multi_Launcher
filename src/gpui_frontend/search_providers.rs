@@ -899,6 +899,7 @@ impl InstalledLauncherProviders {
             Some(&self.screenshot as &dyn multi_launcher::plugin::Plugin),
             Some(&self.image_crop as &dyn multi_launcher::plugin::Plugin),
             Some(&self.color_picker as &dyn multi_launcher::plugin::Plugin),
+            Some(&multi_launcher::plugins::ocr::OcrPlugin as &dyn multi_launcher::plugin::Plugin),
             Some(&self.timer as &dyn multi_launcher::plugin::Plugin),
             Some(&self.calendar as &dyn multi_launcher::plugin::Plugin),
             Some(&self.todo_view as &dyn multi_launcher::plugin::Plugin),

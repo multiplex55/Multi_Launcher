@@ -40,6 +40,21 @@ impl Default for RegionAuthoringOverlay {
 }
 
 impl RegionAuthoringOverlay {
+    /// Includes retired selectors whose terminal cleanup is still pending.
+    pub fn has_pending_selector(&self) -> bool {
+        self.0.has_pending_selector()
+    }
+
+    /// Reserve the existing rectangle worker without displacing another user.
+    /// The checked desktop is the one used for launcher parking.
+    pub fn begin_ocr_selection(&self, desktop: ScreenRect) -> Result<GeneralOcrOperation, String> {
+        let id = self.0.begin_retained_ocr_selection(desktop)?;
+        Ok(GeneralOcrOperation {
+            overlay: self.0.clone(),
+            id,
+        })
+    }
+
     pub fn select(&self) -> Result<RegionOverlayOperation, String> {
         #[cfg(windows)]
         {
@@ -57,6 +72,38 @@ impl RegionAuthoringOverlay {
     pub fn preview(&self, rect: ScreenRect) -> RegionOverlayOperation {
         let id = self.0.preview_rectangle(rect);
         RegionOverlayOperation { overlay: self.0.clone(), id }
+    }
+}
+
+/// Handle to the dedicated OCR terminal queue. Cancellation invalidates native
+/// selection immediately but the caller must poll through acknowledgement.
+#[must_use = "retain and poll through native selector cleanup"]
+pub struct GeneralOcrOperation {
+    overlay: SharedVisualOverlayController,
+    id: OperationId,
+}
+
+impl GeneralOcrOperation {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn cancel(&self) {
+        self.overlay.cancel_general_ocr_operation(self.id);
+    }
+
+    pub fn poll(&self) -> Option<Result<Option<ScreenRect>, String>> {
+        let event = self.overlay.poll_general_ocr_rectangle_event(self.id)?;
+        Some(match event {
+            VisualOverlayEvent::RectangleConfirmed {
+                purpose: RectanglePurpose::GeneralOcrCapture,
+                rect,
+                ..
+            } => Ok(Some(rect)),
+            VisualOverlayEvent::Cancelled { .. } | VisualOverlayEvent::Expired { .. } => Ok(None),
+            VisualOverlayEvent::Error { error, .. } => Err(error.to_string()),
+            _ => Err("OCR selector returned an unexpected terminal event".into()),
+        })
     }
 }
 
@@ -141,8 +188,16 @@ impl std::error::Error for PinboardSelectionBusy {}
 #[derive(Default)]
 struct GeneralOcrEventOwner {
     current_id: Option<OperationId>,
+    admission: OcrAdmission,
     retired_id: Option<OperationId>,
     events: VecDeque<VisualOverlayEvent>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum OcrAdmission {
+    #[default]
+    Replace,
+    Retain,
 }
 
 #[derive(Default)]
@@ -169,6 +224,11 @@ impl RecordingRegionEventOwner {
     }
 }
 impl GeneralOcrEventOwner {
+    fn retained(&self) -> Option<OperationId> {
+        self.current_id
+            .filter(|_| self.admission == OcrAdmission::Retain)
+    }
+
     fn owns(&self, id: OperationId) -> bool {
         self.current_id == Some(id) || self.retired_id == Some(id)
     }
@@ -255,6 +315,11 @@ impl SharedVisualOverlayController {
     }
 
     fn sync_exclusive_owner(&self) {
+        let ocr_pending = self
+            .0
+            .general_ocr_events
+            .lock()
+            .is_ok_and(|owner| owner.retained().is_some());
         let recording_region_pending = self
             .0
             .recording_region_events
@@ -264,7 +329,8 @@ impl SharedVisualOverlayController {
             crate::hotkey::launcher_invocation::ExclusiveOwner::VisualSelection,
             self.0.active_id.load(Ordering::Acquire) != 0
                 || self.0.pinboard_selection_id.load(Ordering::Acquire) != 0
-                || recording_region_pending,
+                || recording_region_pending
+                || ocr_pending,
         );
     }
     /// Creates the production owner.  This is deliberately visible only to the
@@ -420,6 +486,14 @@ impl SharedVisualOverlayController {
         id: OperationId,
         command: VisualOverlayCommand,
     ) -> OperationId {
+        let retained_ocr = self.0.general_ocr_events.lock().unwrap().retained();
+        if retained_ocr.is_some_and(|owned| owned != id) {
+            return self.finish_dispatch(
+                id,
+                Vec::new(),
+                Some("OCR still owns the shared screen selection".into()),
+            );
+        }
         let incoming_is_recording = matches!(
             &command,
             VisualOverlayCommand::BeginRectanglePick {
@@ -841,18 +915,42 @@ impl SharedVisualOverlayController {
         &self,
         virtual_desktop: ScreenRect,
     ) -> Result<OperationId, GeneralOcrSelectionBusy> {
+        let _dispatch = self.0.selector_dispatch_control.lock().unwrap();
+        self.dispatch_general_ocr_serialized(virtual_desktop, OcrAdmission::Replace)
+    }
+
+    /// Serialize admission and dispatch together. The stock replacement path
+    /// remains available to its existing owner, but cannot displace this one.
+    fn begin_retained_ocr_selection(&self, desktop: ScreenRect) -> Result<OperationId, String> {
+        desktop
+            .validate_capture()
+            .map_err(|error| error.to_string())?;
+        let _dispatch = self.0.selector_dispatch_control.lock().unwrap();
+        if self.has_pending_selector() {
+            return Err("Finish or cancel the current screen selection before OCR.".into());
+        }
+        self.dispatch_general_ocr_serialized(desktop, OcrAdmission::Retain)
+            .map_err(|error| error.to_string())
+    }
+
+    fn dispatch_general_ocr_serialized(
+        &self,
+        virtual_desktop: ScreenRect,
+        admission: OcrAdmission,
+    ) -> Result<OperationId, GeneralOcrSelectionBusy> {
         let _control = self.0.general_ocr_control.lock().unwrap();
         let id = {
             let mut owner = self.0.general_ocr_events.lock().unwrap();
-            if let Some(operation_id) = owner.retired_id {
+            if let Some(operation_id) = owner.retired_id.or_else(|| owner.retained()) {
                 return Err(GeneralOcrSelectionBusy { operation_id });
             }
             let id = self.allocate();
             owner.retired_id = owner.current_id.take();
             owner.current_id = Some(id);
+            owner.admission = admission;
             id
         };
-        Ok(self.send_with_recovery(
+        Ok(self.send_with_recovery_serialized(
             id,
             VisualOverlayCommand::BeginRectanglePick {
                 operation_id: id,
@@ -1882,6 +1980,89 @@ mod tests {
                 .is_some_and(|event| event_operation_id(&event) == abandoned)
         );
         assert!(!fixture.controller.has_pending_selector());
+    }
+
+    fn wait_for_retained_ocr(
+        operation: &GeneralOcrOperation,
+    ) -> Result<Option<ScreenRect>, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            assert!(operation.overlay.poll().is_empty());
+            if let Some(result) = operation.poll() {
+                return result;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn retained_ocr_owns_the_selector_through_cancel_and_exact_terminal_delivery() {
+        let fixture = SharedVisualOverlayController::test_fixture();
+        let overlay = RegionAuthoringOverlay(fixture.controller.clone());
+        let desktop = ScreenRect::new(-1920, -240, 3840, 1320);
+        let first = overlay.begin_ocr_selection(desktop).unwrap();
+        fixture.observer.wait_for_commands(1);
+        assert!(overlay.has_pending_selector());
+        assert!(overlay.begin_ocr_selection(desktop).is_err());
+        assert!(
+            fixture
+                .controller
+                .begin_general_ocr_rectangle_pick(desktop)
+                .is_err()
+        );
+        first.cancel();
+        fixture.observer.wait_for_commands(2);
+        assert!(overlay.has_pending_selector());
+        assert!(overlay.begin_ocr_selection(desktop).is_err());
+        let preview = overlay.preview(desktop);
+        assert!(matches!(preview.poll_selection(), Some(Err(_))));
+        assert_eq!(wait_for_retained_ocr(&first), Ok(None));
+        assert!(!overlay.has_pending_selector());
+
+        let current = overlay.begin_ocr_selection(desktop).unwrap();
+        fixture.observer.wait_for_commands(3);
+        first.cancel();
+        assert_eq!(first.poll(), None);
+        assert_eq!(fixture.controller.operation_id(), Some(current.id()));
+        fixture.observer.confirm_rectangle(
+            current.id(),
+            crate::mkmacro::MkPoint { x: -1800, y: -100 },
+            crate::mkmacro::MkPoint { x: 300, y: 700 },
+        );
+        assert_eq!(
+            wait_for_retained_ocr(&current),
+            Ok(Some(ScreenRect::new(-1800, -100, 2100, 800)))
+        );
+        assert_eq!(current.poll(), None);
+        assert!(!overlay.has_pending_selector());
+    }
+
+    #[test]
+    fn retained_ocr_rejects_existing_selector_and_owns_synchronous_start_errors() {
+        let fixture = SharedVisualOverlayController::test_fixture();
+        let desktop = ScreenRect::new(-1920, -240, 3840, 1320);
+        let overlay = RegionAuthoringOverlay(fixture.controller.clone());
+        let editing = fixture
+            .controller
+            .begin_rectangle_pick(RectanglePurpose::SearchRegion, desktop);
+        fixture.observer.wait_for_commands(1);
+        assert!(overlay.begin_ocr_selection(desktop).is_err());
+        assert_eq!(fixture.controller.operation_id(), Some(editing));
+        fixture.controller.cancel_operation(editing);
+
+        let unavailable =
+            RegionAuthoringOverlay(SharedVisualOverlayController::new_with_controller_factory(
+                || Err(std::io::Error::other("OCR fixture unavailable")),
+            ));
+        let failed = unavailable.begin_ocr_selection(desktop).unwrap();
+        assert!(unavailable.has_pending_selector());
+        assert!(
+            wait_for_retained_ocr(&failed)
+                .unwrap_err()
+                .contains("OCR fixture unavailable")
+        );
+        assert!(!unavailable.has_pending_selector());
     }
 
     #[test]

@@ -132,6 +132,9 @@ impl RootWindow {
         if self.color_pick.is_busy() {
             return Ok(());
         }
+        if self.ocr_session.is_some() {
+            return Err(ocr_selection::WAIT.into());
+        }
         if self.screenshot_countdown.is_busy()
             || self.image_crop_screenshot.is_some()
             || multi_launcher::hotkey::launcher_invocation::exclusive_owners() != 0

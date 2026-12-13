@@ -8,11 +8,42 @@
 pub(crate) mod job;
 pub(crate) mod selection;
 
+pub use job::{OcrJob, OcrJobEvent, OcrJobEventKind};
+pub use selection::{
+    OcrGeneration, OcrPresentation, OcrSelectionController, SelectionEffect, SelectionOutcome,
+};
+
 use crate::mkmacro::{
     CapturedRegion, DiagnosticKind, ExecResult, ExecutionDiagnostic, MkOcrLanguage,
     ScreenCaptureBackend, ScreenRect, SearchRegion, cancelled_error,
     ocr::{OcrBackend, OcrLanguageInfo, recognize_captured_region},
 };
+
+/// Recovery guidance for the shared diagnostic, independent of the frontend.
+pub fn error_guidance(error: &ExecutionDiagnostic) -> &'static str {
+    // These contexts come from the shared pipeline/policy boundaries. Keep the
+    // original diagnostic in the workflow; never classify its message text.
+    if error
+        .context
+        .get("ocr_pipeline_operation")
+        .map(String::as_str)
+        == Some("capture region")
+    {
+        "Could not capture the selected region. Re-capture the region and try again."
+    } else if error.kind == DiagnosticKind::UnsupportedOperation
+        && error.context.get("operation").map(String::as_str)
+            == Some("resolve English OCR language")
+    {
+        "No English OCR language is installed. Install an English language pack in Windows Settings > Time & language > Language & region, then try again."
+    } else if matches!(
+        error.kind,
+        DiagnosticKind::UnsupportedOperation | DiagnosticKind::RuntimeUnavailable
+    ) {
+        "Local OCR is unavailable. Check Windows OCR support, then try again."
+    } else {
+        "Could not recognize text in the selected region. Re-capture a clear, readable region and try again."
+    }
+}
 
 /// Captures and recognizes a selected virtual-desktop rectangle using an
 /// installed English recognizer and the existing local OCR pipeline.

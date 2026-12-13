@@ -17,19 +17,19 @@ use std::sync::{
     mpsc,
 };
 
-pub(crate) struct OcrJobEvent {
-    pub(crate) generation: OcrGeneration,
-    pub(crate) kind: OcrJobEventKind,
+pub struct OcrJobEvent {
+    pub generation: OcrGeneration,
+    pub kind: OcrJobEventKind,
 }
 
-pub(crate) enum OcrJobEventKind {
+pub enum OcrJobEventKind {
     /// Capture has stopped; the launcher may restore while recognition runs.
     Captured,
     /// Also terminates capture ownership if capture failed before Captured.
     Finished(ExecResult<String>),
 }
 
-pub(crate) struct OcrJob {
+pub struct OcrJob {
     generation: OcrGeneration,
     receiver: Option<mpsc::Receiver<OcrJobEvent>>,
     cancelled: Arc<AtomicBool>,
@@ -73,7 +73,7 @@ impl OcrJob {
         )
     }
 
-    pub(crate) fn start_with_activity(
+    pub fn start_with_activity(
         activity_center: ActivityCenter,
         generation: OcrGeneration,
         rect: ScreenRect,
@@ -248,11 +248,11 @@ impl OcrJob {
     }
 
     /// Signals cancellation without dropping the capture terminal acknowledgement.
-    pub(crate) fn cancel(&self) {
+    pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
 
-    pub(crate) fn poll(&mut self) -> Option<OcrJobEvent> {
+    pub fn poll(&mut self) -> Option<OcrJobEvent> {
         let event = match self.receiver.as_ref()?.try_recv() {
             Ok(event) => event,
             Err(mpsc::TryRecvError::Empty) => return None,

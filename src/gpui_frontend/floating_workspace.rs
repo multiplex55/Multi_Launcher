@@ -49,6 +49,7 @@ pub(super) enum FloatingWindowKey {
     DiagramStudio,
     ScreenshotEditor(u64),
     ImageCrop,
+    OcrResults,
     PasteSequences,
     MkMacro,
     MkMacroCatalog,

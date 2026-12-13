@@ -152,6 +152,10 @@ impl Pane {
         let Some(root) = self.root.upgrade() else {
             return;
         };
+        if root.read(cx).ocr_session.is_some() {
+            self.region_error(crate::gpui_frontend::ocr_selection::WAIT.to_owned(), cx);
+            return;
+        }
         let draft = editor.comment.entity_id();
         self.region_pick = None;
         let overlay = root
