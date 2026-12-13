@@ -3983,3 +3983,8 @@ Windows verified exact GPUI inherited Hash restore, retained inputs, and hidden-
 ## P1.09 Fresh inherited Hash geometry
 
 Fresh hidden Hash candidates apply checked geometry before native show and activation. Saved bounds win over the measured stock client default. Existing popups skip placement. Astra Medium implemented the repair, and Sol Low review cleared the authority and geometry boundaries. Locked Nextest `36c4f2f5-a995-4efa-8ae6-2ecf751022aa` passed six focused cases. [Windows replay](VALIDATION_LOG.md#p109-paired-fresh-hash-geometry).
+
+
+## P1.10 JSON native Text viewport
+
+The native Text editor now fills the available body. The source-only filling Jump wrapper keeps its bounds and badge aligned while retaining the existing editor and transfer receipts. Luna Max implemented the layout. Sol Low review caught the auto-height Jump wrapper and cleared the correction. Locked Nextest `20fa9e7c-5f0b-447e-82b3-4c954e24a554` passed all 10 focused tests. [Paired replay](VALIDATION_LOG.md#p110-paired-json-native-text-viewport).

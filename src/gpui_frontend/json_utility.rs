@@ -792,12 +792,13 @@ impl JsonWorkspace {
     #[inline(never)]
     fn render_source(&self, draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<Self>) -> AnyElement {
         let editor = Textarea::new(&self.input).aria_label("JSON text").tab_index(0).readonly(self.rehosting);
-        if self.popout {
-            return self.mount.jump.wrap(editor, super::json_jump::Role::Source, draft, cx);
-        }
-        div().flex_1().min_h(px(100.)).child(
-            self.mount.jump.wrap(editor.h_full(), super::json_jump::Role::Source, draft, cx)
-        ).into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(if self.popout { 0. } else { 100. }))
+            .child(self.mount.jump.wrap_source_editor(editor.h_full(), draft, cx))
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -908,6 +909,7 @@ impl Render for JsonWorkspace {
             .aria_label(TITLE)
             .key_context("JsonUtilityWindow")
             .w_full()
+            .when(self.popout && !self.tree_mode, |body| body.h_full())
             .when(!self.popout, |body| body.flex_1().min_h(px(0.0)).overflow_y_scroll())
             .flex()
             .flex_col()

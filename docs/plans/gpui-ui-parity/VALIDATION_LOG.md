@@ -3106,3 +3106,10 @@ The paired visible-root run used SHA-256 `F0BE81D126BCBD32060C91A78D6779C12DC254
 The matched disposable stock and GPUI runs used the locked launcher at SHA-256 `14E73EADDB6593DABA752AF9ACC2C4BD7300A1BA657075CECBB0E130091F1F77`. Fresh native Hash from independent File Search displayed 622 × 472 in both modes. The visible origin was (345, 338) in stock and (727, 368) in GPUI. GPUI restored the exact minimized Hash HWND at its existing bounds and preserved the Alpha digest. A saved 810 × 583 geometry entry took precedence, with a 796 × 576 visible crop and the saved entry intact. Ordinary Dock to Pop Out also displayed 622 × 472 and retained `P109 retained text`. A separate fresh inherited activation opened the corrected size while the launcher stayed hidden. The source file bytes remained unchanged and all owned test processes retired. Stock kept the earlier manual-restore behavior. Default placement, automatic restore, and broader Hash styling remain open.
 
 [Paired captures](evidence/visual/file-search/README.md#fresh-hash-popup-geometry).
+
+
+## P1.10 Paired JSON native Text viewport
+
+The same locked Windows launcher (SHA-256 `FD74B7ABAD65E858586586FCE7EE6FB80E86972C03249E3CEC26053B30CFAA31`) opened the passive JSON pin at 702 × 512 and at matched 506 × 393 visible compact bounds. GPUI Text now reaches the bottom of the native window for short and long documents. Both modes revealed `omega-final` in the long document. In the compact stock run wheel scrolling reached the ending. GPUI Ctrl+End reached it. Shift+Space showed the GPUI Source A badge at the filled editor edge and the Format B badge above it. Selecting A preserved the source. GPUI preserved an exact eight-character suffix across each host transfer. Direct typing replaced `omega` with `delta`, and Undo restored the original. Stock preserved the source across transfers and required a new editor focus for typing in this replay. The modes still differ in toolbar spacing and source typography. All disposable launchers retired.
+
+[Paired captures](evidence/visual/json-utility/README.md#native-text-viewport).

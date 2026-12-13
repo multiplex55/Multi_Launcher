@@ -45,6 +45,33 @@ impl ScopedJump {
         draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
         app: &App,
     ) -> AnyElement {
+        self.wrap_inner(element, name, label, kind, order, draft, false, app)
+    }
+
+    pub fn wrap_filling<E: IntoElement>(
+        &self,
+        element: E,
+        name: String,
+        label: &'static str,
+        kind: TargetKind,
+        order: u64,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        app: &App,
+    ) -> AnyElement {
+        self.wrap_inner(element, name, label, kind, order, draft, true, app)
+    }
+
+    fn wrap_inner<E: IntoElement>(
+        &self,
+        element: E,
+        name: String,
+        label: &'static str,
+        kind: TargetKind,
+        order: u64,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        fill_available_height: bool,
+        app: &App,
+    ) -> AnyElement {
         let Some(draft) = draft else {
             return element.into_any_element();
         };
@@ -61,6 +88,9 @@ impl ScopedJump {
         let body = div()
             .id(SharedString::from(format!("{}-jump-{name}", self.kind)))
             .relative()
+            .when(fill_available_height, |body| {
+                body.flex().flex_col().flex_1().min_h(px(0.))
+            })
             .child(element)
             .children(badge);
         JumpGeometryElement::new(body, TargetMetadata::new(id, label, kind, order), draft)

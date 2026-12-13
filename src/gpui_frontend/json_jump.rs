@@ -125,6 +125,17 @@ impl JsonJump {
         self.core
             .wrap(element, role.name(), label, kind, order, draft, app)
     }
+    pub fn wrap_source_editor<E: IntoElement>(
+        &self,
+        element: E,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        app: &App,
+    ) -> AnyElement {
+        let role = Role::Source;
+        let (label, kind, order) = role.metadata();
+        self.core
+            .wrap_filling(element, role.name(), label, kind, order, draft, app)
+    }
     pub fn row_focus(&self, stamp: TreeStamp, id: JsonTreeNodeId, app: &App) -> FocusHandle {
         self.rendered
             .borrow_mut()
