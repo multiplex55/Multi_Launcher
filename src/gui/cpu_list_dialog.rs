@@ -1,6 +1,7 @@
 use crate::gui::LauncherApp;
 use crate::gui::theme::widgets::compact_section_heading;
 use crate::gui::utility_dialog_size::UtilityDialogSizeWindowExt as _;
+use crate::plugins::sysinfo::cpu_list::ranked_cpu_rows;
 use eframe::egui;
 use std::time::Instant;
 use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -62,29 +63,18 @@ impl CpuListDialog {
                     let process_list_height =
                         (ui.available_height() - cpu_close_footer_reserved_height(ui)).max(0.0);
 
-                    let mut processes: Vec<_> = self.system.processes().values().collect();
-                    processes.sort_by(|a, b| {
-                        b.cpu_usage()
-                            .partial_cmp(&a.cpu_usage())
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    let cpu_count = self.system.cpus().len() as f32;
+                    let processes = ranked_cpu_rows(&self.system, self.count);
                     egui::ScrollArea::vertical()
                         .id_salt("cpu_process_list")
                         .auto_shrink([true, true])
                         .min_scrolled_height(0.0)
                         .max_height(process_list_height)
                         .show(ui, |ui| {
-                            for process in processes.into_iter().take(self.count) {
-                                let usage = if cpu_count > 0.0 {
-                                    process.cpu_usage() / cpu_count
-                                } else {
-                                    0.0
-                                };
+                            for process in processes {
                                 ui.add(
                                     egui::Label::new(format!(
-                                        "{usage:.1}% - {}",
-                                        process.name().to_string_lossy()
+                                        "{:.1}% - {}",
+                                        process.percent, process.name
                                     ))
                                     .wrap(),
                                 );

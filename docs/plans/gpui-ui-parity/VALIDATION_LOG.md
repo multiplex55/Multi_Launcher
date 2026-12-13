@@ -3488,3 +3488,7 @@ Luna Max prepared the isolated presenter. Astra Medium registered the exact stoc
 Locked launcher Nextest `1ea687e2-6f3f-45d2-a8c2-dbe6c5bb1d4a` passed four cases (1m 30s build, 0.830s execution) for exact current typed Search, current endpoint/mount/draft, dismissed or lost-foreground authority and entered fake acknowledgement/retirement. Production link took 6m 37s.
 
 Paired native on `6B4CDC66D67A7146A4DB565D3CE2DA2941D0AF11B64B720043D29B02016D80C1` matched master readback 100, local draft 50, and Cancel/reopen to actual 100. GPUI title Close restored Search typing. Both owned processes exited and no output appeared. No host audio Set or mute ran. Applications, direct routes, host variants and remaining visuals stay open. [Paired evidence](evidence/visual/volume/README.md#paired-windows-master-draft-and-cancel)
+
+## P3.10 shared CPU Usage List
+
+Locked fast-dev library Nextest run `cbad1b94-b9ea-46b5-852a-accc71df2829` passed all five selected cases in 1.370 seconds after a 14m03s build. The cases covered exact stock typed admission and malformed count ownership, aggregate worker exclusion, per-logical-CPU ranking and limits, and the two-sample timing gate. Independent review confirmed that the Windows sampler supplies CPU metadata before process refresh, performs no enumeration for zero count, and leaves stock refresh behavior in place. The [stock zero-count reference](evidence/visual/cpu-list/README.md) confirmed Processes and footer Close. GPUI and positive native ranking evidence remain open at this checkpoint.

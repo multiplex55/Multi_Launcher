@@ -4231,3 +4231,7 @@ The shared endpoint key and checked write passed five fake endpoint cases plus t
 ## P3.10 attached checked master Volume
 
 Seven shared and four launcher tests passed, plus paired native read, local draft and Cancel. Real Set remains outside this replay. Continue CPU Usage List exact typed admission and shared ranking with bounded CPU-only sampling after explicit open. Keep aggregate SysInfo process-free. [Validation](VALIDATION_LOG.md#p310-attached-checked-master-volume) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.10 shared CPU Usage List
+
+Five locked library tests passed. The stock typed opener and rank projection are reused, aggregate Search remains counter-only, and the CPU-only sampler waits for its second sample before publishing. A stock zero-count replay established the attached layout and Close. Continue focused GPUI checks and paired zero-count native replay. [Validation](VALIDATION_LOG.md#p310-shared-cpu-usage-list) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
