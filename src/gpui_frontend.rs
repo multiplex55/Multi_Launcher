@@ -170,6 +170,7 @@ mod launcher_result;
 mod jump_mode;
 mod search_providers;
 mod sysinfo_search;
+mod network_search;
 pub(crate) mod root_placement;
 pub(crate) mod saved_folder;
 
@@ -2048,6 +2049,8 @@ fn provider_action_is_publishable(
         providers.browser_tabs.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "sysinfo" {
         providers.sysinfo.current(query, action, enabled_plugins, enabled_capabilities)
+    } else if provider == "network" {
+        providers.network.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "recycle" {
         recycle_clean::current_provider(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "pinboard" {
@@ -10624,6 +10627,7 @@ impl RootWindow {
         }
         self.root_visibility.deactivate();
         self.search_catalog.providers.browser_tabs.retire();
+        self.search_catalog.providers.network.retire();
         if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
@@ -11882,6 +11886,7 @@ impl RootWindow {
     /// Publish one editor change through the same retained Search owner for
     /// interactive edits and synchronously claimed macro and Dashboard commands.
     fn apply_launcher_query_change(&mut self, query: String, cx: &mut Context<Self>) -> bool {
+        self.search_catalog.providers.network.revoke_changed_query(&query);
         self.reconcile_ocr_source(cx);
         self.note_remove.revoke_if_query_changed(&query);
         self.external_launch.retire_timer_before_effect();
@@ -11925,6 +11930,7 @@ impl RootWindow {
     }
 
     fn refresh_launcher_results_inner(&mut self, query: String, scroll_to_search: bool, preserve_entered_omni: bool, cx: &mut Context<Self>) -> bool {
+        self.project_network(&query, cx);
         self.external_launch.retire_timer_before_effect();
         if self.search_catalog.providers.browser_tabs.needs_resume(&query) {
             self.admit_browser_query(&query, cx);
@@ -13619,6 +13625,7 @@ impl RootWindow {
             return;
         };
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name)) { return; }
+        if network_search::passive(&result) { return; }
         if !self.launcher_result_activation_is_live(origin, window, cx) {
             return;
         }
@@ -14839,6 +14846,7 @@ impl RootWindow {
     }
 
     fn set_launcher_query_and_local_focus(&mut self, query: String, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_catalog.providers.network.revoke_changed_query(&query);
         self.query_history.reset();
         self.search_completion.clear_for_query_replacement();
         self.launcher_search_error = None;
@@ -17254,6 +17262,7 @@ impl RootWindow {
         if let Some(owner) = &self.gesture_owner { owner.fence(); }
         self.root_visibility.deactivate();
         self.search_catalog.providers.browser_tabs.retire();
+        self.search_catalog.providers.network.retire();
         let mut retiring_calculation_pad = std::mem::take(&mut self.calculation_pad_retiring_windows);
         if let Some(receipt) = self
             .calculation_pad_native_host
@@ -21521,6 +21530,10 @@ pub(crate) fn run_foundation_window(
     let mut launcher_search_catalog =
         LauncherSearchCatalog::new(search_startup, enabled_plugins.as_ref());
     let sysinfo_for_quit = launcher_search_catalog.providers.sysinfo.shutdown_handle();
+    launcher_search_catalog.providers.network.configure(startup_settings.net_unit, startup_settings.plugin_settings.get("network"));
+    let network_for_quit = launcher_search_catalog.providers.network.shutdown_handle();
+    let network_driver = Rc::new(RefCell::new(None::<gpui::Task<()>>));
+    let network_driver_for_quit = network_driver.clone();
     launcher_search_catalog.providers.install_legacy_macro_source(&app_data_root.path().join(multi_launcher::plugins::macros::MACROS_FILE));
     launcher_search_catalog.providers.browser_tabs.configure(startup_settings.plugin_settings.get("browser_tabs"));
     launcher_search_catalog.providers.mkmacro.configure(startup_settings.plugin_settings.get("mkmacro"));
@@ -21768,6 +21781,8 @@ pub(crate) fn run_foundation_window(
             brightness_for_quit.request_shutdown();
             volume_for_quit.request_shutdown();
             let cpu_list_task = cpu_list_for_quit.shutdown();
+            network_for_quit.close();
+            let network_task = network_driver_for_quit.borrow_mut().take();
             let sysinfo_task = sysinfo_for_quit.take().map(|provider| {
                 app.background_executor().spawn(async move { drop(provider) })
             });
@@ -21780,6 +21795,7 @@ pub(crate) fn run_foundation_window(
             if let Some(root) = root_for_quit_callback.borrow().clone() {
                 let _ = root.update(app, |root, cx| {
                     root.search_catalog.providers.browser_tabs.retire();
+                    root.search_catalog.providers.network.retire();
                     pad_recovery = root.calculation_pad_view.as_ref().map(|view| view.read(cx).recovery_shutdown_drain());
                     screen_draw_shutdown = root.screen_draw_host.shutdown_capture();
                     root.screen_recorder.retire();
@@ -21876,6 +21892,7 @@ pub(crate) fn run_foundation_window(
                 if let Some(shutdown) = pin_shutdown { shutdown.await; }
                 if let Some(task) = sysinfo_task { task.await; }
                 if let Some(task) = cpu_list_task { task.await; }
+                if let Some(task) = network_task { task.await; }
                 if let Some(task) = timer_task { let _ = task.await; }
                 if let Some(task) = gesture_task { let _ = task.await; }
                 if let Some(task) = recovery_task && let Err(error) = task.await {
@@ -22333,6 +22350,7 @@ pub(crate) fn run_foundation_window(
                 })
             });
             appearance_subscription_sink.borrow_mut().push(sheet_subscription);
+            *network_driver.borrow_mut() = Some(root.update(cx, |root, cx| root.start_network_watch(cx)));
             root.update(cx, |root, cx| { root.start_sysinfo_watch(cx); root.start_omni_watch(cx); root.rebuild_omni_catalog(cx); root.start_application_index(cx); root.start_notes_owner(cx); root.start_todo_wake(cx); root.start_calendar_wake(cx); root.start_dashboard_wake(dashboard_wake_for_root.clone(), cx); });
             #[cfg(windows)]
             {
@@ -22474,6 +22492,7 @@ pub(crate) fn run_foundation_window(
                         match event {
                             InputEvent::Change => {
                                 let query_text = query.read(cx).value().to_string();
+                                root.search_catalog.providers.network.revoke_changed_query(&query_text);
                                 if root.consume_quick_tool_search_echo(&query_text) { return; }
                                 #[cfg(windows)]
                                 if root.consume_mkmacro_search_echo(&query_text) { return; }
@@ -22633,6 +22652,7 @@ pub(crate) fn run_foundation_window(
                 cx.observe_window_activation(window, |root, window, cx| {
                     if window.is_window_active() {
                         root.cpu_list.resume();
+                        root.resume_network(cx);
                         root.defer_queued_drop_alias(window, cx);
                         root.schedule_plugin_editor_initial_entry(window, cx);
                         if let Some(view) = root.clipboard_modify_view.clone().filter(|view| view.read(cx).is_mounted_in(window.window_handle().window_id(), false)) {
@@ -22721,6 +22741,7 @@ pub(crate) fn run_foundation_window(
                             if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
                             root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                             root.search_catalog.providers.browser_tabs.retire();
+                            root.search_catalog.providers.network.retire();
                             root.note_open_epoch.fetch_add(1, Ordering::AcqRel);
                             root.omni_search.retire(); root.search_catalog.providers.omni.install(None);
                             root.indexed_applications.retire();
@@ -22758,6 +22779,7 @@ pub(crate) fn run_foundation_window(
                             if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
                             root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                             root.search_catalog.providers.browser_tabs.retire();
+                            root.search_catalog.providers.network.retire();
                             root.note_open_epoch.fetch_add(1, Ordering::AcqRel);
                             root.omni_search.retire(); root.search_catalog.providers.omni.install(None);
                             root.indexed_applications.retire();
@@ -24277,6 +24299,7 @@ pub(crate) fn run_foundation_window(
                                     root.cancel_docked_hash_preview();
                                     root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                                     root.search_catalog.providers.browser_tabs.retire();
+                                    root.search_catalog.providers.network.retire();
                                     if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.park_attached_preview_actions(cx)); }
                                 },
                             );
@@ -24285,6 +24308,7 @@ pub(crate) fn run_foundation_window(
                                 root.window_search.retire();
                                 root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                                 root.search_catalog.providers.browser_tabs.retire();
+                                root.search_catalog.providers.network.retire();
                                 if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.park_attached_preview_actions(cx)); }
                             });
                         }
@@ -24652,6 +24676,7 @@ pub(crate) fn run_foundation_window(
                         if !was_visible && root_activation_accepted && !restart_admission_for_hotkey.is_fenced() {
                             let _ = root_view.update(&mut *cx, |root, cx| {
                                 root.cpu_list.resume();
+                                root.resume_network(cx);
                                 let query = root.query.read(cx).value().to_string();
                                 if root.search_catalog.providers.browser_tabs.needs_resume(&query)
                                     || root.resume_sysinfo(&query)

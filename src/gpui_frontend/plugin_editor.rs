@@ -764,6 +764,9 @@ impl PluginEditorView {
             if plugin.id() == "sysinfo" {
                 root.revoke_cpu_list(cx);
             }
+            if plugin.id() == "network" {
+                root.search_catalog.providers.network.retire();
+            }
             root.plugin_membership_pending = Some(plugin);
             root.renew_plugin_membership_projection(cx);
             Ok((
@@ -852,6 +855,9 @@ impl PluginEditorView {
                             if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; }
                             if let Ok(Some(enabled)) = &disposition && !enabled.contains("sysinfo") {
                                 root.revoke_cpu_list(cx);
+                            }
+                            if let Ok(Some(enabled)) = &disposition && !enabled.contains("network") {
+                                root.search_catalog.providers.network.retire();
                             }
                             match disposition { Ok(enabled) => { root.enabled_plugins = enabled; root.configure_multi_manager_hotkeys(); root.plugin_membership_pending = None; }, Err(true) => root.plugin_membership_uncertain = true, Err(false) => root.plugin_membership_pending = None }
                             root.renew_plugin_membership_projection(cx); cx.notify();
@@ -1131,6 +1137,9 @@ impl PluginEditorView {
                 if let Some(map) = committed {
                     if !multi_launcher::settings::provider_search_capability_enabled(map.as_ref(), "sysinfo") {
                         root.revoke_cpu_list(cx);
+                    }
+                    if !multi_launcher::settings::provider_search_capability_enabled(map.as_ref(), "network") {
+                        root.search_catalog.providers.network.retire();
                     }
                     root.enabled_capabilities = map;
                     root.sync_playback_shortcut_scope();

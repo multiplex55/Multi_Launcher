@@ -3502,3 +3502,7 @@ The production fast-dev link took 6m45s. Paired Windows on `C2D689EAD8F2DDDE59EE
 ## P3.10 shared Network rates
 
 Locked fast-dev library Nextest run `40429256-6cee-4a10-b398-a3dc01a1b1ad` passed six tests in 1.480 seconds after a 17m48s build. Injected counters verified fresh versus cached elapsed time, units, exact ten-second history coverage, independent direction resets, and removal or return. Passive exact query recognition and legacy long refresh settings passed. GPUI applies a 0.1-second minimum polling interval for stored smaller values and preserves the stored unit and positive long intervals. Stock applies settings through its existing callback. No live interface was inspected. The independent source reviewer found no blocking shared-source issues.
+
+## P3.10 passive Network Search
+
+Locked launcher Nextest `b326d510-f808-42e8-90cc-5ba01a22ed54` passed four cases in 0.816 seconds after a 9m19s build. Injected snapshots verified installed exact filtered passive rows, saved configuration replacement, held queued entry and late publication refusal on query, permission or visibility change, and interruptible retirement. Independent review confirmed one driver owns the sampler and app quit drains it. No live native interface row or outbound network operation was exercised. Native row comparison remains open for an isolated adapter, and the specialized Settings form remains pending.

@@ -4243,3 +4243,7 @@ Five shared and seven launcher cases passed, including queued admission revocati
 ## P3.10 shared Network rates
 
 Six locked injected-counter library tests passed. Continue the passive GPUI Network Search host with exact receipt and worker retirement. Positive native local-interface evidence needs an isolated adapter. [Validation](VALIDATION_LOG.md#p310-shared-network-rates) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.10 passive Network Search
+
+Six shared and four launcher cases passed. The shared checkpoint `ae6e11ce216e0b4049df99c70eff9ab99921fd66` was verified on GitLab. Native live interface rows remain open. Continue checked saved Layout Preview Search and group filtering from its stock passive fixture, then verify exact temp publication using a fake viewer. [Validation](VALIDATION_LOG.md#p310-passive-network-search) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
