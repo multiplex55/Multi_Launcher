@@ -18,9 +18,17 @@ pub(super) struct Sheet {
     filter_focus: FocusHandle,
     shell: Option<FocusHandle>,
     choices: ActionSheetChoices,
+    window_close: Option<window_search::SheetClose>,
+    close_review: Option<(UniversalAction, ActivationSource)>,
     pin: Option<HistoryPin>,
     _subscription: Subscription,
     retirement_pending: bool,
+}
+
+enum SheetDecision {
+    Dismiss,
+    Choose(UniversalAction, ActivationSource),
+    ConfirmClose,
 }
 
 fn capture_pin(path: &str, action: &Action) -> anyhow::Result<Option<HistoryPin>> {
@@ -403,6 +411,7 @@ impl RootWindow {
         .is_some();
         let result = action;
         let action = &result.action;
+        let window_close = self.window_search.sheet_close(generation, row, &result);
         let omni_child = match &result.origin {
             LauncherResultOrigin::Omni(source @ (multi_launcher::plugins::omni_search::OmniSource::Folder | multi_launcher::plugins::omni_search::OmniSource::Bookmark)) => self.search_catalog.providers.omni.projection(&query).filter(|projection| self.search_catalog.providers.omni.child_is_current(&query, action, source.clone(), projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())).map(|projection| (source.clone(), projection)),
             _ => None,
@@ -454,6 +463,7 @@ impl RootWindow {
             }
         }
         actions.retain(|choice| match &choice.operation {
+            _ if window_close.as_ref().is_some_and(|target| target.admits(choice)) => true,
             operation if matches!(&result.origin, LauncherResultOrigin::Missing { .. }) =>
                 matches!(operation, UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action: candidate, row: Some(target) })
                     if saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && candidate == action && target == saved)),
@@ -494,7 +504,7 @@ impl RootWindow {
                     if let Some(sheet) = root
                         .action_sheet
                         .as_mut()
-                        .filter(|sheet| sheet.serial == serial)
+                        .filter(|sheet| sheet.serial == serial && sheet.close_review.is_none())
                     {
                         sheet.choices.set_filter(
                             input.read(cx).value().to_string(),
@@ -525,6 +535,8 @@ impl RootWindow {
             filter_focus: filter.focus_handle(cx),
             shell: None,
             choices,
+            window_close,
+            close_review: None,
             pin,
             _subscription: subscription,
             retirement_pending: false,
@@ -533,6 +545,8 @@ impl RootWindow {
         self.retire_search_jump_mode();
         let root = cx.entity().downgrade();
         let first = Cell::new(true);
+        let review_focus = cx.focus_handle();
+        let review_started = Cell::new(false);
         self.external_launch.retire_focus_bound_effects();
         self.external_launch.retire_omni();
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -548,6 +562,54 @@ impl RootWindow {
                     .as_ref()
                     .filter(|sheet| sheet.serial == serial)
                 {
+                    if let Some(source) = sheet.close_review.as_ref().map(|(_, source)| *source) {
+                        if !review_started.replace(true) {
+                            review_focus.focus(window, cx);
+                        }
+                        let confirm = root.downgrade();
+                        let cancel = confirm.clone();
+                        let dismiss = confirm.clone();
+                        return dialog
+                            .centered().width(px(340.)).overlay(false)
+                            .keyboard(false).close_button(false).overlay_closable(false)
+                            .title(div().flex().w_full().items_center().justify_between()
+                                .child("Confirm destructive action")
+                                .child(Button::new("window-close-dismiss").small().ghost()
+                                    .accessibility_label("Close confirmation").label("×")
+                                    .on_click(move |_, window, cx| {
+                                        let _ = dismiss.update(cx, |root, cx| {
+                                            root.finish_action_sheet(serial, SheetDecision::Dismiss, window, cx)
+                                        });
+                                    })))
+                            .child(div().track_focus(&owner).key_context("ActionSheet")
+                                .flex().flex_col().gap_1()
+                                .capture_key_down(|event: &KeyDownEvent, window, cx| {
+                                    if event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .child(Label::new("Close window"))
+                                .child(Label::new(format!("Triggered by {}", source.label()))
+                                    .text_color(appearance::to_hsla(palette.primary_text).opacity(0.65)))
+                                .child(Label::new("• This action cannot be undone.")
+                                    .text_color(appearance::to_hsla(palette.warning)))
+                                .child(div().h(px(1.)).bg(appearance::to_hsla(palette.control_border)))
+                                .child(div().flex().gap_2()
+                                    .child(Button::new("window-close-confirm").small().label("Confirm")
+                                        .on_click(move |_, window, cx| {
+                                            let _ = confirm.update(cx, |root, cx| {
+                                                root.finish_action_sheet(serial, SheetDecision::ConfirmClose, window, cx)
+                                            });
+                                        }))
+                                    .child(Button::new("window-close-cancel").small().label("Cancel")
+                                        .track_focus(&review_focus)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = cancel.update(cx, |root, cx| {
+                                                root.finish_action_sheet(serial, SheetDecision::Dismiss, window, cx)
+                                            });
+                                        }))));
+                    }
                     if sheet.choices.filtered_actions().next().is_none() {
                         rows = rows.child(Label::new("No matching actions"));
                     }
@@ -590,7 +652,7 @@ impl RootWindow {
                                     let _ = weak.update(cx, |root, cx| {
                                         root.finish_action_sheet(
                                             serial,
-                                            Some((choice, source)),
+                                            SheetDecision::Choose(choice, source),
                                             window,
                                             cx,
                                         )
@@ -606,7 +668,7 @@ impl RootWindow {
                     .label("Close")
                     .on_click(move |_, window, cx| {
                         let _ = close_root.update(cx, |root, cx| {
-                            root.finish_action_sheet(serial, None, window, cx)
+                            root.finish_action_sheet(serial, SheetDecision::Dismiss, window, cx)
                         });
                     });
             dialog
@@ -665,6 +727,9 @@ impl RootWindow {
             return false;
         }
         let key = event.keystroke.key.as_str();
+        if sheet.close_review.is_some() && key != "escape" {
+            return false;
+        }
         // A nested popup owns Escape and must get the first opportunity to dismiss.
         if !sheet_key_owned(
             key,
@@ -684,11 +749,11 @@ impl RootWindow {
         }
         let serial = sheet.serial;
         match key {
-            "escape" => self.finish_action_sheet(serial, None, window, cx),
+            "escape" => self.finish_action_sheet(serial, SheetDecision::Dismiss, window, cx),
             "enter" => {
                 let selected = sheet.choices.selected_invocation(ActivationSource::Enter);
-                if let Some(choice) = selected {
-                    self.finish_action_sheet(serial, Some(choice), window, cx);
+                if let Some((choice, source)) = selected {
+                    self.finish_action_sheet(serial, SheetDecision::Choose(choice, source), window, cx);
                 }
             }
             "up" | "down" => {
@@ -708,7 +773,7 @@ impl RootWindow {
     fn finish_action_sheet(
         &mut self,
         serial: u64,
-        selected: Option<(UniversalAction, ActivationSource)>,
+        decision: SheetDecision,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -721,9 +786,17 @@ impl RootWindow {
         };
         if !sheet.owns_focus(window, cx)
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            || context_stack_has_primary(&window.context_stack(), "AlertDialog")
         {
             return;
         }
+        let confirming = matches!(decision, SheetDecision::ConfirmClose);
+        let selected = match decision {
+            SheetDecision::Dismiss => None,
+            SheetDecision::Choose(choice, source) if sheet.close_review.is_none() => Some((choice, source)),
+            SheetDecision::ConfirmClose if sheet.close_review.is_some() => sheet.close_review.clone(),
+            _ => return,
+        };
         let current = self.sheet_receipt_current(sheet, window, cx);
         if selected.is_some() && (!current || !self.sheet_missing_scan_current(sheet)) {
             if current && matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }) {
@@ -743,6 +816,16 @@ impl RootWindow {
                 .filtered_actions()
                 .any(|current| current == choice && current.is_available())
         }) {
+            return;
+        }
+        if !confirming && self.require_confirm_destructive
+            && selected.as_ref().is_some_and(|(choice, _)| {
+                sheet.window_close.as_ref().is_some_and(|target| target.admits(choice))
+            })
+        {
+            self.action_sheet.as_mut().unwrap().close_review = selected;
+            window.refresh();
+            cx.notify();
             return;
         }
         let sheet = self.action_sheet.take().unwrap();
@@ -772,6 +855,12 @@ impl RootWindow {
                     return;
                 }
                 root.action_sheet_serial = root.action_sheet_serial.wrapping_add(1);
+                if let Some(target) = &sheet.window_close
+                    && target.admits(&selected)
+                {
+                    root.activate_window_sheet_close(target, sheet.row, sheet.query, source, window, cx);
+                    return;
+                }
                 if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. })
                     && !matches!(&selected.operation, UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action, row: Some(target) })
                         if sheet.saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && target == saved && action == &sheet.result.action)) {

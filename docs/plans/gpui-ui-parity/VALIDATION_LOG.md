@@ -3071,3 +3071,10 @@ Both explicit Windows modes used 1516 × 937 dark disposable profiles with both 
 The same locked 1516 × 937 Windows launcher (SHA-256 `3E5045347AB65C76F19D1D26A2D80CB6B2614AB51F5E0389628FC9C7FCE76AB4`) ran both disposable profiles with Paste Sequence shortcuts unset. Clicking Amber Link in `fav list` sent `/ml-p105-amber?token=a%2Bb&pair=1` to the loopback witness. Down and Enter in `fav Cobalt` sent `/ml-p105-cobalt?token=c%2Fd&pair=2`. Chrome displayed the exact page titles. Both modes retained the query and recorded the literal target, original query and activation source in History and usage. An extra deliberate stock-side retry of Amber after a controller error produced its own request and History entry. GPUI recorded exactly one request and one usage per activation. Both `fav.json` files retained SHA-256 `0D67D8A2DA674C27D21A539ADBA05D61DF89D0A38BD0D4EDE046879A612ADF58`. GPUI omitted the URL with arguments. HTTPS passed focused tests. Live replay used HTTP loopback. Both launchers and the listener retired. The browser tabs were left open.
 
 [Paired captures](evidence/visual/favorites/README.md#saved-literal-urls-in-search).
+
+
+## P1.06 Paired Window Search Action Sheet Close
+
+The locked stable launcher (SHA-256 `2BB57C3855B1AB26459FF4D1A89970C3C972C24681663A1A8C618B2D322AB6E8`) ran both 1516 × 937 Windows modes with matching disposable settings. Each mode used two windows in one fixture process (fixture SHA-256 `1431166AE119A1B2B9161286B73D52EB736662855CBE6E0B44567886ABD3A003`). From `win P106 Sheet Beta`, Down and Ctrl+Enter opened the sheet for the exact Beta Switch row. Close Window displayed the destructive confirmation, including the click source and irreversible-action warning. Cancel left both fixture HWNDs alive. Confirm after reopening retired only Beta and retained `win P106 Sheet Beta`. Both modes left History absent and usage empty. GPUI also retired the Alpha confirmation when focus left for the owned Alpha window. Returning to Search preserved the query and Alpha stayed live. Both launchers and fixture processes retired.
+
+[Paired captures](evidence/visual/window-search/README.md#checked-action-sheet-close).

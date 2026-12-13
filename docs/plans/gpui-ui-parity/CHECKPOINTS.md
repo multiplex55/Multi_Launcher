@@ -3958,3 +3958,8 @@ Astra Medium reused the exact Favorites Search and association receipt for local
 ## P1.05 Saved literal URL Favorites in Search
 
 The exact Favorite Search receipt now forwards saved literal HTTP and HTTPS URLs using the existing checked OS association. It rechecks the canonical store and one-shot admission. URL arguments, userinfo, templates and malformed or unsupported schemes are refused. Luna Max implemented the projection and Sol Low review cleared it. Locked Nextest `49f67e75-3fee-4447-9b92-d23bca8cdc80` passed all 15 focused cases. The final linked build passed after removing a redundant conditional return. [Paired replay](VALIDATION_LOG.md#p105-paired-saved-url-favorites).
+
+
+## P1.06 Window Search Action Sheet Close
+
+The GPUI Universal Action Sheet now admits the registry Close Window action for the exact selected Window Search row. Confirmation checks the published identity and title, Search generation, and a one-use focus lease. Cancel and revoked leases cannot post a close. The secondary result retains the query and skips History and usage. Astra Medium implemented the route. Sol Low review caught a focus-loss race and cleared the correction. Locked Nextest `b5a87152-d014-4d1e-b5c2-6439341f53fb` passed 34 focused cases. [Paired replay](VALIDATION_LOG.md#p106-paired-window-search-action-sheet-close).

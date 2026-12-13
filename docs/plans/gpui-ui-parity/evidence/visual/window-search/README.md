@@ -23,3 +23,12 @@ The locked executable linked in 4 min 13 s (SHA-256 `290BF0213E3FB7D615092456CFF
 The separate clear-and-hide profile verified keyboard Down then Enter on the selected Switch row for fresh minimized Beta HWND 9240982. Windows activated Gamma, then the exact Beta and restored it to Normal. The exact Enter result recorded one History entry and one Usage count. Returning to Desktop 1 left the root hidden and the independent native Hash HWND 3214846 alive. Dock returned to the original launcher HWND 59575134 with blank, focused Search. Both profiles exited cleanly, the test windows retired and Desktop 1 was confirmed current. [Dock reveals the same cleared launcher](gpui/dock-reveals-cleared-search.jpg)
 
 Locked Nextest `d39f4d1a-1ba1-46cc-be66-b4b7cd03bafe` linked in 15 min 14 s and passed all 12 scoped library cases. They cover one checked desktop transition, target restore after the exact Windows handoff, supersession by new input or changed desktop, placement remaining current-only, one Close post and stale identity or caption refusal.
+
+
+## Checked Action Sheet Close
+
+The locked stable launcher (SHA-256 `2BB57C3855B1AB26459FF4D1A89970C3C972C24681663A1A8C618B2D322AB6E8`) ran both 1516 × 937 Windows modes with matching disposable settings. Each mode used two windows in one fixture process (fixture SHA-256 `1431166AE119A1B2B9161286B73D52EB736662855CBE6E0B44567886ABD3A003`). From `win P106 Sheet Beta`, Down and Ctrl+Enter opened the sheet for the exact Beta Switch row. Close Window displayed the destructive confirmation, including the click source and irreversible-action warning. Cancel left both fixture HWNDs alive. Confirm after reopening retired only Beta and retained `win P106 Sheet Beta`. Both modes left History absent and usage empty. GPUI also retired the Alpha confirmation when focus left for the owned Alpha window. Returning to Search preserved the query and Alpha stayed live. Both launchers and fixture processes retired.
+
+The centered GPUI confirmation matches the text and control order. Stock uses a filled title bar and defaults to Confirm focus. GPUI focuses Cancel. Stock includes additional Window Search actions in the sheet. Those rows and the dialog styling remain open.
+
+[Stock sheet](egui/action-sheet-close.jpg) · [GPUI sheet](gpui/action-sheet-close.jpg) · [Stock confirmation](egui/action-sheet-confirm.jpg) · [GPUI confirmation](gpui/action-sheet-confirm.jpg)

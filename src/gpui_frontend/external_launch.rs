@@ -9,7 +9,7 @@ use multi_launcher::commands::{
 };
 use multi_launcher::history::HistoryEntry;
 
-use super::{RootWindow, ForegroundIdentity, current_foreground_identity, utility_mount};
+use super::{RootWindow, ForegroundIdentity, current_foreground_identity, utility_mount, window_search};
 use crate::gpui_restart::{EffectPermit, RestartAdmission};
 use gpui_kit::component::{
     WindowExt as _,
@@ -691,7 +691,7 @@ pub(super) enum RunCommand {
     CalendarJump { owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, day: chrono::NaiveDate },
     Copy(String),
     WindowSwitch(multi_launcher::window_activation::CheckedWindowSwitch),
-    WindowClose(multi_launcher::window_close::CheckedWindowClose),
+    WindowClose(multi_launcher::window_close::CheckedWindowClose, window_search::CloseInvocation),
     Calculator(super::calculator_search::ScalarResult),
     CalculatorHistory(super::calculator_search::HistoryResult),
     DashboardClipboardCopy { origin: super::dashboard::ClipboardHistoryCopyOrigin, guard: OmniGuard },
@@ -1074,16 +1074,20 @@ impl ExternalLaunch {
             ticket,
             stamp,
             permit,
-            window_catalog: matches!(&request.command, RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_)),
+            window_catalog: matches!(&request.command, RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..)),
             clipboard_effect: matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }),
             clipboard_lease: match &request.command { RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } => Some(lease.clone()), RunCommand::DashboardClipboardCopy { guard, .. } => Some(guard.lease.clone()), _ => None },
             focus_guard: None,
             query_guard: None,
             snippet_effect: matches!(&request.command, RunCommand::SnippetRun { .. }),
-            omni_lease: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
+            omni_lease: match &request.command {
+                RunCommand::WindowClose(_, invocation) => invocation.focus_lease().cloned(),
+                RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
             omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
             omni_gate: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
-            query_retire_lease: matches!(&request.command, RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
+            query_retire_lease: matches!(&request.command,
+                RunCommand::WindowClose(_, window_search::CloseInvocation::ActionSheet(_))
+                | RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
             shell_handoff: matches!(&request.command, RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                 || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable),
             history_effect: matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. }),
@@ -1379,6 +1383,22 @@ fn clipboard_execute_outcome(result: Result<bool, multi_launcher::clipboard_modi
     }
 }
 
+fn window_close_outcome(
+    invocation: &window_search::CloseInvocation,
+    outcome: CommandOutcome,
+) -> CommandOutcome {
+    match invocation {
+        window_search::CloseInvocation::Search => outcome,
+        // Stock universal secondary commands keep the launcher and skip run bookkeeping.
+        window_search::CloseInvocation::ActionSheet(_) => CommandOutcome {
+            toasts: outcome.toasts.into_iter().filter(|toast| {
+                !matches!(toast, multi_launcher::commands::ToastPolicy::Launched(_))
+            }).collect(),
+            ..CommandOutcome::default()
+        },
+    }
+}
+
 fn execute_request(
     request: &Request,
     host: &mut Host,
@@ -1660,7 +1680,7 @@ fn execute_request(
                 },
             )
         }
-        RunCommand::WindowClose(checked) => {
+        RunCommand::WindowClose(checked, invocation) => {
             let effect = multi_launcher::window_close::post_checked_window_close(checked.clone())
                 .map_err(anyhow::Error::new);
             CommandBus.complete_checked_window_close(
@@ -1670,7 +1690,7 @@ fn execute_request(
                     hide_after_run: request.settings.hide_after_run,
                     refocus: true,
                 },
-            )
+            ).map(|outcome| window_close_outcome(invocation, outcome))
         }
         RunCommand::Copy(text) => {
             let effect = copy(text);
@@ -1828,7 +1848,7 @@ pub(super) fn run(request: &Request) -> WorkerResult {
         settings: request.settings.clone(),
         association: match &request.command {
             RunCommand::External { association, .. } => *association,
-        RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetUpsert { .. } => None,
+        RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetUpsert { .. } => None,
         },
         query: request.query.clone(),
     };
@@ -2536,10 +2556,10 @@ impl RootWindow {
     }
 
     pub(super) fn start_window_close(
-        &mut self, action: Action, checked: multi_launcher::window_close::CheckedWindowClose,
+        &mut self, action: Action, checked: multi_launcher::window_close::CheckedWindowClose, invocation: window_search::CloseInvocation,
         query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
     ) {
-        self.start_run(action, RunCommand::WindowClose(checked), query, source, None, window, cx);
+        self.start_run(action, RunCommand::WindowClose(checked, invocation), query, source, None, window, cx);
     }
 
     pub(super) fn start_favorite_launch(&mut self, index: usize, action: Action, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
@@ -2772,17 +2792,22 @@ impl RootWindow {
         else {
             return;
         };
-        if let RunCommand::GestureSaved { guard, .. } = &request.command {
+        let search_focus_lease = match &request.command {
+            RunCommand::GestureSaved { guard, .. } => Some(&guard.lease),
+            RunCommand::WindowClose(_, invocation) => invocation.focus_lease(),
+            _ => None,
+        };
+        if let Some(lease) = search_focus_lease {
             let focus = self.query.focus_handle(cx);
-            let blur = guard.lease.clone();
-            let inactive = guard.lease.clone();
+            let blur = lease.clone();
+            let inactive = lease.clone();
             let blur_subscription = cx.on_blur(&focus, window, move |_, _, _| {
                 blur.store(false, Ordering::Release);
             });
             let activation_subscription = cx.observe_window_activation(window, move |_, window, _| {
                 if !window.is_window_active() { inactive.store(false, Ordering::Release); }
             });
-            let query_lease = guard.lease.clone();
+            let query_lease = lease.clone();
             let query_subscription = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
                 if matches!(event, InputEvent::Change) { query_lease.store(false, Ordering::Release); }
             });
@@ -3063,7 +3088,7 @@ impl RootWindow {
             _ => None,
         };
         let close_target = match &receipt.request.command {
-            RunCommand::WindowClose(checked) => Some(ForegroundIdentity {
+            RunCommand::WindowClose(checked, _) => Some(ForegroundIdentity {
                 hwnd: checked.selected.native.hwnd,
                 process_id: checked.selected.native.pid,
                 thread_id: checked.selected.native.tid,
@@ -3100,7 +3125,7 @@ impl RootWindow {
                     initiating, target, window.is_window_active(),
                 )
             }
-            RunCommand::WindowClose(checked) => {
+            RunCommand::WindowClose(checked, _) => {
                 let initiating = ForegroundIdentity {
                     hwnd: checked.initiating.hwnd,
                     process_id: checked.initiating.pid,
@@ -3253,7 +3278,7 @@ impl RootWindow {
                             revision, target, changed_query.as_deref().unwrap_or(&receipt.request.query),
                         );
                     } else if let Some(target) = close_target {
-                        if let RunCommand::WindowClose(checked) = &receipt.request.command {
+                        if let RunCommand::WindowClose(checked, _) = &receipt.request.command {
                             let root = ForegroundIdentity {
                                 hwnd: checked.initiating.hwnd,
                                 process_id: checked.initiating.pid,
@@ -3679,6 +3704,96 @@ pub(super) fn bookkeep_bookmark(outcome: Result<CommandOutcome, CommandError>, a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_sheet_close_focus_retirement_is_permanent_and_spares_direct_close() {
+        use multi_launcher::window_catalog::{
+            WindowDescriptor, WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity,
+        };
+        use window_search::CloseInvocation;
+        let admission = Arc::new(RestartAdmission::default());
+        let descriptor = WindowDescriptor {
+            title: "Editor".into(), hwnd: 42, pid: 7,
+            executable: None, process_path: None, class_name: None,
+        };
+        for sheet in [true, false] {
+            let invocation = if sheet {
+                CloseInvocation::ActionSheet(Arc::new(AtomicBool::new(true)))
+            } else {
+                CloseInvocation::Search
+            };
+            let lease = invocation.focus_lease().cloned();
+            let checked = multi_launcher::window_close::CheckedWindowClose {
+                initiating: WindowNativeIdentity { hwnd: 1, pid: 2, tid: 3 },
+                selected: WindowSwitchIdentity {
+                    native: WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 },
+                    descriptor: WindowTargetIdentity::from_descriptor(&descriptor),
+                },
+                published_title: descriptor.title.clone(),
+                is_current: Arc::new(move || lease.as_ref().is_none_or(|lease| lease.load(Ordering::Acquire))),
+            };
+            let request = Request {
+                action: Action {
+                    label: "Close Editor".into(), desc: "Windows".into(),
+                    action: "window:close:42".into(), args: None,
+                },
+                history_label: None, query: "win Editor".into(), source: ActivationSource::Click,
+                command: RunCommand::WindowClose(checked.clone(), invocation),
+                settings: Settings {
+                    preserve_command: false, clear_query_after_run: false, hide_after_run: false,
+                    history_limit: 10, enable_toasts: true, show_error_toasts: true,
+                    show_inline_errors: true, toast_duration: 1.0, clipboard_modify_hide_after_apply: false,
+                },
+            };
+            let stamp = Stamp {
+                root: WindowId::from(1), generation: 1, visibility_revision: 1,
+                query: request.query.clone(), focus: None,
+            };
+            let mut owner = ExternalLaunch::default();
+            let ticket = owner.begin(&admission, stamp, &request).unwrap();
+            assert!((checked.is_current)());
+            assert!(!owner.defer_notes_wake_for_omni());
+            owner.retire_focus_bound_effects();
+            assert_eq!((checked.is_current)(), !sheet);
+            owner.finish(ticket, request, WorkerResult {
+                outcome: Ok(CommandOutcome::default()), history_error: None, usage_result: None,
+            }).unwrap();
+            assert_eq!((checked.is_current)(), !sheet);
+        }
+    }
+
+    #[test]
+    fn window_sheet_close_preserves_search_and_skips_primary_bookkeeping() {
+        use multi_launcher::commands::{LauncherRunPreferences, ToastPolicy, VisibilityPolicy};
+        use window_search::CloseInvocation;
+        let action = Action {
+            label: "Switch to Editor".into(), desc: "Windows".into(),
+            action: "window:switch:42".into(), args: None,
+        };
+        let ordinary = CommandBus.complete_checked_window_close(
+            42, &action, ActivationSource::Click, Ok(()),
+            LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: true },
+        ).unwrap();
+        assert_eq!(ordinary.history, HistoryPolicy::Record);
+        assert_eq!(ordinary.visibility, VisibilityPolicy::Hide);
+        assert_eq!(window_close_outcome(&CloseInvocation::Search, ordinary.clone()), ordinary);
+        let sheet = CloseInvocation::ActionSheet(Arc::new(AtomicBool::new(true)));
+        let secondary = window_close_outcome(&sheet, ordinary);
+        assert_eq!(secondary, CommandOutcome::default());
+        let result = bookkeep_action(
+            Ok(secondary), action, "win Editor".into(), ActivationSource::Click, 10,
+            |_, _| panic!("secondary Close recorded History"),
+            |_| panic!("secondary Close recorded usage"),
+        );
+        assert!(result.outcome.is_ok());
+        assert!(result.usage_result.is_none());
+        let message = ToastPolicy::Info("Feedback".into());
+        let feedback = window_close_outcome(&sheet, CommandOutcome {
+            toasts: vec![ToastPolicy::Launched("Editor".into()), message.clone()],
+            ..CommandOutcome::default()
+        });
+        assert_eq!(feedback.toasts, [message]);
+    }
 
     #[test]
     fn gesture_saved_worker_rejects_changed_or_ambiguous_persisted_action() {
