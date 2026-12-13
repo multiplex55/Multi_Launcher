@@ -1,8 +1,9 @@
 //! Session-only screenshot pin models and capture resource accounting.
 //!
-//! Native pin windows are owned by the GUI layer. This module owns only the
+//! Frontends own native pin windows. The board owns capture resources,
 //! immutable image snapshots and independent per-pin display state.
 
+pub mod capture;
 pub(crate) mod live;
 pub(crate) mod source;
 
@@ -492,6 +493,7 @@ struct PendingCapture {
     identity: PinCaptureIdentity,
     reservation: Option<ImageBudgetReservation>,
     selected_rect: Option<ScreenRect>,
+    readback_joined: Option<Arc<std::sync::atomic::AtomicBool>>,
     image: Option<PinImageHandle>,
     live: Option<(PinSourceBinding, live::PinLiveCaptureSession)>,
     live_actor_reserved: bool,
@@ -612,6 +614,7 @@ impl Pinboard {
             identity,
             reservation: Some(reservation),
             selected_rect: None,
+            readback_joined: None,
             image: None,
             live: None,
             live_actor_reserved: false,
@@ -662,6 +665,9 @@ impl Pinboard {
             .as_mut()
             .filter(|pending| pending.identity == identity)
             .ok_or(PinboardError::StaleCapture)?;
+        if pending.readback_joined.is_some() {
+            return Err(PinboardError::CaptureNotReady);
+        }
         let reservation = pending
             .reservation
             .as_mut()
@@ -685,6 +691,9 @@ impl Pinboard {
         rect: ScreenRect,
         image: RgbaImage,
     ) -> Result<(), PinboardError> {
+        if self.static_readback_pending(identity) {
+            return Err(PinboardError::CaptureNotReady);
+        }
         let pending = self
             .pending
             .as_mut()
@@ -863,7 +872,11 @@ impl Pinboard {
     }
 
     /// Drops all pending image references and releases their reservation.
+    /// While a static readback is in flight, cancel its job and join it first.
     pub fn cancel_capture(&mut self, identity: PinCaptureIdentity) -> bool {
+        if self.static_readback_pending(identity) {
+            return false;
+        }
         if self
             .pending
             .as_ref()

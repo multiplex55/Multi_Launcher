@@ -1435,6 +1435,9 @@ impl RootWindow {
     }
 
     pub(super) fn ensure_screenshot_settings_reconciled(&self) -> Result<(), String> {
+        if self.pinboard_host.is_busy() {
+            return Err(super::pinboard_host::WAIT.into());
+        }
         if self.screen_draw_host.is_busy() {
             return Err(super::screen_draw_capture::WAIT.into());
         }

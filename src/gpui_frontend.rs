@@ -98,6 +98,8 @@ mod clipboard_history;
 mod screen_draw_capture;
 mod screen_draw_host;
 mod screen_draw_toolbar;
+mod pinboard_capture;
+mod pinboard_host;
 mod pinboard_list;
 mod snippets;
 mod snippet_fill;
@@ -2005,7 +2007,9 @@ fn provider_action_is_publishable(
     enabled_plugins: Option<&HashSet<String>>,
     enabled_capabilities: Option<&HashMap<String, Vec<String>>>,
 ) -> bool {
-    if matches!(provider, "text_case" | "emoji" | "asciiart" | "lorem") {
+    if provider == "pinboard" {
+        pinboard_list::current_provider(query, action, enabled_plugins, enabled_capabilities)
+    } else if matches!(provider, "text_case" | "emoji" | "asciiart" | "lorem") {
         text_emoji_search::is_current(
             provider,
             query,
@@ -2042,7 +2046,7 @@ enum InstalledSearchRoute {
     DiagramStudio,
     HashOpen,
     ScreenDrawToolbar,
-    PinboardList,
+    Pinboard,
     QuerySet(CommandOutcome),
     Settings,
     Help,
@@ -2116,7 +2120,6 @@ fn classify_installed_search_command(
         Command::ScreenDraw(ScreenDrawCommand::OpenToolbar) => {
             Ok(InstalledSearchRoute::ScreenDrawToolbar)
         }
-        Command::Pinboard(PinboardCommand::List) => Ok(InstalledSearchRoute::PinboardList),
         Command::Query(command @ QueryCommand::Set { .. }) => {
             let outcome = handle_query(command, source);
             if query_set_outcome_text(&outcome).is_none() {
@@ -2198,28 +2201,35 @@ fn dispatch_hash_open(
     }
 }
 
-struct PinboardListCommandHost<'a, 'cx> {
+struct PinCommandHost<'a, 'cx> {
+    permit: Option<EffectPermit>,
     root: &'a mut RootWindow,
     window: &'a mut Window,
     cx: &'a mut Context<'cx, RootWindow>,
 }
 
-impl PinboardCommandHost for PinboardListCommandHost<'_, '_> {
+impl PinboardCommandHost for PinCommandHost<'_, '_> {
+    fn start_pinboard_capture(&mut self) -> Result<bool, String> {
+        let permit = self.permit.take().ok_or("The screenshot pin request was already used.")?;
+        self.root.begin_static_pin(permit, self.window, self.cx)
+    }
+
     fn open_pinboard_list(&mut self) -> Result<(), String> {
         self.root.open_pinboard_list(self.window, self.cx)
     }
 }
 
-fn dispatch_pinboard_list(
+fn dispatch_pinboard(
     invocation: CommandInvocation,
+    permit: EffectPermit,
     root: &mut RootWindow,
     window: &mut Window,
     cx: &mut Context<RootWindow>,
 ) -> Result<(), String> {
-    let Command::Pinboard(command @ PinboardCommand::List) = invocation.command else {
-        return Err("The selected launcher action is not the Screenshot Pins list route.".into());
+    let Command::Pinboard(command @ (PinboardCommand::List | PinboardCommand::Capture)) = invocation.command else {
+        return Err("The selected Screenshot Pins command is unavailable.".into());
     };
-    let mut host = PinboardListCommandHost { root, window, cx };
+    let mut host = PinCommandHost { root, window, cx, permit: Some(permit) };
     let outcome = handle_pinboard(&mut host, &command).map_err(|error| error.to_string())?;
     if outcome.query != QueryPolicy::Keep
         || outcome.pending_query != PendingQueryPolicy::Keep
@@ -2229,7 +2239,7 @@ fn dispatch_pinboard_list(
         || outcome.search
         || outcome.history != HistoryPolicy::Skip
     {
-        return Err("The Pinboard List command returned an unexpected Search outcome.".into());
+        return Err("The Screenshot Pins command returned an unexpected Search outcome.".into());
     }
     Ok(())
 }
@@ -2841,6 +2851,7 @@ struct RootWindow {
     activity_center: multi_launcher::activity::ActivityCenter,
     activity_view: Option<Entity<activity::ActivityView>>,
     pinboard: Entity<multi_launcher::pinboard::Pinboard>,
+    pinboard_host: pinboard_host::Host,
     pinboard_list_view: Option<Entity<pinboard_list::PinboardListView>>,
     json_view: Option<Entity<json_utility::JsonWorkspace>>,
     xml_view: Option<Entity<xml_utility::XmlWorkspace>>,
@@ -4501,6 +4512,7 @@ enum RootCloseBlocker {
     ColorPick,
     Ocr,
     ScreenDraw,
+    PinboardCapture,
     SettingsScreenshotDraft,
     SettingsColorPickerDraft,
     SettingsCalculatorDraft,
@@ -5920,7 +5932,8 @@ impl RootWindow {
             mount
         } else {
             let pinboard = self.pinboard.clone();
-            let view = cx.new(|cx| pinboard_list::PinboardListView::new(pinboard, cx));
+            let owner = cx.weak_entity();
+            let view = cx.new(|cx| pinboard_list::PinboardListView::new(owner, pinboard, cx));
             let mount = view.read(cx).mount;
             self.pinboard_list_view = Some(view);
             self.floating_workspace.mount(pinboard_list::KEY, mount);
@@ -9328,6 +9341,7 @@ impl RootWindow {
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
         if self.screenshot_countdown.is_busy() { return Err(screenshot_countdown::WAIT.to_owned()); }
         if self.screen_draw_host.is_busy() { return Err(screen_draw_capture::WAIT.to_owned()); }
+        if self.pinboard_host.is_busy() { return Err(pinboard_host::WAIT.to_owned()); }
         if self.ocr_session.is_some() { return Err(ocr_selection::WAIT.to_owned()); }
         if self.color_pick.is_busy() { return Err(color_pick::WAIT.to_owned()); }
         if self.screenshot_reconciliation { return Err("Screenshot Settings need reconciliation. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()); }
@@ -9558,6 +9572,10 @@ impl RootWindow {
         let mut child_windows = Vec::new();
         let mut native_windows = self.native_window.into_iter().collect::<Vec<_>>();
         if let Some((window, native)) = self.screen_draw_host.prepare_for_restart(cx)? {
+            child_windows.push(window);
+            native_windows.push(native);
+        }
+        for (window, native) in self.pinboard_host.prepare_for_restart(cx)? {
             child_windows.push(window);
             native_windows.push(native);
         }
@@ -13530,14 +13548,25 @@ impl RootWindow {
                 self.enabled_plugins.as_ref(),
                 self.enabled_capabilities.as_ref(),
             );
-        let pinboard_list_open = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "pinboard")
+        let pinboard_open = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "pinboard")
             && pinboard_list::current_provider(
                 &query,
                 &result.action,
                 self.enabled_plugins.as_ref(),
                 self.enabled_capabilities.as_ref(),
             );
-        let installed_invocation = match if screen_draw_open {
+        if !pinboard_open && matches!(parse_action(&result.action), Ok(Command::Pinboard(_))) {
+            self.launcher_search_error = Some(
+                "The Screenshot Pins action is no longer available for this Search query.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let installed_invocation = match if pinboard_open {
+            parse_command(result.action, None, source)
+                .map(|invocation| InstalledSearchInvocation { invocation, route: InstalledSearchRoute::Pinboard })
+                .map_err(|error| InstalledSearchActionError::Unsupported(error.to_string()))
+        } else if screen_draw_open {
             parse_command(result.action, None, source)
                 .map(|invocation| InstalledSearchInvocation {
                     invocation,
@@ -13575,16 +13604,6 @@ impl RootWindow {
             cx.notify();
             return;
         }
-        if matches!(&installed_invocation.route, InstalledSearchRoute::PinboardList)
-            && !pinboard_list_open
-        {
-            self.launcher_search_error = Some(
-                "The Screenshot Pins list action is no longer available for this Search query."
-                    .to_owned(),
-            );
-            cx.notify();
-            return;
-        }
         let query_set = matches!(
             &installed_invocation.route,
             InstalledSearchRoute::QuerySet(_)
@@ -13610,10 +13629,6 @@ impl RootWindow {
             &installed_invocation.route,
             InstalledSearchRoute::ScreenDrawToolbar
         );
-        let pinboard_list_route = matches!(
-            &installed_invocation.route,
-            InstalledSearchRoute::PinboardList
-        );
         let Some(operation) = self.restart_admission.admit() else {
             if query_set {
                 self.launcher_search_error =
@@ -13637,10 +13652,9 @@ impl RootWindow {
                 self.launcher_search_error = Some(
                     "GPUI is closing. Screen Draw is unavailable.".to_owned(),
                 );
-            } else if pinboard_list_route {
+            } else if pinboard_open {
                 self.launcher_search_error = Some(
-                    "GPUI is closing; the Screenshot Pins list can no longer be opened."
-                        .to_owned(),
+                    "GPUI is closing. Screenshot Pins are unavailable.".to_owned(),
                 );
             } else {
                 self.hash_open_error =
@@ -13662,9 +13676,8 @@ impl RootWindow {
                     cx.notify();
                 }
             }
-            InstalledSearchRoute::PinboardList => {
-                drop(operation);
-                if let Err(error) = dispatch_pinboard_list(invocation, self, window, cx) {
+            InstalledSearchRoute::Pinboard => {
+                if let Err(error) = dispatch_pinboard(invocation, operation, self, window, cx) {
                     self.launcher_search_error =
                         Some(format!("Could not open Screenshot Pins: {error}"));
                     cx.notify();
@@ -16094,6 +16107,7 @@ impl RootWindow {
             Some(RootCloseBlocker::ScreenshotCapture) => { let _ = self.cancel_delayed_screenshot_editor(); self.restart_status = Some(screenshot_countdown::WAIT.to_owned()); }
             Some(RootCloseBlocker::ImageCropOperation) => { self.cancel_screenshot_crop(); self.restart_status = Some(image_crop::WAIT.to_owned()); }
             Some(RootCloseBlocker::ScreenDraw) => self.cancel_screen_draw_for_close(cx),
+            Some(RootCloseBlocker::PinboardCapture) => self.cancel_pin_for_close(cx),
             Some(RootCloseBlocker::Ocr) => self.cancel_ocr_for_close(cx),
             Some(RootCloseBlocker::ColorPick) => { self.color_pick.cancel(); self.restart_status = Some(color_pick::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotSave) => { self.restart_status = Some(settings_screenshot::WAIT.to_owned()); }
@@ -16504,6 +16518,7 @@ impl RootWindow {
         if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
         if self.image_crop_busy { return Some(RootCloseBlocker::ImageCropOperation); }
         if self.screen_draw_host.is_busy() { return Some(RootCloseBlocker::ScreenDraw); }
+        if self.pinboard_host.is_busy() { return Some(RootCloseBlocker::PinboardCapture); }
         if self.ocr_session.is_some() { return Some(RootCloseBlocker::Ocr); }
         if self.color_pick.is_busy() { return Some(RootCloseBlocker::ColorPick); }
         if self.timer_busy.load(Ordering::Acquire) { return Some(RootCloseBlocker::TimerOperation); }
@@ -17710,6 +17725,9 @@ impl Render for RootWindow {
                     )
                 {
                     root.close_command_help(window, cx, true);
+                    cx.stop_propagation();
+                } else if root.pinboard_host.is_busy() {
+                    root.pinboard_host.cancel();
                     cx.stop_propagation();
                 } else if root.screen_draw_host.is_busy() {
                     root.screen_draw_host.request_close();
@@ -20720,10 +20738,12 @@ pub(crate) fn run_foundation_window(
             let mut gesture = None;
             let mut pad_recovery = None;
             let mut screen_draw_shutdown = None;
+            let mut pin_shutdown = None;
             if let Some(root) = root_for_quit_callback.borrow().clone() {
                 let _ = root.update(app, |root, cx| {
                     pad_recovery = root.calculation_pad_view.as_ref().map(|view| view.read(cx).recovery_shutdown_drain());
                     screen_draw_shutdown = root.screen_draw_host.shutdown_capture();
+                    pin_shutdown = root.shutdown_pin_capture(cx);
                     if screen_draw_shutdown.is_none() && let Err(error) = root.screen_draw_host.close(cx) {
                         root.restart_failure.borrow_mut().replace(format!(
                             "Screen Draw could not settle its idle preferences during GPUI shutdown: {error}"
@@ -20807,6 +20827,7 @@ pub(crate) fn run_foundation_window(
             let recovery_task = pad_recovery.map(|recovery| app.background_executor().spawn(async move { recovery.finish(true) }));
             async move {
                 if let Some(shutdown) = screen_draw_shutdown { shutdown.await; }
+                if let Some(shutdown) = pin_shutdown { shutdown.await; }
                 if let Some(task) = timer_task { let _ = task.await; }
                 if let Some(task) = gesture_task { let _ = task.await; }
                 if let Some(task) = recovery_task && let Err(error) = task.await {
@@ -21037,6 +21058,7 @@ pub(crate) fn run_foundation_window(
                 activity_center,
                 activity_view: None,
                 pinboard: pinboard_for_root,
+                pinboard_host: Default::default(),
                 pinboard_list_view: None,
                 json_view: None,
                 xml_view: None,
@@ -21744,6 +21766,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::ScreenshotCapture) => { let _ = root_for_window_close.update(app, |root, cx| { let _ = root.cancel_delayed_screenshot_editor(); root.restart_status = Some(screenshot_countdown::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.cancel_screenshot_crop(); root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenDraw) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_screen_draw_for_close(cx)); false }
+                    Some(RootCloseBlocker::PinboardCapture) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_pin_for_close(cx)); false }
                     Some(RootCloseBlocker::Ocr) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_ocr_for_close(cx)); false }
                     Some(RootCloseBlocker::ColorPick) => { let _ = root_for_window_close.update(app, |root, cx| { root.color_pick.cancel(); root.restart_status = Some(color_pick::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_screenshot::WAIT.to_owned()); cx.notify(); }); false }
@@ -22363,7 +22386,10 @@ pub(crate) fn run_foundation_window(
                         };
                     // An accepted visibility revision supersedes the temporary
                     // capture parking, even if the native canvas is idle.
-                    root_view.update(&mut *cx, |root, _| root.screen_draw_host.request_close());
+                    root_view.update(&mut *cx, |root, _| {
+                        root.screen_draw_host.request_close();
+                        root.pinboard_host.cancel();
+                    });
                     let quick_notes_template_prior_state = quick_notes_template_reveal
                         .as_ref()
                         .and_then(|_| gesture_query::prior_window_state(native_window));
@@ -25056,6 +25082,30 @@ mod tests {
     }
 
     #[test]
+    fn pinboard_search_keeps_capture_and_list_bound_to_the_exact_live_provider() {
+        let enabled = HashSet::from(["pinboard".to_owned()]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        for (query, expected) in [
+            ("pinboard", &["pinboard:capture", "pinboard:list"][..]),
+            ("PINBOARD CAPTURE", &["pinboard:capture"][..]),
+            ("pinboard list", &["pinboard:list"][..]),
+        ] {
+            let rows = super::search_providers::search_routed(
+                catalog.providers.plugins(), query, Some(&enabled), None,
+            ).into_iter().filter(|(provider, action)| {
+                super::provider_action_is_publishable(provider, query, action, Some(&enabled), None)
+            }).collect();
+            let projected = catalog.compose(query, rows, false);
+            assert_eq!(projected.iter().map(|row| row.action.action.as_str()).collect::<Vec<_>>(), expected);
+            for row in projected {
+                assert_eq!(row.origin, super::LauncherResultOrigin::Provider("pinboard".into()));
+                assert!(super::pinboard_list::current_provider(query, &row.action, Some(&enabled), None));
+                assert!(!super::is_supported_launcher_search_action(&row.action));
+            }
+        }
+    }
+
+    #[test]
     fn ocr_search_installs_only_the_exact_typed_provider_row() {
         let enabled = HashSet::from(["ocr".to_owned()]);
         let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
@@ -26033,6 +26083,13 @@ mod tests {
                 )
                 .is_none());
             }
+            current.replace(
+                "changed query".to_owned(),
+                Vec::new(),
+                super::ResolvedQueryResultsLayout::default(),
+                2,
+            );
+            assert!(current.resolve_result(generation, 0, query).is_none());
 
             let (name, exact_row) = &stock_rows[0];
             let mut stale_row = exact_row.clone();

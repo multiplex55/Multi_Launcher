@@ -14,6 +14,7 @@ use crate::mkmacro::{
     ImageAssetAuthoringService, ImageImportChoice, ImageImportResult, MkImageRef, MkMacroStore,
     ScreenCaptureBackend,
 };
+use crate::pinboard::{PinCaptureIdentity, PinCaptureOperationId, Pinboard};
 use image::RgbaImage;
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
@@ -40,6 +41,33 @@ impl Default for RegionAuthoringOverlay {
 }
 
 impl RegionAuthoringOverlay {
+    /// Acquire the shared selector and image budget together, without opening
+    /// the overlay. Park ROOT and exclude existing pins before dispatch.
+    pub fn reserve_pinboard_selection(
+        &self,
+        board: &mut Pinboard,
+    ) -> Result<PinboardSelection, String> {
+        let id = self
+            .0
+            .reserve_pinboard_rectangle_pick()
+            .map_err(|error| error.to_string())?;
+        let reservation = PinCaptureOperationId::new(id)
+            .ok_or_else(|| "Invalid screenshot pin selector identity.".to_owned())
+            .and_then(|id| board.reserve_capture(id).map_err(|error| error.to_string()));
+        match reservation {
+            Ok(identity) => Ok(PinboardSelection {
+                overlay: self.0.clone(),
+                identity,
+                selecting: None,
+                cancelled: false,
+            }),
+            Err(error) => {
+                self.0.abort_reserved_pinboard_rectangle_pick(id);
+                Err(error)
+            }
+        }
+    }
+
     /// Includes retired selectors whose terminal cleanup is still pending.
     pub fn has_pending_selector(&self) -> bool {
         self.0.has_pending_selector()
@@ -72,6 +100,83 @@ impl RegionAuthoringOverlay {
     pub fn preview(&self, rect: ScreenRect) -> RegionOverlayOperation {
         let id = self.0.preview_rectangle(rect);
         RegionOverlayOperation { overlay: self.0.clone(), id }
+    }
+}
+
+/// The exact selector lease survives native close, readback and restoration.
+/// Dropping a live lease cannot release another operation or imply cleanup.
+#[must_use = "retain through selector close, capture drain and restoration, then finish"]
+pub struct PinboardSelection {
+    overlay: SharedVisualOverlayController,
+    identity: PinCaptureIdentity,
+    selecting: Option<ScreenRect>,
+    cancelled: bool,
+}
+
+impl PinboardSelection {
+    pub fn identity(&self) -> PinCaptureIdentity {
+        self.identity
+    }
+
+    fn id(&self) -> OperationId {
+        self.identity.operation_id.get()
+    }
+
+    /// Dispatch only after both native exclusion acknowledgements.
+    pub fn dispatch(&mut self, board: &Pinboard, desktop: ScreenRect) -> Result<(), String> {
+        if self.cancelled || board.active_capture() != Some(self.identity) {
+            return Err("The screenshot pin reservation is no longer current.".into());
+        }
+        desktop
+            .validate_capture()
+            .map_err(|error| error.to_string())?;
+        self.overlay
+            .begin_reserved_pinboard_rectangle_pick(self.id(), desktop)?;
+        self.selecting = Some(desktop);
+        Ok(())
+    }
+
+    pub fn cancel(&mut self) {
+        if !self.cancelled && self.selecting.is_some() {
+            self.overlay.cancel_pinboard_rectangle_pick(self.id());
+        }
+        self.cancelled = true;
+    }
+
+    /// Pending until the native terminal has been consumed and acknowledged.
+    /// A confirmation racing a cancellation never authorizes a pixel read.
+    pub fn poll(&mut self) -> Option<Result<Option<ScreenRect>, String>> {
+        let desktop = self.selecting?;
+        let event = self.overlay.poll_pinboard_rectangle_event(self.id())?;
+        if event_operation_id(&event) != self.id()
+            || !self
+                .overlay
+                .acknowledge_pinboard_rectangle_closed(self.id())
+        {
+            return Some(Err(
+                "Screenshot pin selector closure was not acknowledged.".into()
+            ));
+        }
+        self.selecting = None;
+        Some(match event {
+            VisualOverlayEvent::Error { error, .. } => Err(error.to_string()),
+            _ if self.cancelled => Ok(None),
+            VisualOverlayEvent::RectangleConfirmed {
+                purpose: RectanglePurpose::PinboardCapture,
+                rect,
+                ..
+            } if desktop.contains(rect) => Ok(Some(rect)),
+            VisualOverlayEvent::Cancelled { .. } | VisualOverlayEvent::Expired { .. } => Ok(None),
+            _ => Err("The screenshot pin selector returned an invalid selection.".into()),
+        })
+    }
+
+    /// Call after restoring excluded windows and committing or cancelling the
+    /// exact board reservation. A premature attempt retains the shared slot.
+    pub fn finish(&mut self, board: &Pinboard) -> bool {
+        self.selecting.is_none()
+            && board.active_capture() != Some(self.identity)
+            && self.overlay.finish_pinboard_rectangle_pick(self.id())
     }
 }
 
@@ -683,6 +788,7 @@ impl SharedVisualOverlayController {
     pub(crate) fn reserve_pinboard_rectangle_pick(
         &self,
     ) -> Result<OperationId, PinboardSelectionBusy> {
+        let _dispatch = self.0.selector_dispatch_control.lock().unwrap();
         // Route any already-produced event to its current owner before
         // reserving the shared selection slot.
         self.receive_into_editor();
@@ -698,6 +804,12 @@ impl SharedVisualOverlayController {
             return Err(PinboardSelectionBusy {
                 operation_id: None,
                 reason: "Screen Draw still owns the shared screen selection",
+            });
+        }
+        if let Some(operation_id) = self.0.recording_region_events.lock().unwrap().operation_id {
+            return Err(PinboardSelectionBusy {
+                operation_id: Some(operation_id),
+                reason: "the recorder still owns the shared screen selection",
             });
         }
         let ocr_owner = self.0.general_ocr_events.lock().unwrap();
@@ -2677,6 +2789,101 @@ mod tests {
             assert_eq!(workflow.take_completed(), None);
         }
         assert_eq!(fake.lock().unwrap().calls.len(), calls);
+    }
+
+    #[test]
+    fn retained_pinboard_selection_holds_exact_signed_terminal_through_board_cleanup() {
+        let fixture = SharedVisualOverlayController::test_fixture();
+        let overlay = RegionAuthoringOverlay(fixture.controller.clone());
+        let mut board = Pinboard::default();
+        let desktop = Desktop.virtual_desktop().unwrap();
+        let mut selection = overlay.reserve_pinboard_selection(&mut board).unwrap();
+        let identity = selection.identity();
+        assert_eq!(board.active_capture(), Some(identity));
+        assert!(fixture.observer.commands.lock().unwrap().is_empty());
+        assert!(overlay.begin_ocr_selection(desktop).is_err());
+        assert!(!selection.finish(&board));
+        selection.dispatch(&board, desktop).unwrap();
+        fixture.observer.wait_for_commands(1);
+        assert!(selection.dispatch(&board, desktop).is_err());
+        assert!(!selection.finish(&board));
+        let rect = ScreenRect::new(-9, -7, 23, 18);
+        let terminal = VisualOverlayEvent::RectangleConfirmed {
+            operation_id: identity.operation_id.get(),
+            purpose: RectanglePurpose::PinboardCapture,
+            rect,
+        };
+        fixture
+            .controller
+            .inject_native_event_for_test(terminal.clone());
+        assert!(fixture.controller.poll().is_empty());
+        assert_eq!(selection.poll(), Some(Ok(Some(rect))));
+        assert_eq!(selection.poll(), None);
+        assert!(overlay.has_pending_selector());
+        assert!(overlay.begin_ocr_selection(desktop).is_err());
+        assert!(!selection.finish(&board));
+        board.reserve_selected_rect(identity, rect).unwrap();
+        let job = board
+            .start_static_capture(
+                identity,
+                Arc::new(Desktop),
+                crate::activity::ActivityCenter::new(),
+            )
+            .unwrap();
+        assert!(!selection.finish(&board));
+        let (receipt, signed, image) = job.join_result();
+        assert_eq!((receipt, signed), (identity, rect));
+        board.stage_capture(receipt, signed, image.unwrap()).unwrap();
+        assert!(!selection.finish(&board));
+        let pin = board.commit_capture(identity).unwrap();
+        let snapshot = board.get(pin).unwrap().snapshot().unwrap();
+        assert_eq!(snapshot.capture_screen_rect(), rect);
+        assert_eq!(snapshot.pixels().dimensions(), (23, 18));
+        assert!(selection.finish(&board));
+        assert!(!overlay.has_pending_selector());
+
+        let mut next = overlay.reserve_pinboard_selection(&mut board).unwrap();
+        assert_ne!(next.identity(), identity);
+        fixture.controller.inject_native_event_for_test(terminal);
+        assert!(!selection.finish(&board));
+        assert!(overlay.has_pending_selector());
+        next.cancel();
+        assert!(next.dispatch(&board, desktop).is_err());
+        assert!(board.cancel_capture(next.identity()));
+        assert!(next.finish(&board));
+        assert_eq!(fixture.observer.commands.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retained_pinboard_selection_rolls_back_busy_board_and_discards_cancel_race() {
+        let fixture = SharedVisualOverlayController::test_fixture();
+        let overlay = RegionAuthoringOverlay(fixture.controller.clone());
+        let mut board = Pinboard::default();
+        let existing = board
+            .reserve_capture(PinCaptureOperationId::new(99).unwrap())
+            .unwrap();
+        assert!(overlay.reserve_pinboard_selection(&mut board).is_err());
+        assert!(!overlay.has_pending_selector());
+        assert_eq!(board.active_capture(), Some(existing));
+        assert!(board.cancel_capture(existing));
+
+        let mut selection = overlay.reserve_pinboard_selection(&mut board).unwrap();
+        let desktop = ScreenRect::new(-1920, -240, 3840, 1320);
+        selection.dispatch(&board, desktop).unwrap();
+        fixture.observer.wait_for_commands(1);
+        fixture
+            .controller
+            .inject_native_event_for_test(VisualOverlayEvent::RectangleConfirmed {
+                operation_id: selection.identity().operation_id.get(),
+                purpose: RectanglePurpose::PinboardCapture,
+                rect: ScreenRect::new(-2, -3, 8, 9),
+            });
+        selection.cancel();
+        assert!(board.cancel_capture(selection.identity()));
+        assert!(!selection.finish(&board));
+        assert_eq!(selection.poll(), Some(Ok(None)));
+        assert!(selection.finish(&board));
+        assert!(!overlay.has_pending_selector());
     }
 
     #[test]

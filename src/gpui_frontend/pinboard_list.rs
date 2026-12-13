@@ -1,14 +1,10 @@
-//! Retained Screenshot Pins list and its verified empty state.
+//! Retained Screenshot Pins list backed by the launcher-owned board.
 
+use super::search_providers::StaticPinboard;
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::component::ActiveTheme as _;
-use multi_launcher::{
-    commands::PinboardCommand,
-    pinboard::Pinboard,
-    plugin::Plugin,
-};
-use super::search_providers::PinboardListBare;
+use multi_launcher::{commands::PinboardCommand, pinboard::Pinboard, plugin::Plugin};
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::PinboardList;
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -28,7 +24,7 @@ const EMPTY_MESSAGE: &str = "No screenshot pins are open.";
 const KEYBOARD_HINT: &str =
     "Tab or Shift+Tab moves between controls; Space or Enter activates a focused control.";
 
-/// Accept only the exact List action emitted by the stock `pinboard` provider
+/// Accept only installed actions emitted by the stock `pinboard` provider
 /// for this current query and capability profile.
 pub(super) fn current_provider(
     query: &str,
@@ -41,10 +37,12 @@ pub(super) fn current_provider(
         && action.args.is_none()
         && matches!(
             parse_action(action),
-            Ok(Command::Pinboard(PinboardCommand::List))
+            Ok(Command::Pinboard(
+                PinboardCommand::List | PinboardCommand::Capture
+            ))
         )
         && search_providers::search_routed(
-            [&PinboardListBare as &dyn Plugin],
+            [&StaticPinboard as &dyn Plugin],
             query,
             enabled,
             capabilities,
@@ -60,11 +58,17 @@ pub(super) struct PinboardListView {
     lifetime: utility_mount::MountOwner,
     receipt: utility_mount::MountReceipt,
     focus: FocusHandle,
+    close_all: FocusHandle,
+    owner: WeakEntity<RootWindow>,
     pinboard: Entity<Pinboard>,
 }
 
 impl PinboardListView {
-    pub(super) fn new(pinboard: Entity<Pinboard>, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        owner: WeakEntity<RootWindow>,
+        pinboard: Entity<Pinboard>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let lifetime = utility_mount::MountOwner::default();
         let receipt = lifetime.attach();
         let mount = MountIdentity {
@@ -78,6 +82,8 @@ impl PinboardListView {
             lifetime,
             receipt,
             focus: cx.focus_handle(),
+            close_all: cx.focus_handle(),
+            owner,
             pinboard,
         }
     }
@@ -88,14 +94,17 @@ impl PinboardListView {
 
     pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_current(self.mount) && !self.owns_focus(window, cx) {
-            self.focus.focus(window, cx);
+            if self.pinboard.read(cx).is_empty() {
+                self.focus.focus(window, cx);
+            } else {
+                self.close_all.focus(window, cx);
+            }
         }
     }
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.is_current(self.mount)
-            && (self.focus.contains_focused(window, cx)
-                || self.resize_focus.is_focused(window))
+            && (self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window))
     }
 
     pub(super) fn retire(&mut self) {
@@ -109,35 +118,23 @@ impl Render for PinboardListView {
         if !self.open || !self.receipt.is_current() {
             return Empty.into_any_element();
         }
-        let pinboard = self.pinboard.read(cx);
-        let Some(content) = render_empty_state(&pinboard, cx.theme().border) else {
+        let Some(owner) = self.owner.upgrade() else {
             return Empty.into_any_element();
         };
-        div()
-            .id("screenshot-pins-pane")
-            .track_focus(&self.focus)
-            .tab_index(0)
-            .key_context("ScreenshotPinsPane")
-            .child(content)
-            .into_any_element()
-    }
-}
-
-/// Render the verified empty state from the exact shared board entity.
-/// Populated rows and their actions are owned by a later Pinboard slice.
-fn render_empty_state(pinboard: &Pinboard, separator: Hsla) -> Option<AnyElement> {
-    if !pinboard.is_empty() {
-        return None;
-    }
-
-    Some(
-        div()
+        let root = owner.read(cx);
+        let rows = root.pinboard_host.rows(self.pinboard.read(cx), cx);
+        let enabled = !root.pinboard_host.is_busy() && !root.restart_admission.is_fenced();
+        let mounts = rows.iter().map(|row| row.mount).collect::<Vec<_>>();
+        let empty = mounts.is_empty();
+        let owner = self.owner.clone();
+        let mount = self.mount;
+        let separator = cx.theme().border;
+        let mut content = div()
             .id("screenshot-pins-content")
             .flex()
             .flex_col()
             .gap_2()
-            .w_full()
-            .h_full()
+            .size_full()
             .p_3()
             .child(
                 Label::new(KEYBOARD_HINT)
@@ -158,25 +155,110 @@ fn render_empty_state(pinboard: &Pinboard, separator: Hsla) -> Option<AnyElement
                     )
                     .child(
                         Button::new("screenshot-pins-close-all")
+                            .track_focus(&self.close_all)
                             .label("Close All")
-                            .disabled(true)
-                            .tab_stop(false),
+                            .disabled(empty || !enabled)
+                            .tab_stop(!empty && enabled)
+                            .on_click(move |_, window, app| {
+                                pinboard_host::close_from_list(&owner, mount, &mounts, window, app);
+                            }),
                     ),
             )
             .child(
                 div()
                     .id("screenshot-pins-separator")
                     .w_full()
-                    .h(px(1.0))
+                    .h(px(1.))
                     .bg(separator),
-            )
-            .child(
+            );
+        if empty {
+            content = content.child(
                 Label::new(EMPTY_MESSAGE)
                     .id("screenshot-pins-empty-message")
-                    .text_size(px(13.0)),
-            )
-            .into_any_element(),
-    )
+                    .text_size(px(13.)),
+            );
+        } else {
+            let mut entries = div()
+                .id("screenshot-pin-rows")
+                .min_h(px(0.))
+                .flex_1()
+                .overflow_y_scroll();
+            for row in rows {
+                let id = row.mount.id.get();
+                let preview = div()
+                    .w(px(112.))
+                    .h(px(72.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center();
+                let preview = match row.preview {
+                    Some(image) => preview.child(img(image).size_full()),
+                    None => preview.child("Preparing preview…"),
+                };
+                let target = row.mount;
+                let owner = self.owner.clone();
+                let (width, height) = row.dimensions;
+                let label = format!("Pin {id} · {width} × {height}");
+                entries =
+                    entries.child(
+                        div()
+                            .id(SharedString::from(format!("screenshot-pin-row-{id}")))
+                            .flex()
+                            .gap_2()
+                            .p_2()
+                            .mb_2()
+                            .border_1()
+                            .border_color(separator)
+                            .child(preview)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(Label::new(label).id(SharedString::from(format!(
+                                        "screenshot-pin-title-{id}"
+                                    ))))
+                                    .child(Label::new("Always on Top").id(SharedString::from(
+                                        format!("screenshot-pin-status-{id}"),
+                                    )))
+                                    .child(
+                                        div().flex().child(
+                                            Button::new(SharedString::from(format!(
+                                                "screenshot-pin-close-{id}"
+                                            )))
+                                            .label("Close")
+                                            .accessibility_label(format!(
+                                                "Close screenshot pin {id}"
+                                            ))
+                                            .disabled(!enabled)
+                                            .on_click(move |_, window, app| {
+                                                pinboard_host::close_from_list(
+                                                    &owner,
+                                                    mount,
+                                                    &[target],
+                                                    window,
+                                                    app,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    );
+            }
+            content = content.child(entries);
+        }
+        div()
+            .id("screenshot-pins-pane")
+            .size_full()
+            .track_focus(&self.focus)
+            .tab_index(0)
+            .key_context("ScreenshotPinsPane")
+            .child(content)
+            .into_any_element()
+    }
 }
 
 pub(super) fn render_frame(
@@ -218,14 +300,7 @@ impl RenderOnce for AttachedFrame {
                 if root.floating_workspace_mount_is_current(KEY, self.mount, cx)
                     && self.view.read(cx).is_current(self.mount)
                 {
-                    build_frame(
-                        root,
-                        self.view,
-                        self.mount,
-                        cx,
-                        self.metrics,
-                        self.palette,
-                    )
+                    build_frame(root, self.view, self.mount, cx, self.metrics, self.palette)
                 } else {
                     None
                 }
@@ -393,9 +468,7 @@ pub(super) fn handle_escape(
         return false;
     }
     let mount = view_state.mount;
-    if window.has_active_dialog(cx)
-        || !root.floating_workspace_mount_is_current(KEY, mount, cx)
-    {
+    if window.has_active_dialog(cx) || !root.floating_workspace_mount_is_current(KEY, mount, cx) {
         return false;
     }
     window.prevent_default();

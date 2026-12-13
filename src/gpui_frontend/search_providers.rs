@@ -27,12 +27,11 @@ impl multi_launcher::plugin::Plugin for TimerMutationRows<'_> {
 pub(super) struct CalendarBare;
 struct ScreenshotProvider;
 
-/// The idle Screenshot Pins route is the only Pinboard operation available in
-/// this GPUI slice. Keep the stock query and action intact while withholding
-/// capture and live-source actions until their GPUI owners are integrated.
-pub(super) struct PinboardListBare;
+/// Keep the stock action, query and ordering for the installed static routes.
+/// Live source binding needs its own native lifetime.
+pub(super) struct StaticPinboard;
 
-impl multi_launcher::plugin::Plugin for PinboardListBare {
+impl multi_launcher::plugin::Plugin for StaticPinboard {
     fn name(&self) -> &str {
         multi_launcher::plugin::Plugin::name(&multi_launcher::plugins::pinboard::PinboardPlugin)
     }
@@ -61,6 +60,7 @@ impl multi_launcher::plugin::Plugin for PinboardListBare {
                     multi_launcher::commands::parse_action(action),
                     Ok(multi_launcher::commands::Command::Pinboard(
                         multi_launcher::commands::PinboardCommand::List
+                        | multi_launcher::commands::PinboardCommand::Capture
                     ))
                 )
         })
@@ -723,7 +723,7 @@ pub(super) struct InstalledLauncherProviders {
     xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
     regex_tester: multi_launcher::plugins::regex_tester::RegexTesterPlugin,
     screenshot: ScreenshotProvider,
-    pinboard: PinboardListBare,
+    pinboard: StaticPinboard,
     image_crop: multi_launcher::plugins::crop::CropPlugin,
     pub(super) color_picker: multi_launcher::plugins::color_picker::ColorPickerPlugin,
     screen_draw: ScreenDrawBare,
@@ -943,7 +943,7 @@ impl InstalledLauncherProviders {
             xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
             regex_tester: multi_launcher::plugins::regex_tester::RegexTesterPlugin,
             screenshot: ScreenshotProvider,
-            pinboard: PinboardListBare,
+            pinboard: StaticPinboard,
             image_crop: multi_launcher::plugins::crop::CropPlugin,
             color_picker: multi_launcher::plugins::color_picker::ColorPickerPlugin::default(),
             screen_draw: ScreenDrawBare,
@@ -1536,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn pinboard_admits_only_the_stock_list_action_from_bare_and_list_queries() {
+    fn pinboard_admits_only_exact_stock_static_capture_and_list_queries() {
         use multi_launcher::commands::{Command, PinboardCommand, parse_action};
 
         let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
@@ -1546,20 +1546,25 @@ mod tests {
             .pop()
             .expect("stock Pinboard List action");
 
-        for query in ["pinboard", " PINBOARD ", "pinboard list"] {
+        let capture = multi_launcher::plugins::pinboard::PinboardPlugin
+            .search("pinboard capture").pop().unwrap();
+        for query in ["pinboard", " PINBOARD ", "pinboard list", "PiNbOaRd CaPtUrE"] {
             let rows = super::search_routed(providers.plugins(), query, Some(&enabled), None);
-            assert_eq!(rows, [("pinboard".to_owned(), expected.clone())], "{query:?}");
-            assert!(matches!(parse_action(&rows[0].1), Ok(Command::Pinboard(PinboardCommand::List))));
-            assert!(super::super::pinboard_list::current_provider(
-                query,
-                &rows[0].1,
-                Some(&enabled),
-                None,
-            ));
+            let stock = multi_launcher::plugins::pinboard::PinboardPlugin.search(query)
+                .into_iter().filter(|row| row == &capture || row == &expected)
+                .map(|row| ("pinboard".to_owned(), row)).collect::<Vec<_>>();
+            assert_eq!(rows, stock, "{query:?}");
+            assert!(!rows.is_empty());
+            for (provider, row) in rows {
+                assert!(matches!(parse_action(&row), Ok(Command::Pinboard(PinboardCommand::List | PinboardCommand::Capture))));
+                assert!(super::super::provider_action_is_publishable(&provider, query, &row, Some(&enabled), None));
+                assert!(!super::super::provider_action_is_publishable("other", query, &row, Some(&enabled), None));
+                assert!(!super::super::is_supported_launcher_search_action(&row));
+            }
         }
 
         for query in [
-            "pinboard capture",
+            "pinboard capture extra",
             "pinboard live",
             "pinboard list extra",
             "pinboard: list",
@@ -1574,6 +1579,11 @@ mod tests {
         assert!(super::search_routed(providers.plugins(), "pinboard", Some(&HashSet::new()), None).is_empty());
         let disabled_search = HashMap::from([("pinboard".to_owned(), Vec::new())]);
         assert!(super::search_routed(providers.plugins(), "pinboard", Some(&enabled), Some(&disabled_search)).is_empty());
+        assert!(!super::super::pinboard_list::current_provider("pinboard list", &capture, Some(&enabled), None));
+        assert!(!super::super::pinboard_list::current_provider("pinboard", &capture, Some(&enabled), Some(&disabled_search)));
+        let mut with_args = capture;
+        with_args.args = Some("extra".into());
+        assert!(!super::super::pinboard_list::current_provider("pinboard", &with_args, Some(&enabled), None));
         let mut forged = expected;
         forged.label.push('!');
         assert!(!super::super::pinboard_list::current_provider(

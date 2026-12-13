@@ -5,17 +5,15 @@
 //! the bounded capture worker, and the native pin-window owner.
 
 use super::LauncherApp;
-use crate::activity::{
-    ActivityCenter, ActivityDiagnostic, ActivityIncarnation, ActivityOperation, ActivityOutcome,
-    ActivityOwner, ActivityRetirement, ActivitySlot, ActivityTask,
-};
+use crate::activity::ActivityCenter;
 use crate::gui::mkmacro_dialog::visual_capture_workflow::SharedVisualOverlayController;
 use crate::gui::mkmacro_dialog::visual_overlay::{
     OperationId, RectanglePurpose, VisualOverlayEvent,
 };
 use crate::gui::pinboard_windows::PinWindowPresenter;
 use crate::launcher_parking::LauncherParkingTransaction;
-use crate::mkmacro::{ExecutionDiagnostic, ScreenCaptureBackend, ScreenRect};
+use crate::mkmacro::{ScreenCaptureBackend, ScreenRect};
+use crate::pinboard::capture::CaptureJob;
 use crate::pinboard::live::{
     NativePinLiveCaptureBackend, PinLiveCaptureBackend, PinLiveCaptureSession,
 };
@@ -27,12 +25,7 @@ use crate::pinboard::{
     PinWindowVisibilityCoordinator, Pinboard,
 };
 use crate::visibility::{RootFocusIntent, VisibilityRevision};
-use image::RgbaImage;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, atomic::Ordering};
 
 pub(super) trait LauncherCaptureParking: Send {
     fn verify_capture_safe(&mut self) -> Result<bool, String>;
@@ -184,45 +177,6 @@ struct PinCaptureSession {
     error: Option<String>,
     error_reported: bool,
     cleanup_complete: bool,
-}
-
-struct CaptureJob {
-    identity: PinCaptureIdentity,
-    rect: ScreenRect,
-    cancelled: Arc<AtomicBool>,
-    join: JoinHandle<Result<RgbaImage, String>>,
-    activity: ActivityTask,
-}
-
-impl CaptureJob {
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-
-    fn take_result(
-        self,
-        wait: bool,
-    ) -> Option<(PinCaptureIdentity, ScreenRect, Result<RgbaImage, String>)> {
-        if !wait && !self.join.is_finished() {
-            return None;
-        }
-        Some(self.join_result())
-    }
-
-    fn join_result(self) -> (PinCaptureIdentity, ScreenRect, Result<RgbaImage, String>) {
-        let activity = self.activity.clone();
-        let result = self
-            .join
-            .join()
-            .map_err(|_| "screen capture worker terminated unexpectedly".to_owned())
-            .and_then(|result| result);
-        activity.retirement_confirmed();
-        (self.identity, self.rect, result)
-    }
-
-    fn is_finished(&self) -> bool {
-        self.join.is_finished()
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -876,10 +830,9 @@ impl PinboardCaptureLifecycle {
                         session.selected_rect = Some(rect);
                         match session.intent {
                             PinCaptureIntent::Static => {
-                                match spawn_capture_job(
-                                    Arc::clone(&self.capture_backend),
+                                match self.board.start_static_capture(
                                     session.identity,
-                                    rect,
+                                    Arc::clone(&self.capture_backend),
                                     self.activity_center.clone(),
                                 ) {
                                     Ok(job) => {
@@ -1099,7 +1052,7 @@ impl PinboardCaptureLifecycle {
             job.cancel();
         }
         if let Some(job) = session.capture_job.take() {
-            let _ = job.take_result(true);
+            let _ = job.join_result();
         }
         if let Some(mut live) = session.live_capture.take() {
             live.cancel_and_join()?;
@@ -1327,74 +1280,6 @@ fn overlay_event_id(event: &VisualOverlayEvent) -> OperationId {
     }
 }
 
-fn spawn_capture_job(
-    backend: Arc<dyn ScreenCaptureBackend>,
-    identity: PinCaptureIdentity,
-    rect: ScreenRect,
-    activity_center: ActivityCenter,
-) -> Result<CaptureJob, String> {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let worker_cancelled = Arc::clone(&cancelled);
-    let activity = activity_center
-        .start(
-            ActivityOwner::Screenshot,
-            ActivitySlot::Export,
-            ActivityIncarnation::new(identity.generation.get()),
-            ActivityOperation::CaptureScreenshot,
-        )
-        .ok_or_else(|| "could not allocate screenshot activity identity".to_owned())?;
-    let cancel_for_activity = Arc::clone(&cancelled);
-    activity.set_cancel_handler(move || cancel_for_activity.store(true, Ordering::Release));
-    let worker_activity = activity.clone();
-    let join = thread::Builder::new()
-        .name(format!("pin-capture-{}", identity.generation.get()))
-        .spawn(move || {
-            worker_activity.mark_running();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                backend
-                    .capture_rect(rect, &|| worker_cancelled.load(Ordering::Acquire))
-                    .map_err(|error: ExecutionDiagnostic| error.to_string())
-            }))
-            .unwrap_or_else(|_| Err("screen capture worker terminated unexpectedly".into()));
-            if worker_cancelled.load(Ordering::Acquire) {
-                worker_activity.finish(
-                    ActivityOutcome::Cancelled,
-                    None,
-                    ActivityRetirement::Pending,
-                );
-                Err("screen capture was cancelled".to_owned())
-            } else {
-                let outcome = if result.is_ok() {
-                    ActivityOutcome::Completed
-                } else {
-                    ActivityOutcome::Failed
-                };
-                worker_activity.finish(
-                    outcome,
-                    (outcome == ActivityOutcome::Failed)
-                        .then_some(ActivityDiagnostic::WorkerFailed),
-                    ActivityRetirement::Pending,
-                );
-                result
-            }
-        })
-        .map_err(|error| {
-            activity.finish(
-                ActivityOutcome::Failed,
-                Some(ActivityDiagnostic::WorkerUnavailable),
-                ActivityRetirement::Confirmed,
-            );
-            format!("could not start screen capture worker: {error}")
-        })?;
-    Ok(CaptureJob {
-        identity,
-        rect,
-        cancelled,
-        join,
-        activity,
-    })
-}
-
 fn root_visibility_snapshot(
     revision: &VisibilityRevision,
     visible_flag: &Arc<std::sync::atomic::AtomicBool>,
@@ -1481,15 +1366,17 @@ fn restore_root_visibility_intent(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::activity::{ActivityLifecycle, ActivityOutcome};
+    use crate::activity::{ActivityLifecycle, ActivityOutcome, ActivityRetirement};
     use crate::gui::mkmacro_dialog::visual_capture_workflow::SharedVisualOverlayController;
     use crate::gui::mkmacro_dialog::visual_overlay::{
         OverlayErrorKind, RectanglePurpose, VisualOverlayError,
     };
-    use crate::mkmacro::{ExecResult, SearchRegion};
+    use crate::mkmacro::{ExecResult, ExecutionDiagnostic, SearchRegion};
     use crate::visibility::VisibilityRevision;
+    use image::RgbaImage;
     use std::collections::{HashMap, HashSet};
     use std::sync::{Mutex, mpsc};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     pub(in crate::gui) fn install_fake_live_pin(
@@ -1818,14 +1705,12 @@ pub(super) mod tests {
             .reserve_capture(PinCaptureOperationId::new(1).unwrap())
             .unwrap();
         let center = ActivityCenter::new();
-        let job = spawn_capture_job(
-            Arc::new(ImmediateCaptureBackend),
-            identity,
-            ScreenRect::new(0, 0, 2, 2),
-            center.clone(),
-        )
-        .unwrap();
-        let key = job.activity.key();
+        let rect = ScreenRect::new(0, 0, 2, 2);
+        board.reserve_selected_rect(identity, rect).unwrap();
+        let job = board
+            .start_static_capture(identity, Arc::new(ImmediateCaptureBackend), center.clone())
+            .unwrap();
+        let key = center.snapshot().rows[0].key;
         let (joined_identity, _, image) = job.join_result();
         assert_eq!(joined_identity, identity);
         assert_eq!(image.unwrap().dimensions(), (2, 2));
