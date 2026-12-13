@@ -27086,6 +27086,102 @@ mod tests {
     }
 
     #[test]
+    fn studio_stock_search_rows_publish_compose_and_dispatch_from_the_installed_catalog() {
+        use super::{
+            ActivationSource, InstalledSearchRoute, LauncherResultOrigin, LauncherSearchResults,
+            ResolvedQueryResultsLayout, parse_installed_search_invocation,
+            provider_action_is_publishable, search_providers,
+        };
+        use multi_launcher::{
+            commands::{Command, DialogCommand},
+            plugins::{diagram_studio::DiagramStudioPlugin, markdown_studio::MarkdownStudioPlugin},
+        };
+        use std::collections::{HashMap, HashSet};
+
+        let enabled = HashSet::from(["markdown_studio".to_owned(), "diagram_studio".to_owned()]);
+        let capabilities = HashMap::from([
+            ("markdown_studio".to_owned(), vec!["search".to_owned()]),
+            ("diagram_studio".to_owned(), vec!["search".to_owned()]),
+        ]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        let markdown = MarkdownStudioPlugin;
+        let diagram = DiagramStudioPlugin;
+        let cases: [(&str, &str, &dyn multi_launcher::plugin::Plugin, &str); 2] = [
+            ("markdown_studio", "markdown studio", &markdown, "markdown:studio"),
+            ("diagram_studio", "diagram studio", &diagram, "diagram:studio"),
+        ];
+
+        for (provider, query, stock, expected_action) in cases {
+            let installed = catalog.providers.plugins()
+                .find(|candidate| candidate.name() == provider)
+                .expect("the stock Studio provider is installed in the production catalog");
+            assert_eq!(installed.capabilities(), ["search"]);
+
+            let only_provider = HashSet::from([provider.to_owned()]);
+            assert_eq!(catalog.providers.cached_commands(Some(&only_provider)), stock.commands());
+
+            let stock_action = stock.search(query).into_iter().next().expect("exact stock opener");
+            assert_eq!(stock_action.action, expected_action);
+            assert!(stock_action.args.is_none());
+            let stock_rows = search_providers::search_routed(
+                catalog.providers.plugins(), query, Some(&enabled), Some(&capabilities),
+            );
+            assert_eq!(stock_rows, vec![(provider.to_owned(), stock_action.clone())]);
+
+            let published_rows: Vec<_> = stock_rows.iter()
+                .filter(|(name, action)| provider_action_is_publishable(
+                    &catalog.providers, name, query, action, Some(&enabled), Some(&capabilities),
+                ))
+                .cloned()
+                .collect();
+            assert_eq!(published_rows, stock_rows);
+            let composed = catalog.compose(query, published_rows, false);
+            assert_eq!(composed.len(), 1);
+            assert_eq!(composed[0].origin, LauncherResultOrigin::Provider(provider.to_owned()));
+            assert_eq!(composed[0].action, stock_action);
+
+            let mut current = LauncherSearchResults::default();
+            current.replace(query.to_owned(), composed, ResolvedQueryResultsLayout::default(), 0);
+            let result = current.resolve_result(current.generation, 0, query)
+                .expect("the current Search result resolves at its published generation");
+            assert_eq!(result.origin, LauncherResultOrigin::Provider(provider.to_owned()));
+            assert_eq!(result.action.action, expected_action);
+
+            for source in [ActivationSource::Enter, ActivationSource::Click] {
+                let dispatch = parse_installed_search_invocation(result.action.clone(), source)
+                    .expect("the current stock row remains an installed typed route");
+                let matching_route = if provider == "markdown_studio" {
+                    matches!(
+                        (&dispatch.route, &dispatch.invocation.command),
+                        (InstalledSearchRoute::MarkdownStudio, Command::Dialog(DialogCommand::MarkdownStudio)),
+                    )
+                } else {
+                    matches!(
+                        (&dispatch.route, &dispatch.invocation.command),
+                        (InstalledSearchRoute::DiagramStudio, Command::Dialog(DialogCommand::DiagramStudio)),
+                    )
+                };
+                assert!(matching_route, "{provider} must dispatch its matching typed Studio command");
+            }
+
+            assert!(search_providers::search_routed(
+                catalog.providers.plugins(), query, Some(&HashSet::new()), Some(&capabilities),
+            ).is_empty(), "a disabled Studio is not admitted to Search");
+            let no_search = HashMap::from([(provider.to_owned(), Vec::new())]);
+            assert!(search_providers::search_routed(
+                catalog.providers.plugins(), query, Some(&enabled), Some(&no_search),
+            ).is_empty(), "a Studio without Search capability is not admitted");
+
+            let other_provider = if provider == "markdown_studio" { "diagram_studio" } else { "markdown_studio" };
+            let other_only = HashSet::from([other_provider.to_owned()]);
+            let other_capability = HashMap::from([(other_provider.to_owned(), vec!["search".to_owned()])]);
+            assert!(search_providers::search_routed(
+                catalog.providers.plugins(), query, Some(&other_only), Some(&other_capability),
+            ).is_empty(), "the other Studio cannot supply this exact route");
+        }
+    }
+
+    #[test]
     fn generated_text_stock_rows_survive_root_publication_and_composition() {
         use std::collections::{HashMap, HashSet};
 

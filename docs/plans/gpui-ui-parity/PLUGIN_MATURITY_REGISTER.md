@@ -60,8 +60,8 @@ Priority values encode user tier and preferred order, for example P0.02. For an 
 | Data conversions | `data` | G16 | P3.05 | 1 → 2 | — | Stock advanced conversion output | — | — | Shared scalar/conversion engine | Original secondary criteria | [Registry](../../../src/plugin.rs#L910) |
 | Timestamp | `timestamp` | G16 | P3.06 | 1 → 2 | — | Stock timestamp workspace and actions | — | — | Shared scalar/conversion engine | Original secondary criteria | [Registry](../../../src/plugin.rs#L910) |
 | Date Arithmetic Search | `date_arithmetic` | G05/G16 | P3.06 | 3 → 2 | Stock scalar date results | Date & Time Studio at P3.06 | [C](#evidence-keys) | Matched scoped scalar entry | Shared Search and typed dispatch · Shared scalar/conversion engine | Later original secondary criteria | [C](#evidence-keys) |
-| Diagram Studio | `diagram_studio` | G17 | P3.03 | 1 → 2 | — | Diagram editor and stock persistence | — | — | Stock diagram persistence | Original secondary criteria | [Registry](../../../src/plugin.rs#L910) |
-| Markdown Studio | `markdown_studio` | G12 | P0.09 | 1 → 3 | — | Essential Markdown edit and view | — | — | Canonical notes and documents | Original secondary criteria | [Registry](../../../src/plugin.rs#L910) |
+| Diagram Studio | `diagram_studio` | G17 | P3.03 | 2 → 2 | Exact standalone Search | Mermaid source, Split preview and last good frame | Paired native Pop Out, Dock and dirty review | Cancel, Discard, Search focus | Stock diagram persistence | Visual editing, Viewer and document handoff open | [Paired replay](evidence/visual/diagram-studio/README.md#paired-windows-studio-route) |
+| Markdown Studio | `markdown_studio` | G12 | P0.09 | 2 → 3 | Exact standalone Search | Retained Markdown Edit, Preview and Split | Paired native Pop Out, Dock and dirty review | Cancel, Discard, Search focus | Canonical notes and documents | Wider standalone file and presentation parity open | [Paired replay](evidence/visual/markdown-studio/README.md#paired-windows-studio-route) |
 | IP tools | `ip` | G24 | P3.10 | 1 → 2 | — | Stock IP commands | — | — | Stock Windows/system services | Original secondary criteria | [Registry](../../../src/plugin.rs#L910) |
 | Random and password generation | `random` | G16 | P3.07 | 1 → 2 | — | Existing generator and secure copy | — | — | Shared scalar/conversion engine | Original secondary criteria | [Registry](../../../src/plugin.rs#L910) |
 | Radial Menu | `radial` | G20 | P4.02–10 | 1 → Deferred · 5 final | — | Defer runtime, designer and companion interfaces | — | — | Stock Radial runtime and store | Pass E the full family | [Registry](../../../src/plugin.rs#L910) |
@@ -177,7 +177,7 @@ Count built-in rows once by registration identifier. Report Stage 1–5 separate
 
 Windows snapshot after P0.16 checked Temporary Files Clear. **91 built-ins**, with **52 Stage 1, 32 Stage 2, 7 Stage 3, 0 Stage 4 and 0 Stage 5**. **39** have real GPUI functionality within the stated route. **0** have Search admission alone. **52** remain without a verified functional GPUI route. The separate P0 readiness denominator is **19 workflows**, with **16 at Stage 2** and **3 at Stage 3 or higher**.
 
-December 13 Table and CSV checkpoint. The current Windows rows count **91 built-ins**, with **26 Stage 1, 52 Stage 2, 13 Stage 3, 0 Stage 4 and 0 Stage 5**. The historical snapshot and tier table describe the earlier checkpoint.
+December 13 Studio Search checkpoint. The current Windows rows count **91 built-ins**, with **24 Stage 1, 54 Stage 2, 13 Stage 3, 0 Stage 4 and 0 Stage 5**. The historical snapshot and tier table describe the earlier checkpoint.
 
 | Priority tier · built-ins only | Assigned | Current target met | Started below target | Pending | Blocked by an external dependency |
 | --- | --- | --- | --- | --- | --- |
