@@ -757,6 +757,8 @@ pub(super) struct InstalledLauncherProviders {
     date_arithmetic: multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin,
     base_convert: multi_launcher::plugins::base_convert::BaseConvertPlugin,
     unit_convert: multi_launcher::plugins::unit_convert::UnitConvertPlugin,
+    text_case: multi_launcher::plugins::text_case::TextCasePlugin,
+    emoji: multi_launcher::plugins::emoji::EmojiPlugin,
     #[cfg(windows)]
     downloads_triage: multi_launcher::plugins::downloads_triage::DownloadsTriagePlugin,
     folders: Option<Arc<multi_launcher::plugins::folders::FoldersPlugin>>,
@@ -978,6 +980,8 @@ impl InstalledLauncherProviders {
             date_arithmetic: multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin,
             base_convert: multi_launcher::plugins::base_convert::BaseConvertPlugin,
             unit_convert: multi_launcher::plugins::unit_convert::UnitConvertPlugin,
+            text_case: multi_launcher::plugins::text_case::TextCasePlugin,
+            emoji: multi_launcher::plugins::emoji::EmojiPlugin::default(),
             #[cfg(windows)]
             downloads_triage: multi_launcher::plugins::downloads_triage::DownloadsTriagePlugin,
             folders,
@@ -1044,6 +1048,8 @@ impl InstalledLauncherProviders {
             Some(&self.date_arithmetic as &dyn multi_launcher::plugin::Plugin),
             Some(&self.unit_convert as &dyn multi_launcher::plugin::Plugin),
             Some(&self.base_convert as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.text_case as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.emoji as &dyn multi_launcher::plugin::Plugin),
             #[cfg(windows)]
             Some(&self.downloads_triage as &dyn multi_launcher::plugin::Plugin),
             self.folders
@@ -1771,6 +1777,90 @@ mod tests {
             ("convert", "Unit convert"),
             ("convert", "Base Convert"),
         ]);
+    }
+
+    #[test]
+    fn installed_text_case_and_emoji_keep_stock_rows_and_completions() {
+        use multi_launcher::{
+            plugin::Plugin,
+            plugins::{emoji::EmojiPlugin, text_case::TextCasePlugin},
+        };
+
+        let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
+        let enabled = HashSet::from(["text_case".to_owned(), "emoji".to_owned()]);
+        let capabilities = HashMap::from([
+            ("text_case".to_owned(), vec!["search".to_owned()]),
+            ("emoji".to_owned(), vec!["search".to_owned()]),
+        ]);
+        let text_case = TextCasePlugin;
+        let emoji = EmojiPlugin::default();
+
+        for (provider, query, stock_rows) in [
+            (
+                "text_case",
+                "case hello world",
+                text_case.search("case hello world"),
+            ),
+            (
+                "text_case",
+                "case upper straße café",
+                text_case.search("case upper straße café"),
+            ),
+            ("emoji", "emoji list", emoji.search("emoji list")),
+            ("emoji", "emoji thumbs", emoji.search("emoji thumbs")),
+        ] {
+            let rows = super::search_routed(
+                providers.plugins(),
+                query,
+                Some(&enabled),
+                Some(&capabilities),
+            );
+            assert_eq!(
+                rows.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+                vec![provider; stock_rows.len()],
+            );
+            assert_eq!(
+                rows.into_iter().map(|(_, action)| action).collect::<Vec<_>>(),
+                stock_rows,
+                "{provider} must publish its stock output in stock order for {query:?}",
+            );
+        }
+
+        assert!(super::search_routed(
+            providers.plugins(),
+            "case hello world",
+            Some(&HashSet::new()),
+            Some(&capabilities),
+        )
+        .is_empty());
+        let emoji_search_disabled = HashMap::from([("emoji".to_owned(), Vec::new())]);
+        assert!(super::search_routed(
+            providers.plugins(),
+            "emoji thumbs",
+            Some(&enabled),
+            Some(&emoji_search_disabled),
+        )
+        .is_empty());
+
+        let commands = providers.cached_commands(Some(&enabled));
+        let command_rows = commands
+            .iter()
+            .map(|action| (action.label.as_str(), action.desc.as_str(), action.action.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(command_rows, [
+            ("case <text>", "Text Case", "query:case "),
+            ("emoji", "Emoji", "query:emoji "),
+            ("emoji list", "Emoji", "query:emoji list"),
+        ]);
+        let completion_index = multi_launcher::completion::build_index(&commands, &[]);
+        assert_eq!(
+            multi_launcher::completion::suggestions(&completion_index, "case", 5),
+            ["case <text>"]
+        );
+        assert_eq!(
+            multi_launcher::completion::suggestions(&completion_index, "emoji", 5),
+            ["emoji list"]
+        );
     }
 
     struct Fixture {

@@ -65,6 +65,7 @@ mod calculator_search;
 mod calculation_pad;
 mod calculation_pad_host;
 mod base_convert_search;
+mod text_emoji_search;
 mod unit_convert_search;
 mod plugin_editor;
 #[cfg(windows)]
@@ -1989,6 +1990,26 @@ fn is_supported_launcher_search_action(action: &Action) -> bool {
             classify_installed_search_command(&command, ActivationSource::Click).is_ok()
         }
         Err(_) => false,
+    }
+}
+
+fn provider_action_is_publishable(
+    provider: &str,
+    query: &str,
+    action: &Action,
+    enabled_plugins: Option<&HashSet<String>>,
+    enabled_capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    if matches!(provider, "text_case" | "emoji") {
+        text_emoji_search::is_current(
+            provider,
+            query,
+            action,
+            enabled_plugins,
+            enabled_capabilities,
+        )
+    } else {
+        is_supported_launcher_search_action(action)
     }
 }
 
@@ -11670,7 +11691,13 @@ impl RootWindow {
                 } else if provider == "file_search" {
                     is_file_search_opener(&query, action) || file_search::typed_action_matches(&query, action)
                 } else {
-                    is_supported_launcher_search_action(action)
+                    provider_action_is_publishable(
+                        provider,
+                        &query,
+                        action,
+                        self.enabled_plugins.as_ref(),
+                        self.enabled_capabilities.as_ref(),
+                    )
                 }
             })
             .collect();
@@ -13131,6 +13158,22 @@ impl RootWindow {
                     &query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
                 ) { return; }
                 self.start_unit_launch(result.action, route, query, source, window, cx);
+                return;
+            }
+        }
+        if let LauncherResultOrigin::Provider(name) = &result.origin {
+            if matches!(name.as_str(), "text_case" | "emoji") {
+                let Some(text) = text_emoji_search::explicit_copy(
+                    name,
+                    source,
+                    &query,
+                    &result.action,
+                    self.enabled_plugins.as_ref(),
+                    self.enabled_capabilities.as_ref(),
+                ) else {
+                    return;
+                };
+                self.start_copy_launch(result.action, text, query, source, window, cx);
                 return;
             }
         }
@@ -25744,6 +25787,107 @@ mod tests {
     }
 
     #[test]
+    fn text_case_and_emoji_copy_rows_do_not_enter_generic_auto_submit() {
+        use multi_launcher::plugins::{emoji::EmojiPlugin, text_case::TextCasePlugin};
+
+        let text_case = TextCasePlugin;
+        let emoji = EmojiPlugin::default();
+        for action in [
+            text_case.search("case upper hello world").remove(0),
+            emoji.search("emoji thumbs").remove(0),
+        ] {
+            assert!(parse_installed_search_invocation(action, ActivationSource::Dashboard).is_err());
+        }
+    }
+
+    #[test]
+    fn text_case_and_emoji_stock_rows_survive_root_publication_and_composition() {
+        use std::collections::{HashMap, HashSet};
+
+        let enabled = HashSet::from(["text_case".to_owned(), "emoji".to_owned()]);
+        let capabilities = HashMap::from([
+            ("text_case".to_owned(), vec!["search".to_owned()]),
+            ("emoji".to_owned(), vec!["search".to_owned()]),
+        ]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+
+        for (provider, query) in [
+            ("text_case", "case hello world"),
+            ("emoji", "emoji thumbs"),
+        ] {
+            let stock_rows = super::search_providers::search_routed(
+                catalog.providers.plugins(),
+                query,
+                Some(&enabled),
+                Some(&capabilities),
+            );
+            assert!(!stock_rows.is_empty(), "stock {provider} provider should match");
+            assert!(stock_rows.iter().all(|(name, _)| name == provider));
+
+            // Exercise the same generic-provider gate used by root publication,
+            // then the actual launcher result composition that follows it.
+            let published_rows: Vec<_> = stock_rows
+                .iter()
+                .filter(|(name, action)| {
+                    super::provider_action_is_publishable(
+                        name,
+                        query,
+                        action,
+                        Some(&enabled),
+                        Some(&capabilities),
+                    )
+                })
+                .cloned()
+                .collect();
+            assert_eq!(published_rows, stock_rows, "valid stock rows must pass root publication");
+
+            let visible = catalog.compose(query, published_rows.clone(), false);
+            assert_eq!(visible.len(), stock_rows.len());
+            assert!(visible.iter().all(|row| {
+                matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == provider)
+            }));
+            assert_eq!(
+                visible.iter().map(|row| &row.action).collect::<Vec<_>>(),
+                stock_rows.iter().map(|(_, action)| action).collect::<Vec<_>>(),
+            );
+
+            let (name, exact_row) = &stock_rows[0];
+            let mut stale_row = exact_row.clone();
+            stale_row.label.push_str(" stale");
+            assert!(!super::provider_action_is_publishable(
+                name,
+                query,
+                &stale_row,
+                Some(&enabled),
+                Some(&capabilities),
+            ));
+            let wrong_provider = if provider == "text_case" { "emoji" } else { "text_case" };
+            assert!(!super::provider_action_is_publishable(
+                wrong_provider,
+                query,
+                exact_row,
+                Some(&enabled),
+                Some(&capabilities),
+            ));
+            assert!(!super::provider_action_is_publishable(
+                provider,
+                query,
+                exact_row,
+                Some(&HashSet::new()),
+                Some(&capabilities),
+            ));
+            let disabled_capability = HashMap::from([(provider.to_owned(), Vec::new())]);
+            assert!(!super::provider_action_is_publishable(
+                provider,
+                query,
+                exact_row,
+                Some(&enabled),
+                Some(&disabled_capability),
+            ));
+        }
+    }
+
+    #[test]
     fn screenshot_search_route_preserves_stock_modes_and_destinations() {
         use multi_launcher::commands::{
             ScreenshotDelay as Delay, ScreenshotDestination as Destination,
@@ -26001,10 +26145,17 @@ mod tests {
     #[test]
     fn gpui_provider_collection_drives_search_cache_and_help_without_search_gates() {
         let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
+        let mut expected_help_names = providers
+            .plugins()
+            .map(|provider| provider.name().to_owned())
+            .collect::<Vec<_>>();
+        expected_help_names.sort();
         let enabled = HashSet::from([
             "hash_generator".to_owned(),
             "settings".to_owned(),
             "help".to_owned(),
+            "text_case".to_owned(),
+            "emoji".to_owned(),
         ]);
         let capabilities = enabled
             .iter()
@@ -26080,20 +26231,31 @@ mod tests {
             .map(|action| action.action.as_str())
             .collect::<HashSet<_>>();
         assert!(cached_actions.contains("query:hash"));
+        assert!(cached_actions.contains("query:case "));
+        assert!(cached_actions.contains("query:emoji "));
+        assert!(cached_actions.contains("query:emoji list"));
         assert!(cached_actions.contains("settings:dialog"));
         assert!(cached_actions.contains("query:help"));
         assert!(!cached_actions.contains("dashboard:settings"));
         assert!(!cached_actions.contains("theme:dialog"));
+        assert_eq!(
+            multi_launcher::completion::suggestions(&catalog.completion_index, "case", 5),
+            ["case <text>"]
+        );
+        assert_eq!(
+            multi_launcher::completion::suggestions(&catalog.completion_index, "emoji", 5),
+            ["emoji list"]
+        );
 
         let help_names = catalog
             .command_help_providers
             .iter()
-            .map(|provider| provider.name.as_str())
+            .map(|provider| provider.name.clone())
             .collect::<Vec<_>>();
-        #[cfg(not(windows))]
-        assert_eq!(help_names, ["MultiManager", "activity", "base_convert", "calculator", "calendar", "date_arithmetic", "duplicate_finder", "favorites", "file_search", "folder_size", "hash_generator", "help", "json_utility", "mouse_gestures", "notes", "omni_search", "paste_sequence", "reddit", "regex_tester", "runescape_search", "settings", "timer", "todo", "unit_convert", "weather", "web_search", "wikipedia", "xml_toolkit", "youtube"]);
-        #[cfg(windows)]
-        assert_eq!(help_names, ["MultiManager", "activity", "base_convert", "calculator", "calendar", "date_arithmetic", "downloads_triage", "duplicate_finder", "favorites", "file_lock", "file_search", "folder_size", "hash_generator", "help", "json_utility", "mouse_gestures", "notes", "omni_search", "paste_sequence", "reddit", "regex_tester", "runescape_search", "settings", "timer", "todo", "unit_convert", "weather", "web_search", "wikipedia", "windows", "xml_toolkit", "youtube", "zip_extractor"]);
+        assert_eq!(help_names, expected_help_names);
+        for provider in ["text_case", "emoji"] {
+            assert!(help_names.iter().any(|name| name == provider));
+        }
         let settings_help = catalog
             .command_help_providers
             .iter()
@@ -26139,7 +26301,13 @@ mod tests {
             Some(&HashSet::new()),
         );
         assert!(disabled_catalog.commands.is_empty());
-        assert_eq!(disabled_catalog.command_help_providers.len(), if cfg!(windows) { 23 } else { 20 });
+        let disabled_help_names = disabled_catalog
+            .command_help_providers
+            .iter()
+            .map(|provider| provider.name.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(disabled_help_names, expected_help_names);
+        assert_eq!(disabled_help_names, help_names);
         assert_eq!(disabled_catalog.actions.len(), 1);
         assert!(matches!(
             parse_installed_search_invocation(
