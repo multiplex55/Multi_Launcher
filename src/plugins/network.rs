@@ -2,10 +2,26 @@ use crate::actions::Action;
 use crate::plugin::Plugin;
 use crate::settings::NetUnit;
 use eframe::egui;
-use std::collections::{HashMap, VecDeque};
+use rates::{Counters, Rates};
 use std::sync::Mutex;
 use std::time::Instant;
 use sysinfo::Networks;
+
+mod rates;
+pub use rates::NetworkSnapshot;
+
+pub fn is_network_query(query: &str) -> bool {
+    crate::common::strip_prefix_ci(query, "net").is_some_and(|rest| rest.trim().is_empty())
+}
+
+pub fn network_command() -> Action {
+    Action {
+        label: "net".into(),
+        desc: "Network".into(),
+        action: "query:net".into(),
+        args: None,
+    }
+}
 
 fn fmt_speed(bytes_per_sec: f64, unit: NetUnit) -> String {
     const KB: f64 = 1024.0;
@@ -28,17 +44,11 @@ fn fmt_speed(bytes_per_sec: f64, unit: NetUnit) -> String {
 
 /// Display network usage per interface using the `net` prefix.
 pub struct NetworkPlugin {
-    state: Mutex<(
-        Networks,
-        Instant,
-        VecDeque<(Instant, HashMap<String, (u64, u64)>)>,
-    )>,
-    last_update: Mutex<Instant>,
-    refresh_rate: Mutex<f32>,
-    unit: NetUnit,
+    sampler: Mutex<NetworkSampler>,
+    settings: NetworkPluginSettings,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct NetworkPluginSettings {
     pub refresh_rate: f32,
     pub unit: NetUnit,
@@ -53,25 +63,72 @@ impl Default for NetworkPluginSettings {
     }
 }
 
+impl NetworkPluginSettings {
+    /// Cold settings for a retained Search driver. Preserve the saved unit and
+    /// legacy long intervals; keep the driver's minimum wait at the UI floor.
+    pub fn from_saved(net_unit: NetUnit, override_value: Option<&serde_json::Value>) -> Self {
+        let mut settings = override_value
+            .and_then(|value| serde_json::from_value::<Self>(value.clone()).ok())
+            .unwrap_or(Self {
+                unit: net_unit,
+                ..Self::default()
+            });
+        settings.refresh_rate = if settings.refresh_rate.is_finite() {
+            settings.refresh_rate.max(0.1)
+        } else {
+            Self::default().refresh_rate
+        };
+        settings
+    }
+}
+
+fn counters(networks: &Networks) -> impl Iterator<Item = Counters> + '_ {
+    networks.iter().map(|(name, data)| Counters {
+        name: name.clone(),
+        received: data.received(),
+        transmitted: data.transmitted(),
+        total_received: data.total_received(),
+        total_transmitted: data.total_transmitted(),
+    })
+}
+
+/// A single owner's counter history. Default construction performs no IO.
+#[derive(Default)]
+pub struct NetworkSampler {
+    state: Option<(Networks, Rates)>,
+}
+
+impl NetworkSampler {
+    fn initialize() -> (Networks, Rates) {
+        let mut networks = Networks::new_with_refreshed_list();
+        networks.refresh(true);
+        let rates = Rates::new(Instant::now(), counters(&networks));
+        (networks, rates)
+    }
+
+    /// Run on the host's sampling worker. Only a due call reads counters again.
+    pub fn sample(&mut self, settings: NetworkPluginSettings) -> NetworkSnapshot {
+        let (networks, rates) = self.state.get_or_insert_with(Self::initialize);
+        let now = Instant::now();
+        if rates.due(now, settings.refresh_rate) {
+            networks.refresh(true);
+            rates.refresh(now, counters(networks))
+        } else {
+            rates.cached(now)
+        }
+    }
+}
+
 impl NetworkPlugin {
     pub fn new(unit: NetUnit) -> Self {
-        let mut nets = Networks::new_with_refreshed_list();
-        nets.refresh(true);
-        let now = Instant::now();
-        let mut totals = HashMap::new();
-        for (name, data) in nets.iter() {
-            totals.insert(
-                name.clone(),
-                (data.total_received(), data.total_transmitted()),
-            );
-        }
-        let mut history = VecDeque::new();
-        history.push_back((now, totals));
         Self {
-            state: Mutex::new((nets, now, history)),
-            last_update: Mutex::new(now),
-            refresh_rate: Mutex::new(1.0),
-            unit,
+            sampler: Mutex::new(NetworkSampler {
+                state: Some(NetworkSampler::initialize()),
+            }),
+            settings: NetworkPluginSettings {
+                unit,
+                ..Default::default()
+            },
         }
     }
 }
@@ -84,98 +141,13 @@ impl Default for NetworkPlugin {
 
 impl Plugin for NetworkPlugin {
     fn search(&self, query: &str) -> Vec<Action> {
-        const PREFIX: &str = "net";
-        let rest = match crate::common::strip_prefix_ci(query, PREFIX) {
-            Some(r) => r,
-            None => return Vec::new(),
-        };
-        if !rest.trim().is_empty() {
+        if !is_network_query(query) {
             return Vec::new();
         }
-        let mut guard = match self.state.lock() {
-            Ok(g) => g,
-            Err(_) => return Vec::new(),
+        let Ok(mut sampler) = self.sampler.lock() else {
+            return Vec::new();
         };
-        let (nets, last, history) = &mut *guard;
-        let now = Instant::now();
-
-        let refresh_rate = match self.refresh_rate.lock() {
-            Ok(r) => *r,
-            Err(_) => 1.0,
-        };
-        let should_refresh = match self.last_update.lock() {
-            Ok(mut t) => {
-                if now.duration_since(*t).as_secs_f32() >= refresh_rate {
-                    *t = now;
-                    true
-                } else {
-                    false
-                }
-            }
-            Err(_) => true,
-        };
-
-        let dt = if should_refresh {
-            nets.refresh(true);
-            let dt = now.duration_since(*last).as_secs_f64().max(0.001);
-            *last = now;
-
-            let mut totals = HashMap::new();
-            for (name, data) in nets.iter() {
-                totals.insert(
-                    name.clone(),
-                    (data.total_received(), data.total_transmitted()),
-                );
-            }
-            history.push_back((now, totals));
-            while let Some((t, _)) = history.front() {
-                if now.duration_since(*t).as_secs_f64() > 10.0 {
-                    history.pop_front();
-                } else {
-                    break;
-                }
-            }
-            dt
-        } else {
-            now.duration_since(*last).as_secs_f64().max(0.001)
-        };
-
-        let (avg_dt, first_totals) = match history.front() {
-            Some((first_time, map)) => (
-                now.duration_since(*first_time).as_secs_f64().max(0.001),
-                Some(map),
-            ),
-            None => (dt, None),
-        };
-
-        nets.iter()
-            .map(|(name, data)| {
-                let rx = data.received() as f64 / dt;
-                let tx = data.transmitted() as f64 / dt;
-                let (avg_rx, avg_tx) = match first_totals.and_then(|m| m.get(name)) {
-                    Some((rx0, tx0)) => (
-                        (data.total_received() - *rx0) as f64 / avg_dt,
-                        (data.total_transmitted() - *tx0) as f64 / avg_dt,
-                    ),
-                    None => (
-                        data.total_received() as f64 / avg_dt,
-                        data.total_transmitted() as f64 / avg_dt,
-                    ),
-                };
-                Action {
-                    label: format!(
-                        "{name} Rx {} Tx {} AvgRx {} AvgTx {}",
-                        fmt_speed(rx, self.unit),
-                        fmt_speed(tx, self.unit),
-                        fmt_speed(avg_rx, self.unit),
-                        fmt_speed(avg_tx, self.unit)
-                    ),
-                    desc: "Network".into(),
-                    action: format!("net:{name}"),
-                    args: None,
-                }
-            })
-            .collect()
+        sampler.sample(self.settings).actions(self.settings.unit)
     }
 
     fn name(&self) -> &str {
@@ -191,31 +163,16 @@ impl Plugin for NetworkPlugin {
     }
 
     fn commands(&self) -> Vec<Action> {
-        vec![Action {
-            label: "net".into(),
-            desc: "Network".into(),
-            action: "query:net".into(),
-            args: None,
-        }]
+        vec![network_command()]
     }
 
     fn default_settings(&self) -> Option<serde_json::Value> {
-        serde_json::to_value(NetworkPluginSettings {
-            refresh_rate: match self.refresh_rate.lock() {
-                Ok(r) => *r,
-                Err(_) => 1.0,
-            },
-            unit: self.unit,
-        })
-        .ok()
+        serde_json::to_value(self.settings).ok()
     }
 
     fn apply_settings(&mut self, value: &serde_json::Value) {
         if let Ok(cfg) = serde_json::from_value::<NetworkPluginSettings>(value.clone()) {
-            self.unit = cfg.unit;
-            if let Ok(mut r) = self.refresh_rate.lock() {
-                *r = cfg.refresh_rate;
-            }
+            self.settings = cfg;
         }
     }
 
@@ -253,10 +210,7 @@ impl Plugin for NetworkPlugin {
                 crate::gui::jump_mode::TargetKind::ComboBox,
             );
         });
-        self.unit = cfg.unit;
-        if let Ok(mut r) = self.refresh_rate.lock() {
-            *r = cfg.refresh_rate;
-        }
+        self.settings = cfg;
         match serde_json::to_value(&cfg) {
             Ok(v) => *value = v,
             Err(e) => tracing::error!("failed to serialize network settings: {e}"),
@@ -266,10 +220,46 @@ impl Plugin for NetworkPlugin {
 
 impl NetworkPlugin {
     /// Clear the internal history of network statistics.
-    #[allow(dead_code)]
     pub fn clear_history(&self) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.2.clear();
+        if let Ok(mut sampler) = self.sampler.lock()
+            && let Some((_, rates)) = &mut sampler.state
+        {
+            rates.clear_history();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_query_and_command_are_passive_and_exact() {
+        let sampler = NetworkSampler::default();
+        for query in ["net", "NET", "Net  "] {
+            assert!(is_network_query(query));
+        }
+        for query in ["", "ne", "network", "net address", "net:adapter", " net"] {
+            assert!(!is_network_query(query));
+        }
+        assert_eq!(network_command().action, "query:net");
+        assert!(sampler.state.is_none());
+    }
+
+    #[test]
+    fn network_saved_override_preserves_unit_and_long_interval_without_spinning() {
+        let saved = |rate| serde_json::json!({"unit": "mb", "refresh_rate": rate});
+        let defaults = NetworkPluginSettings::from_saved(NetUnit::Kb, None);
+        assert_eq!(defaults.unit, NetUnit::Kb);
+        assert_eq!(defaults.refresh_rate, 1.0);
+        assert_eq!(
+            NetworkPluginSettings::from_saved(NetUnit::Kb, Some(&serde_json::json!({}))),
+            defaults
+        );
+        for (rate, expected) in [(0.0, 0.1), (-1.0, 0.1), (2.5, 2.5), (90.0, 90.0)] {
+            let settings = NetworkPluginSettings::from_saved(NetUnit::B, Some(&saved(rate)));
+            assert_eq!(settings.unit, NetUnit::Mb);
+            assert_eq!(settings.refresh_rate, expected);
         }
     }
 }

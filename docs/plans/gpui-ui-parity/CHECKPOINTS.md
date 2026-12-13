@@ -4239,3 +4239,7 @@ Five locked library tests passed. The stock typed opener and rank projection are
 ## P3.10 attached CPU Usage List
 
 Five shared and seven launcher cases passed, including queued admission revocation. Paired Windows verified malformed omission, passive positive Search and zero-count open and Close. Positive native ranked rows require an isolated session with owned processes. Continue the read-only local Network rates Search, preserving the stock projection and worker scope. [Validation](VALIDATION_LOG.md#p310-attached-cpu-usage-list) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.10 shared Network rates
+
+Six locked injected-counter library tests passed. Continue the passive GPUI Network Search host with exact receipt and worker retirement. Positive native local-interface evidence needs an isolated adapter. [Validation](VALIDATION_LOG.md#p310-shared-network-rates) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
