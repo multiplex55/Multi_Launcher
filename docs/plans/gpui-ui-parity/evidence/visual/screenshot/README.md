@@ -75,3 +75,7 @@ The stock `ss delay 5` results separately exposed Screenshot region, Screenshot 
 ## GPUI Screenshot clipboard destinations
 
 The owned GPUI fixture exposed active window, Region and Desktop clipboard results under `ss`, `ss delay 3`, `ss delay 5` and `ss delay 10`. The fixture exited 0 without activating acquisition or output. Fake sinks verified the raw delivery effects. [Validation](../../../VALIDATION_LOG.md#g18-p113-screenshot-clipboard-and-file-destinations)
+
+## Owned-window Save preflight
+
+Both explicit frontends used launcher SHA-256 `5977843AFE313F4A5405A4F786BC153C0BFDE361C08527572E01EE287ABA2D3D`. The matched stock capture opened the owned launcher image, and explicit Save wrote one 1530 × 944 PNG. GPUI refused capture because a foreign window covered the requested target. Normal controller Raise did not change the result. The GPUI fixture produced zero PNGs and no History file. Positive GPUI editor and secondary-drag crop remain open. [Stock canvas](egui/p113-egui-owned-canvas.jpg) · [GPUI refusal](gpui/p113-gpui-owned-coverage-refusal.jpg)
