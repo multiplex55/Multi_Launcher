@@ -4047,3 +4047,7 @@ The Diagnostic count and body use a distinct stock-style disclosure and a bounde
 ## P2.04 ZIP complete output review
 
 The GPUI Extract preview virtualizes the whole output plan and supports two-axis wheel and directional keyboard review. Three focused tests and paired Windows verify the final long path, guarded acknowledgement and retained plan without output. A replacement preview gets a new scroll state. Exact stock scroll lifetimes and compact layout remain open. [Validation](VALIDATION_LOG.md#p204-zip-full-output-review) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.05 Diff per-side Browse
+
+Attached GPUI Diff now stages each file or folder through a native owned picker. Exact mount, owner, paired draft and restart receipts guard delivery. Three grouped tests, independent review and paired Windows confirm on-demand Text and Folder comparison plus Cancel. Standalone GPUI Diff hosting, editable Text and remaining G08 operations are open. [Validation](VALIDATION_LOG.md#p205-diff-file-and-folder-browse) · [Windowing](DAILY_DRIVER_WINDOWING.md)

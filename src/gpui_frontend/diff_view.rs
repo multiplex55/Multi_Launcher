@@ -2,11 +2,12 @@
 use super::diff_binary::{BinaryPresentation, LoadedBinary};
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use multi_launcher::{
     diff::{
         folder_runtime::FolderScanProgress,
         model::{
-            DiffView as DomainView, DiffWorkspace, FolderChildSource, PreparedPaths,
+            DiffSide, DiffView as DomainView, DiffWorkspace, FolderChildSource, PreparedPaths,
             TextCompareOrigin, TextViewModel,
         },
         query::DiffOpenPayload,
@@ -197,6 +198,53 @@ struct PathRequest {
     progress: FolderProgressSlot,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathPickerKind {
+    File,
+    Folder,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PathPickerRequest {
+    attempt: u64,
+    mount: MountIdentity,
+    side: DiffSide,
+    draft_revision: u64,
+    draft: [String; 2],
+}
+
+fn path_picker_request_is_current(
+    issued: &PathPickerRequest,
+    current: Option<&PathPickerRequest>,
+    mount: MountIdentity,
+    draft_revision: u64,
+    draft: &[String; 2],
+    admission_is_open: bool,
+) -> bool {
+    admission_is_open
+        && current == Some(issued)
+        && issued.mount == mount
+        && issued.draft_revision == draft_revision
+        && &issued.draft == draft
+}
+
+fn path_draft_with_picked_path(
+    mut draft: [String; 2],
+    side: DiffSide,
+    path: &std::path::Path,
+) -> [String; 2] {
+    let index = diff_side_index(side);
+    draft[index] = path.to_string_lossy().into_owned();
+    draft
+}
+
+fn diff_side_index(side: DiffSide) -> usize {
+    match side {
+        DiffSide::Left => 0,
+        DiffSide::Right => 1,
+    }
+}
+
 struct Comparison {
     model: TextViewModel,
     lines: [Vec<Range<usize>>; 2],
@@ -240,11 +288,102 @@ fn line_ranges(text: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffOpener, line_ranges, load_paths, provider_is_current};
+    use super::{
+        DiffOpener, MountIdentity, PathPickerRequest, line_ranges, load_paths,
+        path_draft_with_picked_path, path_picker_request_is_current, provider_is_current,
+    };
     use multi_launcher::diff::worker::CancellationToken;
-    use multi_launcher::diff::{model::DiffWorkspace, settings::DiffConfigV1};
+    use multi_launcher::diff::{model::{DiffSide, DiffWorkspace}, settings::DiffConfigV1};
     use multi_launcher::plugin::Plugin;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn diff_picker_stages_only_the_selected_side() {
+        let draft = ["left draft".into(), "right draft".into()];
+        let left = path_draft_with_picked_path(
+            draft.clone(),
+            DiffSide::Left,
+            std::path::Path::new("C:/chosen/left.txt"),
+        );
+        assert_eq!(left, ["C:/chosen/left.txt", "right draft"]);
+        let right = path_draft_with_picked_path(
+            draft,
+            DiffSide::Right,
+            std::path::Path::new("C:/chosen/right"),
+        );
+        assert_eq!(right, ["left draft", "C:/chosen/right"]);
+    }
+
+    #[test]
+    fn diff_picker_discards_cancelled_and_stale_requests() {
+        let mount = MountIdentity { generation: 7, session_epoch: 4 };
+        let issued = PathPickerRequest {
+            attempt: 12,
+            mount,
+            side: DiffSide::Right,
+            draft_revision: 3,
+            draft: ["left.txt".into(), "right.txt".into()],
+        };
+        assert!(path_picker_request_is_current(
+            &issued,
+            Some(&issued),
+            mount,
+            3,
+            &["left.txt".into(), "right.txt".into()],
+            true,
+        ));
+        assert!(!path_picker_request_is_current(&issued, None, mount, 3, &issued.draft, true));
+        assert!(!path_picker_request_is_current(
+            &issued,
+            Some(&issued),
+            mount,
+            4,
+            &issued.draft,
+            true,
+        ));
+        assert!(!path_picker_request_is_current(
+            &issued,
+            Some(&issued),
+            MountIdentity { generation: 8, session_epoch: 5 },
+            3,
+            &issued.draft,
+            true,
+        ));
+        assert!(!path_picker_request_is_current(
+            &issued,
+            Some(&issued),
+            mount,
+            3,
+            &["left.txt".into(), "replacement.txt".into()],
+            true,
+        ));
+        let another_side = PathPickerRequest { side: DiffSide::Left, ..issued.clone() };
+        assert!(!path_picker_request_is_current(
+            &issued,
+            Some(&another_side),
+            mount,
+            3,
+            &issued.draft,
+            true,
+        ));
+        let another_attempt = PathPickerRequest { attempt: 13, ..issued.clone() };
+        assert!(!path_picker_request_is_current(
+            &issued,
+            Some(&another_attempt),
+            mount,
+            3,
+            &issued.draft,
+            true,
+        ));
+        assert!(!path_picker_request_is_current(
+            &issued,
+            Some(&issued),
+            mount,
+            3,
+            &issued.draft,
+            false,
+        ));
+    }
 
     #[test]
     fn diff_memory_search_revalidates_the_published_action() {
@@ -681,6 +820,9 @@ pub(super) struct DiffView {
     inputs: [Entity<TextareaState>; 2],
     paths: [Entity<InputState>; 2],
     path_request: Option<PathRequest>,
+    path_picker: Option<PathPickerRequest>,
+    path_picker_attempt: u64,
+    path_draft_revision: u64,
     _path_subscriptions: [Subscription; 2],
     workspace: DiffWorkspace,
     pending: Option<u64>,
@@ -706,16 +848,16 @@ impl DiffView {
         let subscriptions = paths.each_ref().map(|path| {
             cx.subscribe(path, |view: &mut Self, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change)
-                    && view
-                        .path_request
-                        .as_ref()
-                        .is_some_and(|request| match &request.target {
+                {
+                    view.path_draft_revision = view.path_draft_revision.wrapping_add(1);
+                    if view.path_request.as_ref().is_some_and(|request| match &request.target {
                             PathTarget::Draft(expected) => *expected != view.path_draft(cx),
                             PathTarget::FileRefresh { .. } => false,
                             PathTarget::FolderRow(_) | PathTarget::FolderRescan(..) => true,
                         })
-                {
-                    view.cancel_paths();
+                    {
+                        view.cancel_paths();
+                    }
                     cx.notify();
                 }
             })
@@ -731,6 +873,9 @@ impl DiffView {
             }),
             paths,
             path_request: None,
+            path_picker: None,
+            path_picker_attempt: 0,
+            path_draft_revision: 0,
             _path_subscriptions: subscriptions,
             workspace: DiffWorkspace::default(),
             pending: None,
@@ -829,6 +974,8 @@ impl DiffView {
             return;
         };
         self.cancel_paths();
+        self.path_picker = None;
+        self.path_draft_revision = self.path_draft_revision.wrapping_add(1);
         self.folder_rules = None;
         let compare = payload.right.is_some();
         for (input, path) in self
@@ -846,7 +993,7 @@ impl DiffView {
     }
 
     fn compare_files(&mut self, cx: &mut Context<Self>) {
-        if self.running.get() {
+        if self.running.get() || self.path_picker.is_some() {
             self.error = Some(
                 "Wait for the previous comparison to finish, then compare these paths.".into(),
             );
@@ -979,6 +1126,141 @@ impl DiffView {
                     view.update(cx, |_, cx| cx.notify());
                 }
             });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn choose_path(
+        &mut self,
+        side: DiffSide,
+        kind: PathPickerKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.running.get() || self.path_picker.is_some() {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let owner_id = cx.entity_id();
+        let (admission, owner_is_current) = {
+            let root = root.read(cx);
+            (
+                root.restart_admission.clone(),
+                root.diff_view
+                    .as_ref()
+                    .is_some_and(|view| view.entity_id() == owner_id)
+                    && root.floating_workspace.is_mounted(KEY, self.mount),
+            )
+        };
+        if !owner_is_current {
+            return;
+        }
+        let Some(native) = checked_active_dialog_owner(window).ok().flatten() else {
+            self.error = Some("Activate Diff before choosing a file or folder.".into());
+            cx.notify();
+            return;
+        };
+        if current_foreground_identity() != Some(native.identity) {
+            return;
+        }
+        let Some(permit) = admission.admit() else {
+            return;
+        };
+
+        self.path_picker_attempt = self.path_picker_attempt.wrapping_add(1).max(1);
+        let request = PathPickerRequest {
+            attempt: self.path_picker_attempt,
+            mount: self.mount,
+            side,
+            draft_revision: self.path_draft_revision,
+            draft: self.path_draft(cx),
+        };
+        let attempt = request.attempt;
+        self.path_picker = Some(request.clone());
+        self.error = None;
+
+        let host = window.window_handle();
+        let host_id = host.window_id();
+        let weak = cx.entity().downgrade();
+        let root = self.root.clone();
+        let mount = self.mount;
+        let worker_admission = admission.clone();
+        let completion_admission = admission.clone();
+        let picker = rfd::FileDialog::new().set_parent(&*window);
+        let task = cx.background_executor().spawn(async move {
+            if worker_admission.is_fenced()
+                || current_foreground_identity() != Some(native.identity)
+            {
+                return None;
+            }
+            match kind {
+                PathPickerKind::File => picker.pick_file(),
+                PathPickerKind::Folder => picker.pick_folder(),
+            }
+        });
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let selected = task.await;
+            let owner_is_current = root.upgrade().is_some_and(|root| {
+                root.read_with(cx, |root, _| {
+                    std::sync::Arc::ptr_eq(&root.restart_admission, &completion_admission)
+                        && !completion_admission.is_fenced()
+                        && root.diff_view
+                            .as_ref()
+                            .is_some_and(|view| view.entity_id() == owner_id)
+                        && root.floating_workspace.is_mounted(KEY, mount)
+                })
+            });
+            if !owner_is_current {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.path_picker.as_ref().is_some_and(|request| request.attempt == attempt) {
+                        view.path_picker = None;
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            let updated = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                let current_draft = view.path_draft(cx);
+                let request_is_current = path_picker_request_is_current(
+                    &request,
+                    view.path_picker.as_ref(),
+                    view.mount,
+                    view.path_draft_revision,
+                    &current_draft,
+                    !completion_admission.is_fenced(),
+                ) && !view.running.get()
+                    && window.window_handle().window_id() == host_id
+                    && checked_active_dialog_owner(window).ok().flatten() == Some(native)
+                    && current_foreground_identity() == Some(native.identity);
+                if view.path_picker.as_ref().is_some_and(|request| request.attempt == attempt) {
+                    view.path_picker = None;
+                }
+                if request_is_current && let Some(path) = selected {
+                    let next_draft = path_draft_with_picked_path(current_draft, request.side, &path);
+                    let index = diff_side_index(request.side);
+                    view.paths[index].update(cx, |input, cx| {
+                        input.set_value(next_draft[index].clone(), window, cx);
+                    });
+                    view.paths[index].focus_handle(cx).focus(window, cx);
+                    view.error = None;
+                }
+                cx.notify();
+            });
+            if updated.is_err() {
+                let _ = view.update(cx, |view, cx| {
+                    if view.path_picker.as_ref().is_some_and(|request| request.attempt == attempt) {
+                        view.path_picker = None;
+                        cx.notify();
+                    }
+                });
+            }
         })
         .detach();
         cx.notify();
@@ -1446,24 +1728,97 @@ impl DiffView {
 impl DiffView {
     #[inline(never)]
     fn render_path_draft(&self, cx: &mut Context<Self>) -> AnyElement {
+        let owner = cx.entity().downgrade();
+        let mount = self.mount;
+        let picker_pending = self.path_picker.is_some();
         div()
             .flex()
             .flex_col()
             .gap_2()
             .child(
                 div().flex().gap_2().children(
-                    ["Left file path", "Right file path"]
+                    [
+                        (
+                            "Left file or folder path",
+                            &self.paths[0],
+                            DiffSide::Left,
+                            "left",
+                        ),
+                        (
+                            "Right file or folder path",
+                            &self.paths[1],
+                            DiffSide::Right,
+                            "right",
+                        ),
+                    ]
                         .into_iter()
-                        .zip(&self.paths)
-                        .map(|(label, input)| {
+                        .map(|(label, input, side, identity)| {
+                            let menu_owner = owner.clone();
+                            let browse = Button::new(SharedString::from(format!(
+                                "diff-browse-{identity}"
+                            )))
+                            .label("Browse ▾")
+                            .accessibility_label(format!("Browse {identity} path"))
+                            .tab_stop(true)
+                            .disabled(self.running.get() || picker_pending)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                let file_owner = menu_owner.clone();
+                                let folder_owner = menu_owner.clone();
+                                let file_mount = mount;
+                                let folder_mount = mount;
+                                menu = menu.item(PopupMenuItem::new("Select File…").on_click(
+                                    move |_, window, app| {
+                                        let _ = file_owner.update(app, |view, cx| {
+                                            if view.mount == file_mount {
+                                                view.choose_path(
+                                                    side,
+                                                    PathPickerKind::File,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    },
+                                ));
+                                menu.item(PopupMenuItem::new("Select Folder…").on_click(
+                                    move |_, window, app| {
+                                        let _ = folder_owner.update(app, |view, cx| {
+                                            if view.mount == folder_mount {
+                                                view.choose_path(
+                                                    side,
+                                                    PathPickerKind::Folder,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    },
+                                ))
+                            });
                             div()
-                                .id(label)
+                                .id(SharedString::from(format!("diff-path-{identity}")))
                                 .flex()
                                 .flex_col()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .child(Label::new(label).id("diff-path-label"))
-                                .child(Input::new(input).aria_label(label).tab_index(0))
+                                .gap_1()
+                                .child(Label::new(label).id(SharedString::from(format!(
+                                    "diff-path-label-{identity}"
+                                ))))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_end()
+                                        .gap_2()
+                                        .child(
+                                            Input::new(input)
+                                                .aria_label(label)
+                                                .tab_index(0)
+                                                .flex_1()
+                                                .min_w(px(0.0)),
+                                        )
+                                        .child(browse),
+                                )
                         }),
                 ),
             )
@@ -1475,7 +1830,7 @@ impl DiffView {
                         Button::new("diff-compare-files")
                             .label("Compare files")
                             .tab_stop(true)
-                            .disabled(self.running.get())
+                            .disabled(self.running.get() || self.path_picker.is_some())
                             .on_click(cx.listener(|view, _, _, cx| view.compare_files(cx))),
                     )
                     .children(self.path_request.is_some().then(|| {
@@ -1491,6 +1846,11 @@ impl DiffView {
             .children(
                 self.path_progress_label()
                     .map(|progress| Label::new(progress).id("diff-path-progress")),
+            )
+            .children(
+                self.path_picker
+                    .as_ref()
+                    .map(|_| Label::new("Choose a file or folder…").id("diff-path-picker-progress")),
             )
             .into_any_element()
     }
