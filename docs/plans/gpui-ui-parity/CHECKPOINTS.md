@@ -3993,3 +3993,8 @@ The native Text editor now fills the available body. The source-only filling Jum
 ## P1.11 XML overwrite native comparison
 
 Windows verified two-stage confirmation and exact distinct Source and Output bytes. GPUI also verified Escape cancellation and transfer through Dock and Pop Out before a fresh Enter. The reference stock review lost actionable controls after Dock. Its modal placement, text and button order differ from GPUI. Frozen payload, stale-host and duplicate submission retain existing focused evidence. [Paired replay](VALIDATION_LOG.md#p111-paired-xml-overwrite).
+
+
+## P1.11 Centered XML overwrite review
+
+The scoped GPUI Alert matches the stock dialog width, placement, copy and order while preserving exact checked confirmation and transfer. Astra Medium implemented the layout and Sol Low reviewed the authority and recovery path. Locked Nextest `cf04558e-d5ca-4a8b-abf9-b01ba421d728` passed all five focused cases. [Paired replay](VALIDATION_LOG.md#p111-paired-xml-overwrite-layout).

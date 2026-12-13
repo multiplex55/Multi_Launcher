@@ -30,7 +30,7 @@ pub(super) fn take_review<T>(review: &mut Option<(u64, T)>, id: u64) -> Option<T
 }
 pub(super) fn review_description(path: &std::path::Path) -> Option<String> {
     path.to_str()
-        .map(|path| format!("Replace the existing file {path}?"))
+        .map(|path| format!("{path} already exists."))
 }
 #[cfg(test)]
 mod tests {
@@ -53,7 +53,7 @@ mod tests {
         let target = format!("C:/{}end.xml", "long-segment/".repeat(60));
         let text = review_description(std::path::Path::new(&target)).unwrap();
         assert!(target.len() > 512);
-        assert_eq!(text, format!("Replace the existing file {target}?"));
+        assert_eq!(text, format!("{target} already exists."));
     }
     #[test]
     fn overwrite_review_is_exact_one_shot_and_keeps_frozen_payload() {

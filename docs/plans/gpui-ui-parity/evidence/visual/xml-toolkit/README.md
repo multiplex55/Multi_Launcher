@@ -24,3 +24,10 @@ The same Windows launcher (SHA-256 `FD74B7ABAD65E858586586FCE7EE6FB80E86972C0324
 Stock centers its review and orders Dock, destination, Replace and Cancel. The GPUI review opens near the top and displays Cancel before Replace. Compact reachability and appearance remain open.
 
 [Stock Source](egui/overwrite-source.jpg) · [GPUI Source](gpui/overwrite-source.jpg) · [Stock Output](egui/overwrite-output.jpg) · [GPUI Output](gpui/overwrite-output.jpg) · [Stock Dock](egui/overwrite-docked.jpg) · [GPUI Dock](gpui/overwrite-docked.jpg)
+
+
+## Centered overwrite review
+
+The same locked Windows launcher (SHA-256 `531E6DC155522F19365E21ACEE57AA2FABF4A25B6540045D51E269B2DD422790`) opened matched 1122 × 792 and 626 × 463 visible XML windows. Both centered a 340-pixel review with title Close, compact Dock, the complete destination and UTF-8 payload question, divider, Replace and Cancel. At default size, title Close preserved both `89DFC3C7E19D94803DEF2C534304AE15578C31FE88EBAC0BB8DB439B0865331B` sentinels. In compact GPUI, the full path survived Dock and Pop Out. Two Tab presses focused Replace in the new mount, and fresh Enter published the exact same `D6305B7A820E4FED4596C82F1767543ED8B2D5A5DD43F6B456088CA7064C93BA` Source bytes as the stock click. All owned processes retired. Title-bar fill and the older stock docked-review interactivity difference remain open.
+
+[Stock default](egui/overwrite-layout-default.jpg) · [GPUI default](gpui/overwrite-layout-default.jpg) · [Stock compact](egui/overwrite-layout-compact.jpg) · [GPUI compact](gpui/overwrite-layout-compact.jpg)

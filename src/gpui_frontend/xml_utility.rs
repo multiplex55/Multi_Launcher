@@ -1721,20 +1721,20 @@ impl XmlWorkspace {
         let cancel_focus = review.cancel.clone(); let replace_focus = review.replace.clone(); let transfer_focus = review.transfer.clone();
         let review_receipt = review.receipt.clone();
         let transfer_mount = mount.clone(); let transfer_receipt = review_receipt.clone();
-        let transfer = Button::new("xml-save-review-rehost").label(if target_popout { "Pop Out" } else { "Dock" }).track_focus(&transfer_focus)
+        let transfer = Button::new("xml-save-review-rehost").small().label(if target_popout { "Pop Out" } else { "Dock" }).track_focus(&transfer_focus)
             .on_click(cx.listener(move |view, _, window, cx| view.transfer_xml_save_review(id, presentation, &transfer_mount, &transfer_receipt, target_popout, window, cx)));
         let cancel_mount = mount.clone();
-        let cancel = Button::new("xml-save-review-cancel").label("Cancel Save").track_focus(&cancel_focus).on_click(cx.listener(move |view, _, window, cx| {
+        let cancel = Button::new("xml-save-review-cancel").small().label("Cancel Save").track_focus(&cancel_focus).on_click(cx.listener(move |view, _, window, cx| {
             if view.review_dialog_current(id, presentation, &cancel_mount, window, cx) { view.cancel_xml_save(id, cx); window.close_dialog(cx); }
         }));
         let replace_mount = mount.clone();
-        let replace = Button::new("xml-save-review-replace").label("Replace existing file").track_focus(&replace_focus).on_click(cx.listener(move |view, _, window, cx| {
+        let replace = Button::new("xml-save-review-replace").small().label("Replace existing file").track_focus(&replace_focus).on_click(cx.listener(move |view, _, window, cx| {
             if view.confirm_xml_save(id, presentation, &replace_mount, &review_receipt, window, cx) { window.close_dialog(cx); }
         }));
         let Some(review) = self.review_jump.as_ref() else { return (div().into_any_element(), div().into_any_element()); };
         let transfer = review.core.wrap(transfer, "transfer".into(), "Dock or Pop Out", TargetKind::Button, 0, draft.clone(), cx);
-        let cancel = review.core.wrap(cancel, "cancel".into(), "Cancel Save", TargetKind::Button, 1, draft.clone(), cx);
-        let replace = review.core.wrap(replace, "replace".into(), "Replace existing file", TargetKind::Button, 2, draft.clone(), cx);
+        let replace = review.core.wrap(replace, "replace".into(), "Replace existing file", TargetKind::Button, 1, draft.clone(), cx);
+        let cancel = review.core.wrap(cancel, "cancel".into(), "Cancel Save", TargetKind::Button, 2, draft.clone(), cx);
         let captured_mount = mount.clone(); let host = window.window_handle().window_id();
         let publisher = draft.map(|draft| review.core.publish(draft, cx, move |view, frame, window, cx, changed| {
             if host != window.window_handle().window_id() || !view.review_callback_current(id, presentation, &captured_mount) { return; }
@@ -1742,7 +1742,9 @@ impl XmlWorkspace {
             let retired = review.core.controller.reconcile_frame(Some(frame));
             if retired || (changed && review.core.controller.is_active() && frame.matches_active_session) { cx.notify(); }
         }));
-        (transfer, div().flex().gap_2().child(cancel).child(replace).children(publisher).into_any_element())
+        let footer = div().flex().flex_wrap().gap_2()
+            .child(replace).child(cancel).children(publisher);
+        (transfer, footer.into_any_element())
     }
     pub(super) fn handle_review_jump(&mut self, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.review_owned_jump_latch(receipt, window, cx) { return true; }
@@ -1810,12 +1812,21 @@ impl XmlWorkspace {
             let cancel_mount = mount.clone();
             let controls = owner.update(app, |view, cx| view.review_jump_controls(id, presentation, &mount, target_popout, window, cx)).ok();
             let (transfer, footer) = controls.unwrap_or_else(|| (div().into_any_element(), div().into_any_element()));
-            alert.title(Label::new("Replace existing XML file?"))
-                .description(div().id("xml-save-review-description").w_full().flex().flex_col().gap_2()
-                    .child(div().id("xml-save-full-path").w_full().max_h(px(120.0)).overflow_y_scroll().overflow_x_scroll()
-                        .child(Label::new(description.clone()).whitespace_normal()))
-                    .child(transfer))
-                .footer(footer)
+            let palette = appearance::current(app).palette;
+            alert.centered().width(px(340.)).p_2().gap_2()
+                .title(div().w_full().flex().justify_center().child("Confirm XML file overwrite"))
+                .description(
+                    div().id("xml-save-review-description").w_full().flex().flex_col().gap_1()
+                        .text_color(appearance::to_hsla(palette.primary_text))
+                        .child(div().flex().child(transfer))
+                        .child(div().id("xml-save-full-path").w_full().max_h(px(120.))
+                            .overflow_y_scroll().overflow_x_scroll()
+                            .child(Label::new(description.clone()).whitespace_normal()))
+                        .child(Label::new("Replace it with the selected UTF-8 XML payload?").whitespace_normal()),
+                )
+                .footer(div().flex().flex_col().gap_2()
+                    .child(div().h(px(1.)).bg(appearance::to_hsla(palette.control_border)))
+                    .child(footer))
                 .close_button(true).keyboard(true).confirm()
                 .on_cancel(move |_, _, app| {
                     cancel.update(app, |view, cx| {
@@ -2623,7 +2634,7 @@ impl XmlWorkspace {
 
 impl Render for XmlWorkspace {
     #[inline(never)]
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scope = super::xml_jump::Scope::new(self);
         let jump_draft = self.host.jump.begin(scope);
         let jump_publisher = jump_draft.clone().map(|draft| {
@@ -2644,7 +2655,10 @@ impl Render for XmlWorkspace {
         let save_review = self
             .save_review
             .as_ref()
-            .filter(|_| !self.rehosting)
+            .filter(|(id, _)| {
+                !self.rehosting
+                    && !(self.review_presentation.owns_review(*id) && window.has_active_dialog(cx))
+            })
             .map(|(id, _)| self.render_save_review(*id, cx));
         let status = match &self.engine {
             Engine::Starting { .. } => "Starting XML session…".to_owned(),

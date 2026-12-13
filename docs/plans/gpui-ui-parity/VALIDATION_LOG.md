@@ -3120,3 +3120,10 @@ The same locked Windows launcher (SHA-256 `FD74B7ABAD65E858586586FCE7EE6FB80E869
 The same Windows launcher (SHA-256 `FD74B7ABAD65E858586586FCE7EE6FB80E86972C03249E3CEC26053B30CFAA31`) used a passive XML pin and separate disposable Source.xml and Output.xml sentinels. Both native Save As dialogs asked for Windows confirmation, then the Toolkit displayed a separate review with the exact path. Stock Cancel Save and GPUI Escape left both sentinels unchanged. GPUI kept the Source review usable through Dock and Pop Out, with the same path. A fresh Enter on focused Replace published the exact Source. Stock's modal controls were disabled after Dock, and the sentinel remained unchanged. A fresh stock native session published Source and formatted Output. GPUI separately published formatted Output. The two Source SHA-256 values matched `D6305B7A820E4FED4596C82F1767543ED8B2D5A5DD43F6B456088CA7064C93BA` and the two Output values matched `03303A7E2069BBDC2F6477D748D8175BFA4621E2A6D10C0BCC94FC6A58645A61`. Both modes kept the Source separate from formatted Output. All test processes retired.
 
 [Paired captures](evidence/visual/xml-toolkit/README.md#source-and-output-overwrite).
+
+
+## P1.11 Paired XML overwrite layout
+
+The same locked Windows launcher (SHA-256 `531E6DC155522F19365E21ACEE57AA2FABF4A25B6540045D51E269B2DD422790`) opened matched 1122 × 792 and 626 × 463 visible XML windows. Both centered a 340-pixel review with title Close, compact Dock, the complete destination and UTF-8 payload question, divider, Replace and Cancel. At default size, title Close preserved both `89DFC3C7E19D94803DEF2C534304AE15578C31FE88EBAC0BB8DB439B0865331B` sentinels. In compact GPUI, the full path survived Dock and Pop Out. Two Tab presses focused Replace in the new mount, and fresh Enter published the exact same `D6305B7A820E4FED4596C82F1767543ED8B2D5A5DD43F6B456088CA7064C93BA` Source bytes as the stock click. All owned processes retired. Title-bar fill and the older stock docked-review interactivity difference remain open.
+
+[Paired captures](evidence/visual/xml-toolkit/README.md#centered-overwrite-review).
