@@ -1,9 +1,11 @@
-//! Retained, read-only Calendar day agenda.
+//! Retained, read-only Calendar Day/Week agenda.
 use super::*;
 use chrono::{Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime};
+use gpui_kit::component::IndexPath;
+use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::calendar::{
-    CheckedCalendarOwner, CheckedCalendarSnapshot, EventInstance, expand_instances,
+    CalendarEvent, CheckedCalendarOwner, CheckedCalendarSnapshot, EventInstance, expand_instances,
 };
 
 type OwnerSlot = Arc<Mutex<Option<Result<Arc<CheckedCalendarOwner>, String>>>>;
@@ -37,12 +39,73 @@ fn same_occurrence(a: &EventInstance, b: &EventInstance) -> bool {
         && a.end == b.end
         && a.all_day == b.all_day
 }
-fn day_instances(snapshot: &CheckedCalendarSnapshot, day: NaiveDate) -> Vec<EventInstance> {
-    let start = NaiveDateTime::new(day, NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-    let Some(end) = start.checked_add_signed(ChronoDuration::days(1)) else {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgendaMode {
+    Day,
+    Week,
+}
+
+impl AgendaMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Day => "Day",
+            Self::Week => "Week",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+        }
+    }
+
+    fn days(self) -> i64 {
+        match self {
+            Self::Day => 1,
+            Self::Week => 7,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AgendaModeChoice(AgendaMode);
+
+impl SelectItem for AgendaModeChoice {
+    type Value = AgendaMode;
+
+    fn value(&self) -> &AgendaMode {
+        &self.0
+    }
+
+    fn title(&self) -> SharedString {
+        self.0.label().into()
+    }
+}
+
+fn agenda_mode_choices() -> Vec<AgendaModeChoice> {
+    vec![
+        AgendaModeChoice(AgendaMode::Day),
+        AgendaModeChoice(AgendaMode::Week),
+    ]
+}
+
+fn agenda_range(day: NaiveDate, mode: AgendaMode) -> Option<(NaiveDateTime, NaiveDateTime)> {
+    let midnight = NaiveTime::from_hms_opt(0, 0, 0)?;
+    let start = NaiveDateTime::new(day, midnight);
+    let end = start.checked_add_signed(ChronoDuration::days(mode.days()))?;
+    Some((start, end))
+}
+
+fn agenda_instances(
+    events: &[CalendarEvent],
+    day: NaiveDate,
+    mode: AgendaMode,
+) -> Vec<EventInstance> {
+    let Some((start, end)) = agenda_range(day, mode) else {
         return Vec::new();
     };
-    expand_instances(&snapshot.events, start, end, 64)
+    expand_instances(events, start, end, 64)
 }
 fn unique_event<'a>(
     snapshot: &'a CheckedCalendarSnapshot,
@@ -56,10 +119,66 @@ fn unique_event<'a>(
     events.next().is_none().then_some(event)
 }
 
-struct Details {
+#[derive(Clone)]
+struct AgendaReceipt {
     snapshot: Arc<CheckedCalendarSnapshot>,
+    selected_day: NaiveDate,
+    mode: AgendaMode,
+    range_start: NaiveDateTime,
+    range_end: NaiveDateTime,
     instance: EventInstance,
-    day: NaiveDate,
+}
+
+fn agenda_receipt_is_current(
+    snapshot: &Arc<CheckedCalendarSnapshot>,
+    selected_day: NaiveDate,
+    mode: AgendaMode,
+    receipt: &AgendaReceipt,
+) -> bool {
+    receipt.selected_day == selected_day
+        && receipt.mode == mode
+        && painted_receipt_is_current(snapshot, receipt)
+}
+
+fn details_receipt_is_current(
+    snapshot: &Arc<CheckedCalendarSnapshot>,
+    selected_day: NaiveDate,
+    mode: AgendaMode,
+    receipt: &AgendaReceipt,
+) -> bool {
+    selected_day == receipt.instance.start.date()
+        && mode == receipt.mode
+        && painted_receipt_is_current(snapshot, receipt)
+}
+
+fn painted_receipt_is_current(
+    snapshot: &Arc<CheckedCalendarSnapshot>,
+    receipt: &AgendaReceipt,
+) -> bool {
+    let Some((range_start, range_end)) = agenda_range(receipt.selected_day, receipt.mode) else {
+        return false;
+    };
+    receipt.range_start == range_start
+        && receipt.range_end == range_end
+        && snapshot.actionable
+        && Arc::ptr_eq(snapshot, &receipt.snapshot)
+        && unique_event(snapshot, &receipt.instance).is_some()
+        && agenda_instances(&snapshot.events, receipt.selected_day, receipt.mode)
+            .iter()
+            .any(|instance| same_occurrence(instance, &receipt.instance))
+}
+
+fn same_agenda_receipt(a: &AgendaReceipt, b: &AgendaReceipt) -> bool {
+    Arc::ptr_eq(&a.snapshot, &b.snapshot)
+        && a.selected_day == b.selected_day
+        && a.mode == b.mode
+        && a.range_start == b.range_start
+        && a.range_end == b.range_end
+        && same_occurrence(&a.instance, &b.instance)
+}
+
+struct Details {
+    receipt: AgendaReceipt,
 }
 struct OpenReceipt {
     query: String,
@@ -87,6 +206,9 @@ pub(super) struct CalendarView {
     focus: FocusHandle,
     details_focus: FocusHandle,
     day: NaiveDate,
+    mode: AgendaMode,
+    mode_select: Entity<SelectState<Vec<AgendaModeChoice>>>,
+    _mode_subscription: Subscription,
     details: Option<Details>,
     pending_open: Option<OpenReceipt>,
     open_query: Option<String>,
@@ -102,6 +224,76 @@ pub(super) struct CalendarView {
     details_activation_guard: Option<Subscription>,
 }
 impl CalendarView {
+    fn mode_selector(
+        mount: &utility_mount::MountReceipt,
+        selected: AgendaMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<SelectState<Vec<AgendaModeChoice>>>, Subscription) {
+        let choices = agenda_mode_choices();
+        let index = choices
+            .iter()
+            .position(|choice| choice.0 == selected)
+            .map(IndexPath::new);
+        let selector = cx.new(|cx| SelectState::new(choices, index, window, cx));
+        let receipt = mount.clone();
+        let subscription = cx.subscribe_in(
+            &selector,
+            window,
+            move |view: &mut Self,
+                  selector: &Entity<SelectState<Vec<AgendaModeChoice>>>,
+                  event: &SelectEvent<Vec<AgendaModeChoice>>,
+                  window,
+                  cx| {
+                if !receipt.is_current()
+                    || !receipt.matches(&view.mount)
+                    || view.host.window_id() != window.window_handle().window_id()
+                    || view.mode_select != *selector
+                {
+                    return;
+                }
+                if let SelectEvent::Confirm(Some(selected)) = event
+                    && selector.read(cx).selected_value() == Some(selected)
+                    && view.mode_change_current(window, cx)
+                {
+                    if view.mode != *selected {
+                        view.revoke_details();
+                        view.details = None;
+                        view.mode = *selected;
+                        cx.notify();
+                    }
+                } else {
+                    view.sync_mode_selector(selector, window, cx);
+                }
+            },
+        );
+        (selector, subscription)
+    }
+
+    fn mode_change_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.open
+            && self.mount.is_current()
+            && self.current(window, cx)
+            && self.details.is_none()
+            && !window.has_active_dialog(cx)
+            && !window.has_active_prompt()
+    }
+
+    fn sync_mode_selector(
+        &self,
+        selector: &Entity<SelectState<Vec<AgendaModeChoice>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if selector.read(cx).selected_value() != Some(&self.mode) {
+            let selected = self.mode;
+            selector.update(cx, |state, cx| {
+                state.set_selected_value(&selected, window, cx);
+                cx.notify();
+            });
+        }
+    }
+
     fn new(
         root: WeakEntity<RootWindow>,
         owner: OwnerSlot,
@@ -111,6 +303,8 @@ impl CalendarView {
     ) -> Self {
         let mount_owner = utility_mount::MountOwner::default();
         let mount = mount_owner.attach();
+        let mode = AgendaMode::Day;
+        let (mode_select, mode_subscription) = Self::mode_selector(&mount, mode, window, cx);
         Self {
             open: true,
             root,
@@ -121,6 +315,9 @@ impl CalendarView {
             focus: cx.focus_handle(),
             details_focus: cx.focus_handle(),
             day: now.date(),
+            mode,
+            mode_select,
+            _mode_subscription: mode_subscription,
             details: None,
             pending_open: None,
             open_query: None,
@@ -457,30 +654,21 @@ impl CalendarView {
         .detach();
         cx.notify();
     }
-    fn select(
-        &mut self,
-        snapshot: Arc<CheckedCalendarSnapshot>,
-        day: NaiveDate,
-        instance: EventInstance,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn select(&mut self, receipt: AgendaReceipt, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current(window, cx)
             || window.has_active_dialog(cx)
-            || self.day != day
-            || !snapshot.actionable
+            || window.has_active_prompt()
+            || self.details.is_some()
+            || self.day != receipt.selected_day
+            || self.mode != receipt.mode
         {
             return;
         }
         let Some(Ok(owner)) = self.owner.lock().ok().and_then(|slot| slot.clone()) else {
             return;
         };
-        if !Arc::ptr_eq(&owner.snapshot(), &snapshot)
-            || unique_event(&snapshot, &instance).is_none()
-            || !day_instances(&snapshot, day)
-                .iter()
-                .any(|candidate| same_occurrence(candidate, &instance))
-        {
+        let current_snapshot = owner.snapshot();
+        if !agenda_receipt_is_current(&current_snapshot, self.day, self.mode, &receipt) {
             return;
         }
         let Some(root_entity) = self.root.upgrade() else {
@@ -513,7 +701,7 @@ impl CalendarView {
             }));
         let mount = self.mount.clone();
         let worker_mount = mount.clone();
-        let worker_snapshot = snapshot.clone();
+        let worker_snapshot = receipt.snapshot.clone();
         let worker_lease = lease.clone();
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
@@ -545,17 +733,18 @@ impl CalendarView {
                         && lease.load(Ordering::Acquire)
                         && mount.is_current()
                         && mount.matches(&view.mount)
-                        && view.day == day
+                        && view.day == receipt.selected_day
+                        && view.mode == receipt.mode
                         && view.current(window, cx)
                         && !window.has_active_dialog(cx)
-                        && current
-                            .as_ref()
-                            .is_some_and(|live| live.actionable && Arc::ptr_eq(live, &snapshot))
+                        && !window.has_active_prompt()
+                        && current.as_ref().is_some_and(|live| {
+                            agenda_receipt_is_current(live, view.day, view.mode, &receipt)
+                        })
                     {
+                        view.day = receipt.instance.start.date();
                         view.details = Some(Details {
-                            snapshot,
-                            instance,
-                            day,
+                            receipt: receipt.clone(),
                         });
                         view.reveal(cx);
                         view.details_focus.focus(window, cx);
@@ -599,12 +788,12 @@ impl Render for CalendarView {
         let state = self.owner.lock().ok().and_then(|slot| slot.clone());
         if let (Some(details), Some(Ok(owner))) = (&self.details, &state) {
             let snapshot = owner.snapshot();
-            if details.day == self.day
-                && snapshot.actionable
-                && Arc::ptr_eq(&snapshot, &details.snapshot)
-                && let Some(event) = unique_event(&snapshot, &details.instance)
+            if details_receipt_is_current(&snapshot, self.day, self.mode, &details.receipt)
+                && let Some(event) = unique_event(&snapshot, &details.receipt.instance)
             {
                 let close = self.mount.clone();
+                let expected_receipt = details.receipt.clone();
+                let owner = owner.clone();
                 let body = div()
                     .id("calendar-details-body")
                     .flex()
@@ -615,8 +804,8 @@ impl Render for CalendarView {
                     .child(Label::new(event.title.clone()))
                     .child(Label::new(format!(
                         "{} – {}",
-                        details.instance.start.format("%Y-%m-%d %H:%M"),
-                        details.instance.end.format("%Y-%m-%d %H:%M")
+                        details.receipt.instance.start.format("%Y-%m-%d %H:%M"),
+                        details.receipt.instance.end.format("%Y-%m-%d %H:%M")
                     )))
                     .children(event.notes.as_ref().map(|notes| Label::new(notes.clone())))
                     .child(Label::new(format!("Tags: {}", event.tags.join(", "))));
@@ -631,10 +820,20 @@ impl Render for CalendarView {
                             Button::new("calendar-details-close")
                                 .label("Close details")
                                 .on_click(cx.listener(move |view, _, window, cx| {
+                                    let live = owner.snapshot();
                                     if close.is_current()
                                         && close.matches(&view.mount)
                                         && view.current(window, cx)
                                         && !window.has_active_dialog(cx)
+                                        && view.details.as_ref().is_some_and(|details| {
+                                            same_agenda_receipt(&details.receipt, &expected_receipt)
+                                                && details_receipt_is_current(
+                                                    &live,
+                                                    view.day,
+                                                    view.mode,
+                                                    &expected_receipt,
+                                                )
+                                        })
                                     {
                                         view.revoke_details();
                                         view.details = None;
@@ -648,26 +847,36 @@ impl Render for CalendarView {
                 );
             }
         }
-        let mut nav = div().flex().gap_2();
+        let mut nav = div()
+            .id("calendar-navigation")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2();
         for (id, label, offset) in [
             ("calendar-previous", "Previous day", -1_i64),
             ("calendar-today", "Today", 0),
             ("calendar-next", "Next day", 1),
         ] {
             let mount = self.mount.clone();
+            let rendered_day = self.day;
+            let rendered_mode = self.mode;
             nav = nav.child(Button::new(id).label(label).on_click(cx.listener(
                 move |view, _, window, cx| {
                     if mount.is_current()
                         && mount.matches(&view.mount)
                         && view.current(window, cx)
                         && !window.has_active_dialog(cx)
+                        && view.details.is_none()
+                        && view.day == rendered_day
+                        && view.mode == rendered_mode
                     {
                         let next = if offset == 0 {
                             Some(Local::now().naive_local().date())
                         } else {
                             view.day.checked_add_signed(ChronoDuration::days(offset))
                         };
-                        if let Some(day) = next {
+                        if let Some(day) = next.filter(|day| *day != view.day) {
                             view.revoke_details();
                             view.day = day;
                             view.details = None;
@@ -677,9 +886,27 @@ impl Render for CalendarView {
                 },
             )));
         }
+        nav = nav.child(
+            div()
+                .id("calendar-mode-selector")
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(Label::new("View").id("calendar-view-mode-label"))
+                .child(
+                    Select::new(&self.mode_select)
+                        .id("calendar-view-mode")
+                        .accessibility_label("Calendar view")
+                        .w(px(88.))
+                        .small(),
+                ),
+        );
         panel = panel
             .child(nav)
-            .child(Label::new(format!("{}", self.day.format("%A, %B %-d, %Y"))))
+            .child(
+                Label::new(format!("{}", self.day.format("%A, %B %-d, %Y")))
+                    .id("calendar-selected-date"),
+            )
             .child(
                 Button::new("calendar-close")
                     .label("Close")
@@ -710,10 +937,17 @@ impl Render for CalendarView {
             .gap_1()
             .max_h(px(220.))
             .overflow_y_scroll()
-            .child(Label::new("Agenda"));
-        let instances = day_instances(&snapshot, self.day);
+            .child(
+                Label::new(match self.mode {
+                    AgendaMode::Day => "Agenda",
+                    AgendaMode::Week => "Week agenda",
+                })
+                .id("calendar-agenda-title"),
+            );
+        let range = agenda_range(self.day, self.mode);
+        let instances = agenda_instances(&snapshot.events, self.day, self.mode);
         if instances.is_empty() {
-            agenda = agenda.child(Label::new("No events"));
+            agenda = agenda.child(Label::new("No events").id("calendar-agenda-empty"));
         }
         for (index, instance) in instances.into_iter().enumerate() {
             let title = snapshot
@@ -735,18 +969,29 @@ impl Render for CalendarView {
             let label = format!("{title} ({time})");
             let allowed = snapshot.actionable && unique_event(&snapshot, &instance).is_some();
             let mount = self.mount.clone();
-            let source = snapshot.clone();
-            let day = self.day;
+            let Some((range_start, range_end)) = range else {
+                continue;
+            };
+            let receipt = AgendaReceipt {
+                snapshot: snapshot.clone(),
+                selected_day: self.day,
+                mode: self.mode,
+                range_start,
+                range_end,
+                instance,
+            };
             agenda = agenda.child(
                 Button::new(SharedString::from(format!(
-                    "calendar-occurrence-{}-{index}",
-                    snapshot.revision
+                    "calendar-occurrence-{}-{}-{}-{index}",
+                    snapshot.revision,
+                    self.day.format("%Y%m%d"),
+                    self.mode.id(),
                 )))
                 .label(label)
                 .disabled(!allowed)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) {
-                        view.select(source.clone(), day, instance.clone(), window, cx);
+                        view.select(receipt.clone(), window, cx);
                     }
                 })),
             );
@@ -824,7 +1069,12 @@ impl RootWindow {
                                     .map(|owner| owner.snapshot())
                             });
                             if current.as_ref().is_none_or(|snapshot| {
-                                !snapshot.actionable || !Arc::ptr_eq(snapshot, &details.snapshot)
+                                !details_receipt_is_current(
+                                    snapshot,
+                                    view.day,
+                                    view.mode,
+                                    &details.receipt,
+                                )
                             }) {
                                 let focused = view.details_focus.is_focused(window)
                                     || view.details_focus.contains_focused(window, cx);
@@ -896,7 +1146,12 @@ impl RootWindow {
             view.update(cx, |view, cx| {
                 view.revoke_open();
                 view.revoke_details();
-                view.mount = view.mount_owner.attach();
+                let mount = view.mount_owner.attach();
+                view.mount = mount.clone();
+                let (mode_select, mode_subscription) =
+                    CalendarView::mode_selector(&mount, view.mode, window, cx);
+                view.mode_select = mode_select;
+                view._mode_subscription = mode_subscription;
                 view.open = true;
                 view.day = now.date();
                 view.details = None;
@@ -928,11 +1183,50 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        current_provider, day_instances, open_stamp_current, same_occurrence, unique_event,
+        AgendaMode, AgendaReceipt, agenda_instances, agenda_range, agenda_receipt_is_current,
+        current_provider, details_receipt_is_current, open_stamp_current, same_occurrence,
+        unique_event,
     };
+    use chrono::{Duration as ChronoDuration, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
     use multi_launcher::plugin::Plugin;
+    use multi_launcher::plugins::calendar::{
+        CalendarEvent, RecurrenceEnd, RecurrenceFrequency, RecurrenceRule,
+    };
     use std::collections::HashSet;
     use std::sync::Arc;
+
+    fn date(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+    }
+
+    fn time(day: u32, hour: u32, minute: u32) -> NaiveDateTime {
+        date(day).and_hms_opt(hour, minute, 0).unwrap()
+    }
+
+    fn event(
+        id: &str,
+        start: NaiveDateTime,
+        end: NaiveDateTime,
+        all_day: bool,
+        recurrence: Option<RecurrenceRule>,
+    ) -> CalendarEvent {
+        CalendarEvent {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            start,
+            end: Some(end),
+            duration_minutes: None,
+            all_day,
+            notes: None,
+            recurrence,
+            reminders: Vec::new(),
+            tags: Vec::new(),
+            category: None,
+            created_at: start,
+            updated_at: None,
+            entity_refs: Vec::new(),
+        }
+    }
 
     #[test]
     fn delayed_open_requires_original_revision_and_unrevoked_lease() {
@@ -963,7 +1257,68 @@ mod tests {
     }
 
     #[test]
-    fn details_bind_exact_occurrence_snapshot_and_unique_event() {
+    fn week_agenda_uses_seven_local_days_from_selected_date() {
+        let selected = date(13);
+        let weekly = RecurrenceRule {
+            frequency: RecurrenceFrequency::Weekly,
+            interval: 1,
+            weekly_days: vec![Weekday::Wed],
+            nth_weekday: None,
+            end: RecurrenceEnd::Never,
+            custom_unit: None,
+        };
+        let events = vec![
+            event("selected-day", time(13, 9, 0), time(13, 9, 30), false, None),
+            event("all-day", time(15, 0, 0), time(16, 0, 0), true, None),
+            event(
+                "weekly",
+                time(2, 11, 0),
+                time(2, 11, 20),
+                false,
+                Some(weekly),
+            ),
+            event("day-seven", time(19, 14, 0), time(19, 14, 30), false, None),
+            event("boundary", time(20, 9, 0), time(20, 9, 30), false, None),
+        ];
+
+        let (start, end) = agenda_range(selected, AgendaMode::Week).unwrap();
+        assert_eq!(start.date(), selected);
+        assert_eq!(start.time(), NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+        assert_eq!(end.date(), date(20));
+
+        let week = agenda_instances(&events, selected, AgendaMode::Week);
+        let ids = week
+            .iter()
+            .map(|instance| instance.source_event_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["selected-day", "all-day", "weekly", "day-seven"]);
+        assert!(
+            week.iter()
+                .any(|instance| { instance.source_event_id == "all-day" && instance.all_day })
+        );
+        assert!(week.iter().any(|instance| {
+            instance.source_event_id == "weekly" && instance.start == time(16, 11, 0)
+        }));
+        assert!(week.iter().any(|instance| {
+            instance.source_event_id == "day-seven" && instance.start == time(19, 14, 0)
+        }));
+        assert!(
+            !week
+                .iter()
+                .any(|instance| instance.source_event_id == "boundary")
+        );
+
+        let day = agenda_instances(&events, selected, AgendaMode::Day);
+        assert_eq!(
+            day.iter()
+                .map(|instance| instance.source_event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["selected-day"]
+        );
+    }
+
+    #[test]
+    fn details_require_exact_occurrence_snapshot_mode_and_date() {
         let temp = tempfile::tempdir().unwrap();
         let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
             temp.path().join("settings.json"),
@@ -976,17 +1331,86 @@ mod tests {
             multi_launcher::plugins::calendar::CheckedCalendarOwner::start(&root, Arc::new(|| {}))
                 .unwrap();
         let snapshot = owner.snapshot();
-        let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 7).unwrap();
-        let instances = day_instances(&snapshot, day);
-        assert_eq!(instances.len(), 1);
-        assert!(same_occurrence(&instances[0], &instances[0].clone()));
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 6).unwrap();
+        let instances = agenda_instances(&snapshot.events, day, AgendaMode::Week);
+        assert_eq!(instances.len(), 3);
+        assert!(same_occurrence(&instances[1], &instances[1].clone()));
+        assert_eq!(instances[1].start.date(), day.succ_opt().unwrap());
         assert_eq!(
-            unique_event(&snapshot, &instances[0]).unwrap().title,
+            unique_event(&snapshot, &instances[1]).unwrap().title,
             "Meeting"
         );
+        let (range_start, range_end) = agenda_range(day, AgendaMode::Week).unwrap();
+        let receipt = AgendaReceipt {
+            snapshot: snapshot.clone(),
+            selected_day: day,
+            mode: AgendaMode::Week,
+            range_start,
+            range_end,
+            instance: instances[1].clone(),
+        };
+        assert!(agenda_receipt_is_current(
+            &snapshot,
+            day,
+            AgendaMode::Week,
+            &receipt
+        ));
+        assert!(!agenda_receipt_is_current(
+            &snapshot,
+            day.succ_opt().unwrap(),
+            AgendaMode::Week,
+            &receipt
+        ));
+        assert!(!agenda_receipt_is_current(
+            &snapshot,
+            day,
+            AgendaMode::Day,
+            &receipt
+        ));
+        let occurrence_day = receipt.instance.start.date();
+        assert!(details_receipt_is_current(
+            &snapshot,
+            occurrence_day,
+            AgendaMode::Week,
+            &receipt
+        ));
+        assert!(!details_receipt_is_current(
+            &snapshot,
+            day,
+            AgendaMode::Week,
+            &receipt
+        ));
+        assert!(!details_receipt_is_current(
+            &snapshot,
+            occurrence_day.succ_opt().unwrap(),
+            AgendaMode::Week,
+            &receipt
+        ));
+        assert!(!details_receipt_is_current(
+            &snapshot,
+            occurrence_day,
+            AgendaMode::Day,
+            &receipt
+        ));
+        let mut changed_datetime = receipt.clone();
+        changed_datetime.instance.start += ChronoDuration::minutes(1);
+        assert!(!agenda_receipt_is_current(
+            &snapshot,
+            day,
+            AgendaMode::Week,
+            &changed_datetime
+        ));
         assert!(owner.snapshot_is_current(&snapshot));
         std::fs::write(&path, b"[]").unwrap();
+        owner.refresh().unwrap();
+        let changed_snapshot = owner.snapshot();
         assert!(!owner.snapshot_is_current(&snapshot));
+        assert!(!agenda_receipt_is_current(
+            &changed_snapshot,
+            day,
+            AgendaMode::Week,
+            &receipt
+        ));
         owner.shutdown();
     }
 }
