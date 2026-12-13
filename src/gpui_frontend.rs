@@ -767,8 +767,12 @@ impl LauncherSearchCatalog {
                 let base_result = base_convert_search::classify(&provider, &action).is_some();
                 let unit_result = unit_convert_search::classify(&provider, &action).is_some();
                 let window_result = window_search::action_is_operation(&provider, &action);
+                let dropcalc_result = calculator_search::classify_dropcalc(
+                    &provider, raw_query, &action, None, None,
+                ).is_some();
                 let calculator_result = calculator_search::classify(&provider, raw_query, &action).is_some()
-                    || calculator_search::history_index(&provider, raw_query, &action).is_some();
+                    || calculator_search::history_index(&provider, raw_query, &action).is_some()
+                    || dropcalc_result;
                 let duplicate_result = provider == "duplicate_finder" && duplicate_finder::current_provider(raw_query, &action, None, None);
                 let zip_result = zip_provider_is_current(&provider, raw_query, &action, None, None);
                 let quick_notes_result = provider == "notes" && (quick_notes::current_provider(raw_query, &action, None, None)
@@ -805,7 +809,7 @@ impl LauncherSearchCatalog {
                         raw_query,
                         &provider_term,
                         self.match_exact || self.fuzzy_weight <= 0.0,
-                        (date_result && multi_launcher::actions::search::date_resolved_postfilter_bypass(raw_query, &action.action)) || file_result || paste_result || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || stopwatch_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || folder_command
+                        (date_result && multi_launcher::actions::search::date_resolved_postfilter_bypass(raw_query, &action.action)) || dropcalc_result || file_result || paste_result || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || stopwatch_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || folder_command
                             || bookmark_authoring::normalized_add_bypass(&action, bookmark_command)
                             || (clipboard_modify_result && multi_launcher::actions::search::clipboard_modify_resolved_postfilter_bypass(raw_query, &action.action)),
                         &self.matcher,
@@ -2055,6 +2059,10 @@ fn provider_action_is_publishable(
                 "qr",
             )
             && qr_generator::current_provider_payload(query, action).is_some()
+    } else if provider == "dropcalc" {
+        calculator_search::classify_dropcalc(
+            provider, query, action, enabled_plugins, enabled_capabilities,
+        ).is_some()
     } else {
         is_supported_launcher_search_action(action)
     }
@@ -11911,6 +11919,10 @@ impl RootWindow {
                     calculator_search::classify(provider, &query, action).is_some()
                         || calculator_search::history_index(provider, &query, action).is_some()
                         || calculation_pad::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                } else if provider == "dropcalc" {
+                    calculator_search::classify_dropcalc(
+                        provider, &query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                    ).is_some()
                 } else if provider == "date_arithmetic" {
                     date_search::classify(provider, action).is_some()
                 } else if provider == "base_convert" {
@@ -13917,6 +13929,20 @@ impl RootWindow {
             return;
         }
         if let LauncherResultOrigin::Provider(name) = &result.origin {
+            if name == "dropcalc" {
+                let Some(scalar) = calculator_search::explicit_dropcalc_copy(
+                    name,
+                    &query,
+                    &result.action,
+                    source,
+                    self.enabled_plugins.as_ref(),
+                    self.enabled_capabilities.as_ref(),
+                ) else {
+                    return;
+                };
+                self.start_calculator_launch(result.action, scalar, query, source, window, cx);
+                return;
+            }
             if name == "calculator" {
                 if let Some(history) = self.calculator_search.history_result(
                     self.launcher_results.generation, &query, &result.action,
@@ -27273,6 +27299,109 @@ mod tests {
                 catalog.providers.plugins(), query, Some(&other_only), Some(&other_capability),
             ).is_empty(), "the other Studio cannot supply this exact route");
         }
+    }
+
+    #[test]
+    fn dropcalc_stock_search_is_published_composed_and_explicitly_dispatched_through_copy() {
+        use super::{
+            ActivationSource, LauncherResultOrigin, LauncherSearchResults,
+            ResolvedQueryResultsLayout, calculator_search, parse_command,
+            provider_action_is_publishable, search_providers,
+        };
+        use multi_launcher::{
+            commands::{CalculatorCommand, Command},
+            plugin::Plugin,
+            plugins::dropcalc::DropCalcPlugin,
+        };
+        use std::collections::{HashMap, HashSet};
+
+        let query = "drop 1/128 100";
+        let enabled = HashSet::from(["dropcalc".to_owned()]);
+        let capabilities = HashMap::from([("dropcalc".to_owned(), vec!["search".to_owned()])]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        let stock = DropCalcPlugin;
+        let installed = catalog.providers.plugins()
+            .find(|provider| provider.name() == "dropcalc")
+            .expect("DropCalc is installed in the production Search catalog");
+        assert_eq!(installed.description(), stock.description());
+        assert_eq!(installed.capabilities(), ["search"]);
+
+        assert_eq!(catalog.providers.cached_commands(Some(&enabled)), stock.commands());
+        let help = catalog.providers.command_help_providers();
+        let metadata = help.iter().find(|provider| provider.name == "dropcalc")
+            .expect("DropCalc provider metadata is installed");
+        assert_eq!(metadata.description, stock.description());
+        assert_eq!(metadata.capabilities, vec!["search".to_owned()]);
+        assert_eq!(metadata.commands, stock.commands());
+
+        let action = stock.search(query).into_iter().next().expect("stock probability result");
+        assert_eq!(action.label, "54.36% chance after 100 tries");
+        assert_eq!(action.action, "calc:54.36");
+        assert_eq!(action.args, None);
+        let rows = search_providers::search_routed(
+            catalog.providers.plugins(), query, Some(&enabled), Some(&capabilities),
+        );
+        assert_eq!(rows, vec![("dropcalc".to_owned(), action.clone())]);
+        assert!(provider_action_is_publishable(
+            &catalog.providers, "dropcalc", query, &action, Some(&enabled), Some(&capabilities),
+        ));
+
+        let published = rows.iter().filter(|(name, row)| provider_action_is_publishable(
+            &catalog.providers, name, query, row, Some(&enabled), Some(&capabilities),
+        )).cloned().collect::<Vec<_>>();
+        assert_eq!(published, rows);
+        let composed = catalog.compose(query, published, false);
+        assert_eq!(composed.len(), 1);
+        assert_eq!(composed[0].action, action);
+        assert_eq!(composed[0].origin, LauncherResultOrigin::Provider("dropcalc".into()));
+
+        let mut current = LauncherSearchResults::default();
+        current.replace(query.to_owned(), composed, ResolvedQueryResultsLayout::default(), 2);
+        let row = current.resolve_result(current.generation, 0, query)
+            .expect("the exact current generation and query resolve");
+        assert_eq!(row.origin, LauncherResultOrigin::Provider("dropcalc".into()));
+        let scalar = calculator_search::classify_dropcalc(
+            "dropcalc", query, &row.action, Some(&enabled), Some(&capabilities),
+        ).expect("the composed row remains the exact stock DropCalc result");
+        assert_eq!(scalar, calculator_search::ScalarResult {
+            result: "54.36".into(), expression: None,
+        });
+
+        for source in [ActivationSource::Enter, ActivationSource::Click] {
+            let explicit = calculator_search::explicit_dropcalc_copy(
+                "dropcalc", query, &row.action, source, Some(&enabled), Some(&capabilities),
+            ).expect("only explicit Search activation admits the numeric copy");
+            assert_eq!(explicit, scalar);
+            let invocation = parse_command(row.action.clone(), None, source)
+                .expect("the stock calc payload uses the existing typed command parser");
+            assert_eq!(invocation.source, source);
+            assert_eq!(invocation.original_action, row.action);
+            assert!(matches!(invocation.command,
+                Command::Calculator(CalculatorCommand::CopyResult { result, expression: None })
+                    if result == "54.36"));
+        }
+        for source in [ActivationSource::Dashboard, ActivationSource::Gesture] {
+            assert!(calculator_search::explicit_dropcalc_copy(
+                "dropcalc", query, &row.action, source, Some(&enabled), Some(&capabilities),
+            ).is_none());
+        }
+
+        assert!(current.resolve_result(current.generation, 0, "drop 0.5 3").is_none());
+        let mut stale = row.action.clone();
+        stale.label.push_str(" stale");
+        assert!(!provider_action_is_publishable(
+            &catalog.providers, "dropcalc", query, &stale, Some(&enabled), Some(&capabilities),
+        ));
+        assert!(!provider_action_is_publishable(
+            &catalog.providers, "calculator", query, &row.action, Some(&enabled), Some(&capabilities),
+        ));
+        assert!(!provider_action_is_publishable(
+            &catalog.providers, "dropcalc", query, &row.action, Some(&HashSet::new()), Some(&capabilities),
+        ));
+        let no_search = HashMap::from([("dropcalc".to_owned(), Vec::new())]);
+        assert!(!provider_action_is_publishable(
+            &catalog.providers, "dropcalc", query, &row.action, Some(&enabled), Some(&no_search),
+        ));
     }
 
     #[test]

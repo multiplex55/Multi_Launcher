@@ -764,6 +764,7 @@ pub(super) struct InstalledLauncherProviders {
     #[cfg(windows)]
     file_lock: multi_launcher::plugins::file_lock::FileLockPlugin,
     calculator: CalculatorMetadata,
+    dropcalc: multi_launcher::plugins::dropcalc::DropCalcPlugin,
     #[cfg(windows)]
     windows: WindowsMetadata,
     date_arithmetic: multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin,
@@ -1008,6 +1009,7 @@ impl InstalledLauncherProviders {
             #[cfg(windows)]
             file_lock: multi_launcher::plugins::file_lock::FileLockPlugin,
             calculator: CalculatorMetadata(multi_launcher::plugins_builtin::CalculatorPlugin::default()),
+            dropcalc: multi_launcher::plugins::dropcalc::DropCalcPlugin,
             #[cfg(windows)]
             windows: WindowsMetadata,
             date_arithmetic: multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin,
@@ -1089,6 +1091,7 @@ impl InstalledLauncherProviders {
             #[cfg(windows)]
             Some(&self.file_lock as &dyn multi_launcher::plugin::Plugin),
             Some(&self.calculator as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.dropcalc as &dyn multi_launcher::plugin::Plugin),
             #[cfg(windows)]
             Some(&self.windows as &dyn multi_launcher::plugin::Plugin),
             Some(&self.date_arithmetic as &dyn multi_launcher::plugin::Plugin),

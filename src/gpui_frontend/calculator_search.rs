@@ -1,8 +1,8 @@
-//! Calculator worker admission, history recording and checked row activation.
+//! Calculator search admission, history recording, and checked numeric-copy activation.
 use super::RootWindow;
 use gpui_kit::Context;
 use multi_launcher::actions::Action;
-use multi_launcher::commands::{CalculatorCommand, Command, parse_action};
+use multi_launcher::commands::{ActivationSource, CalculatorCommand, Command, parse_action};
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::calc_history::{CALC_HISTORY_FILE, MAX_ENTRIES, append_entry};
 use multi_launcher::plugins_builtin::CalculatorPlugin;
@@ -290,10 +290,62 @@ pub(super) fn classify(name: &str, query: &str, action: &Action) -> Option<Scala
     Some(ScalarResult { result, expression })
 }
 
+/// Recheck a DropCalc row against the stock provider before admitting its
+/// numeric `calc:` payload to the checked clipboard route.
+pub(super) fn classify_dropcalc(
+    name: &str,
+    query: &str,
+    action: &Action,
+    enabled: Option<&std::collections::HashSet<String>>,
+    caps: Option<&std::collections::HashMap<String, Vec<String>>>,
+) -> Option<ScalarResult> {
+    if name != "dropcalc" || action.desc != "DropCalc" || action.args.is_some() {
+        return None;
+    }
+    let provider = multi_launcher::plugins::dropcalc::DropCalcPlugin;
+    if !super::search_providers::search_routed(
+        [&provider as &dyn Plugin], query, enabled, caps,
+    )
+    .iter()
+    .any(|(provider, candidate)| provider == "dropcalc" && candidate == action)
+    {
+        return None;
+    }
+    let Command::Calculator(CalculatorCommand::CopyResult {
+        result,
+        expression: None,
+    }) = parse_action(action).ok()?
+    else {
+        return None;
+    };
+    if !result.parse::<f64>().ok()?.is_finite() {
+        return None;
+    }
+    Some(ScalarResult {
+        result,
+        expression: None,
+    })
+}
+
+pub(super) fn explicit_dropcalc_copy(
+    name: &str,
+    query: &str,
+    action: &Action,
+    source: ActivationSource,
+    enabled: Option<&std::collections::HashSet<String>>,
+    caps: Option<&std::collections::HashMap<String, Vec<String>>>,
+) -> Option<ScalarResult> {
+    if !matches!(source, ActivationSource::Enter | ActivationSource::Click) {
+        return None;
+    }
+    classify_dropcalc(name, query, action, enabled, caps)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{classify, scalar_expression};
+    use super::{classify, classify_dropcalc, explicit_dropcalc_copy, scalar_expression};
     use multi_launcher::actions::Action;
+    use multi_launcher::commands::ActivationSource;
 
     #[test]
     fn save_on_enter_stock_search_publishes_exact_expression_without_copy() {
@@ -408,6 +460,70 @@ mod tests {
         assert!(scalar_expression("= history").is_none());
         assert!(scalar_expression("= list").is_none());
         assert!(scalar_expression("= ").is_none());
+    }
+
+    #[test]
+    fn dropcalc_requires_exact_stock_numeric_row_and_search_admission() {
+        use multi_launcher::{
+            commands::{CalculatorCommand, Command, parse_action},
+            plugin::Plugin,
+            plugins::dropcalc::DropCalcPlugin,
+        };
+        use std::collections::{HashMap, HashSet};
+
+        let plugin = DropCalcPlugin;
+        let enabled = HashSet::from(["dropcalc".to_owned()]);
+        let caps = HashMap::from([("dropcalc".to_owned(), vec!["search".to_owned()])]);
+        for (query, expected) in [
+            ("drop 1/128 100", "54.36"),
+            ("drop 0.5 3", "87.50"),
+        ] {
+            let rows = plugin.search(query);
+            assert_eq!(rows.len(), 1);
+            let action = &rows[0];
+            let scalar = classify_dropcalc(
+                "dropcalc", query, action, Some(&enabled), Some(&caps),
+            ).expect("the exact stock result is eligible for explicit copy");
+            assert_eq!(scalar.result, expected);
+            assert_eq!(scalar.expression, None);
+            assert!(matches!(parse_action(action), Ok(Command::Calculator(
+                CalculatorCommand::CopyResult { result, expression: None }
+            )) if result == expected));
+        }
+
+        assert!(plugin.search("drop 1/0 3").is_empty());
+        assert!(classify_dropcalc(
+            "dropcalc", "drop 1/0 3", &Action {
+                label: "100.00% chance after 3 tries".into(),
+                desc: "DropCalc".into(), action: "calc:100.00".into(), args: None,
+            }, Some(&enabled), Some(&caps),
+        ).is_none());
+
+        let query = "drop 1/128 100";
+        let row = plugin.search(query).remove(0);
+        assert!(classify_dropcalc("calculator", query, &row, Some(&enabled), Some(&caps)).is_none());
+        assert!(classify_dropcalc("dropcalc", "drop 0.5 3", &row, Some(&enabled), Some(&caps)).is_none());
+        let mut stale = row.clone();
+        stale.action = "calc:999".into();
+        assert!(classify_dropcalc("dropcalc", query, &stale, Some(&enabled), Some(&caps)).is_none());
+        let non_finite = plugin.search("drop NaN 3").remove(0);
+        assert!(classify_dropcalc(
+            "dropcalc", "drop NaN 3", &non_finite, Some(&enabled), Some(&caps),
+        ).is_none());
+        assert!(classify_dropcalc("dropcalc", query, &row, Some(&HashSet::new()), Some(&caps)).is_none());
+        let no_search = HashMap::from([("dropcalc".to_owned(), Vec::new())]);
+        assert!(classify_dropcalc("dropcalc", query, &row, Some(&enabled), Some(&no_search)).is_none());
+
+        for source in [ActivationSource::Enter, ActivationSource::Click] {
+            assert!(explicit_dropcalc_copy(
+                "dropcalc", query, &row, source, Some(&enabled), Some(&caps),
+            ).is_some());
+        }
+        for source in [ActivationSource::Dashboard, ActivationSource::Gesture] {
+            assert!(explicit_dropcalc_copy(
+                "dropcalc", query, &row, source, Some(&enabled), Some(&caps),
+            ).is_none());
+        }
     }
 
     #[test]

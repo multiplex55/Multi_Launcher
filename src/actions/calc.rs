@@ -95,4 +95,20 @@ mod scalar_tests {
         );
         assert!(calls.borrow().is_empty());
     }
+
+    #[test]
+    fn dropcalc_copy_uses_exact_numeric_payload_without_calculator_history() {
+        let calls = RefCell::new(Vec::new());
+        copy_result_with(
+            "54.36",
+            None,
+            |_, _| panic!("DropCalc results do not append Calculator expression history"),
+            |result| {
+                calls.borrow_mut().push(format!("copy:{result}"));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*calls.borrow(), ["copy:54.36"]);
+    }
 }

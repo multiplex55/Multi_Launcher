@@ -4179,3 +4179,7 @@ Astra Medium delivered the checked child lifecycle and shared retained preview. 
 ## P3.05 retained Convert Panel
 
 Shared physical and Base conversion passed 25 library cases. Checked GPUI Search, display preferences and menu delivery passed five launcher cases. Paired Windows confirmed the corrected unit menus, conversion outputs, error recovery and retained warm reopen. Continue G16 DropCalc probability Search. Data & Recovery belongs to G06 and its registered provider has no conversion command. [Validation](VALIDATION_LOG.md#p305-attached-convert-panel-with-shared-physical-and-base-draft) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.05 checked DropCalc probability Search
+
+The stock probability provider now publishes exact GPUI Search rows and admits explicit checked numeric Copy without Calculator expression history. Two library and three launcher cases passed, with paired Windows passive Search. Continue G16 P3.06 Date & Time Studio Between through the prepared retained body and exact typed attached host. [Validation](VALIDATION_LOG.md#p305-checked-dropcalc-probability-search) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
