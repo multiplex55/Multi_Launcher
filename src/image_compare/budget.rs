@@ -19,7 +19,7 @@ pub(crate) struct ImageBudgetSnapshot {
 
 /// A charge follows the allocation it protects. Cloning an Arc-backed input
 /// does not clone this lease; independent retained uploads reserve their own.
-pub(crate) struct ImageBudgetLease {
+pub struct ImageBudgetLease {
     budget: Arc<BudgetState>,
     bytes: usize,
 }
@@ -115,7 +115,7 @@ impl Drop for ImageBudgetLease {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BudgetExceeded {
+pub struct BudgetExceeded {
     pub(crate) requested_bytes: usize,
     pub(crate) used_bytes: usize,
     pub(crate) limit_bytes: usize,

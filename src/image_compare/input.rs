@@ -13,7 +13,7 @@ pub(crate) const MAX_IMAGE_PIXELS: usize = 16_777_216;
 pub(crate) const MAX_ENCODED_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Picker extensions admitted by the bounded decoder path. Content sniffing
 /// remains authoritative when files are loaded.
-pub(crate) const SUPPORTED_IMAGE_FILE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif"];
+pub const SUPPORTED_IMAGE_FILE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif"];
 // Codec constructors may retain/copy metadata from the bounded encoded input.
 // Reserve its full ceiling before construction; the pixel term covers decoded
 // and converted surfaces while the codec is active. Decoder-side max_alloc is
@@ -116,7 +116,7 @@ pub(crate) fn inspect_local_png_jpeg(
 static NEXT_IMAGE_INPUT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ImageSide {
+pub enum ImageSide {
     A,
     B,
 }
@@ -154,7 +154,7 @@ impl ImageInputSource {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ImageInputId(u64);
+pub struct ImageInputId(u64);
 
 impl ImageInputId {
     pub(crate) const fn get(self) -> u64 {
@@ -174,18 +174,18 @@ struct ImageInputData {
 
 /// Immutable decoded pixels shared by snapshots and comparison jobs.
 #[derive(Clone)]
-pub(crate) struct ImageInput(Arc<ImageInputData>);
+pub struct ImageInput(Arc<ImageInputData>);
 
 impl ImageInput {
-    pub(crate) fn id(&self) -> ImageInputId {
+    pub fn id(&self) -> ImageInputId {
         self.0.id
     }
 
-    pub(crate) fn revision(&self) -> u64 {
+    pub fn revision(&self) -> u64 {
         self.0.revision
     }
 
-    pub(crate) fn dimensions(&self) -> (u32, u32) {
+    pub fn dimensions(&self) -> (u32, u32) {
         (self.0.width, self.0.height)
     }
 
@@ -193,7 +193,11 @@ impl ImageInput {
         &self.0.source
     }
 
-    pub(crate) fn pixels(&self) -> &[u8] {
+    pub fn display_name(&self) -> &str {
+        self.source().display_name()
+    }
+
+    pub fn pixels(&self) -> &[u8] {
         &self.0.pixels
     }
 

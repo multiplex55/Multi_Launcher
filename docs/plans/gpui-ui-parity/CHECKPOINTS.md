@@ -4207,3 +4207,7 @@ The focused filename path was addressable by keyboard and exact High-correction 
 ## P3.08 G19-C2 checked Window GIF recording
 
 The exact owned Window acquisition, independent Stop, active Discard and GPUI continuation after setup Close passed native replay. Eleven launcher tests and the earlier six shared cases preserve generation, retirement and capture boundaries. Screen Recorder reaches Stage 2 for the scoped Window GIF workflow. Continue P3.09 G18 Image Comparison on the shared bounded file session. Stock loaded both owned PNG fixtures and produced the exact difference counts. [Validation](VALIDATION_LOG.md#p308-g19-c2-checked-window-gif-recording-and-retirement) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.09 G18 shared file-only Image Comparison session
+
+The file-only shared interface passed review and seven focused shared tests. The GPUI A/B/Difference presenter, chooser receipt and renderer retirement are a separate integration checkpoint. [Validation](VALIDATION_LOG.md#p309-g18-shared-file-only-image-comparison-session) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

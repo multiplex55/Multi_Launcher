@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ImageLoadStatus {
+pub enum ImageLoadStatus {
     Empty,
     Loading { revision: u64 },
     Ready { revision: u64 },
@@ -20,7 +20,7 @@ pub(crate) enum ImageLoadStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ImageSessionError {
+pub enum ImageSessionError {
     Closed,
     RetiringWorker,
     RevisionExhausted,
@@ -47,7 +47,7 @@ impl std::fmt::Display for ImageSessionError {
 
 impl std::error::Error for ImageSessionError {}
 
-pub(crate) struct ImageCompareSnapshot {
+pub struct ImageCompareSnapshot {
     pub(crate) input_a: Option<ImageInput>,
     pub(crate) input_b: Option<ImageInput>,
     pub(crate) comparison: Option<ImageComparison>,
@@ -58,14 +58,28 @@ pub(crate) struct ImageCompareSnapshot {
 }
 
 impl ImageCompareSnapshot {
-    pub(crate) fn input(&self, side: ImageSide) -> Option<&ImageInput> {
+    /// The last accepted pair remains available during a pending or failed replacement.
+    pub fn comparison(&self) -> Option<&ImageComparison> {
+        self.comparison.as_ref()
+    }
+
+    /// Latest request revisions for A and B, which may differ from the accepted inputs.
+    pub fn revisions(&self) -> [u64; 2] {
+        self.revisions
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn input(&self, side: ImageSide) -> Option<&ImageInput> {
         match side {
             ImageSide::A => self.input_a.as_ref(),
             ImageSide::B => self.input_b.as_ref(),
         }
     }
 
-    pub(crate) fn status(&self, side: ImageSide) -> &ImageLoadStatus {
+    pub fn status(&self, side: ImageSide) -> &ImageLoadStatus {
         match side {
             ImageSide::A => &self.status_a,
             ImageSide::B => &self.status_b,
@@ -196,7 +210,7 @@ impl ImageInputBackend for PlatformImageInputBackend {
 /// A newer request replaces only that side's queued request and cancels an
 /// active load for the same side; the accepted pair remains available until a
 /// replacement and its matching mask are both ready.
-pub(crate) struct ImageCompareSession {
+pub struct ImageCompareSession {
     budget: ImageCompareBudget,
     shared: Arc<SessionShared>,
     backend: Arc<dyn ImageInputBackend>,
@@ -221,7 +235,7 @@ impl ImageCompareSession {
         )
     }
 
-    pub(crate) fn with_wake(wake: Arc<dyn Fn() + Send + Sync + 'static>) -> Self {
+    pub fn with_wake(wake: Arc<dyn Fn() + Send + Sync + 'static>) -> Self {
         Self::with_budget_and_wake(
             ImageCompareBudget::default(),
             Arc::new(PlatformImageInputBackend),
@@ -249,11 +263,7 @@ impl ImageCompareSession {
         }
     }
 
-    pub(crate) fn replace_file(
-        &self,
-        side: ImageSide,
-        path: PathBuf,
-    ) -> Result<u64, ImageSessionError> {
+    pub fn replace_file(&self, side: ImageSide, path: PathBuf) -> Result<u64, ImageSessionError> {
         self.submit(side, LoadSource::File(path))
     }
 
@@ -355,7 +365,7 @@ impl ImageCompareSession {
     /// dropped all processing-local buffers. The budget and revision namespace
     /// remain attached to this owner, so a closed session cannot be replaced
     /// with a fresh allowance while old snapshots or uploads remain retained.
-    pub(crate) fn reopen(&self) -> Result<(), ImageSessionError> {
+    pub fn reopen(&self) -> Result<(), ImageSessionError> {
         let worker = self.worker.lock().unwrap();
         let mut retired_worker = self.retired_worker.lock().unwrap();
         if let Some(retired) = retired_worker.as_ref() {
@@ -415,7 +425,7 @@ impl ImageCompareSession {
         Ok(cancelled)
     }
 
-    pub(crate) fn snapshot(&self) -> ImageCompareSnapshot {
+    pub fn snapshot(&self) -> ImageCompareSnapshot {
         let state = self.shared.state.lock().unwrap();
         ImageCompareSnapshot {
             input_a: state.accepted[0].clone(),
@@ -432,7 +442,7 @@ impl ImageCompareSession {
         self.budget.snapshot()
     }
 
-    pub(crate) fn reserve_retained_representation(
+    pub fn reserve_retained_representation(
         &self,
         bytes: usize,
     ) -> Result<ImageBudgetLease, super::budget::BudgetExceeded> {
@@ -444,7 +454,7 @@ impl ImageCompareSession {
         state.active.is_some() || state.pending.iter().any(Option::is_some)
     }
 
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         // Linearize close with ensure_worker/reopen under the worker slot.
         // submit releases the state lock before it needs this slot, so this
         // worker -> state order has no reverse nested acquisition.

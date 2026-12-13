@@ -3446,3 +3446,9 @@ Astra Medium prepared the isolated run owner and integrated the checked positive
 Locked launcher Nextest `dcda8516-b0be-4ceb-b4da-e37f7f03f95a` passed eleven selected cases in 5.381 seconds after a 1m 10s build. Cases included exact current Search, chooser settlement, generation checks, hidden root/quit permit, fake Stop after retirement, countdown Escape without acquisition and covered capture guard checks. Production link took 1m 37s.
 
 Paired Windows on artifact `65F4382BFEC3D5BADD33649381BB66E4D46DB00AA01CCCE4A0EE1E3AC87048EC` selected the exact owned synthetic Window, invoked the independent controller, saved via Stop and discarded an active run. The two 466 × 313 GIFs had identical first decoded frames. Discard left no destination or staging, and the previous stopped outputs persisted. An extra GPUI run continued after closing setup and saved on controller Stop. Native launcher hiding was not established. Additional native recording modes, keyboard, Search Stop and lifecycle criteria remain open. [Paired evidence](evidence/visual/screen-recorder/README.md#paired-windows-window-gif-stop-and-discard)
+
+## P3.09 G18 shared file-only Image Comparison session
+
+Astra Medium exposed the existing bounded session, immutable file pixels and exact classifications, stable input identity and scoped representation leases for GPUI. The canonical worker, decoder, clipboard internals and test injection remain in the shared implementation. Sol Low reviewed the visibility boundaries and found no blocker.
+
+Locked library Nextest `e6dcf3af-8dbf-4a4a-a8bf-0573c9d958f9` passed all seven selected cases in 1.492 seconds after a 13m 10s build. Cases included the typed command and stock provider, exact invisible RGB comparisons, crossed extents, retention on failed replacement, upload budget pressure and worker reaping. GPUI presentation and native replay follow separately. [Stock two-image reference](evidence/visual/image-comparison/README.md)

@@ -10,17 +10,15 @@ mod compare;
 mod input;
 mod session;
 
-pub(crate) use budget::{
-    BudgetExceeded, ImageBudgetLease, ImageBudgetSnapshot, ImageCompareBudget,
-};
-pub(crate) use compare::{DifferenceClass, ImageComparison};
+pub use budget::{BudgetExceeded, ImageBudgetLease};
+pub(crate) use budget::{ImageBudgetSnapshot, ImageCompareBudget};
+pub use compare::{DifferenceClass, ImageComparison};
 pub(crate) use input::{
-    DecodedLocalRaster, ImageInput, ImageInputId, ImageInputSource, ImageSide, MAX_IMAGE_PIXELS,
-    SUPPORTED_IMAGE_FILE_EXTENSIONS, decode_local_png_jpeg, inspect_local_png_jpeg,
+    DecodedLocalRaster, ImageInputSource, MAX_IMAGE_PIXELS, decode_local_png_jpeg,
+    inspect_local_png_jpeg,
 };
-pub(crate) use session::{
-    ImageCompareSession, ImageCompareSnapshot, ImageLoadStatus, ImageSessionError,
-};
+pub use input::{ImageInput, ImageInputId, ImageSide, SUPPORTED_IMAGE_FILE_EXTENSIONS};
+pub use session::{ImageCompareSession, ImageCompareSnapshot, ImageLoadStatus, ImageSessionError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ImageCompareError {

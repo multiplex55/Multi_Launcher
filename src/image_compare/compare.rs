@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DifferenceClass {
+pub enum DifferenceClass {
     Equal = 0,
     Changed = 1,
     AOnly = 2,
@@ -26,22 +26,22 @@ struct ComparisonData {
 /// Pair-bound exact comparison output. Cloning this handle does not copy its
 /// mask or release its accounted storage.
 #[derive(Clone)]
-pub(crate) struct ImageComparison(Arc<ComparisonData>);
+pub struct ImageComparison(Arc<ComparisonData>);
 
 impl ImageComparison {
-    pub(crate) fn dimensions(&self) -> (u32, u32) {
+    pub fn dimensions(&self) -> (u32, u32) {
         (self.0.width, self.0.height)
     }
 
-    pub(crate) fn input_ids(&self) -> (super::input::ImageInputId, super::input::ImageInputId) {
+    pub fn input_ids(&self) -> (super::input::ImageInputId, super::input::ImageInputId) {
         self.0.input_ids
     }
 
-    pub(crate) fn input_revisions(&self) -> (u64, u64) {
+    pub fn input_revisions(&self) -> (u64, u64) {
         self.0.input_revisions
     }
 
-    pub(crate) fn classes(&self) -> &[DifferenceClass] {
+    pub fn classes(&self) -> &[DifferenceClass] {
         &self.0.classes
     }
 
