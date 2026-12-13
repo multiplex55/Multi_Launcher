@@ -615,10 +615,9 @@ struct TableWorker {
 }
 
 impl TableWorker {
-    fn new(ctx: &egui::Context) -> Result<Self, String> {
+    fn new(wake_frontend: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
         let shared = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
         let worker_state = Arc::clone(&shared);
-        let repaint = ctx.clone();
         #[cfg(test)]
         let test_job_counts = Arc::new(TableTestJobCounters::default());
         #[cfg(test)]
@@ -671,7 +670,7 @@ impl TableWorker {
                     }
                     let key = job.key;
                     let progress_state = Arc::clone(&worker_state);
-                    let progress_repaint = repaint.clone();
+                    let progress_wake = Arc::clone(&wake_frontend);
                     let completion = job.run(move |progress| {
                         let (lock, wake) = &*progress_state;
                         let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
@@ -683,7 +682,7 @@ impl TableWorker {
                         }
                         state.scan_progress = Some((key, progress));
                         drop(state);
-                        progress_repaint.request_repaint();
+                        progress_wake();
                         wake.notify_one();
                     });
                     let (lock, wake) = &*worker_state;
@@ -697,7 +696,7 @@ impl TableWorker {
                     if publish {
                         state.completed = Some(completion);
                         drop(state);
-                        repaint.request_repaint();
+                        wake_frontend();
                     } else {
                         state.scan_progress = None;
                         drop(state);
@@ -1106,11 +1105,23 @@ impl TableUtilitySession {
     }
 
     pub fn open(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let ctx = ctx.clone();
+        self.open_with_wake(Arc::new(move || ctx.request_repaint()))
+    }
+
+    /// The first open installs a worker-thread callback until shutdown. Closing
+    /// and reopening retain that worker and ignore replacement callbacks.
+    /// Signal a stable session owner without blocking, even across host changes.
+    /// Notifications may coalesce. Call `poll` on the owner to accept results.
+    pub fn open_with_wake(
+        &mut self,
+        wake_frontend: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), String> {
         if self.open {
             return Ok(());
         }
         if self.worker.is_none() {
-            self.worker = Some(TableWorker::new(ctx)?);
+            self.worker = Some(TableWorker::new(wake_frontend)?);
         }
         self.lifetime = TableSessionLifetime(self.lifetime.0.wrapping_add(1));
         self.open = true;
@@ -4235,6 +4246,37 @@ mod tests {
         session.request_parse();
         let accepted = ready_snapshot(&mut session);
         assert_eq!(accepted.document.unwrap().rows().len(), 1);
+        session.shutdown();
+    }
+
+    #[test]
+    fn table_session_retains_worker_wake_across_reopen() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut session = TableUtilitySession::new();
+        session
+            .open_with_wake(Arc::new(move || {
+                let _ = sender.try_send(());
+            }))
+            .expect("start session worker");
+        session.close();
+        session.open_with_wake(Arc::new(|| {})).expect("reopen");
+        session
+            .paste_source("value\nlatest".to_owned())
+            .expect("queue source after reopen");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("retained worker must wake the owner for each published result");
+            session.poll();
+            let snapshot = session.snapshot();
+            if matches!(snapshot.projection_state, TableProjectionState::Ready(_)) {
+                assert!(matches!(snapshot.parse_state, TableParseState::Ready(_)));
+                assert_eq!(snapshot.source.as_ref(), "value\nlatest");
+                break;
+            }
+        }
         session.shutdown();
     }
 
