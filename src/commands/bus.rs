@@ -434,6 +434,28 @@ impl CommandBus {
         handle_checked_headless_effect(preferences, &invocation, effect)
     }
 
+    /// Settle only the exact checked browser row. Never re-dispatch through
+    /// the legacy desktop-wide tab command.
+    pub fn complete_checked_browser_switch(
+        &self,
+        receipt: &crate::plugins::browser_tabs::BrowserTabReceipt,
+        action: &Action,
+        source: ActivationSource,
+        effect: anyhow::Result<()>,
+        preferences: LauncherRunPreferences,
+    ) -> Result<CommandOutcome, CommandError> {
+        if receipt.action() != *action || !matches!(source, ActivationSource::Enter | ActivationSource::Click) {
+            return Err(CommandError::new("launcher", "Invalid checked browser tab"));
+        }
+        let Ok(command @ Command::BrowserTab(super::BrowserTabCommand::Switch(_))) = super::parse_action(action) else {
+            return Err(CommandError::new("launcher", "Invalid browser tab identity"));
+        };
+        let invocation = CommandInvocation {
+            command, original_action: action.clone(), query_override: None, source,
+        };
+        handle_checked_headless_effect(preferences, &invocation, effect)
+    }
+
     /// Apply the normal launcher outcome to a checked window-switch effect.
     pub fn complete_checked_window_switch(
         &self,

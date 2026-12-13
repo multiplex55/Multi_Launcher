@@ -16,6 +16,7 @@ mod history_search;
 mod missing_search;
 mod history_clear;
 mod recycle_clean;
+mod browser_tabs;
 mod note_remove;
 mod unused_note_assets;
 mod note_templates;
@@ -2025,6 +2026,8 @@ fn provider_action_is_publishable(
 ) -> bool {
     if provider == "link" {
         providers.link.current_row(query, action, enabled_plugins, enabled_capabilities).is_some()
+    } else if provider == "browser_tabs" {
+        providers.browser_tabs.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "recycle" {
         recycle_clean::current_provider(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "pinboard" {
@@ -10377,6 +10380,7 @@ impl RootWindow {
             session.set_algorithm(snapshot.drafts.hash.algorithm);
         }
         self.root_visibility.deactivate();
+        self.search_catalog.providers.browser_tabs.retire();
         if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
@@ -11643,6 +11647,7 @@ impl RootWindow {
         self.launcher_search_error = None;
         self.query_history.synchronize(&query);
         self.search_completion.apply_change(&self.search_catalog, &query);
+        self.admit_browser_query(&query, cx);
         let terminal = self.refresh_launcher_results(query, cx);
         cx.notify();
         terminal
@@ -11671,6 +11676,13 @@ impl RootWindow {
 
     fn refresh_launcher_results_inner(&mut self, query: String, scroll_to_search: bool, preserve_entered_omni: bool, cx: &mut Context<Self>) -> bool {
         self.external_launch.retire_timer_before_effect();
+        if self.search_catalog.providers.browser_tabs.needs_resume(&query) {
+            self.admit_browser_query(&query, cx);
+        }
+        {
+            let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+            self.search_catalog.providers.browser_tabs.project(&query, effective.as_deref(), self.enabled_capabilities.as_ref());
+        }
         if self.launcher_results.query != query {
             if let Some(view) = &self.multi_manager_view { view.update(cx, |view, _| view.revoke_restore()); }
             self.note_open_epoch.fetch_add(1, Ordering::AcqRel);
@@ -13367,6 +13379,10 @@ impl RootWindow {
             return;
         }
         let search_command_epoch = self.claim_search_command_epoch();
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "browser_tabs") {
+            self.start_browser_tab(generation, index, query, result.action, source, origin, window, cx);
+            return;
+        }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "recycle") {
             self.start_recycle_clean(generation, index, query, result.action, source, origin, window, cx);
             return;
@@ -16874,6 +16890,7 @@ impl RootWindow {
         self.gesture_wake.close();
         if let Some(owner) = &self.gesture_owner { owner.fence(); }
         self.root_visibility.deactivate();
+        self.search_catalog.providers.browser_tabs.retire();
         let mut retiring_calculation_pad = std::mem::take(&mut self.calculation_pad_retiring_windows);
         if let Some(receipt) = self
             .calculation_pad_native_host
@@ -21099,6 +21116,7 @@ pub(crate) fn run_foundation_window(
     let mut launcher_search_catalog =
         LauncherSearchCatalog::new(search_startup, enabled_plugins.as_ref());
     launcher_search_catalog.providers.install_legacy_macro_source(&app_data_root.path().join(multi_launcher::plugins::macros::MACROS_FILE));
+    launcher_search_catalog.providers.browser_tabs.configure(startup_settings.plugin_settings.get("browser_tabs"));
     launcher_search_catalog.providers.mkmacro.configure(startup_settings.plugin_settings.get("mkmacro"));
     if let Some(settings) = startup_settings.plugin_settings.get("stopwatch") {
         multi_launcher::plugin::Plugin::apply_settings(
@@ -21340,6 +21358,7 @@ pub(crate) fn run_foundation_window(
             let mut pin_shutdown = None;
             if let Some(root) = root_for_quit_callback.borrow().clone() {
                 let _ = root.update(app, |root, cx| {
+                    root.search_catalog.providers.browser_tabs.retire();
                     pad_recovery = root.calculation_pad_view.as_ref().map(|view| view.read(cx).recovery_shutdown_drain());
                     screen_draw_shutdown = root.screen_draw_host.shutdown_capture();
                     pin_shutdown = root.shutdown_pin_capture(cx);
@@ -22184,6 +22203,7 @@ pub(crate) fn run_foundation_window(
                     } else {
                         root.invalidate_dashboard_actions();
                         root.recycle_clean.retire();
+                        root.search_catalog.providers.browser_tabs.revoke_review();
                         root.external_launch.retire_on_os_deactivation();
                         root.external_launch.retire_omni_before_effect();
                         root.app_editor.revoke_picker_prelaunch();
@@ -22258,6 +22278,7 @@ pub(crate) fn run_foundation_window(
                             root.retire_json_workspace(cx);
                             if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
                             root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
+                            root.search_catalog.providers.browser_tabs.retire();
                             root.note_open_epoch.fetch_add(1, Ordering::AcqRel);
                             root.omni_search.retire(); root.search_catalog.providers.omni.install(None);
                             root.indexed_applications.retire();
@@ -22294,6 +22315,7 @@ pub(crate) fn run_foundation_window(
                             root.retire_json_workspace(cx);
                             if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
                             root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
+                            root.search_catalog.providers.browser_tabs.retire();
                             root.note_open_epoch.fetch_add(1, Ordering::AcqRel);
                             root.omni_search.retire(); root.search_catalog.providers.omni.install(None);
                             root.indexed_applications.retire();
@@ -23809,6 +23831,7 @@ pub(crate) fn run_foundation_window(
                                     root.retire_search_jump_mode();
                                     root.cancel_docked_hash_preview();
                                     root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
+                                    root.search_catalog.providers.browser_tabs.retire();
                                     if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.park_attached_preview_actions(cx)); }
                                 },
                             );
@@ -23816,6 +23839,7 @@ pub(crate) fn run_foundation_window(
                             let _ = root_view.update(&mut *cx, |root, cx| {
                                 root.window_search.retire();
                                 root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
+                                root.search_catalog.providers.browser_tabs.retire();
                                 if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.park_attached_preview_actions(cx)); }
                             });
                         }
@@ -24180,6 +24204,15 @@ pub(crate) fn run_foundation_window(
                         }
                     }
                     if desired_visible && turn.current() && !turn.pending() && visibility.is_current(revision, true) {
+                        if !was_visible && root_activation_accepted && !restart_admission_for_hotkey.is_fenced() {
+                            let _ = root_view.update(&mut *cx, |root, cx| {
+                                let query = root.query.read(cx).value().to_string();
+                                if root.search_catalog.providers.browser_tabs.needs_resume(&query) {
+                                    root.refresh_launcher_results_with_viewport(query, false, cx);
+                                    cx.notify();
+                                }
+                            });
+                        }
                         if root_activation_accepted && show_request_is_current && !was_visible
                             && foreground == foreground_before_transition && return_target == foreground
                             && current_foreground_identity() == Some(native_window.identity)
@@ -24555,6 +24588,54 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn browser_tabs_stock_controls_compose_only_for_the_current_enabled_session() {
+        use super::{LauncherResultOrigin, provider_action_is_publishable, search_providers};
+        use std::collections::{HashMap, HashSet};
+        let enabled = HashSet::from(["browser_tabs".to_owned()]);
+        let denied = HashMap::from([("browser_tabs".to_owned(), Vec::new())]);
+        let mut catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        let metadata = catalog.providers.command_help_providers();
+        let browser = metadata.iter().find(|provider| provider.name == "browser_tabs").unwrap();
+        assert_eq!(browser.capabilities, ["search"]);
+        assert_eq!(browser.commands.len(), 1);
+        assert_eq!(browser.commands[0].action, "query:tab ");
+        assert_eq!(catalog.providers.cached_commands(Some(&enabled)), browser.commands);
+        assert!(catalog.providers.cached_commands(Some(&HashSet::new())).is_empty());
+        let signal = catalog.providers.browser_tabs.admit("tab clear", Some(&enabled), None).unwrap();
+        for (query, command) in [("tab clear", "tab:clear"), ("TAB cache", "tab:cache")] {
+            catalog.providers.browser_tabs.project(query, Some(&enabled), None);
+            let rows = search_providers::search_routed(catalog.providers.plugins(), query, Some(&enabled), None);
+            assert_eq!(rows.len(), 1);
+            let (name, action) = &rows[0];
+            assert_eq!(name, "browser_tabs");
+            assert_eq!(action.action, command);
+            assert!(provider_action_is_publishable(&catalog.providers, name, query, action, Some(&enabled), None));
+            assert!(!provider_action_is_publishable(&catalog.providers, name, query, action, Some(&enabled), Some(&denied)));
+            assert!(!provider_action_is_publishable(&catalog.providers, "history", query, action, Some(&enabled), None));
+            let mut forged = action.clone();
+            forged.action = "tab:switch:1_2".to_owned();
+            assert!(!provider_action_is_publishable(&catalog.providers, name, query, &forged, Some(&enabled), None));
+            let composed = catalog.compose(query, rows, false);
+            assert_eq!(composed.len(), 1);
+            assert_eq!(composed[0].origin, LauncherResultOrigin::Provider("browser_tabs".into()));
+            assert_eq!(composed[0].action.action, command);
+        }
+        // Passive readback cannot turn a forged raw wire command into a live
+        // native row. This deliberately avoids starting browser discovery.
+        catalog.providers.browser_tabs.project("tab docs", Some(&enabled), None);
+        let raw_switch = multi_launcher::actions::Action {
+            label: "Switch to Docs".into(), desc: "Browser Tab".into(),
+            action: "tab:switch:1_2".into(), args: None,
+        };
+        assert!(!provider_action_is_publishable(&catalog.providers, "browser_tabs", "tab docs", &raw_switch, Some(&enabled), None));
+        assert!(!super::is_supported_launcher_search_action(&raw_switch));
+        assert!(search_providers::search_routed(catalog.providers.plugins(), "tab docs", Some(&enabled), None).is_empty());
+        catalog.providers.browser_tabs.project("tab cache", Some(&enabled), Some(&denied));
+        assert!(signal.state.lock().unwrap().closed);
+        assert!(search_providers::search_routed(catalog.providers.plugins(), "tab cache", Some(&enabled), None).is_empty());
     }
 
     #[test]

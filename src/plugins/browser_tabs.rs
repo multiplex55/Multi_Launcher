@@ -31,8 +31,12 @@ pub struct BrowserTabsPlugin {
     last_forced_refresh: Mutex<Option<Instant>>,
 }
 
+pub use imp::{BrowserTabReceipt, SelectionError};
+
 mod imp {
+    mod checked_switch;
     use super::*;
+    pub use checked_switch::SelectionError;
     use once_cell::sync::Lazy;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +59,7 @@ mod imp {
 
     #[derive(Clone, Debug)]
     pub(super) struct TabInfo {
+        pub(super) window: Option<WindowNativeIdentity>,
         pub(super) title: String,
         pub(super) url: String,
         pub(super) runtime_id: Vec<i32>,
@@ -308,33 +313,143 @@ mod imp {
             shared.updates.cancel_ticket("browser_tabs", ticket);
         }
     }
+    fn matches_filter(tab: &TabInfo, filter: &str) -> bool {
+        !tab.runtime_id.is_empty()
+            && (filter.is_empty()
+                || tab.title.to_lowercase().contains(filter)
+                || tab.url.to_lowercase().contains(filter))
+    }
+
+    fn tab_action(tab: &TabInfo) -> Action {
+        let id = tab
+            .runtime_id
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join("_");
+        Action {
+            label: format!("Switch to {}", tab.title),
+            desc: if tab.url.is_empty() {
+                "Browser Tab".into()
+            } else {
+                tab.url.clone()
+            },
+            action: format!("tab:switch:{id}"),
+            args: None,
+        }
+    }
+
     fn materialize_actions(tabs: &[TabInfo], filter: &str) -> Vec<Action> {
         tabs.iter()
-            .filter(|tab| {
-                !tab.runtime_id.is_empty()
-                    && (filter.is_empty()
-                        || tab.title.to_lowercase().contains(filter)
-                        || tab.url.to_lowercase().contains(filter))
-            })
-            .map(|tab| {
-                let id = tab
-                    .runtime_id
-                    .iter()
-                    .map(i32::to_string)
-                    .collect::<Vec<_>>()
-                    .join("_");
-                Action {
-                    label: format!("Switch to {}", tab.title),
-                    desc: if tab.url.is_empty() {
-                        "Browser Tab".into()
-                    } else {
-                        tab.url.clone()
-                    },
-                    action: format!("tab:switch:{id}"),
-                    args: None,
-                }
-            })
+            .filter(|tab| matches_filter(tab, filter))
+            .map(tab_action)
             .collect()
+    }
+
+    /// Immutable source row. Keeping the publication alive cannot keep the
+    /// provider alive or make a superseded snapshot current again.
+    #[derive(Clone)]
+    pub struct BrowserTabReceipt {
+        owner: Weak<Shared>,
+        publication: Arc<Vec<TabInfo>>,
+        index: usize,
+        target: WindowNativeIdentity,
+    }
+
+    impl BrowserTabReceipt {
+        pub fn target(&self) -> WindowNativeIdentity {
+            self.target
+        }
+
+        pub fn action(&self) -> Action {
+            tab_action(&self.publication[self.index])
+        }
+
+        pub fn is_current(&self) -> bool {
+            self.with_current(|| true)
+        }
+
+        fn with_current(&self, claim: impl FnOnce() -> bool) -> bool {
+            let Some(shared) = self.owner.upgrade() else {
+                return false;
+            };
+            let Ok(_publication) = shared.publication.lock() else {
+                return false;
+            };
+            let current = shared.state.lock().is_ok_and(|state| {
+                !state.shutting_down && Arc::ptr_eq(&state.tabs, &self.publication)
+            });
+            current && claim()
+        }
+
+        fn handoff_after_selection(
+            &self,
+            claim: impl FnOnce() -> bool,
+            activate: impl FnOnce() -> bool,
+        ) -> bool {
+            // Commit the distinct foreground effect against the same publication.
+            // The native activation backend can re-enter is_current after release.
+            self.with_current(claim) && activate()
+        }
+
+        /// Worker-only. Both one-shot claims must be nonblocking and must not
+        /// re-enter this cache. Native handoff runs outside the publication lock.
+        pub fn select(
+            &self,
+            action: &Action,
+            claim: impl FnOnce() -> bool,
+            claim_handoff: impl FnOnce() -> bool,
+            handoff: impl FnOnce() -> bool,
+        ) -> Result<(), SelectionError> {
+            if self.action() != *action || !self.is_current() {
+                return Err(SelectionError::Changed);
+            }
+            checked_switch::select_tab(
+                self.target,
+                &self.publication[self.index].runtime_id,
+                || self.with_current(claim),
+                || self.handoff_after_selection(claim_handoff, handoff),
+            )?;
+            if !self.is_current() {
+                return Err(SelectionError::Unconfirmed);
+            }
+            Ok(())
+        }
+    }
+
+    impl BrowserTabsCache {
+        pub(super) fn checked_rows(&self, filter: &str) -> Vec<(Action, BrowserTabReceipt)> {
+            let Ok(state) = self.shared.state.lock() else {
+                return Vec::new();
+            };
+            let publication = state.tabs.clone();
+            drop(state);
+            // Runtime IDs are the stock wire format. Reject collisions even
+            // when the current query hides a second row with the same ID.
+            let mut ids = std::collections::HashMap::new();
+            for row in publication.iter() {
+                *ids.entry(row.runtime_id.as_slice()).or_insert(0usize) += 1;
+            }
+            publication
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| {
+                    let target = row.window?;
+                    if !matches_filter(row, filter) || ids[row.runtime_id.as_slice()] != 1 {
+                        return None;
+                    }
+                    Some((
+                        tab_action(row),
+                        BrowserTabReceipt {
+                            owner: Arc::downgrade(&self.shared),
+                            publication: publication.clone(),
+                            index,
+                            target,
+                        },
+                    ))
+                })
+                .collect()
+        }
     }
 
     fn current() -> Option<Arc<Shared>> {
@@ -673,26 +788,9 @@ mod imp {
                 {
                     url = bstr.to_string();
                 }
-                let mut runtime_id = Vec::new();
-                if let Ok(sa_ptr) = elem.GetRuntimeId() {
-                    use windows::Win32::System::Ole::{
-                        SafeArrayDestroy, SafeArrayLock, SafeArrayUnlock,
-                    };
-                    if !sa_ptr.is_null() {
-                        let psa = sa_ptr as *const _;
-                        if SafeArrayLock(psa).is_ok() {
-                            let len = (*psa).rgsabound[0].cElements as usize;
-                            let data = (*psa).pvData as *const i32;
-                            if !data.is_null() {
-                                runtime_id = std::slice::from_raw_parts(data, len).to_vec();
-                            }
-                            let _ = SafeArrayUnlock(psa);
-                        }
-                        let _ = SafeArrayDestroy(psa);
-                    }
-                }
-                if !runtime_id.is_empty() {
+                if let Some(runtime_id) = checked_switch::runtime_id(&elem) {
                     out.push(TabInfo {
+                        window: identity,
                         title,
                         url,
                         runtime_id,
@@ -732,6 +830,61 @@ mod imp {
                 self.started.send(()).unwrap();
                 self.release.recv().unwrap()
             }
+        }
+
+        #[test]
+        fn checked_rows_reject_collisions_replacement_forgery_and_retired_owner() {
+            let cache = BrowserTabsCache::start_with_provider(
+                PanicProvider,
+                Arc::new(PluginSearchUpdates::default()),
+            );
+            let row = |hwnd, title: &str| TabInfo {
+                window: Some(WindowNativeIdentity {
+                    hwnd,
+                    pid: 19,
+                    tid: 23,
+                }),
+                title: title.into(),
+                url: "https://example.test/docs".into(),
+                runtime_id: vec![17, -3],
+            };
+            cache.install_snapshot(vec![row(1, "First"), row(2, "Other")]);
+            assert!(cache.checked_rows("first").is_empty());
+            cache.install_snapshot(vec![row(1, "First")]);
+            let (mut action, receipt) = cache.checked_rows("docs").pop().unwrap();
+            assert_eq!(action.action, "tab:switch:17_-3");
+            assert_eq!(receipt.target().hwnd, 1);
+            assert!(receipt.is_current());
+            action.label.push('!');
+            assert_eq!(
+                receipt.select(
+                    &action,
+                    || panic!("forged claim"),
+                    || panic!("forged activation claim"),
+                    || panic!("forged handoff")
+                ),
+                Err(SelectionError::Changed)
+            );
+            cache.install_snapshot(vec![row(2, "First")]);
+            assert!(!receipt.with_current(|| panic!("replaced claim")));
+            let (_, replacement) = cache.checked_rows("").pop().unwrap();
+            assert_eq!(receipt.action(), replacement.action());
+            assert_ne!(receipt.target(), replacement.target());
+            // Selection and readback may already have completed when Clear
+            // arrives. The independent foreground claim must still fail.
+            assert!(replacement.with_current(|| true));
+            cache.clear();
+            assert!(!replacement.handoff_after_selection(
+                || panic!("claimed a retired publication"),
+                || panic!("activated a retired publication")
+            ));
+            assert!(!replacement.is_current());
+            cache.install_snapshot(vec![row(1, "First")]);
+            let (_, last) = cache.checked_rows("").pop().unwrap();
+            assert!(!last.handoff_after_selection(|| false, || panic!("revoked handoff")));
+            assert!(last.handoff_after_selection(|| true, || last.is_current()));
+            drop(cache);
+            assert!(!last.is_current());
         }
 
         #[test]
@@ -796,6 +949,7 @@ mod imp {
                 Arc::new(PluginSearchUpdates::default()),
             );
             let tab = |id| TabInfo {
+                window: None,
                 title: format!("Docs {id}"),
                 url: String::new(),
                 runtime_id: vec![id],
@@ -849,6 +1003,7 @@ mod imp {
             assert!(matches!(started_rx.try_recv(), Err(TryRecvError::Empty)));
             release_tx
                 .send(vec![TabInfo {
+                    window: None,
                     title: "Documentation".into(),
                     url: "https://example.test/docs".into(),
                     runtime_id: vec![1, 2],
@@ -876,6 +1031,7 @@ mod imp {
                 updates,
             );
             cache.install_snapshot(vec![TabInfo {
+                window: None,
                 title: "Release notes".into(),
                 url: "https://example.test/release".into(),
                 runtime_id: vec![7],
@@ -930,6 +1086,7 @@ mod imp {
             repaint_rx.recv().unwrap();
             release_tx
                 .send(vec![TabInfo {
+                    window: None,
                     title: "stale".into(),
                     url: String::new(),
                     runtime_id: vec![9],
@@ -1029,6 +1186,7 @@ mod imp {
             started_rx.recv().unwrap();
             release_tx
                 .send(vec![TabInfo {
+                    window: None,
                     title: "Docs".into(),
                     url: "https://example.test/docs".into(),
                     runtime_id: vec![1],
@@ -1088,6 +1246,10 @@ impl BrowserTabsPlugin {
         self.cache.snapshot(&filter.trim().to_lowercase())
     }
 
+    pub fn checked_tab_rows(&self, filter: &str) -> Vec<(Action, BrowserTabReceipt)> {
+        self.cache.checked_rows(&filter.trim().to_lowercase())
+    }
+
     pub fn rebuild_tabs(&self) -> Option<u64> {
         self.cache.request_refresh(true)
     }
@@ -1116,6 +1278,7 @@ impl BrowserTabsPlugin {
         plugin.cache.install_snapshot(
             tabs.into_iter()
                 .map(|(title, url, runtime_id)| imp::TabInfo {
+                    window: None,
                     title,
                     url,
                     runtime_id,

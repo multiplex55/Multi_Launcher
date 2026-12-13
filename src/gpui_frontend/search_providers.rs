@@ -712,6 +712,7 @@ fn named_paste_catalog_keeps_explicit_open_aliases_non_executable() {
 }
 
 pub(super) struct InstalledLauncherProviders {
+    pub(super) browser_tabs: super::browser_tabs::Owner,
     pub(super) history: super::history_search::Provider,
     missing: MissingMetadata,
     pub(super) hash_generator: multi_launcher::plugins::hash_generator::HashGeneratorPlugin,
@@ -940,6 +941,7 @@ impl InstalledLauncherProviders {
         Self {
             history: super::history_search::Provider::default(),
             missing: MissingMetadata,
+            browser_tabs: super::browser_tabs::Owner::default(),
             omni,
             omni_wake,
             notes_wake: Arc::new(super::HashWakeSignal::default()),
@@ -1050,6 +1052,7 @@ impl InstalledLauncherProviders {
             Some(&self.snippets as &dyn multi_launcher::plugin::Plugin),
             Some(&self.tempfile as &dyn multi_launcher::plugin::Plugin),
             Some(&multi_launcher::plugins::recycle::RecyclePlugin as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.browser_tabs as &dyn multi_launcher::plugin::Plugin),
             Some(&self.clipboard_modify as &dyn multi_launcher::plugin::Plugin),
             Some(&self.paste_sequences as &dyn multi_launcher::plugin::Plugin),
             Some(&self.file_search as &dyn multi_launcher::plugin::Plugin),
