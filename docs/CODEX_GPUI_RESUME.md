@@ -2,6 +2,8 @@
 
 The restart configuration and resume point below are historical. Use the checked-in [project configuration](../.codex/config.toml), [agent definitions](../.codex/agents), [execution strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md), and [current resume point](plans/gpui-ui-parity/PROGRESS.md#current-resume-point). Follow the [mandatory startup sequence](CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). The goal and its acceptance criteria carry forward.
 
+GitLab `origin` is the active remote. Check `git remote -v` and `git branch -vv` before continuing. Leave `github` inactive until explicitly authorized. The orchestrator pushes checkpoints with `git push origin HEAD` and verifies the exact GitLab branch SHA. Use the [current repository Git workflow](../AGENTS.md#best-effort-push-after-commits).
+
 ## Primary instruction
 
 Resume the existing Multi Launcher GPUI migration on `feat/gpui-ui-parity` from its latest coherent implementation checkpoint.

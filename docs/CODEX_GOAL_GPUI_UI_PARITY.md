@@ -158,7 +158,7 @@ All G00–G26 work stays on this one branch. Resume the existing checkout from i
 
 Follow the [usage-efficiency-first agent allocation](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation) and read the current configuration at resumption. The parent coordinates source ownership, records, commits, and best-effort pushes. Keep review snapshot-safe and use one shared heavy build/test process and one live desktop controller.
 
-After each coherent commit, attempt one ordinary non-force push when possible. If it fails, preserve local commits, record the result, and continue. Publishing the migration into master or publishing a release requires separate authorization.
+GitLab `origin` is the active remote for all fetch, pull, push and checkpoint verification. Confirm the expected branch tracking and remote on resumption. Leave `github` inactive until explicitly authorized and preserve remote configuration. After each coherent commit, attempt one `git push origin HEAD` and verify the corresponding GitLab branch SHA via `git ls-remote --exit-code origin refs/heads/<current-branch>`. If either step fails, preserve the local commit, record the result and continue. Publishing the migration into master or publishing a release requires separate authorization.
 
 ## 9. Persistent planning and evidence
 

@@ -535,11 +535,13 @@ Do not silently incorporate unrelated pre-existing changes into a milestone comm
 
 The agent responsible for Git commits (normally the parent/orchestration agent) is authorized to push commits for the current task without requesting separate user approval, unless the current task explicitly forbids pushing. This does not change agent ownership, branch discipline, or the existing commit cadence.
 
-After each required milestone or checkpoint commit, attempt one normal, non-force push of the current task branch when an appropriate remote is configured and the environment permits it. Prefer the configured upstream (`git push`). If no upstream is configured and `origin` clearly belongs to the intended repository, `git push -u origin HEAD` is permitted. Never push unrelated branches or use force-push.
+GitLab `origin` is the active remote for fetches, pulls, pushes and checkpoint verification. Verify it and the current branch tracking with `git remote -v` and `git branch -vv` when starting or resuming work. The original GitHub repository is configured as `github`. Leave it inactive until the user explicitly authorizes GitHub remote operations. Preserve the remote configuration.
+
+After each required milestone or checkpoint commit, attempt one non-force `git push origin HEAD` from the current task branch. Verify the corresponding GitLab branch with `git ls-remote --exit-code origin refs/heads/<current-branch>` and compare the returned SHA to the local checkpoint. If the branch has advanced, establish ancestry using GitLab `origin` only. Record push and verification outcomes separately. Never push unrelated branches or use force-push.
 
 **Commit locally first.** Pushing is best-effort, never a prerequisite for continuing implementation, verification, review, subsequent checkpoint commits, or task completion. If the push fails or is unavailable for any reason (including network, authentication, permissions, missing remote, missing upstream, or remote rejection), preserve the successful local commit and continue the existing workflow without asking the user to intervene.
 
-Do not reset, rebase, merge, pull, rewrite history, change branches, or enter repeated retry loops merely to make a failed push succeed. Later checkpoint commits may each receive their normal single push attempt. In the final report, distinguish commits successfully pushed from commits retained locally, and briefly identify any push failure.
+Do not reset, rebase, merge, pull, rewrite history, change branches, or enter repeated retry loops merely to make a failed push succeed. Later checkpoint commits may each receive their normal single push attempt. In the final report, distinguish commits verified on GitLab from commits retained locally or with remote verification pending, and briefly identify any push or verification failure.
 
 ---
 
