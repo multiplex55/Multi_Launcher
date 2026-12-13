@@ -110,6 +110,24 @@ impl XmlJump {
             app,
         )
     }
+    pub fn wrap_source_editor<E: IntoElement>(
+        &self,
+        element: E,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        app: &App,
+    ) -> AnyElement {
+        let role = Role::Source;
+        let (name, label, kind, order) = role.spec();
+        self.core.wrap_filling(
+            element,
+            name.into(),
+            label,
+            kind,
+            order,
+            draft.filter(|_| self.scope.is_some_and(|scope| role.allowed(scope))),
+            app,
+        )
+    }
     pub fn publish(
         &self,
         draft: Rc<RefCell<JumpGeometryDraft>>,

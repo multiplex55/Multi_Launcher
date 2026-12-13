@@ -2552,15 +2552,25 @@ impl XmlWorkspace {
                 .disabled(self.rehosting)
                 .aria_label("XML Source")
                 .tab_index(0);
-            let editor = self.host.jump.wrap(
-                if self.popout { editor } else { editor.h_full() },
-                super::xml_jump::Role::Source,
-                jump_draft,
-                cx,
-            );
             return if self.popout {
-                editor
+                let editor = self
+                    .host
+                    .jump
+                    .wrap_source_editor(editor.h_full(), jump_draft, cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(editor)
+                    .into_any_element()
             } else {
+                let editor = self.host.jump.wrap(
+                    editor.h_full(),
+                    super::xml_jump::Role::Source,
+                    jump_draft,
+                    cx,
+                );
                 div().flex_1().min_h(px(100.)).child(editor).into_any_element()
             };
         }
@@ -2635,6 +2645,7 @@ impl XmlWorkspace {
 impl Render for XmlWorkspace {
     #[inline(never)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let source_tab = !self.schema_tab && !self.xpath_tab && !self.tree_tab && !self.output_tab;
         let scope = super::xml_jump::Scope::new(self);
         let jump_draft = self.host.jump.begin(scope);
         let jump_publisher = jump_draft.clone().map(|draft| {
@@ -2728,6 +2739,7 @@ impl Render for XmlWorkspace {
                 }
             }))
             .w_full()
+            .when(self.popout && source_tab, |body| body.h_full())
             .flex()
             .flex_col()
             .gap_2()

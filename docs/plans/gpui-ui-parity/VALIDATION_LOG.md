@@ -3127,3 +3127,10 @@ The same Windows launcher (SHA-256 `FD74B7ABAD65E858586586FCE7EE6FB80E86972C0324
 The same locked Windows launcher (SHA-256 `531E6DC155522F19365E21ACEE57AA2FABF4A25B6540045D51E269B2DD422790`) opened matched 1122 × 792 and 626 × 463 visible XML windows. Both centered a 340-pixel review with title Close, compact Dock, the complete destination and UTF-8 payload question, divider, Replace and Cancel. At default size, title Close preserved both `89DFC3C7E19D94803DEF2C534304AE15578C31FE88EBAC0BB8DB439B0865331B` sentinels. In compact GPUI, the full path survived Dock and Pop Out. Two Tab presses focused Replace in the new mount, and fresh Enter published the exact same `D6305B7A820E4FED4596C82F1767543ED8B2D5A5DD43F6B456088CA7064C93BA` Source bytes as the stock click. All owned processes retired. Title-bar fill and the older stock docked-review interactivity difference remain open.
 
 [Paired captures](evidence/visual/xml-toolkit/README.md#centered-overwrite-review).
+
+
+## P1.11 Paired XML native Source viewport
+
+The same locked launcher (SHA-256 `A95881D15B72FADEFFC9B84124ECD0EAC17E6785A101E7074A017BBF398125AA`) opened matched 1122 × 792 and 626 × 463 native XML windows. Both short and long Source filled the available body. Both modes reached the last `omega-final` element and closing root. GPUI Ctrl+End reached the last line at compact size. Shift+Space showed Source A at the editor edge, XPath B, and Save Source As C. Selecting A preserved the text. Across Dock and Pop Out the exact 19-character suffix survived. Typing replaced `omega` with `delta`, and Undo restored the original. XPath and Source remained independently reachable. No clipboard or file publication was invoked. All disposable processes retired. Toolbar spacing and typography differences remain.
+
+[Paired captures](evidence/visual/xml-toolkit/README.md#native-source-viewport).

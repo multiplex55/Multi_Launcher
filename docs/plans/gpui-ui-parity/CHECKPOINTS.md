@@ -3998,3 +3998,8 @@ Windows verified two-stage confirmation and exact distinct Source and Output byt
 ## P1.11 Centered XML overwrite review
 
 The scoped GPUI Alert matches the stock dialog width, placement, copy and order while preserving exact checked confirmation and transfer. Astra Medium implemented the layout and Sol Low reviewed the authority and recovery path. Locked Nextest `cf04558e-d5ca-4a8b-abf9-b01ba421d728` passed all five focused cases. [Paired replay](VALIDATION_LOG.md#p111-paired-xml-overwrite-layout).
+
+
+## P1.11 XML native Source viewport
+
+Native Source now fills its own bounded window body and uses the existing fill-aware Source Jump wrapper. Luna Max implemented the change and Sol Low review cleared the scoped layout. Locked Nextest `a0d8c17b-517f-485e-9848-190017f23180` passed 15 XML viewport, scope and overwrite cases. [Paired Windows replay](VALIDATION_LOG.md#p111-paired-xml-native-source-viewport).
