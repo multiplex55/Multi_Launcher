@@ -1,15 +1,17 @@
-//! Exact provider admission for stock Text Case and Emoji copy results.
+//! Exact provider admission for stock generated-text and Emoji copy results.
 use multi_launcher::actions::Action;
 use multi_launcher::commands::ActivationSource;
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn classify(provider: &str, action: &Action) -> Option<String> {
+pub(super) fn classify<'a>(provider: &str, action: &'a Action) -> Option<&'a str> {
     let stock_description = match provider {
         "text_case" => action
             .desc
             .strip_prefix("Text Case-")
             .is_some_and(|case| !case.is_empty()),
         "emoji" => action.desc == "Emoji",
+        "asciiart" => action.desc == "AsciiArt",
+        "lorem" => action.desc == "Lorem",
         _ => false,
     };
     if !stock_description || action.args.is_some() {
@@ -19,7 +21,7 @@ pub(super) fn classify(provider: &str, action: &Action) -> Option<String> {
     // These are provider-generated literal strings; parsing the clipboard
     // action can reinterpret outputs such as `clear` or `copy:0` as commands.
     let text = action.action.strip_prefix("clipboard:")?;
-    (text == action.label).then(|| action.label.clone())
+    (text == action.label).then_some(action.label.as_str())
 }
 
 pub(super) fn is_current(
@@ -29,23 +31,31 @@ pub(super) fn is_current(
     enabled: Option<&HashSet<String>>,
     capabilities: Option<&HashMap<String, Vec<String>>>,
 ) -> bool {
-    let text_case = multi_launcher::plugins::text_case::TextCasePlugin;
-    let emoji = multi_launcher::plugins::emoji::EmojiPlugin::default();
-    let plugin: &dyn multi_launcher::plugin::Plugin = match provider {
-        "text_case" => &text_case,
-        "emoji" => &emoji,
-        _ => return false,
+    use multi_launcher::plugin::Plugin;
+    use multi_launcher::plugins::{
+        asciiart::AsciiArtPlugin,
+        emoji::EmojiPlugin,
+        lorem::LoremPlugin,
+        text_case::TextCasePlugin,
     };
 
-    super::search_providers::search_routed([plugin], query, enabled, capabilities)
-        .iter()
-        .any(|(name, row)| name == provider && row == action)
+    let is_exact_row = |plugin: &dyn Plugin| {
+        super::search_providers::search_routed([plugin], query, enabled, capabilities)
+            .iter()
+            .any(|(name, row)| name == provider && row == action)
+    };
+    match provider {
+        "text_case" => is_exact_row(&TextCasePlugin),
+        "emoji" => is_exact_row(&EmojiPlugin::default()),
+        "asciiart" => is_exact_row(&AsciiArtPlugin::default()),
+        "lorem" => is_exact_row(&LoremPlugin),
+        _ => false,
+    }
 }
 
 pub(super) fn explicit_copy(
     provider: &str,
     source: ActivationSource,
-    query: &str,
     action: &Action,
     enabled: Option<&HashSet<String>>,
     capabilities: Option<&HashMap<String, Vec<String>>>,
@@ -53,14 +63,22 @@ pub(super) fn explicit_copy(
     if !matches!(source, ActivationSource::Enter | ActivationSource::Click) {
         return None;
     }
-    let text = classify(provider, action)?;
-    is_current(provider, query, action, enabled, capabilities).then_some(text)
+    if enabled.is_some_and(|enabled| !enabled.contains(provider))
+        || !multi_launcher::settings::provider_search_capability_enabled(capabilities, provider)
+    {
+        return None;
+    }
+    // The caller resolves this row against the live query and result generation
+    // before reaching the effect. Copy the published literal directly; never
+    // invoke the generator again while activating the row.
+    classify(provider, action).map(str::to_owned)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{classify, explicit_copy, is_current};
     use multi_launcher::{
+        actions::Action,
         commands::ActivationSource,
         plugin::Plugin,
         plugins::{emoji::EmojiPlugin, text_case::TextCasePlugin},
@@ -137,19 +155,120 @@ mod tests {
             assert_eq!(action.action, format!("clipboard:{expected}"));
             assert_eq!(classify("text_case", &action).as_deref(), Some(expected));
             assert_eq!(
-                explicit_copy(
-                    "text_case",
-                    ActivationSource::Enter,
-                    query,
-                    &action,
-                    None,
-                    None,
-                )
+                explicit_copy("text_case", ActivationSource::Enter, &action, None, None)
                 .as_deref(),
                 Some(expected),
                 "command-like text remains the literal stock row payload"
             );
         }
+    }
+
+    #[test]
+    fn ascii_and_lorem_stock_rows_keep_the_exact_multiline_copy_payload() {
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::{asciiart::AsciiArtPlugin, lorem::LoremPlugin};
+
+        let ascii = AsciiArtPlugin::default()
+            .search("ascii Parity")
+            .into_iter()
+            .next()
+            .expect("stock ASCII Art row");
+        assert_eq!(ascii.desc, "AsciiArt");
+        assert!(ascii.label.contains('\n'));
+        assert!(ascii.label.contains(' '));
+        assert_eq!(
+            classify("asciiart", &ascii),
+            Some(ascii.label.as_str()),
+            "the published ASCII art including its alignment whitespace is the copy text"
+        );
+        assert_eq!(ascii.action.strip_prefix("clipboard:"), Some(ascii.label.as_str()));
+
+        let lorem = LoremPlugin
+            .search("lorem p 2")
+            .into_iter()
+            .next()
+            .expect("stock Lorem paragraph row");
+        assert_eq!(lorem.desc, "Lorem");
+        assert!(lorem.label.contains("\n\n"));
+        assert_eq!(
+            classify("lorem", &lorem),
+            Some(lorem.label.as_str()),
+            "the published paragraph separation is retained exactly"
+        );
+        assert_eq!(lorem.action.strip_prefix("clipboard:"), Some(lorem.label.as_str()));
+
+        let exact_whitespace = Action {
+            label: "  α\n\nβ  ".into(),
+            desc: "Lorem".into(),
+            action: "clipboard:  α\n\nβ  ".into(),
+            args: None,
+        };
+        assert_eq!(classify("lorem", &exact_whitespace), Some("  α\n\nβ  "));
+        assert_eq!(
+            explicit_copy("lorem", ActivationSource::Enter, &exact_whitespace, None, None)
+                .as_deref(),
+            Some("  α\n\nβ  ")
+        );
+    }
+
+    #[test]
+    fn generated_text_admission_uses_stock_syntax_and_capabilities() {
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::{asciiart::AsciiArtPlugin, lorem::LoremPlugin};
+
+        let ascii = AsciiArtPlugin::default();
+        let lorem = LoremPlugin;
+        let enabled = HashSet::from(["asciiart".to_owned(), "lorem".to_owned()]);
+        let capabilities = HashMap::from([
+            ("asciiart".to_owned(), vec!["search".to_owned()]),
+            ("lorem".to_owned(), vec!["search".to_owned()]),
+        ]);
+        let ascii_row = ascii.search("ascii Parity").remove(0);
+        let lorem_row = lorem.search("lorem p 2").remove(0);
+
+        assert!(is_current(
+            "asciiart", "ascii Parity", &ascii_row, Some(&enabled), Some(&capabilities)
+        ));
+        assert!(is_current(
+            "lorem", "lorem p 2", &lorem_row, Some(&enabled), Some(&capabilities)
+        ));
+        assert!(!is_current(
+            "lorem", "lorem p 3", &lorem_row, Some(&enabled), Some(&capabilities)
+        ));
+        assert!(!is_current(
+            "asciiart", "ascii Parity", &ascii_row, Some(&HashSet::new()), Some(&capabilities)
+        ));
+        let denied_lorem_capability = HashMap::from([("lorem".to_owned(), Vec::new())]);
+        assert!(!is_current(
+            "lorem",
+            "lorem p 2",
+            &lorem_row,
+            Some(&enabled),
+            Some(&denied_lorem_capability),
+        ));
+        assert!(is_current(
+            "lorem",
+            "lorem p 2",
+            &lorem_row,
+            Some(&enabled),
+            Some(&HashMap::new()),
+        ));
+        assert!(
+            explicit_copy("lorem", ActivationSource::Enter, &lorem_row, Some(&enabled), Some(&capabilities))
+                .as_deref()
+                == Some(lorem_row.label.as_str())
+        );
+        for source in [ActivationSource::Dashboard, ActivationSource::Gesture] {
+            assert!(explicit_copy("lorem", source, &lorem_row, Some(&enabled), Some(&capabilities)).is_none());
+        }
+        assert!(explicit_copy(
+            "lorem",
+            ActivationSource::Click,
+            &lorem_row,
+            Some(&HashSet::new()),
+            Some(&capabilities),
+        ).is_none());
+        assert!(is_current("asciiart", "ascii Parity", &ascii_row, None, None));
     }
 
     #[test]
@@ -164,31 +283,17 @@ mod tests {
         assert!(is_current("text_case", case_query, &case_row, None, None));
         assert!(is_current("emoji", emoji_query, &emoji_row, None, None));
         assert_eq!(
-            explicit_copy(
-                "text_case",
-                ActivationSource::Enter,
-                case_query,
-                &case_row,
-                None,
-                None
-            )
-            .as_deref(),
+            explicit_copy("text_case", ActivationSource::Enter, &case_row, None, None)
+                .as_deref(),
             Some("HELLO WORLD")
         );
         assert_eq!(
-            explicit_copy(
-                "emoji",
-                ActivationSource::Click,
-                emoji_query,
-                &emoji_row,
-                None,
-                None
-            )
+            explicit_copy("emoji", ActivationSource::Click, &emoji_row, None, None)
             .as_deref(),
             Some("👍")
         );
         for source in [ActivationSource::Dashboard, ActivationSource::Gesture] {
-            assert!(explicit_copy("emoji", source, emoji_query, &emoji_row, None, None).is_none());
+            assert!(explicit_copy("emoji", source, &emoji_row, None, None).is_none());
         }
         assert!(!is_current("emoji", emoji_query, &case_row, None, None));
         assert!(!is_current(
@@ -199,28 +304,7 @@ mod tests {
             None
         ));
         assert!(!is_current("other", case_query, &case_row, None, None));
-        assert!(
-            explicit_copy(
-                "emoji",
-                ActivationSource::Click,
-                emoji_query,
-                &case_row,
-                None,
-                None
-            )
-            .is_none()
-        );
-        assert!(
-            explicit_copy(
-                "text_case",
-                ActivationSource::Enter,
-                "case different text",
-                &case_row,
-                None,
-                None
-            )
-            .is_none()
-        );
+        assert!(explicit_copy("emoji", ActivationSource::Click, &case_row, None, None).is_none());
         let mut with_args = emoji_row.clone();
         with_args.args = Some("forged".into());
         assert!(classify("emoji", &with_args).is_none());
@@ -228,7 +312,6 @@ mod tests {
             explicit_copy(
                 "emoji",
                 ActivationSource::Click,
-                emoji_query,
                 &with_args,
                 None,
                 None
@@ -248,7 +331,6 @@ mod tests {
             explicit_copy(
                 "text_case",
                 ActivationSource::Enter,
-                case_query,
                 &case_row,
                 Some(&disabled_provider),
                 None
@@ -268,7 +350,6 @@ mod tests {
             explicit_copy(
                 "emoji",
                 ActivationSource::Click,
-                emoji_query,
                 &emoji_row,
                 None,
                 Some(&disabled_search)

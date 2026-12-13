@@ -763,6 +763,8 @@ pub(super) struct InstalledLauncherProviders {
     unit_convert: multi_launcher::plugins::unit_convert::UnitConvertPlugin,
     text_case: multi_launcher::plugins::text_case::TextCasePlugin,
     emoji: multi_launcher::plugins::emoji::EmojiPlugin,
+    asciiart: multi_launcher::plugins::asciiart::AsciiArtPlugin,
+    lorem: multi_launcher::plugins::lorem::LoremPlugin,
     #[cfg(windows)]
     downloads_triage: multi_launcher::plugins::downloads_triage::DownloadsTriagePlugin,
     folders: Option<Arc<multi_launcher::plugins::folders::FoldersPlugin>>,
@@ -987,6 +989,8 @@ impl InstalledLauncherProviders {
             unit_convert: multi_launcher::plugins::unit_convert::UnitConvertPlugin,
             text_case: multi_launcher::plugins::text_case::TextCasePlugin,
             emoji: multi_launcher::plugins::emoji::EmojiPlugin::default(),
+            asciiart: multi_launcher::plugins::asciiart::AsciiArtPlugin::default(),
+            lorem: multi_launcher::plugins::lorem::LoremPlugin,
             #[cfg(windows)]
             downloads_triage: multi_launcher::plugins::downloads_triage::DownloadsTriagePlugin,
             folders,
@@ -1054,8 +1058,10 @@ impl InstalledLauncherProviders {
             Some(&self.date_arithmetic as &dyn multi_launcher::plugin::Plugin),
             Some(&self.unit_convert as &dyn multi_launcher::plugin::Plugin),
             Some(&self.base_convert as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.asciiart as &dyn multi_launcher::plugin::Plugin),
             Some(&self.text_case as &dyn multi_launcher::plugin::Plugin),
             Some(&self.emoji as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.lorem as &dyn multi_launcher::plugin::Plugin),
             #[cfg(windows)]
             Some(&self.downloads_triage as &dyn multi_launcher::plugin::Plugin),
             self.folders

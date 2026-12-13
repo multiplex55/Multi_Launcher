@@ -2005,7 +2005,7 @@ fn provider_action_is_publishable(
     enabled_plugins: Option<&HashSet<String>>,
     enabled_capabilities: Option<&HashMap<String, Vec<String>>>,
 ) -> bool {
-    if matches!(provider, "text_case" | "emoji") {
+    if matches!(provider, "text_case" | "emoji" | "asciiart" | "lorem") {
         text_emoji_search::is_current(
             provider,
             query,
@@ -3300,6 +3300,13 @@ fn render_launcher_result_cell(
     cx: &mut Context<RootWindow>,
 ) -> AnyElement {
     let action = &result.action;
+    let generated_text = match &result.origin {
+        LauncherResultOrigin::Provider(provider) => {
+            launcher_result::generated_text_kind(provider, action)
+        }
+        _ => None,
+    };
+    let compact_list_row = launcher_result::uses_compact_list_row(list, generated_text);
     let description = if list {
         launcher_result::list_description(&action.desc, full_folder_path)
     } else if compact_description {
@@ -3326,11 +3333,11 @@ fn render_launcher_result_cell(
         .w_full()
         .min_w(px(0.0))
         .overflow_hidden()
-        .when(!list, |cell| {
+        .when(!list || generated_text.is_some(), |cell| {
             cell.gap_y(px(metrics.item_spacing_y))
                 .py(px(metrics.panel_padding))
         })
-        .when(list, |cell| cell.h(px(metrics.row_min_height)))
+        .when(compact_list_row, |cell| cell.h(px(metrics.row_min_height)))
         .px(px(horizontal_padding))
         .rounded(px(metrics.corner_radius))
         .bg(appearance::to_hsla(if selected {
@@ -3370,7 +3377,7 @@ fn render_launcher_result_cell(
                 cx,
             );
         }))
-        .when(list, |cell| {
+        .when(compact_list_row, |cell| {
             cell.child(
                 div()
                     .flex()
@@ -3403,7 +3410,16 @@ fn render_launcher_result_cell(
                     })),
             )
         })
-        .when(!list, |cell| {
+        .when_some(generated_text, |cell, kind| {
+            cell.child(render_generated_text_content(
+                kind,
+                display_label,
+                (!hide_description).then_some(description.as_str()),
+                absolute_index,
+                metrics,
+            ))
+        })
+        .when(!list && generated_text.is_none(), |cell| {
             cell.child(
                 Label::new(display_label.to_owned())
                     .w_full()
@@ -3434,6 +3450,83 @@ fn render_launcher_result_cell(
         JumpGeometryElement::new(cell, metadata, draft).into_any_element()
     } else {
         cell.into_any_element()
+    }
+}
+
+fn render_generated_text_content(
+    kind: launcher_result::GeneratedTextKind,
+    text: &str,
+    description: Option<&str>,
+    row_index: usize,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+) -> AnyElement {
+    match kind {
+        launcher_result::GeneratedTextKind::AsciiArt => {
+            let block = div()
+                .id(format!("launcher-generated-ascii-block-{row_index}"))
+                .flex()
+                .flex_col()
+                .items_start()
+                .children(text.split('\n').enumerate().map(|(line_index, line)| {
+                    Label::new(launcher_result::ascii_art_visual_line(line))
+                        .id(format!("launcher-generated-ascii-{row_index}-{line_index}"))
+                        .whitespace_nowrap()
+                        .font_family("monospace")
+                        .text_size(px(metrics.body_text_size))
+                        .line_height(px(metrics.line_height))
+                }));
+            let block = if let Some(description) = description {
+                block.child(
+                    Label::new(launcher_result::ascii_art_caption(description))
+                        .id(format!("launcher-generated-ascii-description-{row_index}"))
+                        .text_size(px(metrics.small_text_size))
+                        .line_height(px(metrics.line_height)),
+                )
+            } else {
+                block
+            };
+
+            div()
+                .id(format!("launcher-generated-ascii-{row_index}"))
+                .flex()
+                .justify_center()
+                .w_full()
+                .child(block)
+                .into_any_element()
+        }
+        launcher_result::GeneratedTextKind::Lorem => {
+            let paragraph_count = text.split("\n\n").count();
+            div()
+                .id(format!("launcher-generated-lorem-{row_index}"))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_y(px(metrics.line_height))
+                .w_full()
+                .children(
+                    text.split("\n\n")
+                        .enumerate()
+                        .map(|(paragraph_index, paragraph)| {
+                            let description = if paragraph_index + 1 == paragraph_count {
+                                description
+                            } else {
+                                None
+                            };
+                            Label::new(launcher_result::lorem_paragraph_display(
+                                paragraph,
+                                description,
+                            ))
+                            .id(format!(
+                                "launcher-generated-lorem-{row_index}-{paragraph_index}"
+                            ))
+                            .max_w_full()
+                            .min_w(px(0.0))
+                            .text_size(px(metrics.body_text_size))
+                            .line_height(px(metrics.line_height))
+                        }),
+                )
+                .into_any_element()
+        }
     }
 }
 
@@ -13175,11 +13268,10 @@ impl RootWindow {
             }
         }
         if let LauncherResultOrigin::Provider(name) = &result.origin {
-            if matches!(name.as_str(), "text_case" | "emoji") {
+            if matches!(name.as_str(), "text_case" | "emoji" | "asciiart" | "lorem") {
                 let Some(text) = text_emoji_search::explicit_copy(
                     name,
                     source,
-                    &query,
                     &result.action,
                     self.enabled_plugins.as_ref(),
                     self.enabled_capabilities.as_ref(),
@@ -25814,33 +25906,54 @@ mod tests {
     }
 
     #[test]
-    fn text_case_and_emoji_copy_rows_do_not_enter_generic_auto_submit() {
-        use multi_launcher::plugins::{emoji::EmojiPlugin, text_case::TextCasePlugin};
+    fn generated_text_copy_rows_do_not_enter_generic_auto_submit() {
+        use multi_launcher::plugins::{
+            asciiart::AsciiArtPlugin,
+            emoji::EmojiPlugin,
+            lorem::LoremPlugin,
+            text_case::TextCasePlugin,
+        };
 
         let text_case = TextCasePlugin;
         let emoji = EmojiPlugin::default();
+        let asciiart = AsciiArtPlugin::default();
+        let lorem = LoremPlugin;
         for action in [
             text_case.search("case upper hello world").remove(0),
             emoji.search("emoji thumbs").remove(0),
+            asciiart.search("ascii Parity").remove(0),
+            lorem.search("lorem p 2").remove(0),
         ] {
-            assert!(parse_installed_search_invocation(action, ActivationSource::Dashboard).is_err());
+            assert!(parse_installed_search_invocation(action.clone(), ActivationSource::Dashboard).is_err());
+            assert!(parse_installed_search_invocation(action, ActivationSource::Gesture).is_err());
         }
     }
 
     #[test]
-    fn text_case_and_emoji_stock_rows_survive_root_publication_and_composition() {
+    fn generated_text_stock_rows_survive_root_publication_and_composition() {
         use std::collections::{HashMap, HashSet};
 
-        let enabled = HashSet::from(["text_case".to_owned(), "emoji".to_owned()]);
+        let enabled = HashSet::from([
+            "text_case".to_owned(),
+            "emoji".to_owned(),
+            "asciiart".to_owned(),
+            "lorem".to_owned(),
+        ]);
         let capabilities = HashMap::from([
             ("text_case".to_owned(), vec!["search".to_owned()]),
             ("emoji".to_owned(), vec!["search".to_owned()]),
+            ("asciiart".to_owned(), vec!["search".to_owned()]),
+            ("lorem".to_owned(), vec!["search".to_owned()]),
         ]);
         let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
 
         for (provider, query) in [
             ("text_case", "case hello world"),
             ("emoji", "emoji thumbs"),
+            ("asciiart", "ascii Parity"),
+            ("lorem", "lorem w 5"),
+            ("lorem", "lorem s 2"),
+            ("lorem", "lorem p 2"),
         ] {
             let stock_rows = super::search_providers::search_routed(
                 catalog.providers.plugins(),
@@ -25878,6 +25991,49 @@ mod tests {
                 stock_rows.iter().map(|(_, action)| action).collect::<Vec<_>>(),
             );
 
+            let mut current = super::LauncherSearchResults::default();
+            current.replace(
+                query.to_owned(),
+                visible.clone(),
+                super::ResolvedQueryResultsLayout::default(),
+                2,
+            );
+            let generation = current.generation;
+            let current_row = current
+                .resolve_result(generation, 0, query)
+                .expect("the exact current query and result generation resolve");
+            let copied = super::text_emoji_search::explicit_copy(
+                provider,
+                ActivationSource::Enter,
+                &current_row.action,
+                Some(&enabled),
+                Some(&capabilities),
+            )
+            .expect("explicit activation returns the published literal");
+            assert_eq!(copied, current_row.action.label);
+            assert_eq!(
+                super::text_emoji_search::explicit_copy(
+                    provider,
+                    ActivationSource::Click,
+                    &current_row.action,
+                    Some(&enabled),
+                    Some(&capabilities),
+                )
+                .as_deref(),
+                Some(current_row.action.label.as_str()),
+            );
+            assert!(current.resolve_result(generation, 0, "stale query").is_none());
+            for source in [ActivationSource::Dashboard, ActivationSource::Gesture] {
+                assert!(super::text_emoji_search::explicit_copy(
+                    provider,
+                    source,
+                    &current_row.action,
+                    Some(&enabled),
+                    Some(&capabilities),
+                )
+                .is_none());
+            }
+
             let (name, exact_row) = &stock_rows[0];
             let mut stale_row = exact_row.clone();
             stale_row.label.push_str(" stale");
@@ -25911,6 +26067,59 @@ mod tests {
                 Some(&enabled),
                 Some(&disabled_capability),
             ));
+        }
+    }
+
+    #[test]
+    fn lorem_queries_keep_stock_syntax_and_reject_over_budget_work_before_publication() {
+        let enabled = HashSet::from(["lorem".to_owned()]);
+        let capabilities = HashMap::from([("lorem".to_owned(), vec!["search".to_owned()])]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        for query in ["lorem w 5", "lorem s 2", "lorem p 2"] {
+            let rows = super::search_providers::search_routed(
+                catalog.providers.plugins(),
+                query,
+                Some(&enabled),
+                Some(&capabilities),
+            );
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].0, "lorem");
+            assert!(super::provider_action_is_publishable(
+                "lorem",
+                query,
+                &rows[0].1,
+                Some(&enabled),
+                Some(&capabilities),
+            ));
+        }
+
+        let over_budget = [
+            "lorem w 10001".to_owned(),
+            "lorem s 834".to_owned(),
+            "lorem p 167".to_owned(),
+            format!("lorem p {}", usize::MAX),
+        ];
+        for query in over_budget {
+            assert!(
+                super::search_providers::search_routed(
+                    catalog.providers.plugins(),
+                    &query,
+                    Some(&enabled),
+                    Some(&capabilities),
+                )
+                .is_empty(),
+                "over-budget query reached root publication: {query}"
+            );
+        }
+
+        for query in ["lorem w", "lorem x 1", "lorem w 1 extra"] {
+            assert!(super::search_providers::search_routed(
+                catalog.providers.plugins(),
+                query,
+                Some(&enabled),
+                Some(&capabilities),
+            )
+            .is_empty());
         }
     }
 
