@@ -24,3 +24,7 @@ December 3, 2026, dark disposable GPUI profile, 1516 × 937 launcher at the base
 ## Compact completed report with roots
 
 The corrected candidate `52D922A820FE8DE1C7DA8872A1094B18B35C005EC9C7B19F524C8B55E6711ABF` was replayed at the same saved 848 × 602 attached size on the dark Windows profile. The [compact report](gpui/compact-roots.jpg) shows the root, Remove, verified results and fixed footer together. Native Remove preserved the completed result. [Validation](../../../VALIDATION_LOG.md#g10-p203-duplicate-finder-compact-roots)
+
+## Paired Diagnostics disclosure
+
+December 13, 2026, candidate `49D09F267B1C63A29960C30C64C9D472D264DFDEC490495CF1F9F230EA51BF98`. [Stock collapsed](egui/p203-diag-egui-collapsed.jpg), [stock expanded](egui/p203-diag-egui-open.jpg), [GPUI collapsed](gpui/p203-diag-gpui-collapsed.jpg), and [GPUI expanded](gpui/p203-diag-gpui-open.jpg) show one overlapping-root diagnostic alongside one unchanged verified group. Both fresh native hosts opened collapsed and Dock restored the expanded attached state. The [compact GPUI disclosure](gpui/p203-diag-gpui-compact.jpg) and [scrolled member actions](gpui/p203-diag-gpui-compact-member-actions.jpg) preserve the footer and member actions. [Validation](../../../VALIDATION_LOG.md#p203-duplicate-finder-diagnostics-disclosure)

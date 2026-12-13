@@ -1,5 +1,5 @@
 //! Retained read-only Duplicate Finder over the shared scanner and report.
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
 mod floating;
 mod actions;
 pub(super) use floating::{DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
@@ -34,6 +34,73 @@ fn receipt_current(mount: &utility_mount::MountReceipt, issued: u64, current: u6
     mount.is_current() && issued == current && open && host
 }
 
+fn diagnostics_heading(diagnostic_count: usize, truncated: bool) -> Option<String> {
+    if diagnostic_count == 0 {
+        return None;
+    }
+    let count = diagnostic_count + usize::from(truncated);
+    Some(format!("Diagnostics ({count})"))
+}
+
+fn root_status_label(status: &str) -> &str {
+    match status {
+        "Pending" => "pending",
+        "Scanning" => "scanning",
+        "Complete" => "complete",
+        "Partial" => "partial",
+        "InvalidRoot" => "invalid root",
+        "Inaccessible" => "inaccessible",
+        "UnsupportedIdentity" => "unsupported identity",
+        "ChangedDuringScan" => "changed during scan",
+        "ResourceLimit" => "resource limit",
+        "Cancelled" => "cancelled",
+        "SkippedOverlap" => "skipped overlapping root",
+        "SkippedEquivalent" => "skipped equivalent root",
+        other => other,
+    }
+}
+
+struct DiagnosticsPresentation {
+    attached_expanded: bool,
+    popout_expanded: bool,
+    attached_scroll: ScrollHandle,
+    popout_scroll: ScrollHandle,
+}
+
+impl DiagnosticsPresentation {
+    fn new() -> Self {
+        Self {
+            attached_expanded: false,
+            popout_expanded: false,
+            attached_scroll: ScrollHandle::new(),
+            popout_scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn expanded(&self, popout: bool) -> bool {
+        if popout { self.popout_expanded } else { self.attached_expanded }
+    }
+
+    fn toggle(&mut self, popout: bool) {
+        if popout {
+            self.popout_expanded = !self.popout_expanded;
+        } else {
+            self.attached_expanded = !self.attached_expanded;
+        }
+    }
+
+    fn scroll(&self, popout: bool) -> &ScrollHandle {
+        if popout { &self.popout_scroll } else { &self.attached_scroll }
+    }
+
+    fn reset_report(&mut self) {
+        self.attached_expanded = false;
+        self.popout_expanded = false;
+        self.attached_scroll = ScrollHandle::new();
+        self.popout_scroll = ScrollHandle::new();
+    }
+}
+
 pub(super) struct DuplicateFinderView {
     pub(super) open: bool,
     pub(super) root: WeakEntity<RootWindow>,
@@ -62,6 +129,7 @@ pub(super) struct DuplicateFinderView {
     picker_attempt: u64,
     reopening: bool,
     report: Option<Arc<DuplicateFinderReport>>,
+    diagnostics_presentation: DiagnosticsPresentation,
     scroll: gpui_kit::UniformListScrollHandle,
     body_scroll: ScrollHandle,
     message: Option<String>,
@@ -101,7 +169,8 @@ impl DuplicateFinderView {
             session, wake, permit: None, pending_action: None, editor_host: window.window_handle().window_id(), editor: cx.new(|cx| InputState::new(window, cx).placeholder("Folder path")),
             focus: cx.focus_handle(), resize_focus: cx.focus_handle(), prepared_editor: None,
             popout: false, rehosting: false, presentation_error: None, geometry_error: None, roots: Vec::new(), roots_revision: 0, picker: false, picker_attempt: 0, reopening: false,
-            report: None, scroll: gpui_kit::UniformListScrollHandle::default(), body_scroll: ScrollHandle::new(), message: None }
+            report: None, diagnostics_presentation: DiagnosticsPresentation::new(),
+            scroll: gpui_kit::UniformListScrollHandle::default(), body_scroll: ScrollHandle::new(), message: None }
     }
     pub(super) fn busy(&self) -> bool { self.picker || self.pending_action.is_some() || self.reopening || self.session.view().busy() }
     pub(super) fn host_close_blocked(&self) -> bool {
@@ -324,7 +393,11 @@ impl Render for DuplicateFinderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.session.view();
         if self.report.as_ref().is_none_or(|report| !state.matches_report(report)) {
-            self.report = Some(Arc::new(state.report()));
+            let report = Arc::new(state.report());
+            if self.report.as_ref().is_none_or(|previous| previous.generation() != report.generation()) {
+                self.diagnostics_presentation.reset_report();
+            }
+            self.report = Some(report);
         }
         let report = self.report.as_ref().unwrap().clone();
         let generation = state.generation(); let revision = self.roots_revision;
@@ -441,17 +514,54 @@ impl Render for DuplicateFinderView {
             body = body.child(Label::new(format!("{} files · {} directories scanned · {} inaccessible · {} excluded",
                 counts.files_seen, counts.directories_scanned, counts.inaccessible, counts.reparse_excluded + counts.cloud_excluded)));
         }
-        let mut diagnostics = div().id("dff-diagnostics").flex().flex_col().flex_shrink_0()
-            .max_h(px(120.0)).overflow_y_scroll();
-        for (index, (path, status)) in report.roots().enumerate() {
-            diagnostics = diagnostics.child(Label::new(format!("{} · {status}", path.display())).id(SharedString::from(format!("dff-report-root-{index}"))));
+        if state.status() != DuplicateFinderStatus::Scanning {
+            let mut roots = div().id("dff-report-roots").flex().flex_col().flex_shrink_0()
+                .max_h(px(72.0)).overflow_y_scroll();
+            for (index, (path, status)) in report.roots().enumerate() {
+                roots = roots.child(Label::new(format!("{} · {}", path.display(), root_status_label(&status)))
+                    .id(SharedString::from(format!("dff-report-root-{index}"))));
+            }
+            body = body.child(roots);
         }
-        for (index, (path, message)) in report.diagnostics().enumerate() {
-            diagnostics = diagnostics.child(Label::new(path.map_or_else(|| message.to_owned(), |path| format!("{}: {message}", path.display())))
-                .id(SharedString::from(format!("dff-diagnostic-{index}"))));
+        let diagnostics_count = report.diagnostics().count();
+        if let Some(heading) = diagnostics_heading(diagnostics_count, report.diagnostics_truncated()) {
+            let popout = self.popout;
+            let expanded = self.diagnostics_presentation.expanded(popout);
+            let disclosure = Button::new("dff-diagnostics-disclosure")
+                .small()
+                .text()
+                .w_full()
+                .h(px(20.0))
+                .accessibility_label(format!("{} · {} diagnostics", heading, if expanded { "Collapse" } else { "Expand" }))
+                .on_click({
+                    let mount = mount.clone();
+                    cx.listener(move |view, _, window, cx| {
+                        if !mount.is_current() || !mount.matches(&view.mount) || view.popout != popout
+                            || view.session.view().generation() != generation || !view.current(window, cx) {
+                            return;
+                        }
+                        view.diagnostics_presentation.toggle(popout);
+                        cx.notify();
+                    })
+                })
+                .child(div().flex().w_full().min_w_0().items_center().gap(px(1.0))
+                    .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size_2())
+                    .child(Label::new(heading)));
+            body = body.child(disclosure);
+            if expanded {
+                let mut diagnostics = div().id("dff-diagnostics").flex().flex_col().flex_shrink_0()
+                    .max_h(px(96.0)).overflow_y_scroll().track_scroll(self.diagnostics_presentation.scroll(popout));
+                for (index, (path, message)) in report.diagnostics().take(64).enumerate() {
+                    diagnostics = diagnostics.child(Label::new(path.map_or_else(|| message.to_owned(), |path| format!("{} · {message}", path.display())))
+                        .id(SharedString::from(format!("dff-diagnostic-{index}"))));
+                }
+                if report.diagnostics_truncated() {
+                    diagnostics = diagnostics.child(Label::new("Additional diagnostics were omitted by the scan limit.")
+                        .id("dff-diagnostics-truncated"));
+                }
+                body = body.child(diagnostics);
+            }
         }
-        if report.diagnostics_truncated() { diagnostics = diagnostics.child(Label::new("Additional diagnostics were omitted.").id("dff-diagnostics-truncated")); }
-        body = body.child(diagnostics);
         if report.truncated() { body = body.child(Label::new("The visible result list reached its display limit; scan totals remain unchanged.")); }
         if report.len() != 0 {
             use actions::ResultAction;
@@ -583,8 +693,36 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_root, current_provider, receipt_current};
+    use super::{add_root, current_provider, diagnostics_heading, receipt_current, DiagnosticsPresentation, root_status_label};
     use multi_launcher::plugin::Plugin;
+    #[test]
+    fn diagnostics_heading_counts_omitted_diagnostics_and_hides_empty_sections() {
+        assert_eq!(diagnostics_heading(0, false), None);
+        assert_eq!(diagnostics_heading(0, true), None);
+        assert_eq!(diagnostics_heading(1, false).as_deref(), Some("Diagnostics (1)"));
+        assert_eq!(diagnostics_heading(64, true).as_deref(), Some("Diagnostics (65)"));
+    }
+    #[test]
+    fn diagnostics_disclosure_matches_host_scoped_stock_state_and_resets_for_new_report() {
+        let mut presentation = DiagnosticsPresentation::new();
+        assert!(!presentation.expanded(false));
+        assert!(!presentation.expanded(true));
+        presentation.toggle(false);
+        assert!(presentation.expanded(false));
+        assert!(!presentation.expanded(true));
+        presentation.toggle(true);
+        assert!(presentation.expanded(true));
+
+        presentation.reset_report();
+        assert!(!presentation.expanded(false));
+        assert!(!presentation.expanded(true));
+    }
+    #[test]
+    fn report_root_status_labels_match_the_stock_text() {
+        assert_eq!(root_status_label("SkippedOverlap"), "skipped overlapping root");
+        assert_eq!(root_status_label("UnsupportedIdentity"), "unsupported identity");
+        assert_eq!(root_status_label("FutureStatus"), "FutureStatus");
+    }
     #[test]
     fn root_draft_limits_and_current_picker_receipt() {
         let mut roots = Vec::new();

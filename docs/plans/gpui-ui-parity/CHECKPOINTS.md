@@ -4039,3 +4039,7 @@ Folder Size now applies the stock client size before a fresh native reveal. Save
 ## P2.02 File Lock toolbar and exact report readiness
 
 Separate Inspect and Refresh use the shared checked inspection path. Copy snapshot is visible in the main row and becomes available only for the current successful inspection. Five focused cases, independent review and paired attached Windows replay matched picker staging, exact holder identity and Refresh after release. Fresh native sizing and the original clipboard gate remain open. [Validation](VALIDATION_LOG.md#p202-file-lock-inspect-refresh-and-snapshot-readiness) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.03 Duplicate Finder Diagnostics disclosure
+
+The Diagnostic count and body use a distinct stock-style disclosure and a bounded scroll area with state local to each host. Three focused tests, independent review and paired Windows confirm the overlapping-root warning, unchanged group, fresh native collapse and attached expansion restored after Dock. The compact footer and member actions are reachable. [Validation](VALIDATION_LOG.md#p203-duplicate-finder-diagnostics-disclosure) · [Windowing](DAILY_DRIVER_WINDOWING.md)
