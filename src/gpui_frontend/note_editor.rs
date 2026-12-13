@@ -103,6 +103,12 @@ pub(super) enum OpenOrigin {
         query: String,
         action: Action,
     },
+    Link {
+        generation: u64,
+        index: usize,
+        query: String,
+        receipt: Arc<super::link_search::NoteReceipt>,
+    },
     Quick {
         mount: utility_mount::MountReceipt,
         version: u64,
@@ -6511,6 +6517,20 @@ impl RootWindow {
     }
     fn note_origin_enabled(&self, origin: &OpenOrigin, expected: &Note, version: u64) -> bool {
         match origin {
+            OpenOrigin::Link { generation, index, query, receipt } => {
+                version == receipt.version
+                    && same_source(&receipt.note, expected)
+                    && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "link")
+                    && self.search_catalog.providers.link.current_note_open(
+                        &self.launcher_results,
+                        *generation,
+                        *index,
+                        query,
+                        receipt,
+                        self.enabled_plugins.as_ref(),
+                        self.enabled_capabilities.as_ref(),
+                    )
+            }
             OpenOrigin::Omni { query, action, .. } => {
                 super::omni_search::notes_enabled(
                     self.enabled_plugins.as_ref(),
@@ -6929,6 +6949,7 @@ impl RootWindow {
                         return;
                     }
                     let origin_current = match &origin {
+                        OpenOrigin::Link { query, .. } => root.query.read(cx).value().as_str() == query,
                         OpenOrigin::Omni {
                             generation,
                             index,

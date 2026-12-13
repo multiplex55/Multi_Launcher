@@ -38,6 +38,7 @@ mod hotfolder;
 mod duplicate_finder;
 #[cfg(windows)]
 mod zip_extractor;
+mod link_search;
 mod quick_notes;
 mod quick_notes_host;
 mod markdown_studio;
@@ -327,6 +328,7 @@ enum LauncherResultOrigin {
     Omni(multi_launcher::plugins::omni_search::OmniSource),
     CalendarJump { serial: u64, index: usize },
     OmniNote { version: u64, note: Arc<multi_launcher::plugins::note::Note> },
+    LinkNote(Arc<link_search::NoteReceipt>),
     Note { version: u64, note: Arc<multi_launcher::plugins::note::Note> },
     NoteRemove { version: u64, note: Arc<multi_launcher::plugins::note::Note> },
     NoteNew { version: u64 },
@@ -739,6 +741,14 @@ impl LauncherSearchCatalog {
                 let omni_note = (omni_source == Some(multi_launcher::plugins::omni_search::OmniSource::Note))
                     .then(|| omni_projection.as_ref().and_then(|projection| projection.note_for(&action))).flatten();
                 if omni_source == Some(multi_launcher::plugins::omni_search::OmniSource::Note) && omni_note.is_none() { return None; }
+                let link_note = if provider == "link" {
+                    match self.providers.link.current_row(raw_query, &action, None, None)? {
+                        link_search::Row::Query => None,
+                        link_search::Row::Note(receipt) => Some(Arc::new(receipt)),
+                    }
+                } else {
+                    None
+                };
                 let note_source = (provider == "notes").then(|| self.providers.note_source(&note_effective, &action)).flatten();
                 let note_remove_source = (provider == "notes").then(|| self.providers.note_remove_source(&note_effective, &action)).flatten();
                 let note_new = (provider == "notes").then(|| self.providers.note_new_source(&note_effective, &action)).flatten();
@@ -805,6 +815,7 @@ impl LauncherSearchCatalog {
                 let origin = history.map(|receipt| LauncherResultOrigin::History(Arc::new(receipt)))
                     .or_else(|| omni_note.map(|(version, note)| LauncherResultOrigin::OmniNote { version, note }))
                     .or_else(|| omni_source.map(LauncherResultOrigin::Omni))
+                    .or_else(|| link_note.map(LauncherResultOrigin::LinkNote))
                     .or_else(|| note_source.map(|(version, note)| LauncherResultOrigin::Note { version, note }))
                     .or_else(|| note_remove_source.map(|(version, note)| LauncherResultOrigin::NoteRemove { version, note }))
                     .or_else(|| note_new.map(|version| LauncherResultOrigin::NoteNew { version })).unwrap_or(LauncherResultOrigin::Provider(provider));
@@ -813,6 +824,7 @@ impl LauncherSearchCatalog {
             .collect::<Vec<_>>();
         scored_provider_actions.retain(|(_, _, origin)| match origin {
             LauncherResultOrigin::OmniNote { version, .. } => *version == multi_launcher::plugins::note::note_version(),
+            LauncherResultOrigin::LinkNote(receipt) => receipt.version == multi_launcher::plugins::note::note_version(),
             LauncherResultOrigin::NoteNew { version } => *version == multi_launcher::plugins::note::note_version(),
             LauncherResultOrigin::NoteRemove { version, .. } => *version == multi_launcher::plugins::note::note_version(),
             _ => true,
@@ -2003,13 +2015,16 @@ fn is_supported_launcher_search_action(action: &Action) -> bool {
 }
 
 fn provider_action_is_publishable(
+    providers: &InstalledLauncherProviders,
     provider: &str,
     query: &str,
     action: &Action,
     enabled_plugins: Option<&HashSet<String>>,
     enabled_capabilities: Option<&HashMap<String, Vec<String>>>,
 ) -> bool {
-    if provider == "pinboard" {
+    if provider == "link" {
+        providers.link.current_row(query, action, enabled_plugins, enabled_capabilities).is_some()
+    } else if provider == "pinboard" {
         pinboard_list::current_provider(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "notification_inbox" {
         notification_inbox::current_provider(query, action, enabled_plugins, enabled_capabilities)
@@ -11688,6 +11703,13 @@ impl RootWindow {
             missing_search::enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
         };
         if missing_enabled { self.start_missing_watch(cx); }
+        // A live capability change can enable Link after startup with Notes and Omni disabled.
+        if !self.search_catalog.providers.notes_started.load(Ordering::Acquire)
+            && link_search::provider_enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            && link_search::needs_note_snapshot(&multi_launcher::common::query::split_action_filters(&query).0)
+        {
+            self.ensure_notes_owner(cx);
+        }
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         self.search_catalog.providers.prepare_legacy_macro_projection(&query);
         let mut raw_provider_actions = search_providers::search_routed_excluding(
@@ -11908,6 +11930,7 @@ impl RootWindow {
                     is_file_search_opener(&query, action) || file_search::typed_action_matches(&query, action)
                 } else {
                     provider_action_is_publishable(
+                        &self.search_catalog.providers,
                         provider,
                         &query,
                         action,
@@ -13474,6 +13497,31 @@ impl RootWindow {
             self.open_checked_note(note.as_ref().clone(), *version, note_editor::OpenOrigin::Omni {
                 generation, index, query, action: result.action.clone(),
             }, window, cx);
+            return;
+        }
+        if let LauncherResultOrigin::LinkNote(receipt) = &result.origin {
+            self.open_checked_note(
+                receipt.note.as_ref().clone(),
+                receipt.version,
+                note_editor::OpenOrigin::Link {
+                    generation,
+                    index,
+                    query,
+                    receipt: receipt.clone(),
+                },
+                window,
+                cx,
+            );
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "link")
+            && !matches!(
+                self.search_catalog.providers.link.current_row(
+                    &query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                ),
+                Some(link_search::Row::Query)
+            )
+        {
             return;
         }
         if let LauncherResultOrigin::NoteNew { version } = &result.origin {
@@ -24519,6 +24567,7 @@ mod tests {
                 .iter()
                 .filter(|(provider, action)| {
                     provider_action_is_publishable(
+                        &catalog.providers,
                         provider,
                         query,
                         action,
@@ -24558,6 +24607,7 @@ mod tests {
 
             let disabled_plugin = HashSet::new();
             assert!(!provider_action_is_publishable(
+                &catalog.providers,
                 "qr",
                 query,
                 &stock_rows[0].1,
@@ -24566,6 +24616,7 @@ mod tests {
             ));
             let disabled_capability = HashMap::from([("qr".to_owned(), Vec::new())]);
             assert!(!provider_action_is_publishable(
+                &catalog.providers,
                 "qr",
                 query,
                 &stock_rows[0].1,
@@ -25877,7 +25928,7 @@ mod tests {
             let rows = super::search_providers::search_routed(
                 catalog.providers.plugins(), query, Some(&enabled), None,
             ).into_iter().filter(|(provider, action)| {
-                super::provider_action_is_publishable(provider, query, action, Some(&enabled), None)
+                super::provider_action_is_publishable(&catalog.providers, provider, query, action, Some(&enabled), None)
             }).collect();
             let projected = catalog.compose(query, rows, false);
             let [row] = projected.as_slice() else { panic!("expected one Inbox provider result") };
@@ -25894,6 +25945,7 @@ mod tests {
             saved.origin = super::LauncherResultOrigin::Saved;
             assert!(!accepts(LauncherResultActivationOrigin::ResultWidget, ActivationSource::Click, &saved));
             assert!(!super::provider_action_is_publishable(
+                &catalog.providers,
                 "notification_inbox", query, &row.action, Some(&enabled), Some(&disabled),
             ));
             assert!(super::supported_saved_search_actions(vec![row.action.clone()], &[]).is_empty());
@@ -25915,7 +25967,7 @@ mod tests {
             let rows = super::search_providers::search_routed(
                 catalog.providers.plugins(), query, Some(&enabled), None,
             ).into_iter().filter(|(provider, action)| {
-                super::provider_action_is_publishable(provider, query, action, Some(&enabled), None)
+                super::provider_action_is_publishable(&catalog.providers, provider, query, action, Some(&enabled), None)
             }).collect();
             let projected = catalog.compose(query, rows, false);
             assert_eq!(projected.iter().map(|row| row.action.action.as_str()).collect::<Vec<_>>(), expected);
@@ -26842,6 +26894,7 @@ mod tests {
                 .iter()
                 .filter(|(name, action)| {
                     super::provider_action_is_publishable(
+                        &catalog.providers,
                         name,
                         query,
                         action,
@@ -26917,6 +26970,7 @@ mod tests {
             let mut stale_row = exact_row.clone();
             stale_row.label.push_str(" stale");
             assert!(!super::provider_action_is_publishable(
+                &catalog.providers,
                 name,
                 query,
                 &stale_row,
@@ -26925,6 +26979,7 @@ mod tests {
             ));
             let wrong_provider = if provider == "text_case" { "emoji" } else { "text_case" };
             assert!(!super::provider_action_is_publishable(
+                &catalog.providers,
                 wrong_provider,
                 query,
                 exact_row,
@@ -26932,6 +26987,7 @@ mod tests {
                 Some(&capabilities),
             ));
             assert!(!super::provider_action_is_publishable(
+                &catalog.providers,
                 provider,
                 query,
                 exact_row,
@@ -26940,6 +26996,7 @@ mod tests {
             ));
             let disabled_capability = HashMap::from([(provider.to_owned(), Vec::new())]);
             assert!(!super::provider_action_is_publishable(
+                &catalog.providers,
                 provider,
                 query,
                 exact_row,
@@ -26964,6 +27021,7 @@ mod tests {
             assert_eq!(rows.len(), 1, "{query}");
             assert_eq!(rows[0].0, "lorem");
             assert!(super::provider_action_is_publishable(
+                &catalog.providers,
                 "lorem",
                 query,
                 &rows[0].1,

@@ -16,6 +16,8 @@ The Calculator history Search aliases and checked row copy also passed focused a
 
 Saved absolute local folders passed focused and matched Windows replay through Search with Folder Search disabled. The actual App Editor published Add, Edit and Refresh receipts and the activation worker refused a folder replaced by a regular file. [Saved folder evidence](../VALIDATION_LOG.md#g02-and-g05-checked-saved-local-folder-activation)
 
+Standalone `link` resolves local Note targets from the shared catalog and opens them through the canonical Note Editor. Its exact Search receipt survives only while the same query, row, provider capability and Note version remain current. Notes Search can be disabled while Links uses the shared Notes watcher. Downstream Todo link navigation remains open. [Link evidence](../evidence/visual/link-search/README.md)
+
 ## Objective and dependencies
 
 Recreate the complete launcher interaction in GPUI Kit: opening from the existing global trigger, editing a query, navigating the same results, invoking the same actions, and returning focus according to the existing policy. Preserve the application's compact working layout and command language while applying the agreed visual specification. A search box displaying plausible results is not this goal's acceptance result.

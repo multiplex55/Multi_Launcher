@@ -74,25 +74,31 @@ pub fn project_link_search_actions(
     }
 }
 
+/// Build the stock Note target and heading index from one canonical snapshot.
+pub fn catalog_for_notes<'a>(notes: impl IntoIterator<Item = &'a Note>) -> LinkResolverCatalog {
+    let mut catalog = LinkResolverCatalog::default();
+    for note in notes {
+        let key = EntityKey::new(LinkTarget::Note, note.slug.clone());
+        catalog.add_target(key.clone());
+        for line in note.content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix('#') {
+                let anchor = rest.trim().to_ascii_lowercase().replace(' ', "-");
+                if !anchor.is_empty() {
+                    catalog.add_anchor(key.clone(), anchor);
+                }
+            }
+        }
+    }
+    catalog
+}
+
 impl LinkPlugin {
     fn build_catalog(
         notes: &[Note],
         todos: &[crate::plugins::todo::TodoEntry],
     ) -> LinkResolverCatalog {
-        let mut catalog = LinkResolverCatalog::default();
-        for n in notes {
-            let key = EntityKey::new(LinkTarget::Note, n.slug.clone());
-            catalog.add_target(key.clone());
-            for line in n.content.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix('#') {
-                    let anchor = rest.trim().to_ascii_lowercase().replace(' ', "-");
-                    if !anchor.is_empty() {
-                        catalog.add_anchor(key.clone(), anchor);
-                    }
-                }
-            }
-        }
+        let mut catalog = catalog_for_notes(notes);
         for t in todos {
             catalog.add_target(EntityKey::new(LinkTarget::Todo, t.id.clone()));
         }

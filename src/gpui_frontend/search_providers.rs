@@ -754,6 +754,7 @@ pub(super) struct InstalledLauncherProviders {
     #[cfg(windows)]
     zip_extractor: multi_launcher::plugins::zip_extractor::ZipExtractorPlugin,
     quick_notes: QuickNotesBare,
+    pub(super) link: super::link_search::LinkSearch,
     multi_manager: multi_launcher::plugins::multi_manager::MultiManagerPlugin,
     #[cfg(windows)]
     file_lock: multi_launcher::plugins::file_lock::FileLockPlugin,
@@ -826,6 +827,15 @@ impl InstalledLauncherProviders {
             catalog.sequences.iter().any(|sequence| sequence.id == id && sequence.name == action.label)
         }))
     }
+    #[cfg(test)]
+    pub(super) fn install_test_link_note(&self, note: multi_launcher::plugins::note::Note) {
+        let snapshot = NoteSnapshot {
+            version: multi_launcher::plugins::note::note_version(),
+            by_slug: HashMap::from([(note.slug.clone(), Arc::new(note))]),
+        };
+        *self.quick_notes.snapshots.0.lock().unwrap() = Some(Arc::new(snapshot));
+    }
+
     #[cfg(test)]
     pub(super) fn install_test_note_remove_row(
         &self,
@@ -981,6 +991,7 @@ impl InstalledLauncherProviders {
             duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
             #[cfg(windows)]
             zip_extractor: multi_launcher::plugins::zip_extractor::ZipExtractorPlugin,
+            link: super::link_search::LinkSearch::new(quick_notes.snapshots.clone()),
             quick_notes,
             multi_manager: multi_launcher::plugins::multi_manager::MultiManagerPlugin,
             #[cfg(windows)]
@@ -1055,6 +1066,7 @@ impl InstalledLauncherProviders {
             #[cfg(windows)]
             Some(&self.zip_extractor as &dyn multi_launcher::plugin::Plugin),
             Some(&self.quick_notes as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.link as &dyn multi_launcher::plugin::Plugin),
             Some(&self.multi_manager as &dyn multi_launcher::plugin::Plugin),
             #[cfg(windows)]
             Some(&self.file_lock as &dyn multi_launcher::plugin::Plugin),
@@ -1563,8 +1575,8 @@ mod tests {
             assert!(!rows.is_empty());
             for (provider, row) in rows {
                 assert!(matches!(parse_action(&row), Ok(Command::Pinboard(PinboardCommand::List | PinboardCommand::Capture))));
-                assert!(super::super::provider_action_is_publishable(&provider, query, &row, Some(&enabled), None));
-                assert!(!super::super::provider_action_is_publishable("other", query, &row, Some(&enabled), None));
+                assert!(super::super::provider_action_is_publishable(&providers, &provider, query, &row, Some(&enabled), None));
+                assert!(!super::super::provider_action_is_publishable(&providers, "other", query, &row, Some(&enabled), None));
                 assert!(!super::super::is_supported_launcher_search_action(&row));
             }
         }

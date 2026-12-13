@@ -27,16 +27,25 @@ fn transfer_error_feedback(error: TextareaTransferError) -> String {
     }
 }
 
-fn notes_owner_needed(direct: bool, omni_search: bool, include_notes: bool, dashboard: bool) -> bool {
-    direct || (omni_search && include_notes) || dashboard
+fn notes_owner_needed(
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+    include_notes: bool,
+    dashboard: bool,
+) -> bool {
+    enabled.is_none_or(|plugins| plugins.contains("notes"))
+        || (include_notes && enabled.is_none_or(|plugins| plugins.contains("omni_search")))
+        || dashboard
+        || super::link_search::provider_enabled(enabled, capabilities)
 }
 
-fn notes_wake_reprojects(query: &str, omni_allowed: bool) -> bool {
+fn notes_wake_reprojects(query: &str, omni_allowed: bool, link_allowed: bool) -> bool {
     let effective = multi_launcher::common::query::split_action_filters(query).0;
     let first = effective.split_whitespace().next().unwrap_or("");
     first.eq_ignore_ascii_case("note")
         || first.eq_ignore_ascii_case("notes")
         || (omni_allowed && super::omni_search::is_omni_query(query))
+        || (link_allowed && super::link_search::needs_note_snapshot(&effective))
 }
 
 pub(super) fn current_provider(
@@ -3463,17 +3472,9 @@ impl RootWindow {
     }
 
     pub(super) fn ensure_notes_owner(&mut self, _cx: &mut Context<Self>) {
-        let direct = self
-            .enabled_plugins
-            .as_ref()
-            .is_none_or(|enabled| enabled.contains("notes"));
-        let omni = self
-            .enabled_plugins
-            .as_ref()
-            .is_none_or(|enabled| enabled.contains("omni_search"));
         if !notes_owner_needed(
-            direct,
-            omni,
+            self.enabled_plugins.as_ref(),
+            self.enabled_capabilities.as_ref(),
             self.search_catalog.providers.omni.settings().include_notes,
             self.dashboard_needs_notes(),
         ) {
@@ -3533,7 +3534,11 @@ impl RootWindow {
                             root.enabled_capabilities.as_ref(),
                             root.search_catalog.providers.omni.settings().include_notes,
                         );
-                        if notes_wake_reprojects(&query, omni) {
+                        let link = super::link_search::provider_enabled(
+                            root.enabled_plugins.as_ref(),
+                            root.enabled_capabilities.as_ref(),
+                        );
+                        if notes_wake_reprojects(&query, omni, link) {
                             if !(omni
                                 && super::omni_search::is_omni_query(&query)
                                 && root.external_launch.defer_notes_wake_for_omni())
@@ -3728,8 +3733,8 @@ mod tests {
 
     #[test]
     fn omni_notes_owner_and_wake_are_independent_of_direct_gate() {
-        assert!(notes_owner_needed(false, true, true, false));
         let enabled = HashSet::from(["omni_search".to_owned()]);
+        assert!(notes_owner_needed(Some(&enabled), None, true, false));
         let initially_disabled = HashMap::from([("omni_search".to_owned(), Vec::new())]);
         assert!(!super::super::omni_search::notes_enabled(
             Some(&enabled),
@@ -3737,8 +3742,8 @@ mod tests {
             true
         ));
         assert!(notes_owner_needed(
-            false,
-            enabled.contains("omni_search"),
+            Some(&enabled),
+            Some(&initially_disabled),
             true,
             false,
         ));
@@ -3747,13 +3752,29 @@ mod tests {
             None,
             true
         ));
-        assert!(!notes_owner_needed(false, true, false, false));
-        assert!(!notes_owner_needed(false, false, true, false));
-        assert!(notes_owner_needed(true, false, false, false));
-        assert!(notes_owner_needed(false, false, false, true));
-        assert!(notes_wake_reprojects("kind:omni o missing", true));
-        assert!(!notes_wake_reprojects("o missing", false));
-        assert!(!notes_wake_reprojects("= 2+2", true));
+        let none = HashSet::new();
+        let direct = HashSet::from(["notes".to_owned()]);
+        assert!(!notes_owner_needed(Some(&enabled), None, false, false));
+        assert!(!notes_owner_needed(Some(&none), None, true, false));
+        assert!(notes_owner_needed(Some(&direct), None, false, false));
+        assert!(notes_owner_needed(Some(&none), None, false, true));
+        assert!(notes_wake_reprojects("kind:omni o missing", true, false));
+        assert!(!notes_wake_reprojects("o missing", false, false));
+        assert!(!notes_wake_reprojects("= 2+2", true, false));
+    }
+
+    #[test]
+    fn link_only_notes_owner_and_wake_follow_search_capability() {
+        let enabled = HashSet::from(["link".to_owned()]);
+        let disabled = HashMap::from([("link".to_owned(), Vec::new())]);
+        assert!(notes_owner_needed(Some(&enabled), None, false, false));
+        assert!(!notes_owner_needed(Some(&enabled), Some(&disabled), false, false));
+        let query = "kind:link link link://note/parity-link-note#method";
+        assert!(notes_wake_reprojects(query, false, true));
+        assert!(!notes_wake_reprojects(query, false, false));
+        assert!(!notes_wake_reprojects("link", false, true));
+        assert!(!notes_wake_reprojects("link link://todo/42", false, true));
+        assert!(!notes_wake_reprojects("linked item", false, true));
     }
 
     #[test]

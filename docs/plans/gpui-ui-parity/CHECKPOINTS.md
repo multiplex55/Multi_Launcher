@@ -4143,3 +4143,7 @@ Luna Max delivered and integrated the exact Search, retained preview and checked
 ## P2.17 shared Recycle Bin effect claim
 
 Astra Medium added the checked shared terminal operation and fake effect case. Sol Low confirmed the exact claim before the Windows call and legacy compatibility. Real stock confirmation and Cancel have disposable Windows evidence. Continue with the isolated GPUI review and the existing strict-focus worker, exact provider and checked settlement after the Link root lease. A native positive cleanup needs a disposable Windows environment with an isolated Recycle Bin. [Validation](VALIDATION_LOG.md#p217-shared-checked-recycle-bin-effect) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.17 checked local Note Link
+
+Luna Max delivered the standalone projection draft. Astra Medium shared the stock Note-only catalog and integrated the existing GPUI Notes owner, publisher, exact editor admission, and close-safe readback. Sol Low found no blocking issue. Focused shared and launcher tests and paired Windows with only Links enabled passed their stated scope. Continue the G11 Recycle Bin presenter and worker integration. G24 Browser Tabs follows with an instance-owned cache and checked native scope. [Validation](VALIDATION_LOG.md#p217-checked-standalone-note-link-search) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
