@@ -3506,3 +3506,7 @@ Locked fast-dev library Nextest run `40429256-6cee-4a10-b398-a3dc01a1b1ad` passe
 ## P3.10 passive Network Search
 
 Locked launcher Nextest `b326d510-f808-42e8-90cc-5ba01a22ed54` passed four cases in 0.816 seconds after a 9m19s build. Injected snapshots verified installed exact filtered passive rows, saved configuration replacement, held queued entry and late publication refusal on query, permission or visibility change, and interruptible retirement. Independent review confirmed one driver owns the sampler and app quit drains it. No live native interface row or outbound network operation was exercised. Native row comparison remains open for an isolated adapter, and the specialized Settings form remains pending.
+
+## P3.10 shared Layout Preview Search
+
+Locked fast-dev library Nextest `0648ba86-ba2c-4a7c-898d-eaefa5c33502` passed six tests in 1.406 seconds after a 5m33s build. Four checked Layout cases verified distinct rows with the same wire, safe suggestions and group filtering, exact saved path and snapshot refusal, exact output text and identity under fake viewer, and revalidation at claim. Two existing temporary-file tests confirmed changed-path, failed and revoked association outcomes preserve already published files. The stock fixture confirmed two exact rows and group filtering. No native viewer opened. [Stock reference](evidence/visual/layout-preview-search/README.md)

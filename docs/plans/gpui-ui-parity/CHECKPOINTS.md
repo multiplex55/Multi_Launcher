@@ -4247,3 +4247,7 @@ Six locked injected-counter library tests passed. Continue the passive GPUI Netw
 ## P3.10 passive Network Search
 
 Six shared and four launcher cases passed. The shared checkpoint `ae6e11ce216e0b4049df99c70eff9ab99921fd66` was verified on GitLab. Native live interface rows remain open. Continue checked saved Layout Preview Search and group filtering from its stock passive fixture, then verify exact temp publication using a fake viewer. [Validation](VALIDATION_LOG.md#p310-passive-network-search) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.10 shared Layout Preview Search
+
+Four checked Layout and two shared temporary-file cases passed. Stock passive Search displayed distinct rows and exact group filtering. Continue launcher checks and pair the native Search rows. Positive viewer remains open, with exact publication and handoff under a fake viewer. [Validation](VALIDATION_LOG.md#p310-shared-layout-preview-search) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

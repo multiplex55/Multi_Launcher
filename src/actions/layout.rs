@@ -10,17 +10,21 @@
 //!
 //! Flags are comma-separated (`,`) and values use `key=value`, for example:
 //! `layout:load:Work|dry_run,only_active_monitor,filter=chrome`.
+use super::tempfiles::{CreateAndOpenOutcome, PublishedReason, open_created_with};
 use crate::common::config_files::{ConfigFileResult, ensure_config_file};
+use crate::plugins::layout::{LayoutPreviewReceipt, matches_group_filter};
 use crate::plugins::layouts_storage::{
     self, LAYOUTS_CONFIG, Layout, LayoutCoordMode, LayoutOptions, LayoutWindowLaunch,
     layouts_config_path, list_layouts as list_saved_layouts, remove_layout as remove_saved_layout,
 };
+use crate::plugins::tempfile::{CreatedTempFile, create_named_file_checked};
 use crate::settings;
 use crate::windows_layout::{
     LayoutMatchResult, LayoutRestoreSummary, LayoutWindowOptions, apply_layout_restore_plan,
     collect_layout_windows, plan_layout_restore,
 };
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -531,19 +535,9 @@ fn filter_layout_by_groups(layout: &Layout, only_groups: &[String]) -> Layout {
         return layout.clone();
     }
     let mut filtered = layout.clone();
-    filtered.windows = layout
+    filtered
         .windows
-        .iter()
-        .filter(|window| {
-            window.group.as_deref().is_some_and(|group| {
-                let group_lower = group.to_lowercase();
-                only_groups
-                    .iter()
-                    .any(|needle| group_lower == needle.to_lowercase())
-            })
-        })
-        .cloned()
-        .collect();
+        .retain(|window| matches_group_filter(window.group.as_deref(), only_groups));
     filtered
 }
 
@@ -661,6 +655,67 @@ pub fn load_layout(name: &str, flags: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn layout_view_document(layout: &Layout) -> (String, String) {
+    let alias = sanitize_alias(&format!("layout_view_{}", layout.name));
+    (alias, format_layout_view(layout))
+}
+
+/// Render only the selected saved layout. This path never plans a restore or
+/// inspects live windows. Publication and association are separate outcomes.
+pub fn show_layout_checked(
+    receipt: &LayoutPreviewReceipt,
+    current: impl Fn() -> bool,
+    claim: impl Fn() -> bool,
+) -> anyhow::Result<CreateAndOpenOutcome> {
+    show_layout_with(
+        receipt,
+        layouts_config_path,
+        current,
+        claim,
+        |alias, contents, guard| create_named_file_checked(alias, contents, guard),
+        |path, guard| crate::actions::exec::launch_association_if_current(path.as_os_str(), guard),
+    )
+}
+
+fn show_layout_with(
+    receipt: &LayoutPreviewReceipt,
+    config_path: impl Fn() -> PathBuf,
+    current: impl Fn() -> bool,
+    claim: impl Fn() -> bool,
+    create: impl FnOnce(&str, &str, &dyn Fn() -> bool) -> anyhow::Result<CreatedTempFile>,
+    launch: impl FnOnce(&Path, &dyn Fn() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<CreateAndOpenOutcome> {
+    anyhow::ensure!(current(), "Layout preview was superseded");
+    receipt.revalidate(&config_path())?;
+    let (layout, groups) = receipt.saved();
+    let (alias, contents) = layout_view_document(&filter_layout_by_groups(layout, groups));
+    let valid = || current() && receipt.revalidate(&config_path()).is_ok() && current();
+    let created = create(&alias, &contents, &valid)?;
+    let denied = std::cell::Cell::new(false);
+    let outcome = open_created_with(created, &valid, |path, guard| {
+        launch(path, &|| {
+            if !guard() {
+                return false;
+            }
+            if !claim() {
+                denied.set(true);
+                return false;
+            }
+            guard()
+        })
+    });
+    Ok(match outcome {
+        CreateAndOpenOutcome::Published {
+            path,
+            reason: PublishedReason::OpenFailed,
+        } if denied.get() => CreateAndOpenOutcome::Published {
+            path,
+            reason: PublishedReason::Superseded,
+        },
+        outcome => outcome,
+    })
+}
+
 pub fn show_layout(name: &str, flags: Option<&str>) -> anyhow::Result<()> {
     ensure_layout_name(name)?;
     let flags = parse_flags(flags);
@@ -699,8 +754,7 @@ pub fn show_layout(name: &str, flags: Option<&str>) -> anyhow::Result<()> {
         open::that(&path)?;
         return Ok(());
     }
-    let contents = format_layout_view(&layout);
-    let alias = sanitize_alias(&format!("layout_view_{name}"));
+    let (alias, contents) = layout_view_document(&layout);
     let path = crate::plugins::tempfile::create_named_file(&alias, &contents)?;
     open::that(&path)?;
     Ok(())
@@ -761,4 +815,195 @@ pub fn list_layouts(flags: Option<&str>) -> anyhow::Result<()> {
     let path = crate::plugins::tempfile::create_named_file("layouts_list", &contents)?;
     open::that(&path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use crate::plugins::layout::{is_layout_show_query, load_layout_preview_in};
+    use crate::plugins::tempfile::create_named_file_in;
+    use std::cell::Cell;
+
+    fn fixture(dir: &Path) -> PathBuf {
+        let path = dir.join("layouts.json");
+        let store = serde_json::json!({
+            "version": 1,
+            "layouts": [
+                {"name":"Desk", "windows":[
+                    {"matcher":{"title":"OwnedAlpha"}, "placement":{"rect":[0.1,0.2,0.3,0.4]}, "group":"First"},
+                    {"matcher":{"title":"OwnedBeta"}, "placement":{"rect":[0.5,0.6,0.7,0.8]}, "group":"Second"}
+                ]},
+                {"name":"Desk --dry-run"},
+                {"name":"Desk|dry_run"}
+            ]
+        });
+        std::fs::write(&path, store.to_string()).unwrap();
+        path
+    }
+
+    fn receipt(path: &Path) -> LayoutPreviewReceipt {
+        load_layout_preview_in("layout show Desk --only Second", path)
+            .unwrap()
+            .remove(0)
+            .receipt
+            .unwrap()
+    }
+
+    #[test]
+    fn layout_preview_keeps_individual_rows_and_only_safe_query_suggestions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let query = "layout show Desk";
+        let rows = load_layout_preview_in(query, &path).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].action.action, "layout:show:Desk");
+        assert_eq!(rows[1].action.action, rows[0].action.action);
+        assert_eq!(
+            rows[0].action.label,
+            "Window 1: title=OwnedAlpha @ any monitor [any desktop] [0.10, 0.20, 0.30, 0.40] (First)"
+        );
+        let first = rows[0].receipt.as_ref().unwrap();
+        assert!(first.matches(query, &rows[0].action));
+        assert!(!first.matches(query, &rows[1].action));
+        assert!(!first.matches("layout show Desk --only First", &rows[0].action));
+
+        for query in ["layout show", "layout show desk", "LAYOUT SHOW De"] {
+            let suggestions = load_layout_preview_in(query, &path).unwrap();
+            assert_eq!(suggestions.len(), 1);
+            assert_eq!(suggestions[0].action.action, "query:layout show Desk");
+            assert!(suggestions[0].receipt.is_none());
+        }
+        for query in [
+            "layout show Desk --only second",
+            "layout show Desk --only=second",
+        ] {
+            let filtered = load_layout_preview_in(query, &path).unwrap();
+            assert_eq!(filtered.len(), 1);
+            assert!(
+                filtered[0]
+                    .action
+                    .label
+                    .starts_with("Window 1: title=OwnedBeta ")
+            );
+            assert_eq!(filtered[0].action.action, "layout:show:Desk|only=second");
+        }
+        for query in [
+            "layout show Desk --dry-run",
+            "layout show Desk --only --dry-run",
+            "layout show Desk --only=",
+            "layout show Desk --filter",
+            "layout show Desk|dry_run",
+            "layout load Desk",
+            "layout save Desk",
+            "layout edit",
+            "layout rm Desk",
+            "layoutshow Desk",
+        ] {
+            assert!(!is_layout_show_query(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn layout_preview_checks_source_path_and_selected_snapshot_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let selected = receipt(&path);
+        let other = dir.path().join("other.json");
+        std::fs::copy(&path, &other).unwrap();
+        for source in [&other, &path] {
+            if source == &path {
+                let changed = std::fs::read_to_string(&path)
+                    .unwrap()
+                    .replace("OwnedAlpha", "Updated");
+                std::fs::write(&path, changed).unwrap();
+            }
+            let result = show_layout_with(
+                &selected,
+                || source.to_path_buf(),
+                || true,
+                || panic!("unexpected claim"),
+                |_, _, _| panic!("stale layout published"),
+                |_, _| panic!("stale layout opened"),
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn layout_preview_fake_viewer_opens_only_exact_filtered_document_and_keeps_failed_publication()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let selected = receipt(&path);
+        let claims = Cell::new(0);
+        let run = |fail: bool| {
+            show_layout_with(
+                &selected,
+                || path.clone(),
+                || true,
+                || {
+                    claims.set(claims.get() + 1);
+                    true
+                },
+                |alias, text, guard| create_named_file_in(dir.path(), alias, text, guard),
+                |published, guard| {
+                    anyhow::ensure!(guard());
+                    let text = std::fs::read_to_string(published)?;
+                    assert!(text.contains("Layout: Desk"));
+                    assert!(text.contains("Groups: Second"));
+                    assert!(text.contains("title regex: OwnedBeta"));
+                    assert!(!text.contains("OwnedAlpha"));
+                    anyhow::ensure!(!fail, "fake viewer failed");
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        let CreateAndOpenOutcome::Opened(first) = run(false) else {
+            panic!("expected open")
+        };
+        let CreateAndOpenOutcome::Published {
+            path: second,
+            reason: PublishedReason::OpenFailed,
+        } = run(true)
+        else {
+            panic!("expected a preserved document")
+        };
+        assert_eq!(claims.get(), 2);
+        assert_ne!(first, second);
+        assert_eq!(
+            std::fs::read(first).unwrap(),
+            std::fs::read(second).unwrap()
+        );
+    }
+
+    #[test]
+    fn layout_preview_rechecks_saved_source_after_claim_and_preserves_published_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let selected = receipt(&path);
+        let result = show_layout_with(
+            &selected,
+            || path.clone(),
+            || true,
+            || {
+                std::fs::write(&path, r#"{"version":1,"layouts":[]}"#).unwrap();
+                true
+            },
+            |alias, text, guard| create_named_file_in(dir.path(), alias, text, guard),
+            |_, guard| {
+                anyhow::ensure!(guard(), "superseded");
+                panic!("changed layout opened")
+            },
+        )
+        .unwrap();
+        let CreateAndOpenOutcome::Published {
+            path,
+            reason: PublishedReason::Superseded,
+        } = result
+        else {
+            panic!("expected a superseded publication")
+        };
+        assert!(std::fs::read_to_string(path).unwrap().contains("OwnedBeta"));
+    }
 }

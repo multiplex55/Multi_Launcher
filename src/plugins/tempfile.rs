@@ -164,7 +164,7 @@ fn create_file_in(
 }
 
 #[cfg(test)]
-fn create_named_file_in(dir: &Path, alias: &str, contents: &str, current: &dyn Fn() -> bool) -> anyhow::Result<CreatedTempFile> {
+pub(crate) fn create_named_file_in(dir: &Path, alias: &str, contents: &str, current: &dyn Fn() -> bool) -> anyhow::Result<CreatedTempFile> {
     create_file_in(dir, Some(alias), contents, current)
 }
 

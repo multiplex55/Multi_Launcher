@@ -1,6 +1,10 @@
 use crate::actions::Action;
 use crate::plugin::Plugin;
-use crate::plugins::layouts_storage::{LayoutMatch, get_layout, layouts_config_path, load_layouts};
+use crate::plugins::layouts_storage::{
+    Layout, LayoutMatch, LayoutStore, get_layout, layouts_config_path, load_layouts,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Default, Debug, Clone)]
 struct LayoutFlags {
@@ -134,7 +138,7 @@ fn format_match(matcher: &LayoutMatch) -> String {
     }
 }
 
-fn matches_group_filter(window_group: Option<&str>, only_groups: &[String]) -> bool {
+pub(crate) fn matches_group_filter(window_group: Option<&str>, only_groups: &[String]) -> bool {
     if only_groups.is_empty() {
         return true;
     }
@@ -145,6 +149,198 @@ fn matches_group_filter(window_group: Option<&str>, only_groups: &[String]) -> b
     only_groups
         .iter()
         .any(|group| window_group == group.to_lowercase())
+}
+
+fn show_actions(store: &LayoutStore, name: &str, flags: &LayoutFlags) -> Vec<Action> {
+    if !name.is_empty()
+        && let Some(layout) = get_layout(store, name)
+    {
+        let action = build_action(format!("layout:show:{}", layout.name), flags);
+        let layout_name = layout.name.as_str();
+        return layout
+            .windows
+            .iter()
+            .filter(|window| matches_group_filter(window.group.as_deref(), &flags.only_groups))
+            .enumerate()
+            .map(|(idx, window)| {
+                let rect = window.placement.rect;
+                let monitor = window.placement.monitor.as_deref().unwrap_or("any monitor");
+                let desktop = window.desktop.as_deref().unwrap_or("any desktop");
+                let match_label = format_match(&window.matcher);
+                let group_label = window.group.as_deref().unwrap_or("ungrouped");
+                Action {
+                    label: format!(
+                        "Window {}: {} @ {} [{}] [{:.2}, {:.2}, {:.2}, {:.2}] ({})",
+                        idx + 1,
+                        match_label,
+                        monitor,
+                        desktop,
+                        rect[0],
+                        rect[1],
+                        rect[2],
+                        rect[3],
+                        group_label
+                    ),
+                    desc: format!("Layout preview: {layout_name}"),
+                    action: action.clone(),
+                    args: None,
+                }
+            })
+            .collect();
+    }
+
+    let filter = name.to_lowercase();
+    store
+        .layouts
+        .iter()
+        .filter(|layout| filter.is_empty() || layout.name.to_lowercase().contains(&filter))
+        .map(|layout| Action {
+            label: format!("Show layout {}", layout.name),
+            desc: "Layout".into(),
+            action: format!("query:layout show {}", layout.name),
+            args: None,
+        })
+        .collect()
+}
+
+fn show_query(query: &str) -> Option<(String, LayoutFlags)> {
+    if query.contains(['|', '\r', '\n', '\0']) {
+        return None;
+    }
+    let tail = crate::common::strip_prefix_ci(query.trim(), "layout")?;
+    if !tail.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let arguments = crate::common::strip_prefix_ci(tail.trim_start(), "show")?;
+    if !arguments.is_empty() && !arguments.starts_with(char::is_whitespace) {
+        return None;
+    }
+    // The display-only route accepts only the stock group selectors. In
+    // particular, a dry run would enumerate live windows and plan a restore.
+    let mut tokens = arguments.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if !token.starts_with("--") {
+            continue;
+        }
+        let groups = if token == "--only" {
+            tokens.next()?
+        } else {
+            token.strip_prefix("--only=")?
+        };
+        if groups
+            .split(',')
+            .any(|part| part.is_empty() || part.starts_with("--"))
+        {
+            return None;
+        }
+    }
+    Some(parse_name_and_flags(arguments))
+}
+
+pub fn is_layout_show_query(query: &str) -> bool {
+    show_query(query).is_some()
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutPreviewRow {
+    pub action: Action,
+    /// Suggestions only change the query and carry no viewing authority.
+    pub receipt: Option<LayoutPreviewReceipt>,
+}
+
+#[derive(Debug)]
+struct PreviewSource {
+    query: String,
+    path: PathBuf,
+    resolved: PathBuf,
+    layout: Layout,
+    groups: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutPreviewReceipt {
+    source: Arc<PreviewSource>,
+    row: Action,
+}
+
+impl LayoutPreviewReceipt {
+    pub fn matches(&self, query: &str, row: &Action) -> bool {
+        self.source.query == query && self.row == *row
+    }
+
+    pub(crate) fn saved(&self) -> (&Layout, &[String]) {
+        (&self.source.layout, &self.source.groups)
+    }
+
+    pub(crate) fn revalidate(&self, path: &Path) -> anyhow::Result<()> {
+        let source = &self.source;
+        anyhow::ensure!(
+            path == source.path && std::fs::canonicalize(path)? == source.resolved,
+            "The saved layouts location changed. Search again."
+        );
+        let store = load_layouts(path)?;
+        anyhow::ensure!(
+            get_layout(&store, &source.layout.name) == Some(&source.layout),
+            "The saved layout changed. Search again."
+        );
+        Ok(())
+    }
+}
+
+/// Read only saved layout data. Call on a worker with the effective Search query.
+pub fn load_layout_preview(query: &str) -> anyhow::Result<Vec<LayoutPreviewRow>> {
+    load_layout_preview_in(query, &layouts_config_path())
+}
+
+pub fn load_layout_preview_in(query: &str, path: &Path) -> anyhow::Result<Vec<LayoutPreviewRow>> {
+    let Some((name, flags)) = show_query(query) else {
+        return Ok(Vec::new());
+    };
+    let store = load_layouts(path)?;
+    let actions = show_actions(&store, &name, &flags);
+    let selected = (!name.is_empty())
+        .then(|| get_layout(&store, &name))
+        .flatten();
+    let Some(layout) = selected else {
+        return Ok(actions
+            .into_iter()
+            .filter(|action| {
+                // Re-entering a suggestion must resolve to the literal saved name,
+                // without promoting name text into a flag or a second wire field.
+                action
+                    .action
+                    .strip_prefix("query:layout show ")
+                    .is_some_and(|name| {
+                        !name.is_empty()
+                            && !name.contains('|')
+                            && !name.chars().any(char::is_control)
+                            && !name.split_whitespace().any(|word| word.starts_with("--"))
+                            && name.split_whitespace().collect::<Vec<_>>().join(" ") == name
+                    })
+            })
+            .map(|action| LayoutPreviewRow {
+                action,
+                receipt: None,
+            })
+            .collect());
+    };
+    let source = Arc::new(PreviewSource {
+        query: query.to_owned(),
+        path: path.to_owned(),
+        resolved: std::fs::canonicalize(path)?,
+        layout: layout.clone(),
+        groups: flags.only_groups,
+    });
+    Ok(actions
+        .into_iter()
+        .map(|action| LayoutPreviewRow {
+            receipt: Some(LayoutPreviewReceipt {
+                source: source.clone(),
+                row: action.clone(),
+            }),
+            action,
+        })
+        .collect())
 }
 
 pub struct LayoutPlugin;
@@ -257,63 +453,9 @@ impl Plugin for LayoutPlugin {
 
         if let Some(rest) = crate::common::strip_prefix_ci(rest, "show") {
             let (name, flags) = parse_name_and_flags(rest.trim());
-            if let Ok(store) = load_layouts(layouts_config_path()) {
-                if !name.is_empty()
-                    && let Some(layout) = get_layout(&store, &name)
-                {
-                    let action = build_action(format!("layout:show:{}", layout.name), &flags);
-                    let layout_name = layout.name.as_str();
-                    return layout
-                        .windows
-                        .iter()
-                        .filter(|window| {
-                            matches_group_filter(window.group.as_deref(), &flags.only_groups)
-                        })
-                        .enumerate()
-                        .map(|(idx, window)| {
-                            let rect = window.placement.rect;
-                            let monitor =
-                                window.placement.monitor.as_deref().unwrap_or("any monitor");
-                            let desktop = window.desktop.as_deref().unwrap_or("any desktop");
-                            let match_label = format_match(&window.matcher);
-                            let group_label = window.group.as_deref().unwrap_or("ungrouped");
-                            Action {
-                                label: format!(
-                                    "Window {}: {} @ {} [{}] [{:.2}, {:.2}, {:.2}, {:.2}] ({})",
-                                    idx + 1,
-                                    match_label,
-                                    monitor,
-                                    desktop,
-                                    rect[0],
-                                    rect[1],
-                                    rect[2],
-                                    rect[3],
-                                    group_label
-                                ),
-                                desc: format!("Layout preview: {layout_name}"),
-                                action: action.clone(),
-                                args: None,
-                            }
-                        })
-                        .collect();
-                }
-
-                let filter = name.to_lowercase();
-                return store
-                    .layouts
-                    .iter()
-                    .filter(|layout| {
-                        filter.is_empty() || layout.name.to_lowercase().contains(&filter)
-                    })
-                    .map(|layout| Action {
-                        label: format!("Show layout {}", layout.name),
-                        desc: "Layout".into(),
-                        action: format!("query:layout show {}", layout.name),
-                        args: None,
-                    })
-                    .collect();
-            }
-            return Vec::new();
+            return load_layouts(layouts_config_path())
+                .map(|store| show_actions(&store, &name, &flags))
+                .unwrap_or_default();
         }
 
         if let Some(rest) = crate::common::strip_prefix_ci(rest, "edit")

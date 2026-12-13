@@ -515,7 +515,7 @@ pub fn create_immediate_and_open_with_effect(
     })
 }
 
-fn open_created_with(
+pub(super) fn open_created_with(
     created: crate::plugins::tempfile::CreatedTempFile,
     current: &dyn Fn() -> bool,
     launch: impl FnOnce(&Path, &dyn Fn() -> bool) -> anyhow::Result<()>,
