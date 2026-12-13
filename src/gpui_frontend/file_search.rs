@@ -119,7 +119,7 @@ fn mounted_search_row_current(
 pub(super) fn eligible_file_row(row: &FilenameResult, expected: &std::path::Path) -> bool {
     row.kind == FileKind::File && row.path == expected
 }
-fn eligible_lock_candidate(kind: FileKind, has_content: bool, current: bool, row: Option<&FilenameResult>, path: &std::path::Path) -> bool {
+fn eligible_single_file_candidate(kind: FileKind, has_content: bool, current: bool, row: Option<&FilenameResult>, path: &std::path::Path) -> bool {
     kind == FileKind::File && !has_content && current && row.is_some_and(|row| eligible_file_row(row, path))
 }
 
@@ -309,6 +309,8 @@ pub(super) struct FileSearchView {
     calculate_focus: FocusHandle,
     folder_size_focus: FocusHandle,
     file_lock_focus: FocusHandle,
+    #[cfg(windows)]
+    file_operations_focus: FocusHandle,
     explorer_focus: FocusHandle,
     open_focus: FocusHandle,
     preview_focus: FocusHandle,
@@ -426,6 +428,8 @@ impl FileSearchView {
             calculate_focus: cx.focus_handle(),
             folder_size_focus: cx.focus_handle(),
             file_lock_focus: cx.focus_handle(),
+            #[cfg(windows)]
+            file_operations_focus: cx.focus_handle(),
             explorer_focus,
             open_focus: cx.focus_handle(),
             preview_focus: cx.focus_handle(),
@@ -503,6 +507,8 @@ impl FileSearchView {
         self.calculate_focus = cx.focus_handle();
         self.folder_size_focus = cx.focus_handle();
         self.file_lock_focus = cx.focus_handle();
+        #[cfg(windows)]
+        { self.file_operations_focus = cx.focus_handle(); }
         self.explorer_focus = cx.focus_handle();
         self.open_focus = cx.focus_handle();
         self.preview_focus = cx.focus_handle();
@@ -1809,8 +1815,40 @@ impl FileSearchView {
         }
     }
     pub(super) fn eligible_lock_receipt(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
-        eligible_lock_candidate(receipt.kind, receipt.content_key.is_some(), self.receipt_is_current(receipt, owner),
+        self.eligible_single_file_receipt(receipt, owner)
+    }
+    fn eligible_single_file_receipt(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
+        eligible_single_file_candidate(receipt.kind, receipt.content_key.is_some(), self.receipt_is_current(receipt, owner),
             self.results.get(receipt.index), &receipt.path)
+    }
+
+    #[cfg(windows)]
+    fn stage_file_operations(&mut self, mount: utility_mount::MountReceipt, receipt: SelectionReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if self.popout || !self.form_gesture_current(&mount, window, cx)
+            || !self.eligible_single_file_receipt(&receipt, cx.entity_id()) { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
+        let root = root.downgrade();
+        self.file_operations_focus.focus(window, cx);
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| {
+                let Some(source) = root.file_search.as_ref().filter(|view| view.entity_id() == receipt.owner)
+                    else { return; };
+                let view = source.read(cx);
+                if !mount.is_current() || !mount.matches(&view.mount_receipt)
+                    || !view.is_mounted_in(window.window_handle().window_id(), false)
+                    || view.rehosting || view.form.picker_pending || !window.is_window_active()
+                    || window.has_active_prompt()
+                    || !root.external_owner_is_current(Some(&view.file_operations_focus), window, cx)
+                    || !view.eligible_single_file_receipt(&receipt, source.entity_id())
+                    || !view.native.is_some_and(|native| root.native_window == Some(native)
+                        && current_foreground_identity() == Some(native.identity)
+                        && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false))
+                { return; }
+                root.open_file_operations_center_view(Some(receipt.path), window, cx);
+            });
+        });
     }
     fn inspect_file_users(&mut self, receipt: SelectionReceipt, window: &mut Window, cx: &mut Context<Self>) {
         if self.rehosting || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
@@ -2342,16 +2380,20 @@ impl FileSearchView {
         &self,
         selected_receipt: Option<&SelectionReceipt>,
         cx: &mut Context<Self>,
-    ) -> [Option<AnyElement>; 3] {
+    ) -> [Option<AnyElement>; 4] {
         let hash_receipt = selected_receipt
             .filter(|receipt| receipt.kind == FileKind::File && receipt.content_key.is_none())
             .cloned();
         let lock_receipt = hash_receipt.clone();
+        #[cfg(windows)]
+        let operations_receipt = hash_receipt.clone();
         let folder_receipt = selected_receipt
             .filter(|receipt| receipt.kind == FileKind::Directory && receipt.content_key.is_none())
             .cloned();
         let hash_mount = self.mount_receipt.clone();
         let lock_mount = hash_mount.clone();
+        #[cfg(windows)]
+        let operations_mount = hash_mount.clone();
         let folder_mount = hash_mount.clone();
         [
             Some(
@@ -2405,6 +2447,22 @@ impl FileSearchView {
                     }))
                     .into_any_element(),
             ),
+            #[cfg(windows)]
+            (!self.popout).then(|| {
+                Button::new("file-search-file-operations")
+                    .tab_stop(true)
+                    .track_focus(&self.file_operations_focus)
+                    .label("File Operations…")
+                    .disabled(self.rehosting || operations_receipt.is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(receipt) = operations_receipt.clone() {
+                            view.stage_file_operations(operations_mount.clone(), receipt, window, cx);
+                        }
+                    }))
+                    .into_any_element()
+            }),
+            #[cfg(not(windows))]
+            None,
         ]
     }
 
@@ -3144,19 +3202,19 @@ mod typed_tests {
 
     #[test]
     fn file_lock_handoff_rejects_stale_directory_content_and_wrong_file() {
-        use super::eligible_lock_candidate;
+        use super::eligible_single_file_candidate;
         use multi_launcher::file_search::model::{FileKind, FilenameRank, FilenameResult};
         let path = PathBuf::from("owned-file");
         let mut row = FilenameResult { path: path.clone(), file_name: "owned-file".into(), parent_directory: None,
             kind: FileKind::File, size: None, modified: None, rank: FilenameRank::ExactFilename,
             match_quality: FilenameRank::ExactFilename, filename_match_ranges: Vec::new(), path_match_ranges: Vec::new(), arrival_index: 0 };
-        assert!(eligible_lock_candidate(FileKind::File, false, true, Some(&row), &path));
-        assert!(!eligible_lock_candidate(FileKind::File, true, true, Some(&row), &path));
-        assert!(!eligible_lock_candidate(FileKind::File, false, false, Some(&row), &path));
-        assert!(!eligible_lock_candidate(FileKind::Directory, false, true, Some(&row), &path));
-        assert!(!eligible_lock_candidate(FileKind::File, false, true, Some(&row), &PathBuf::from("other")));
+        assert!(eligible_single_file_candidate(FileKind::File, false, true, Some(&row), &path));
+        assert!(!eligible_single_file_candidate(FileKind::File, true, true, Some(&row), &path));
+        assert!(!eligible_single_file_candidate(FileKind::File, false, false, Some(&row), &path));
+        assert!(!eligible_single_file_candidate(FileKind::Directory, false, true, Some(&row), &path));
+        assert!(!eligible_single_file_candidate(FileKind::File, false, true, Some(&row), &PathBuf::from("other")));
         row.kind = FileKind::Directory;
-        assert!(!eligible_lock_candidate(FileKind::File, false, true, Some(&row), &path));
+        assert!(!eligible_single_file_candidate(FileKind::File, false, true, Some(&row), &path));
     }
 
     #[test]

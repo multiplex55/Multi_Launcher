@@ -4475,7 +4475,7 @@ impl Render for NoteEditor {
             | floating_workspace::FloatingWindowKey::SnippetFill
             | floating_workspace::FloatingWindowKey::TimerFinished => 0,
             #[cfg(windows)]
-            zip_extractor::FLOATING_KEY => 0,
+            zip_extractor::FLOATING_KEY | file_operations_center::KEY => 0,
         };
         let mut panel = div()
             .id(SharedString::from(format!("note-editor-pane-{floating_suffix}")))
@@ -6018,7 +6018,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::SnippetFill
             | floating_workspace::FloatingWindowKey::TimerFinished => None,
             #[cfg(windows)]
-            zip_extractor::FLOATING_KEY => None,
+            zip_extractor::FLOATING_KEY | file_operations_center::KEY => None,
         };
         if let Some(source) = native_parent.as_ref() {
             let existing = view.read(cx);

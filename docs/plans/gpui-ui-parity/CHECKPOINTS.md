@@ -4075,3 +4075,7 @@ The exact current Triage directory can stage Folder Size without scanning throug
 ## P2.08 Explorer Tabs saved-list authoring
 
 Attached GPUI authoring uses canonical storage, ordered duplicate paths, stable IDs and checked dirty transitions. Five scoped tests, independent review and paired Windows cover same-store bytes and stock readback. GPUI manager Search is passive and stock saved runs remain separate. Native run, saved-folder picker and broader host acceptance remain open. [Validation](VALIDATION_LOG.md#p208-explorer-tabs-saved-list-authoring) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.10 File Operations read-only Duplicate review
+
+First GPUI Center workflow, with the exact direct opener, owned single-file picker and attached File Search handoff. Seven focused cases and paired Windows verify blank staging, exact Review and no writes. The operation stops at the shared plan. Queue, Start, other transfer modes and receipts remain under G11. [Validation](VALIDATION_LOG.md#p210-file-operations-read-only-duplicate-review) · [Windowing](DAILY_DRIVER_WINDOWING.md)
