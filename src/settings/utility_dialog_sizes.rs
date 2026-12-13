@@ -111,6 +111,7 @@ const STABLE_TOOL_KEYS: &[&str] = &[
     "quick-help",
     "quick-notes",
     "regex-tester",
+    "screen-draw-toolbar",
     "screenshot-editor",
     "screenshot-pin-list",
     "search-replace",

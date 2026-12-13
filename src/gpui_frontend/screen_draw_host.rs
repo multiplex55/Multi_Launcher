@@ -1,0 +1,1091 @@
+//! Independent, fixed native host for the idle Screen Draw toolbar.
+//!
+//! This host owns one ScreenDrawController across toolbar close/reopen cycles.
+//! It deliberately exposes only the idle preference surface; capture admission,
+//! native canvas hosting, Ghost mode, and export remain later G22 work.
+
+use super::screen_draw_toolbar::{Effect, EffectHandler, ScreenDrawToolbar};
+use super::*;
+use multi_launcher::screen_draw::{
+    DesktopPoint, ScreenDrawController, ScreenDrawSettings, ScreenDrawState, ToolbarOrientation,
+};
+use multi_launcher::settings::{
+    NativeWindowGeometry, PreferredWindowSize, SavedWindowPosition, Settings,
+};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+
+const TOOLBAR_TITLE: &str = "Screen Draw — Multi Launcher";
+const TOOLBAR_POSITION_DEFAULT: DesktopPoint = DesktopPoint::new(24, 24);
+const TOOLBAR_VERTICAL_CLIENT_SIZE: (f32, f32) = (264.0, 700.0);
+const TOOLBAR_HORIZONTAL_CLIENT_SIZE: (f32, f32) = (700.0, 264.0);
+
+/// One canonical controller with a separately addressable native toolbar.
+/// Construct once in the launcher owner and keep it for the owner's lifetime.
+pub(super) struct ScreenDrawHost {
+    owner: Rc<RefCell<ScreenDrawOwner>>,
+    toolbar: Rc<RefCell<Option<ToolbarWindow>>>,
+}
+
+struct ScreenDrawOwner {
+    settings_path: PathBuf,
+    controller: ScreenDrawController,
+}
+
+struct ToolbarWindow {
+    window: AnyWindowHandle,
+    view: Entity<ScreenDrawToolbar>,
+    native: NativeWindow,
+    retiring: Rc<Cell<bool>>,
+    _closed_subscription: Subscription,
+}
+
+/// A new slot per checked mount. Only completed native move/size gestures
+/// reach this slot. Programmatic placement, activation, DPI and orientation
+/// changes alone must never become user position preferences.
+struct ToolbarMoveSlot {
+    key: UtilityToolKey,
+    stamp: NativeGeometryStamp,
+    slot: NativeGeometrySlot,
+}
+
+impl ToolbarMoveSlot {
+    fn new(native: NativeWindow, window: WindowId) -> Result<Self, String> {
+        Ok(Self {
+            key: UtilityToolKey::parse("screen-draw-toolbar").map_err(|error| error.to_string())?,
+            stamp: NativeGeometryStamp {
+                session_epoch: window.as_u64(),
+                mount_generation: native.identity.hwnd as u64,
+            },
+            slot: new_native_geometry_slot(),
+        })
+    }
+
+    fn take(&self) -> Option<DesktopPoint> {
+        let sample = take_native_geometry(&self.slot, self.key, self.stamp)?;
+        Some(DesktopPoint::new(sample.position.left, sample.position.top))
+    }
+}
+
+pub(super) struct ToolbarMoves {
+    completed: ToolbarMoveSlot,
+    pub(super) wake: Arc<HashWakeSignal>,
+    _binding: NativeGeometryBinding,
+}
+
+impl ToolbarMoves {
+    fn attach(native: NativeWindow, window: WindowId) -> Result<Self, String> {
+        let target = checked_geometry_target(native)
+            .ok_or_else(|| "Could not verify the Screen Draw toolbar HWND.".to_owned())?;
+        let completed = ToolbarMoveSlot::new(native, window)?;
+        let wake = Arc::new(HashWakeSignal::default());
+        let notify = wake.clone();
+        let binding = NativeGeometryBinding::attach_checked(
+            target,
+            completed.key,
+            completed.stamp,
+            completed.slot.clone(),
+            1.0,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(move |_| notify.notify()),
+        )
+        .map_err(|error| format!("Could not track Screen Draw toolbar movement: {error}"))?;
+        Ok(Self {
+            completed,
+            wake,
+            _binding: binding,
+        })
+    }
+
+    pub(super) fn take(&self) -> Option<DesktopPoint> {
+        self.completed.take()
+    }
+}
+
+impl Drop for ToolbarMoves {
+    fn drop(&mut self) {
+        self.wake.close();
+    }
+}
+
+impl ScreenDrawHost {
+    pub(super) fn new(settings_path: impl Into<PathBuf>, mut settings: ScreenDrawSettings) -> Self {
+        settings.normalize();
+        let mut controller = ScreenDrawController::default();
+        controller.update_settings(settings);
+        Self {
+            owner: Rc::new(RefCell::new(ScreenDrawOwner {
+                settings_path: settings_path.into(),
+                controller,
+            })),
+            toolbar: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    /// Settle actual idle preference and verified-position changes before a
+    /// checked frontend restart, while retaining the same toolbar HWND for
+    /// the restart snapshot.
+    pub(super) fn prepare_for_restart(
+        &mut self,
+        app: &mut App,
+    ) -> Result<Option<(AnyWindowHandle, NativeWindow)>, String> {
+        if !controller_is_idle(&self.owner.borrow().controller) {
+            return Err("Screen Draw has an active session and cannot restart yet.".into());
+        }
+        let Some((window, view, native, retiring)) = self.current_toolbar() else {
+            return Ok(None);
+        };
+        if retiring.get() || !native_window_is_valid(native) {
+            return Err("The Screen Draw toolbar is closing or has a stale HWND.".into());
+        }
+        window
+            .update(app, |_, window, app| -> Result<(), String> {
+                if checked_native_window(window)? != Some(native) || !native_window_is_valid(native)
+                {
+                    return Err(
+                        "The Screen Draw toolbar HWND changed before the restart snapshot.".into(),
+                    );
+                }
+                view.update(app, |toolbar, cx| toolbar.flush_pending_effects(window, cx))
+                    .map_err(|error| format!("Could not settle Screen Draw preferences: {error}"))
+            })
+            .map_err(|error| format!("Could not inspect the Screen Draw toolbar: {error}"))??;
+        if !native_window_is_valid(native) {
+            return Err("The Screen Draw toolbar HWND retired during the restart snapshot.".into());
+        }
+        Ok(Some((window, native)))
+    }
+
+    /// Open the one idle toolbar, or reveal and focus its exact existing HWND.
+    /// Opening and raising only read canonical Settings; neither writes them.
+    pub(super) fn open(&mut self, app: &mut App) -> Result<(), String> {
+        if !controller_is_idle(&self.owner.borrow().controller) {
+            return Err(
+                "The idle Screen Draw toolbar is unavailable during a capture session.".into(),
+            );
+        }
+        let settings_path = self.owner.borrow().settings_path.clone();
+        let settings = read_screen_draw_settings(&settings_path)?;
+        self.owner
+            .borrow_mut()
+            .controller
+            .update_settings(settings.clone());
+
+        if let Some((window, view, native, retiring)) = self.current_toolbar() {
+            if retiring.get() {
+                return Err("The Screen Draw toolbar is already closing.".into());
+            }
+            let result = window.update(app, |_, window, app| -> Result<(), String> {
+                if checked_native_window(window)? != Some(native) || !native_window_is_valid(native)
+                {
+                    return Err("The Screen Draw toolbar HWND is no longer current.".into());
+                }
+                view.update(app, |toolbar, cx| {
+                    toolbar.sync_settings_if_no_pending_change(settings.clone(), window, cx);
+                });
+                if !native_window_is_visible(native)? {
+                    set_native_window_visible(native, true)?;
+                }
+                activate_native_window(native)?;
+                view.update(app, |toolbar, cx| toolbar.focus(window, cx));
+                Ok(())
+            });
+            result
+                .map_err(|error| format!("Could not raise the Screen Draw toolbar: {error}"))??;
+            self.owner.borrow_mut().controller.open_toolbar();
+            return Ok(());
+        }
+
+        let orientation = settings.toolbar_orientation;
+        let saved_position = settings
+            .toolbar_position
+            .unwrap_or(TOOLBAR_POSITION_DEFAULT);
+        let initial_placement = initial_toolbar_placement(saved_position, orientation, app)?;
+        let options = WindowOptions {
+            window_bounds: Some(initial_placement.window_bounds),
+            display_id: initial_placement.display_id,
+            titlebar: Some(TitlebarOptions {
+                title: Some(TOOLBAR_TITLE.into()),
+                ..Default::default()
+            }),
+            // The pinned Windows backend maps PopUp to WS_EX_TOOLWINDOW and
+            // WS_EX_TOPMOST, keeping this independent toolbar above other
+            // windows and out of the taskbar/Alt+Tab list.
+            kind: WindowKind::PopUp,
+            is_resizable: false,
+            is_minimizable: false,
+            show: false,
+            focus: false,
+            ..Default::default()
+        };
+
+        let owner = Rc::downgrade(&self.owner);
+        let toolbar_slot = self.toolbar.clone();
+        let closed_subscription = Rc::new(RefCell::new(None));
+        let closed_subscription_in_builder = closed_subscription.clone();
+        let retiring = Rc::new(Cell::new(false));
+        let close_retiring = retiring.clone();
+
+        let (window, view) = gpui_kit::open_window(options, app, move |window, app| {
+            let native = checked_native_window(window).ok().flatten();
+            let effects = effect_handler(owner.clone(), Rc::downgrade(&toolbar_slot));
+            let view = app.new(|cx| ScreenDrawToolbar::new(settings, effects, native, window, cx));
+
+            let close_owner = owner.clone();
+            let close_view = view.clone();
+            window.on_window_should_close(app, move |window, app| {
+                let Some(native) = native else { return false };
+                if checked_native_window(window).ok().flatten() != Some(native) {
+                    return false;
+                }
+                if !matches!(
+                    close_view.update(app, |toolbar, cx| {
+                        toolbar.flush_pending_effects(window, cx)
+                    }),
+                    Ok(())
+                ) {
+                    return false;
+                }
+                let Some(owner) = close_owner.upgrade() else {
+                    return true;
+                };
+                let mut owner = owner.borrow_mut();
+                if !controller_is_idle(&owner.controller) {
+                    return false;
+                }
+                owner.controller.close();
+                close_retiring.set(true);
+                let _ = close_view.update(app, |toolbar, cx| {
+                    toolbar.cancel_pending_effects(cx);
+                });
+                true
+            });
+
+            let window_id = window.window_handle().window_id();
+            let closed_owner = owner.clone();
+            let closed_toolbar = Rc::downgrade(&toolbar_slot);
+            *closed_subscription_in_builder.borrow_mut() =
+                Some(app.on_window_closed(move |_, closed| {
+                    if closed != window_id {
+                        return;
+                    }
+                    if let Some(toolbar) = closed_toolbar.upgrade() {
+                        let current_matches = toolbar
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|current| current.window.window_id() == closed);
+                        if !current_matches {
+                            return;
+                        }
+                        toolbar.borrow_mut().take();
+                    }
+                    if let Some(owner) = closed_owner.upgrade() {
+                        let mut owner = owner.borrow_mut();
+                        if controller_is_idle(&owner.controller) {
+                            owner.controller.close();
+                        }
+                    }
+                }));
+            view
+        })
+        .map_err(|error| format!("Could not create the Screen Draw toolbar: {error}"))?;
+
+        // Keep admission synchronous while the window is hidden. The pinned
+        // Windows backend queues the original, client-based WindowBounds on
+        // the first GPUI activate_window(). That would overwrite our checked
+        // outer placement after even a Window::defer callback has run.
+        let admitted = window
+            .update(app, |_, window, app| -> Result<ToolbarWindow, String> {
+                let native = view.read(app).native().ok_or_else(|| {
+                    "Windows did not provide a checked Screen Draw toolbar HWND.".to_owned()
+                })?;
+                if checked_native_window(window)? != Some(native) {
+                    return Err("The Screen Draw toolbar HWND changed during creation.".into());
+                }
+                let subscription = closed_subscription.borrow_mut().take().ok_or_else(|| {
+                    "Screen Draw toolbar close tracking was not installed.".to_owned()
+                })?;
+                ensure_native_close_button(native)?;
+                place_native_toolbar(native, saved_position, orientation)?;
+                if checked_native_window(window)? != Some(native) {
+                    return Err("The Screen Draw toolbar HWND changed during placement.".into());
+                }
+                let moves = ToolbarMoves::attach(native, window.window_handle().window_id())?;
+                view.update(app, |toolbar, cx| toolbar.observe_moves(moves, window, cx));
+                set_native_window_visible(native, true)?;
+                activate_native_window(native)?;
+                // Synchronous WM_SIZE cannot reenter this GPUI update. Read
+                // the final platform viewport before the first visible draw.
+                window.bounds_changed(app);
+                view.update(app, |toolbar, cx| toolbar.focus(window, cx));
+                Ok(ToolbarWindow {
+                    window: window.window_handle(),
+                    view: view.clone(),
+                    native,
+                    retiring: retiring.clone(),
+                    _closed_subscription: subscription,
+                })
+            })
+            .map_err(|error| format!("Could not show the Screen Draw toolbar: {error}"))
+            .and_then(|result| result);
+        match admitted {
+            Ok(toolbar) => *self.toolbar.borrow_mut() = Some(toolbar),
+            Err(error) => {
+                // Never retain a partly initialized host that could later be
+                // raised without its native movement observer.
+                let _ = window.update(app, |_, window, _| window.remove_window());
+                return Err(error);
+            }
+        }
+        self.owner.borrow_mut().controller.open_toolbar();
+        Ok(())
+    }
+
+    /// Retire an idle toolbar through the same controller transition used by
+    /// both the native titlebar Close and the in-toolbar Close button.
+    pub(super) fn close(&mut self, app: &mut App) -> Result<(), String> {
+        if !controller_is_idle(&self.owner.borrow().controller) {
+            return Err("Screen Draw cannot close its toolbar while a session is active.".into());
+        }
+        let current = self.current_toolbar();
+        if let Some((window, view, native, _)) = current.as_ref() {
+            window
+                .update(app, |_, window, app| -> Result<(), String> {
+                    if checked_native_window(window)? != Some(*native) {
+                        return Err(
+                            "The Screen Draw toolbar HWND changed before closing.".to_owned()
+                        );
+                    }
+                    view.update(app, |toolbar, cx| toolbar.flush_pending_effects(window, cx))
+                        .map_err(|error| {
+                            format!("Could not flush pending Screen Draw changes: {error}")
+                        })
+                })
+                .map_err(|error| format!("Could not update the Screen Draw toolbar: {error}"))??;
+        }
+        self.owner.borrow_mut().controller.close();
+        let Some((window, _, native, retiring)) = current else {
+            return Ok(());
+        };
+        if retiring.replace(true) {
+            return Ok(());
+        }
+        match window.update(app, |_, window, _| {
+            if checked_native_window(window).ok().flatten() != Some(native) {
+                return Ok(());
+            }
+            window.remove_window();
+            Ok(())
+        }) {
+            Ok(result) => result,
+            Err(_) => {
+                self.toolbar.borrow_mut().take();
+                Ok(())
+            }
+        }
+    }
+
+    fn current_toolbar(
+        &self,
+    ) -> Option<(
+        AnyWindowHandle,
+        Entity<ScreenDrawToolbar>,
+        NativeWindow,
+        Rc<Cell<bool>>,
+    )> {
+        self.toolbar.borrow().as_ref().map(|toolbar| {
+            (
+                toolbar.window,
+                toolbar.view.clone(),
+                toolbar.native,
+                toolbar.retiring.clone(),
+            )
+        })
+    }
+}
+
+fn effect_handler(
+    owner: std::rc::Weak<RefCell<ScreenDrawOwner>>,
+    toolbar: std::rc::Weak<RefCell<Option<ToolbarWindow>>>,
+) -> EffectHandler {
+    Rc::new(move |effect, window, app| {
+        let owner = owner
+            .upgrade()
+            .ok_or_else(|| "Screen Draw is no longer available.".to_owned())?;
+        let toolbar_slot = toolbar
+            .upgrade()
+            .ok_or_else(|| "The Screen Draw toolbar is no longer available.".to_owned())?;
+
+        match effect {
+            Effect::SettingsChanged(mut desired) => {
+                let expected = toolbar_slot
+                    .borrow()
+                    .as_ref()
+                    .filter(|host| !host.retiring.get())
+                    .map(|host| host.native)
+                    .ok_or_else(|| {
+                        "The Screen Draw toolbar HWND is no longer current.".to_owned()
+                    })?;
+                if checked_native_window(window)? != Some(expected)
+                    || !native_window_is_valid(expected)
+                {
+                    return Err("The Screen Draw toolbar HWND changed before saving.".into());
+                }
+                let baseline = {
+                    let owner = owner.borrow();
+                    if !controller_is_idle(&owner.controller) {
+                        return Err(
+                            "Idle Screen Draw preferences cannot change during a session.".into(),
+                        );
+                    }
+                    owner.controller.settings().clone()
+                };
+                desired.normalize();
+                // Position is owned by the checked native move observer, not
+                // by these preference controls. Ignore any stale snapshot.
+                desired.toolbar_position = baseline.toolbar_position;
+                let path = owner.borrow().settings_path.clone();
+                let merged = persist_idle_preferences(&path, &baseline, &desired)?;
+                owner
+                    .borrow_mut()
+                    .controller
+                    .update_settings(merged.clone());
+
+                if baseline.toolbar_orientation != merged.toolbar_orientation {
+                    window.resize(toolbar_client_size(merged.toolbar_orientation));
+                }
+                let _ = app;
+                Ok(Some(merged))
+            }
+            Effect::NativePositionChanged { native, position } => {
+                if checked_native_window(window)? != Some(native)
+                    || !native_window_is_valid(native)
+                    || !toolbar_slot
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|host| host.native == native && !host.retiring.get())
+                {
+                    return Err("The measured Screen Draw toolbar position is stale.".into());
+                }
+                let baseline = {
+                    let owner = owner.borrow();
+                    if !controller_is_idle(&owner.controller) {
+                        return Err(
+                            "The Screen Draw toolbar position changed during a session.".into()
+                        );
+                    }
+                    owner.controller.settings().clone()
+                };
+                if baseline.toolbar_position == Some(position) {
+                    return Ok(Some(baseline));
+                }
+                let mut desired = baseline.clone();
+                desired.toolbar_position = Some(position);
+                let path = owner.borrow().settings_path.clone();
+                let merged = persist_idle_preferences(&path, &baseline, &desired)?;
+                owner
+                    .borrow_mut()
+                    .controller
+                    .update_settings(merged.clone());
+                Ok(Some(merged))
+            }
+            Effect::CloseToolbar => {
+                if checked_native_window(window).ok().flatten().is_none()
+                    || !controller_is_idle(&owner.borrow().controller)
+                {
+                    return Err(
+                        "Screen Draw cannot close its toolbar while a session is active.".into(),
+                    );
+                }
+                let expected = toolbar_slot
+                    .borrow()
+                    .as_ref()
+                    .map(|host| host.native)
+                    .ok_or_else(|| {
+                        "The Screen Draw toolbar HWND is no longer current.".to_owned()
+                    })?;
+                if checked_native_window(window)? != Some(expected) {
+                    return Err("The Screen Draw toolbar HWND changed before closing.".into());
+                }
+                owner.borrow_mut().controller.close();
+                if let Some(host) = toolbar_slot.borrow().as_ref() {
+                    host.retiring.set(true);
+                }
+                window.remove_window();
+                let _ = app;
+                Ok(None)
+            }
+        }
+    })
+}
+
+fn read_screen_draw_settings(path: &Path) -> Result<ScreenDrawSettings, String> {
+    let settings = Settings::read_current(path)
+        .map_err(|error| format!("Could not read Screen Draw settings: {error}"))?;
+    let Some(value) = settings.plugin_settings.get("screen_draw") else {
+        return Ok(ScreenDrawSettings::default());
+    };
+    decode_screen_draw_settings(value.clone())
+}
+
+fn persist_idle_preferences(
+    path: &Path,
+    baseline: &ScreenDrawSettings,
+    desired: &ScreenDrawSettings,
+) -> Result<ScreenDrawSettings, String> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| "The Screen Draw settings path is not valid Unicode.".to_owned())?;
+    if !has_idle_preference_changes(baseline, desired) {
+        return read_screen_draw_settings(Path::new(path));
+    }
+
+    let mut accepted = None;
+    Settings::update(path, |settings| {
+        accepted = Some(patch_settings_screen_draw(settings, baseline, desired)?);
+        Ok(())
+    })
+    .map_err(|error| format!("Could not save Screen Draw preferences: {error}"))?;
+    accepted.ok_or_else(|| "Screen Draw preferences were not acknowledged.".into())
+}
+
+fn patch_settings_screen_draw(
+    settings: &mut Settings,
+    baseline: &ScreenDrawSettings,
+    desired: &ScreenDrawSettings,
+) -> anyhow::Result<ScreenDrawSettings> {
+    let latest = settings.plugin_settings.get("screen_draw");
+    let (merged, _) = merge_idle_preference_entry(latest, baseline, desired)?;
+    let accepted = decode_screen_draw_settings(merged.clone()).map_err(anyhow::Error::msg)?;
+    settings
+        .plugin_settings
+        .insert("screen_draw".into(), merged);
+    Ok(accepted)
+}
+
+fn has_idle_preference_changes(
+    baseline: &ScreenDrawSettings,
+    desired: &ScreenDrawSettings,
+) -> bool {
+    baseline.default_tool != desired.default_tool
+        || baseline.default_color != desired.default_color
+        || baseline.default_thickness != desired.default_thickness
+        || baseline.default_background != desired.default_background
+        || baseline.toolbar_orientation != desired.toolbar_orientation
+        || baseline.toolbar_position != desired.toolbar_position
+}
+
+fn merge_idle_preference_entry(
+    latest: Option<&Value>,
+    baseline: &ScreenDrawSettings,
+    desired: &ScreenDrawSettings,
+) -> anyhow::Result<(Value, bool)> {
+    let mut object = match latest {
+        Some(Value::Object(object)) => object.clone(),
+        Some(_) => anyhow::bail!("plugin_settings.screen_draw must be a JSON object"),
+        None => Map::new(),
+    };
+    let mut changed = false;
+    patch_if_changed(
+        &mut object,
+        "default_tool",
+        &baseline.default_tool,
+        &desired.default_tool,
+        &mut changed,
+    )?;
+    patch_if_changed(
+        &mut object,
+        "default_color",
+        &baseline.default_color,
+        &desired.default_color,
+        &mut changed,
+    )?;
+    patch_if_changed(
+        &mut object,
+        "default_thickness",
+        &baseline.default_thickness,
+        &desired.default_thickness,
+        &mut changed,
+    )?;
+    patch_if_changed(
+        &mut object,
+        "default_background",
+        &baseline.default_background,
+        &desired.default_background,
+        &mut changed,
+    )?;
+    patch_if_changed(
+        &mut object,
+        "toolbar_orientation",
+        &baseline.toolbar_orientation,
+        &desired.toolbar_orientation,
+        &mut changed,
+    )?;
+    patch_if_changed(
+        &mut object,
+        "toolbar_position",
+        &baseline.toolbar_position,
+        &desired.toolbar_position,
+        &mut changed,
+    )?;
+    Ok((Value::Object(object), changed))
+}
+
+fn patch_if_changed<T>(
+    object: &mut Map<String, Value>,
+    key: &str,
+    baseline: &T,
+    desired: &T,
+    changed: &mut bool,
+) -> anyhow::Result<()>
+where
+    T: PartialEq + Serialize,
+{
+    if baseline == desired {
+        return Ok(());
+    }
+    let value = serde_json::to_value(desired)?;
+    if object.get(key) != Some(&value) {
+        object.insert(key.to_owned(), value);
+        *changed = true;
+    }
+    Ok(())
+}
+
+fn decode_screen_draw_settings(value: Value) -> Result<ScreenDrawSettings, String> {
+    let mut settings: ScreenDrawSettings = serde_json::from_value(value)
+        .map_err(|error| format!("Screen Draw settings are invalid: {error}"))?;
+    settings.normalize();
+    Ok(settings)
+}
+
+fn toolbar_client_size(orientation: ToolbarOrientation) -> Size<Pixels> {
+    match orientation {
+        ToolbarOrientation::Vertical => size(
+            px(TOOLBAR_VERTICAL_CLIENT_SIZE.0),
+            px(TOOLBAR_VERTICAL_CLIENT_SIZE.1),
+        ),
+        ToolbarOrientation::Horizontal => size(
+            px(TOOLBAR_HORIZONTAL_CLIENT_SIZE.0),
+            px(TOOLBAR_HORIZONTAL_CLIENT_SIZE.1),
+        ),
+    }
+}
+
+struct InitialToolbarPlacement {
+    window_bounds: WindowBounds,
+    display_id: Option<DisplayId>,
+}
+
+fn initial_toolbar_placement(
+    position: DesktopPoint,
+    orientation: ToolbarOrientation,
+    app: &App,
+) -> Result<InitialToolbarPlacement, String> {
+    #[cfg(windows)]
+    let (display_id, scale_factor) = {
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
+            UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        };
+
+        let point = POINT {
+            x: position.x,
+            y: position.y,
+        };
+        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+        if monitor.is_invalid() {
+            return Err("Windows could not identify the Screen Draw toolbar display.".into());
+        }
+        let display_id = DisplayId::new(monitor.0 as usize as u64);
+        if !app
+            .displays()
+            .iter()
+            .any(|display| display.id() == display_id)
+        {
+            return Err("GPUI could not identify the Screen Draw toolbar display.".into());
+        }
+        let (mut dpi_x, mut dpi_y) = (0, 0);
+        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+            .map_err(|error| format!("Could not read Screen Draw display DPI: {error}"))?;
+        if dpi_x == 0 || dpi_y == 0 || dpi_x != dpi_y {
+            return Err("Windows reported an invalid Screen Draw display DPI.".into());
+        }
+        (Some(display_id), dpi_x as f32 / 96.0)
+    };
+    #[cfg(not(windows))]
+    let (display_id, scale_factor) = {
+        let _ = app;
+        (None, 1.0)
+    };
+
+    Ok(InitialToolbarPlacement {
+        window_bounds: toolbar_window_bounds(position, orientation, scale_factor)?,
+        display_id,
+    })
+}
+
+fn toolbar_window_bounds(
+    position: DesktopPoint,
+    orientation: ToolbarOrientation,
+    scale_factor: f32,
+) -> Result<WindowBounds, String> {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return Err("The Screen Draw toolbar display has an invalid DPI scale.".into());
+    }
+    let origin = point(
+        px(position.x as f32 / scale_factor),
+        px(position.y as f32 / scale_factor),
+    );
+    Ok(WindowBounds::Windowed(Bounds::new(
+        origin,
+        toolbar_client_size(orientation),
+    )))
+}
+
+fn place_native_toolbar(
+    native: NativeWindow,
+    saved_position: DesktopPoint,
+    orientation: ToolbarOrientation,
+) -> Result<(), String> {
+    if !native_window_is_valid(native) {
+        return Err("The Screen Draw toolbar HWND retired during initial placement.".into());
+    }
+    let target = checked_geometry_target(native)
+        .ok_or_else(|| "Could not verify the Screen Draw toolbar HWND.".to_owned())?;
+    let initial_metrics = native_window_metrics(target, 1.0)
+        .map_err(|error| format!("Could not measure the Screen Draw toolbar: {error}"))?
+        .ok_or_else(|| "Windows did not report Screen Draw toolbar geometry.".to_owned())?;
+    let restore = |metrics| -> Result<NativeWindowMetrics, String> {
+        let geometry = geometry_at_physical_position(saved_position, metrics, orientation)?;
+        restore_native_window_geometry(target, Some(geometry), client_dimensions(orientation), 1.0)
+            .map_err(|error| format!("Could not place the Screen Draw toolbar: {error}"))?
+            .ok_or_else(|| "Windows did not confirm Screen Draw toolbar placement.".to_owned())
+    };
+    let placed = restore(initial_metrics)?;
+    if placed.scale_factor != initial_metrics.scale_factor {
+        // CreateWindowEx may start on another monitor. Recompute the fixed
+        // client size with the actual destination DPI and frame.
+        restore(placed)?;
+    }
+    if !native_window_is_valid(native) {
+        return Err("The Screen Draw toolbar HWND retired during initial placement.".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ensure_native_close_button(native: NativeWindow) -> Result<(), String> {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_CAPTION,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+            WS_THICKFRAME,
+        },
+    };
+
+    if !native_window_is_valid(native) {
+        return Err("The Screen Draw toolbar HWND is stale before adding its Close button.".into());
+    }
+    let hwnd = HWND(native.identity.hwnd as *mut c_void);
+    let fixed_style_bits = (WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX).0;
+    let required_style_bits = (WS_CAPTION | WS_SYSMENU).0;
+    let current_style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let desired_style = (current_style | required_style_bits) & !fixed_style_bits;
+    if current_style != desired_style {
+        unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, desired_style as isize) };
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            )
+        }
+        .map_err(|error| format!("Could not refresh the Screen Draw toolbar frame: {error}"))?;
+    }
+    if !native_window_is_valid(native) {
+        return Err("The Screen Draw toolbar HWND changed while adding its Close button.".into());
+    }
+    let actual_style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if actual_style & required_style_bits != required_style_bits
+        || actual_style & fixed_style_bits != 0
+        || ex_style & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0 != (WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0
+    {
+        return Err(
+            "Windows could not confirm fixed Screen Draw toolbar chrome and ownership.".into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn ensure_native_close_button(_: NativeWindow) -> Result<(), String> {
+    Err("The Screen Draw toolbar native Close button is only available on Windows.".into())
+}
+
+fn client_dimensions(orientation: ToolbarOrientation) -> (i32, i32) {
+    let (width, height) = match orientation {
+        ToolbarOrientation::Vertical => TOOLBAR_VERTICAL_CLIENT_SIZE,
+        ToolbarOrientation::Horizontal => TOOLBAR_HORIZONTAL_CLIENT_SIZE,
+    };
+    (width.round() as i32, height.round() as i32)
+}
+
+fn geometry_at_physical_position(
+    position: DesktopPoint,
+    metrics: NativeWindowMetrics,
+    orientation: ToolbarOrientation,
+) -> Result<NativeWindowGeometry, String> {
+    let scale = metrics.scale_factor;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("The Screen Draw toolbar has an invalid DPI scale.".into());
+    }
+    let chrome_width = metrics
+        .outer
+        .width()
+        .saturating_sub(metrics.client_width)
+        .max(0);
+    let chrome_height = metrics
+        .outer
+        .height()
+        .saturating_sub(metrics.client_height)
+        .max(0);
+    let (client_width, client_height) = client_dimensions(orientation);
+    NativeWindowGeometry::new(
+        SavedWindowPosition {
+            x: position.x as f32 / scale,
+            y: position.y as f32 / scale,
+        },
+        PreferredWindowSize::new(
+            client_width as f32 + chrome_width as f32 / scale,
+            client_height as f32 + chrome_height as f32 / scale,
+        )
+        .map_err(|error| format!("Invalid Screen Draw toolbar size: {error}"))?,
+        scale,
+    )
+    .map_err(|error| format!("Invalid Screen Draw toolbar placement: {error}"))
+}
+
+fn controller_is_idle(controller: &ScreenDrawController) -> bool {
+    matches!(
+        controller.state(),
+        ScreenDrawState::NoSession | ScreenDrawState::Failed { .. }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ForegroundIdentity, NativeWindow, NativeWindowMetrics, NativeWindowRect};
+    use super::{
+        ToolbarMoveSlot, WindowBounds, WindowId, geometry_at_physical_position,
+        has_idle_preference_changes, merge_idle_preference_entry, patch_settings_screen_draw,
+        toolbar_window_bounds,
+    };
+    use multi_launcher::screen_draw::{
+        CanvasBackground, DesktopPoint, RgbaColor, ScreenDrawSettings, ScreenDrawTool,
+        ToolbarOrientation,
+    };
+    use multi_launcher::settings::{SavedWindowPosition, Settings};
+    use multi_launcher::utility_geometry_binding::NativeGeometryGesture;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn toolbar_position_requires_a_completed_move_for_this_exact_mount() {
+        let native = NativeWindow {
+            identity: ForegroundIdentity {
+                hwnd: 41,
+                process_id: 2,
+                thread_id: 3,
+            },
+        };
+        let first = ToolbarMoveSlot::new(native, WindowId::from(1)).unwrap();
+        let reopened = ToolbarMoveSlot::new(native, WindowId::from(2)).unwrap();
+        // Startup and programmatic bounds updates have no gesture receipt.
+        assert_eq!(reopened.take(), None);
+        let gesture = NativeGeometryGesture {
+            tool_key: first.key,
+            stamp: first.stamp,
+            position: NativeWindowRect {
+                left: -1040,
+                top: -55,
+                right: -620,
+                bottom: 1065,
+            },
+            position_scale: 1.5,
+            position_sequence: 1,
+            size: None,
+            size_sequence: None,
+        };
+        *reopened.slot.lock().unwrap() = Some(gesture);
+        assert_eq!(reopened.take(), None, "reject a recycled HWND");
+        *reopened.slot.lock().unwrap() = Some(NativeGeometryGesture {
+            stamp: reopened.stamp,
+            ..gesture
+        });
+        assert_eq!(reopened.take(), Some(DesktopPoint::new(-1040, -55)));
+        assert_eq!(reopened.take(), None, "close must not replay the move");
+    }
+
+    #[test]
+    fn idle_preferences_merge_only_touched_fields_into_latest_screen_draw_settings() {
+        let baseline = ScreenDrawSettings::default();
+        let mut desired = baseline.clone();
+        desired.default_tool = ScreenDrawTool::Arrow;
+        desired.default_color = RgbaColor::rgba(9, 8, 7, 255);
+        desired.default_thickness = 4.5;
+        desired.default_background = CanvasBackground::Black;
+        desired.toolbar_orientation = ToolbarOrientation::Horizontal;
+        desired.toolbar_position = Some(DesktopPoint::new(-1200, 48));
+        let latest = json!({
+            "launch_hotkey": "Alt+Shift+9",
+            "emergency_hotkey": "Ctrl+Shift+F11",
+            "toolbar_orientation": "vertical",
+            "future_setting": { "preserve": true }
+        });
+
+        let (merged, changed) =
+            merge_idle_preference_entry(Some(&latest), &baseline, &desired).unwrap();
+        assert!(changed);
+        assert_eq!(merged["default_tool"], "arrow");
+        assert_eq!(merged["default_color"], json!([9, 8, 7, 255]));
+        assert_eq!(merged["default_thickness"], 4.5);
+        assert_eq!(merged["default_background"], "black");
+        assert_eq!(merged["toolbar_orientation"], "horizontal");
+        assert_eq!(merged["toolbar_position"], json!({ "x": -1200, "y": 48 }));
+        assert_eq!(merged["launch_hotkey"], "Alt+Shift+9");
+        assert_eq!(merged["emergency_hotkey"], "Ctrl+Shift+F11");
+        assert_eq!(merged["future_setting"]["preserve"], true);
+    }
+
+    #[test]
+    fn idle_preference_noop_does_not_create_or_rewrite_fields() {
+        let baseline = ScreenDrawSettings::default();
+        let desired = baseline.clone();
+        let latest = json!({
+            "launch_hotkey": "Alt+Shift+9",
+            "future_setting": 17
+        });
+
+        assert!(!has_idle_preference_changes(&baseline, &desired));
+        let (merged, changed) =
+            merge_idle_preference_entry(Some(&latest), &baseline, &desired).unwrap();
+        assert!(!changed);
+        assert_eq!(merged, latest);
+    }
+
+    #[test]
+    fn idle_preference_patch_refuses_malformed_screen_draw_entry() {
+        let baseline = ScreenDrawSettings::default();
+        let mut desired = baseline.clone();
+        desired.default_thickness = 4.5;
+        let malformed = Value::String("do not replace this value".into());
+        assert!(merge_idle_preference_entry(Some(&malformed), &baseline, &desired).is_err());
+    }
+
+    #[test]
+    fn screen_draw_update_keeps_unrelated_plugin_settings() {
+        let mut settings = Settings::default();
+        settings.plugin_settings.insert(
+            "screen_draw".into(),
+            json!({ "emergency_hotkey": "Ctrl+Shift+F11", "future": 3 }),
+        );
+        settings.plugin_settings.insert(
+            "launcher_other_plugin".into(),
+            json!({ "unknown": [1, 2, 3] }),
+        );
+        let other_plugin = settings.plugin_settings["launcher_other_plugin"].clone();
+        let baseline = ScreenDrawSettings::default();
+        let mut desired = baseline.clone();
+        desired.default_tool = ScreenDrawTool::Text;
+
+        let accepted = patch_settings_screen_draw(&mut settings, &baseline, &desired).unwrap();
+
+        assert_eq!(accepted.default_tool, ScreenDrawTool::Text);
+        assert!(!settings.plugin_settings.contains_key("emergency_hotkey"));
+        assert_eq!(
+            settings.plugin_settings["launcher_other_plugin"],
+            other_plugin
+        );
+        assert_eq!(
+            settings.plugin_settings["screen_draw"]["emergency_hotkey"],
+            "Ctrl+Shift+F11"
+        );
+    }
+
+    #[test]
+    fn cold_toolbar_geometry_uses_orientation_client_size_and_preserves_signed_origin() {
+        let position = DesktopPoint::new(-1200, 48);
+        let metrics = NativeWindowMetrics {
+            outer: NativeWindowRect {
+                left: -1200,
+                top: 48,
+                right: -1098,
+                bottom: 170,
+            },
+            client_width: 80,
+            client_height: 90,
+            scale_factor: 1.5,
+        };
+
+        let geometry =
+            geometry_at_physical_position(position, metrics, ToolbarOrientation::Vertical).unwrap();
+
+        assert_eq!(
+            geometry.position,
+            SavedWindowPosition { x: -800.0, y: 32.0 }
+        );
+        assert_eq!(geometry.size.width, 264.0 + 22.0 / 1.5);
+        assert_eq!(geometry.size.height, 700.0 + 32.0 / 1.5);
+    }
+
+    #[test]
+    fn native_placement_uses_the_requested_outer_origin_despite_backend_frame_offsets() {
+        let metrics = NativeWindowMetrics {
+            outer: NativeWindowRect {
+                left: 16,
+                top: 5,
+                right: 296,
+                bottom: 744,
+            },
+            client_width: 264,
+            client_height: 700,
+            scale_factor: 1.0,
+        };
+        for position in [super::TOOLBAR_POSITION_DEFAULT, DesktopPoint::new(450, 400)] {
+            let geometry =
+                geometry_at_physical_position(position, metrics, ToolbarOrientation::Vertical)
+                    .unwrap();
+            assert_eq!(geometry.position.x, position.x as f32);
+            assert_eq!(geometry.position.y, position.y as f32);
+            assert_eq!((geometry.size.width, geometry.size.height), (280.0, 739.0));
+        }
+    }
+
+    #[test]
+    fn initial_gpui_bounds_use_the_signed_saved_physical_origin_and_display_scale() {
+        let bounds = toolbar_window_bounds(
+            DesktopPoint::new(-1200, 48),
+            ToolbarOrientation::Horizontal,
+            1.5,
+        )
+        .unwrap();
+        let WindowBounds::Windowed(bounds) = bounds else {
+            panic!("the idle toolbar must open windowed");
+        };
+
+        assert_eq!(bounds.origin.x.as_f32(), -800.0);
+        assert_eq!(bounds.origin.y.as_f32(), 32.0);
+        assert_eq!(bounds.size.width.as_f32(), 700.0);
+        assert_eq!(bounds.size.height.as_f32(), 264.0);
+    }
+}

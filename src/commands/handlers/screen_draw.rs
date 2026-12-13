@@ -3,7 +3,7 @@ use crate::commands::{
     VisibilityPolicy,
 };
 
-pub(crate) fn handle_screen_draw<H>(
+pub fn handle_screen_draw<H>(
     host: &mut H,
     command: &ScreenDrawCommand,
 ) -> Result<CommandOutcome, CommandError>

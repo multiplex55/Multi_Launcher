@@ -56,7 +56,7 @@ pub(crate) use paste_sequence::handle_paste_sequence;
 pub(crate) use pinboard::handle_pinboard;
 pub(crate) use radial::handle_radial;
 pub(crate) use recording::handle_recording;
-pub(crate) use screen_draw::handle_screen_draw;
+pub use screen_draw::handle_screen_draw;
 pub(crate) use screenshot::handle_screenshot;
 pub(crate) use search_replace::handle_search_replace;
 pub(crate) use snippet_run::handle_snippet_run;

@@ -27,6 +27,63 @@ impl multi_launcher::plugin::Plugin for TimerMutationRows<'_> {
 pub(super) struct CalendarBare;
 struct ScreenshotProvider;
 
+/// Restrict the stock Screen Draw provider to the idle toolbar opener. The
+/// remaining stock commands require capture admission not yet wired into GPUI.
+pub(super) struct ScreenDrawBare;
+
+impl multi_launcher::plugin::Plugin for ScreenDrawBare {
+    fn name(&self) -> &str {
+        multi_launcher::plugin::Plugin::name(&multi_launcher::plugins::screen_draw::ScreenDrawPlugin)
+    }
+
+    fn description(&self) -> &str {
+        multi_launcher::plugin::Plugin::description(
+            &multi_launcher::plugins::screen_draw::ScreenDrawPlugin,
+        )
+    }
+
+    fn capabilities(&self) -> &[&str] {
+        multi_launcher::plugin::Plugin::capabilities(
+            &multi_launcher::plugins::screen_draw::ScreenDrawPlugin,
+        )
+    }
+
+    fn query_prefixes(&self) -> &[&str] {
+        multi_launcher::plugin::Plugin::query_prefixes(
+            &multi_launcher::plugins::screen_draw::ScreenDrawPlugin,
+        )
+    }
+
+    fn search(&self, query: &str) -> Vec<Action> {
+        multi_launcher::plugin::Plugin::search(
+            &multi_launcher::plugins::screen_draw::ScreenDrawPlugin,
+            query,
+        )
+        .into_iter()
+        .filter(screen_draw_toolbar_action)
+        .collect()
+    }
+
+    fn commands(&self) -> Vec<Action> {
+        multi_launcher::plugin::Plugin::commands(
+            &multi_launcher::plugins::screen_draw::ScreenDrawPlugin,
+        )
+        .into_iter()
+        .filter(screen_draw_toolbar_action)
+        .collect()
+    }
+}
+
+fn screen_draw_toolbar_action(action: &Action) -> bool {
+    action.args.is_none()
+        && matches!(
+            multi_launcher::commands::parse_action(action),
+            Ok(multi_launcher::commands::Command::ScreenDraw(
+                multi_launcher::commands::ScreenDrawCommand::OpenToolbar
+            ))
+        )
+}
+
 impl multi_launcher::plugin::Plugin for ScreenshotProvider {
     fn name(&self) -> &str { "screenshot" }
     fn description(&self) -> &str { "Capture the desktop, active window, or Region (prefix: `ss`)" }
@@ -617,6 +674,7 @@ pub(super) struct InstalledLauncherProviders {
     screenshot: ScreenshotProvider,
     image_crop: multi_launcher::plugins::crop::CropPlugin,
     pub(super) color_picker: multi_launcher::plugins::color_picker::ColorPickerPlugin,
+    screen_draw: ScreenDrawBare,
     timer: TimerBare,
     calendar: CalendarBare,
     todo_view: TodoViewBare,
@@ -830,6 +888,7 @@ impl InstalledLauncherProviders {
             screenshot: ScreenshotProvider,
             image_crop: multi_launcher::plugins::crop::CropPlugin,
             color_picker: multi_launcher::plugins::color_picker::ColorPickerPlugin::default(),
+            screen_draw: ScreenDrawBare,
             timer: TimerBare,
             calendar: CalendarBare,
             todo_view: TodoViewBare,
@@ -899,6 +958,7 @@ impl InstalledLauncherProviders {
             Some(&self.screenshot as &dyn multi_launcher::plugin::Plugin),
             Some(&self.image_crop as &dyn multi_launcher::plugin::Plugin),
             Some(&self.color_picker as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.screen_draw as &dyn multi_launcher::plugin::Plugin),
             Some(&multi_launcher::plugins::ocr::OcrPlugin as &dyn multi_launcher::plugin::Plugin),
             Some(&self.timer as &dyn multi_launcher::plugin::Plugin),
             Some(&self.calendar as &dyn multi_launcher::plugin::Plugin),
@@ -1316,6 +1376,68 @@ mod tests {
         assert!(commands.iter().any(|action| action.action == "query:cs add "));
         assert!(commands.iter().any(|action| action.action == "query:cs edit"));
         assert!(!commands.iter().any(|action| action.action == "query:cs rm " || action.action == "query:cs list"));
+    }
+
+    #[test]
+    fn screen_draw_admits_only_exact_idle_toolbar_aliases() {
+        use multi_launcher::plugin::Plugin;
+
+        let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
+        let enabled = HashSet::from(["screen_draw".to_owned()]);
+        let commands = super::ScreenDrawBare.commands();
+        assert_eq!(commands.len(), 1);
+        let expected = commands[0].clone();
+
+        for query in [
+            "sd toolbar",
+            "sd open",
+            "sa toolbar",
+            "sa open",
+            " SD  OPEN ",
+            " sa\ttoolbar ",
+        ] {
+            let rows = super::search_routed(providers.plugins(), query, Some(&enabled), None);
+            assert_eq!(rows, [("screen_draw".to_owned(), expected.clone())]);
+            assert!(super::super::screen_draw_toolbar::current_provider(
+                query,
+                &rows[0].1,
+                Some(&enabled),
+                None,
+            ));
+        }
+
+        for query in [
+            "sd",
+            "sa",
+            "sd start",
+            "sd new",
+            "sa ghost",
+            "sa done",
+            "sd toolbar extra",
+            "sd toolbar --flag",
+            "sddone",
+        ] {
+            assert!(
+                super::search_routed(providers.plugins(), query, Some(&enabled), None).is_empty(),
+                "{query}"
+            );
+        }
+
+        assert!(super::search_routed(providers.plugins(), "sd toolbar", Some(&HashSet::new()), None).is_empty());
+        let no_search = HashMap::from([("screen_draw".to_owned(), Vec::new())]);
+        assert!(super::search_routed(providers.plugins(), "sa open", Some(&enabled), Some(&no_search)).is_empty());
+        assert_eq!(
+            super::admitted_commands(&providers.screen_draw),
+            [expected],
+        );
+        let mut forged = commands[0].clone();
+        forged.label.push('!');
+        assert!(!super::super::screen_draw_toolbar::current_provider(
+            "sd toolbar",
+            &forged,
+            Some(&enabled),
+            None,
+        ));
     }
 
     #[test]

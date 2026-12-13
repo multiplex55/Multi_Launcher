@@ -94,6 +94,8 @@ mod regex_inspectors;
 mod regex_syntax;
 mod regex_jump;
 mod clipboard_history;
+mod screen_draw_host;
+mod screen_draw_toolbar;
 mod snippets;
 mod snippet_fill;
 mod clipboard_modify_view;
@@ -220,11 +222,12 @@ use multi_launcher::common::query::ActionFilterMetadata;
 use multi_launcher::clipboard_modify::clipboard::{
     ArboardClipboardBackend, ClipboardBackend, ClipboardError,
 };
-use multi_launcher::commands::handlers::{handle_hash_generator, handle_query};
+use multi_launcher::commands::handlers::{handle_hash_generator, handle_query, handle_screen_draw};
 use multi_launcher::commands::{
     ActivationSource, Command, CommandInvocation, CommandOutcome, DialogCommand,
     FavoriteLogPolicy, HashGeneratorCommand, HistoryPolicy, PendingQueryPolicy, QueryCommand,
-    QueryPolicy, ResultsPolicy, StorageCommand, VisibilityPolicy, parse_action, parse_command,
+    QueryPolicy, ResultsPolicy, ScreenDrawCommand, ScreenDrawCommandHost, StorageCommand,
+    VisibilityPolicy, parse_action, parse_command,
 };
 use multi_launcher::coordinate_tool::{
     CoordinateToolController, CoordinateToolPreferences, NativeCoordinateRuntimeFactory,
@@ -2008,6 +2011,7 @@ enum InstalledSearchRoute {
     MarkdownStudio,
     DiagramStudio,
     HashOpen,
+    ScreenDrawToolbar,
     QuerySet(CommandOutcome),
     Settings,
     Help,
@@ -2078,6 +2082,9 @@ fn classify_installed_search_command(
 
     match command {
         Command::HashGenerator(HashGeneratorCommand::Open) => Ok(InstalledSearchRoute::HashOpen),
+        Command::ScreenDraw(ScreenDrawCommand::OpenToolbar) => {
+            Ok(InstalledSearchRoute::ScreenDrawToolbar)
+        }
         Command::Query(command @ QueryCommand::Set { .. }) => {
             let outcome = handle_query(command, source);
             if query_set_outcome_text(&outcome).is_none() {
@@ -2157,6 +2164,39 @@ fn dispatch_hash_open(
         Command::HashGenerator(command) => handle_hash_generator(&command, open_hash),
         _ => Err("The selected launcher action is not an installed Hash Generator route.".into()),
     }
+}
+
+struct ScreenDrawToolbarCommandHost<'a> {
+    host: &'a mut screen_draw_host::ScreenDrawHost,
+    app: &'a mut App,
+}
+
+impl ScreenDrawCommandHost for ScreenDrawToolbarCommandHost<'_> {
+    fn execute_screen_draw_command(&mut self, command: ScreenDrawCommand) -> Result<(), String> {
+        match command {
+            ScreenDrawCommand::OpenToolbar => self.host.open(self.app),
+            _ => Err("Only the idle Screen Draw toolbar is available in this GPUI slice.".into()),
+        }
+    }
+}
+
+fn dispatch_screen_draw_toolbar(
+    invocation: CommandInvocation,
+    host: &mut screen_draw_host::ScreenDrawHost,
+    app: &mut App,
+) -> Result<(), String> {
+    let Command::ScreenDraw(command @ ScreenDrawCommand::OpenToolbar) = invocation.command else {
+        return Err("The selected launcher action is not the idle Screen Draw toolbar route.".into());
+    };
+    let mut command_host = ScreenDrawToolbarCommandHost { host, app };
+    let outcome = handle_screen_draw(&mut command_host, &command)
+        .map_err(|error| error.to_string())?;
+    if !matches!(outcome.visibility, VisibilityPolicy::Keep)
+        || !matches!(outcome.history, HistoryPolicy::Skip)
+    {
+        return Err("The Screen Draw toolbar command returned an unexpected Search outcome.".into());
+    }
+    Ok(())
 }
 
 fn single_line_history_queries<'a>(queries: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -2950,6 +2990,7 @@ struct RootWindow {
     secondary_revision: Arc<AtomicU64>,
     secondary_close_subscription: Option<Subscription>,
     secondary_error: Option<String>,
+    screen_draw_host: screen_draw_host::ScreenDrawHost,
     coordinate_hud_probe_controller: Arc<Mutex<CoordinateToolController>>,
     coordinate_hud_probe_closing: Arc<AtomicBool>,
     coordinate_hud_probe_pending: bool,
@@ -9303,6 +9344,10 @@ impl RootWindow {
 
         let mut child_windows = Vec::new();
         let mut native_windows = self.native_window.into_iter().collect::<Vec<_>>();
+        if let Some((window, native)) = self.screen_draw_host.prepare_for_restart(cx)? {
+            child_windows.push(window);
+            native_windows.push(native);
+        }
         self.note_print_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         if !self.note_print_retiring.is_empty() {
             return Err("Wait for Export / Print to finish docking before restarting.".into());
@@ -13206,7 +13251,21 @@ impl RootWindow {
             && clipboard_modify_view::current_provider(&clipboard_provider_query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref());
         let clipboard_open = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "clipboard")
             && clipboard_history::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref());
-        let installed_invocation = match if modify_open {
+        let screen_draw_open = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "screen_draw")
+            && screen_draw_toolbar::current_provider(
+                &query,
+                &result.action,
+                self.enabled_plugins.as_ref(),
+                self.enabled_capabilities.as_ref(),
+            );
+        let installed_invocation = match if screen_draw_open {
+            parse_command(result.action, None, source)
+                .map(|invocation| InstalledSearchInvocation {
+                    invocation,
+                    route: InstalledSearchRoute::ScreenDrawToolbar,
+                })
+                .map_err(|error| InstalledSearchActionError::Unsupported(error.to_string()))
+        } else if modify_open {
             parse_command(result.action, None, source).and_then(|invocation| {
                 let Command::ClipboardModify(multi_launcher::commands::ClipboardModifyCommand::Open { section }) = &invocation.command else { unreachable!() };
                 let section = *section;
@@ -13227,6 +13286,16 @@ impl RootWindow {
                 return;
             }
         };
+        if matches!(&installed_invocation.route, InstalledSearchRoute::ScreenDrawToolbar)
+            && !screen_draw_open
+        {
+            self.launcher_search_error = Some(
+                "The Screen Draw toolbar action is no longer available for this Search query."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         let query_set = matches!(
             &installed_invocation.route,
             InstalledSearchRoute::QuerySet(_)
@@ -13248,6 +13317,10 @@ impl RootWindow {
                 | InstalledSearchRoute::ScreenshotCancel
                 | InstalledSearchRoute::CropScreenshot
         );
+        let screen_draw_toolbar_open = matches!(
+            &installed_invocation.route,
+            InstalledSearchRoute::ScreenDrawToolbar
+        );
         let Some(operation) = self.restart_admission.admit() else {
             if query_set {
                 self.launcher_search_error =
@@ -13267,6 +13340,10 @@ impl RootWindow {
             } else if screenshot_capture {
                 self.launcher_search_error =
                     Some("GPUI is closing; screenshots can no longer be captured.".to_owned());
+            } else if screen_draw_toolbar_open {
+                self.launcher_search_error = Some(
+                    "GPUI is closing; the Screen Draw toolbar can no longer be opened.".to_owned(),
+                );
             } else {
                 self.hash_open_error =
                     Some("GPUI is closing; new utility operations are disabled.".to_owned());
@@ -13280,6 +13357,18 @@ impl RootWindow {
                 let _ = self.dispatch_search_utility(
                     InstalledSearchInvocation { invocation, route }, operation, window, cx,
                 );
+            }
+            InstalledSearchRoute::ScreenDrawToolbar => {
+                drop(operation);
+                if let Err(error) = dispatch_screen_draw_toolbar(
+                    invocation,
+                    &mut self.screen_draw_host,
+                    cx,
+                ) {
+                    self.launcher_search_error =
+                        Some(format!("Could not open Screen Draw toolbar: {error}"));
+                    cx.notify();
+                }
             }
             InstalledSearchRoute::Settings => {
                 drop(operation);
@@ -20313,6 +20402,11 @@ pub(crate) fn run_foundation_window(
             if let Some(root) = root_for_quit_callback.borrow().clone() {
                 let _ = root.update(app, |root, cx| {
                     pad_recovery = root.calculation_pad_view.as_ref().map(|view| view.read(cx).recovery_shutdown_drain());
+                    if let Err(error) = root.screen_draw_host.close(cx) {
+                        root.restart_failure.borrow_mut().replace(format!(
+                            "Screen Draw could not settle its idle preferences during GPUI shutdown: {error}"
+                        ));
+                    }
                     root.timer_wake.close();
                     timer = root.timer_session.clone();
                     root.gesture_wake.close();
@@ -20427,6 +20521,10 @@ pub(crate) fn run_foundation_window(
         let appearance_subscription_sink = Rc::clone(&subscription_sink);
         let quick_help_hotkeys_for_root = quick_help_hotkey_lines.clone();
         let quick_help_diagnostic_for_root = quick_help_shortcut_diagnostic.clone();
+        let screen_draw_host_for_root = screen_draw_host::ScreenDrawHost::new(
+            settings_path_for_root.clone(),
+            multi_launcher::screen_draw::ScreenDrawSettings::default(),
+        );
         let (root_window, root_view) = match open_window(options, cx, move |window, cx| {
             if appearance::should_observe_system(&theme_settings_for_root) {
                 let settings = theme_settings_for_root.clone();
@@ -20798,6 +20896,7 @@ pub(crate) fn run_foundation_window(
                 secondary_revision: Arc::new(AtomicU64::new(0)),
                 secondary_close_subscription: None,
                 secondary_error: None,
+                screen_draw_host: screen_draw_host_for_root,
                 coordinate_hud_probe_controller: controller_for_root,
                 coordinate_hud_probe_closing: closing_for_root,
                 coordinate_hud_probe_pending: false,
@@ -21185,6 +21284,21 @@ pub(crate) fn run_foundation_window(
                             root.defer_native_root_close(cx)
                         }).unwrap_or(true);
                         if deferred { return false; }
+                        let screen_draw_close = root_for_window_close.update(app, |root, cx| {
+                            match root.screen_draw_host.close(cx) {
+                                Ok(()) => Ok(()),
+                                Err(error) => {
+                                    root.launcher_search_error = Some(format!(
+                                        "Could not close Screen Draw toolbar: {error}"
+                                    ));
+                                    cx.notify();
+                                    Err(error)
+                                }
+                            }
+                        });
+                        if !matches!(screen_draw_close, Ok(Ok(()))) {
+                            return false;
+                        }
                         let _ = root_for_window_close.update(app, |root, cx| {
                             if let Some(view) = &root.file_search { view.read(cx).retire_explorer(); }
                             root.retire_json_workspace(cx);
