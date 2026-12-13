@@ -1,6 +1,57 @@
 //! Provenance-bound Date Arithmetic Search result admission.
+use super::{LauncherResultActivationOrigin, LauncherResultOrigin, LauncherSearchResult};
 use multi_launcher::actions::Action;
-use multi_launcher::commands::{ClipboardCommand, Command, parse_action};
+use multi_launcher::commands::{
+    ActivationSource, ClipboardCommand, Command, DialogCommand, parse_action,
+};
+use multi_launcher::plugin::Plugin;
+use multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin;
+use std::collections::{HashMap, HashSet};
+
+pub(super) fn studio_activation(
+    origin: LauncherResultActivationOrigin,
+    source: ActivationSource,
+    query: &str,
+    result: &LauncherSearchResult,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    matches!(
+        (origin, source),
+        (
+            LauncherResultActivationOrigin::DeferredSearchEnter,
+            ActivationSource::Enter
+        ) | (
+            LauncherResultActivationOrigin::ResultWidget,
+            ActivationSource::Click | ActivationSource::Enter
+        )
+    ) && matches!(&result.origin, LauncherResultOrigin::Provider(name)
+            if current_studio(name, query, &result.action, enabled, capabilities))
+}
+
+// The Studio opener is a provider-owned dialog, never an inline Copy/diagnostic.
+pub(super) fn current_studio(
+    name: &str,
+    query: &str,
+    action: &Action,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    name == "date_arithmetic"
+        && action.args.is_none()
+        && matches!(
+            parse_action(action),
+            Ok(Command::Dialog(DialogCommand::DateTimeStudio))
+        )
+        && super::search_providers::search_routed(
+            [&DateArithmeticPlugin as &dyn Plugin],
+            query,
+            enabled,
+            capabilities,
+        )
+        .into_iter()
+        .any(|(provider, row)| provider == name && row == *action)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DateRoute {
@@ -9,10 +60,7 @@ pub(super) enum DateRoute {
 }
 
 pub(super) fn classify(name: &str, action: &Action) -> Option<DateRoute> {
-    if name != "date_arithmetic"
-        || action.args.is_some()
-        || action.desc != "Date Arithmetic"
-    {
+    if name != "date_arithmetic" || action.args.is_some() || action.desc != "Date Arithmetic" {
         return None;
     }
     if let Some(message) = action.action.strip_prefix("noop:") {

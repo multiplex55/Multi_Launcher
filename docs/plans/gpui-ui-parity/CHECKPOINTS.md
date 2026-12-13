@@ -4183,3 +4183,7 @@ Shared physical and Base conversion passed 25 library cases. Checked GPUI Search
 ## P3.05 checked DropCalc probability Search
 
 The stock probability provider now publishes exact GPUI Search rows and admits explicit checked numeric Copy without Calculator expression history. Two library and three launcher cases passed, with paired Windows passive Search. Continue G16 P3.06 Date & Time Studio Between through the prepared retained body and exact typed attached host. [Validation](VALIDATION_LOG.md#p305-checked-dropcalc-probability-search) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.06 retained Date & Time Studio Between
+
+Paired Windows and eight launcher tests passed for exact attached Between, date and optional time evaluation, invalid-input recovery and warm retention. Keep other modes and host/effect criteria open. Continue the prepared P3.07 Password Generator's exact Search route, attached mount and checked concealed local generation. [Validation](VALIDATION_LOG.md#p306-retained-date--time-studio-between) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

@@ -64,6 +64,7 @@ mod settings_navigation;
 mod settings_editor;
 mod settings_host;
 mod date_search;
+mod date_time_studio;
 mod calculator_search;
 mod calculation_pad;
 mod calculation_pad_host;
@@ -2907,6 +2908,7 @@ struct RootWindow {
     qr_generator_view: Option<Entity<qr_generator::QrGeneratorView>>,
     table_utility_view: Option<Entity<table_utility::TableUtilityView>>,
     convert_panel: Option<Entity<convert_panel::ConvertPanel>>,
+    date_time_studio: date_time_studio::Host,
     table_resources: multi_launcher::settings::TableUtilityResourcePreferences,
     screenshot_editors: HashMap<u64, Entity<screenshot_editor::ScreenshotEditor>>,
     image_crop: Option<image_crop::ImageCrop>,
@@ -4130,6 +4132,7 @@ fn intercept_root_pane_escape(
     let notification_inbox = context_stack_has_primary(&event.context_stack, "NotificationInboxPane");
     let table = context_stack_has_primary(&event.context_stack, "TableUtilityPane");
     let convert = context_stack_has_primary(&event.context_stack, "ConvertPanelPane");
+    let date_studio = context_stack_has_primary(&event.context_stack, "DateTimeStudioPane");
     let hotfolder = context_stack_has_primary(&event.context_stack, "HotFolderPane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
     let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane")
@@ -4143,7 +4146,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4325,6 +4328,9 @@ fn intercept_root_pane_escape(
     }
     if convert {
         return root.update(cx, |root, cx| root.handle_convert_escape(window, cx, receipt.held));
+    }
+    if date_studio {
+        return root.update(cx, |root, cx| root.handle_date_studio_escape(window, cx, receipt.held));
     }
     if notification_inbox {
         let view = state.notification_inbox_view.clone();
@@ -6423,6 +6429,8 @@ impl RootWindow {
                     .is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 convert_panel::KEY => self.convert_panel.as_ref()
                     .is_some_and(|view| view.read(cx).mount() == Some(mount)),
+                date_time_studio::KEY => self.date_time_studio.view.as_ref()
+                    .is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
                     self.note_image_viewer_session(id).is_some_and(|session| session.attached_mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NotePrint(id) =>
@@ -6780,6 +6788,7 @@ impl RootWindow {
             match key {
                 table_utility::FLOATING_KEY => self.focus_table_utility(window, cx),
                 convert_panel::KEY => self.focus_convert_panel(false, window, cx),
+                date_time_studio::KEY => self.focus_date_studio(false, window, cx),
                 qr_generator::FLOATING_KEY => {
                     if let Some(view) = &self.qr_generator_view {
                         view.update(cx, |view, cx| view.focus(mount, window, cx));
@@ -7020,6 +7029,7 @@ impl RootWindow {
             qr_generator::FLOATING_KEY
                 | table_utility::FLOATING_KEY
                 | convert_panel::KEY
+                | date_time_studio::KEY
                 | floating_workspace::FloatingWindowKey::ClipboardModify(_)
                 | floating_workspace::FloatingWindowKey::Snippets(_)
                 | floating_workspace::FloatingWindowKey::QuickNotes(_)
@@ -7080,6 +7090,7 @@ impl RootWindow {
         match key {
             table_utility::FLOATING_KEY => self.focus_table_utility(window, cx),
             convert_panel::KEY => self.focus_convert_panel(false, window, cx),
+            date_time_studio::KEY => self.focus_date_studio(false, window, cx),
             qr_generator::FLOATING_KEY => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| {
@@ -7744,6 +7755,7 @@ impl RootWindow {
             }
             floating_workspace::FloatingWindowKey::TimerFinished => {}
             convert_panel::KEY => self.focus_convert_panel(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
+            date_time_studio::KEY => self.focus_date_studio(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             table_utility::FLOATING_KEY => {
                 if let Some(view) = &self.table_utility_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -8145,6 +8157,11 @@ impl RootWindow {
                 convert_panel::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, convert_panel::DEFAULT_SIZE),
             )),
+            date_time_studio::KEY => Some((
+                date_time_studio::MIN_SIZE,
+                date_time_studio::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, date_time_studio::DEFAULT_SIZE),
+            )),
             qr_generator::FLOATING_KEY => Some((
                 qr_generator::MIN_SIZE,
                 qr_generator::MAX_SIZE,
@@ -8301,6 +8318,8 @@ impl RootWindow {
             table_utility::FLOATING_KEY => self.table_utility_view.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             convert_panel::KEY => self.convert_panel.as_ref()
+                .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            date_time_studio::KEY => self.date_time_studio.view.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
@@ -8516,6 +8535,7 @@ impl RootWindow {
             | qr_generator::FLOATING_KEY
             | table_utility::FLOATING_KEY
             | convert_panel::KEY
+            | date_time_studio::KEY
             | image_crop::KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
@@ -8552,6 +8572,7 @@ impl RootWindow {
             }
             Some(table_utility::FLOATING_KEY) => self.focus_table_utility(window, cx),
             Some(convert_panel::KEY) => self.focus_convert_panel(false, window, cx),
+            Some(date_time_studio::KEY) => self.focus_date_studio(false, window, cx),
             Some(qr_generator::FLOATING_KEY) => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| view.focus(view.mount, window, cx));
@@ -11925,6 +11946,7 @@ impl RootWindow {
                     ).is_some()
                 } else if provider == "date_arithmetic" {
                     date_search::classify(provider, action).is_some()
+                        || date_search::current_studio(provider, &query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "base_convert" {
                     base_convert_search::classify(provider, action).is_some()
                 } else if provider == "screen_draw" {
@@ -14019,6 +14041,12 @@ impl RootWindow {
             }
         }
         if let LauncherResultOrigin::Provider(name) = &result.origin {
+            if name == "date_arithmetic" && result.action.action == "date:studio" {
+                if date_search::studio_activation(origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+                    self.open_date_studio(window, cx);
+                }
+                return;
+            }
             if let Some(route) = date_search::classify(name, &result.action) {
                 if !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), name)
                     || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains(name))
@@ -18769,6 +18797,7 @@ impl Render for RootWindow {
         let mut floating_qr_frame = floating_qr_frame;
         let mut floating_table_frame = table_utility::render_current_frame(self, cx, metrics, palette);
         let mut floating_convert_frame = convert_panel::render_current_frame(self, cx, metrics, palette);
+        let mut floating_date_studio = date_time_studio::render_current_frame(self, cx, metrics, palette);
         let mut floating_hash_frame = floating_hash_frame;
         let mut floating_quick_notes_frame = floating_quick_notes_frame;
         let mut floating_multi_manager_frame = floating_multi_manager_frame;
@@ -18833,6 +18862,8 @@ impl Render for RootWindow {
             {
                 workspace = workspace.child(frame);
             } else if key == convert_panel::KEY && let Some(frame) = floating_convert_frame.take() {
+                workspace = workspace.child(frame);
+            } else if key == date_time_studio::KEY && let Some(frame) = floating_date_studio.take() {
                 workspace = workspace.child(frame);
             } else if key == qr_generator::FLOATING_KEY
                 && let Some(frame) = floating_qr_frame.take()
@@ -21813,6 +21844,7 @@ pub(crate) fn run_foundation_window(
                 qr_generator_view: None,
                 table_utility_view: None,
                 convert_panel: None,
+                date_time_studio: date_time_studio::Host::default(),
                 table_resources,
                 screenshot_editors: HashMap::new(),
                 image_crop: None,
@@ -26444,6 +26476,49 @@ mod tests {
         assert!(cached.iter().any(|row| row.action.action == "query:conv "));
         let cached = catalog.compose("convert", Vec::new(), true);
         assert!(cached.iter().any(|row| row.action.action == "query:convert "));
+    }
+
+    #[test]
+    fn date_studio_stock_search_opens_only_the_current_enabled_typed_row() {
+        use super::{
+            ActivationSource, LauncherResultActivationOrigin as Origin, LauncherResultOrigin,
+            LauncherSearchResults, ResolvedQueryResultsLayout, date_search, search_providers,
+        };
+        let name = "date_arithmetic";
+        let enabled = HashSet::from([name.to_owned()]);
+        let query = "date studio";
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        let rows = search_providers::search_routed(catalog.providers.plugins(), query, Some(&enabled), None);
+        assert_eq!(rows.len(), 1);
+        let (provider, row) = &rows[0];
+        assert_eq!(provider, name);
+        assert_eq!(row.action, "date:studio");
+        assert!(date_search::classify(provider, row).is_none());
+        assert!(date_search::current_studio(name, query, row, Some(&enabled), None));
+        assert!(date_search::current_studio(name, "date studio !id:unrelated", row, Some(&enabled), None));
+        assert!(!date_search::current_studio(name, "date studio !id:date:studio", row, Some(&enabled), None));
+        assert!(!date_search::current_studio(name, "date studio extra", row, Some(&enabled), None));
+        assert!(!date_search::current_studio("other", query, row, Some(&enabled), None));
+        assert!(!date_search::current_studio(name, query, row, Some(&HashSet::new()), None));
+        let denied = HashMap::from([(name.to_owned(), Vec::new())]);
+        assert!(!date_search::current_studio(name, query, row, Some(&enabled), Some(&denied)));
+        let mut forged = row.clone();
+        forged.label.push('!');
+        assert!(!date_search::current_studio(name, query, &forged, Some(&enabled), None));
+        let composed = catalog.compose(query, rows, false);
+        assert_eq!(composed.len(), 1);
+        let mut results = LauncherSearchResults::default();
+        results.replace(query.to_owned(), composed, ResolvedQueryResultsLayout::default(), 0);
+        assert!(results.resolve_result(results.generation.wrapping_add(1), 0, query).is_none());
+        let mut result = results.resolve_result(results.generation, 0, query).unwrap();
+        let activate = |origin, source, result: &super::LauncherSearchResult| {
+            date_search::studio_activation(origin, source, query, result, Some(&enabled), None)
+        };
+        assert!(activate(Origin::DeferredSearchEnter, ActivationSource::Enter, &result));
+        assert!(activate(Origin::ResultWidget, ActivationSource::Click, &result));
+        assert!(!activate(Origin::DeferredGesture, ActivationSource::Gesture, &result));
+        result.origin = LauncherResultOrigin::CachedCommand;
+        assert!(!activate(Origin::ResultWidget, ActivationSource::Click, &result));
     }
 
     #[test]
