@@ -45,25 +45,50 @@ impl SystemDataProvider for ProductionSystemDataProvider {
                 pid: process.pid().as_u32(),
             })
             .collect();
-        let disks = Disks::new_with_refreshed_list();
-        let (total_disk, available_disk) =
-            disks
-                .list()
-                .iter()
-                .fold((0_u64, 0_u64), |(total, available), disk| {
-                    (
-                        total.saturating_add(disk.total_space()),
-                        available.saturating_add(disk.available_space()),
-                    )
-                });
-        SystemDataSnapshot {
-            processes: Arc::new(processes),
-            cpu_usage: system.global_cpu_usage(),
-            total_memory: system.total_memory(),
-            used_memory: system.used_memory(),
-            total_disk,
-            available_disk,
-        }
+        system_snapshot(&system, processes)
+    }
+}
+
+/// Retain the CPU baseline between requests. Only the refresh worker touches
+/// the system counters, including the first measurement interval.
+#[derive(Default)]
+struct AggregateSystemDataProvider {
+    system: Option<System>,
+}
+
+impl SystemDataProvider for AggregateSystemDataProvider {
+    fn refresh(&mut self) -> SystemDataSnapshot {
+        let system = self.system.get_or_insert_with(|| {
+            let mut system = System::new();
+            system.refresh_cpu_usage();
+            thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+            system
+        });
+        system.refresh_cpu_usage();
+        system.refresh_memory();
+        system_snapshot(system, Vec::new())
+    }
+}
+
+fn system_snapshot(system: &System, processes: Vec<ProcessSnapshot>) -> SystemDataSnapshot {
+    let disks = Disks::new_with_refreshed_list();
+    let (total_disk, available_disk) =
+        disks
+            .list()
+            .iter()
+            .fold((0_u64, 0_u64), |(total, available), disk| {
+                (
+                    total.saturating_add(disk.total_space()),
+                    available.saturating_add(disk.available_space()),
+                )
+            });
+    SystemDataSnapshot {
+        processes: Arc::new(processes),
+        cpu_usage: system.global_cpu_usage(),
+        total_memory: system.total_memory(),
+        used_memory: system.used_memory(),
+        total_disk,
+        available_disk,
     }
 }
 
@@ -133,6 +158,12 @@ pub(crate) struct SystemDataRuntime {
 impl SystemDataRuntime {
     pub(crate) fn start(updates: Arc<PluginSearchUpdates>) -> Self {
         Self::start_with_provider(ProductionSystemDataProvider, updates)
+    }
+
+    pub(crate) fn start_aggregate(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let updates = Arc::new(PluginSearchUpdates::default());
+        updates.set_repaint_callback(wake);
+        Self::start_with_provider(AggregateSystemDataProvider::default(), updates)
     }
 
     fn start_with_provider(
@@ -316,6 +347,42 @@ mod tests {
             self.release.recv().unwrap();
             self.snapshot.clone()
         }
+    }
+
+    #[test]
+    fn aggregate_refresh_reuses_fresh_snapshot_and_resamples_after_expiry() {
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let (repaint_tx, repaint_rx) = channel();
+        let updates = Arc::new(PluginSearchUpdates::default());
+        updates.set_repaint_callback(Arc::new(move || repaint_tx.send(()).unwrap()));
+        let runtime = SystemDataRuntime::start_with_provider(
+            ControlledProvider {
+                started: started_tx,
+                release: release_rx,
+                snapshot: SystemDataSnapshot {
+                    cpu_usage: 34.0,
+                    ..Default::default()
+                },
+            },
+            updates,
+        );
+        let cache = runtime.cache();
+        assert!(cache.snapshot_and_refresh().is_none());
+        started_rx.recv().unwrap();
+        release_tx.send(()).unwrap();
+        repaint_rx.recv().unwrap();
+        let first = cache.snapshot_and_refresh().unwrap();
+        assert!(first.processes.is_empty());
+        assert!(Arc::ptr_eq(&first, &cache.snapshot_and_refresh().unwrap()));
+        assert!(matches!(started_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        cache.state.lock().unwrap().fresh_until = Some(Instant::now());
+        assert!(Arc::ptr_eq(&first, &cache.snapshot_and_refresh().unwrap()));
+        started_rx.recv().unwrap();
+        release_tx.send(()).unwrap();
+        repaint_rx.recv().unwrap();
+        assert!(!Arc::ptr_eq(&first, &cache.snapshot_and_refresh().unwrap()));
     }
 
     #[test]

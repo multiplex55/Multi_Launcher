@@ -165,6 +165,7 @@ pub(crate) mod launcher_header;
 mod launcher_result;
 mod jump_mode;
 mod search_providers;
+mod sysinfo_search;
 pub(crate) mod root_placement;
 pub(crate) mod saved_folder;
 
@@ -2041,6 +2042,8 @@ fn provider_action_is_publishable(
         providers.link.current_row(query, action, enabled_plugins, enabled_capabilities).is_some()
     } else if provider == "browser_tabs" {
         providers.browser_tabs.current(query, action, enabled_plugins, enabled_capabilities)
+    } else if provider == "sysinfo" {
+        providers.sysinfo.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "recycle" {
         recycle_clean::current_provider(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "pinboard" {
@@ -11908,7 +11911,8 @@ impl RootWindow {
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         self.search_catalog.providers.prepare_legacy_macro_projection(&query);
         let mut raw_provider_actions = search_providers::search_routed_excluding(
-            self.search_catalog.providers.plugins(),
+            self.search_catalog.providers.plugins()
+                .filter(|plugin| plugin.name() != "sysinfo" || self.resume_sysinfo(&query)),
             &query,
             effective.as_deref(),
             self.enabled_capabilities.as_ref(),
@@ -13544,6 +13548,8 @@ impl RootWindow {
             return;
         };
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name)) { return; }
+        // Aggregate percentages are informational, including on Enter and gestures.
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "sysinfo") { return; }
         if !self.launcher_result_activation_is_live(origin, window, cx) {
             return;
         }
@@ -21392,6 +21398,7 @@ pub(crate) fn run_foundation_window(
     let calendar_slot = Arc::new(Mutex::new(None));
     let mut launcher_search_catalog =
         LauncherSearchCatalog::new(search_startup, enabled_plugins.as_ref());
+    let sysinfo_for_quit = launcher_search_catalog.providers.sysinfo.shutdown_handle();
     launcher_search_catalog.providers.install_legacy_macro_source(&app_data_root.path().join(multi_launcher::plugins::macros::MACROS_FILE));
     launcher_search_catalog.providers.browser_tabs.configure(startup_settings.plugin_settings.get("browser_tabs"));
     launcher_search_catalog.providers.mkmacro.configure(startup_settings.plugin_settings.get("mkmacro"));
@@ -21628,6 +21635,9 @@ pub(crate) fn run_foundation_window(
         let restart_admission_for_quit = Arc::clone(&restart_admission_for_quit);
         let settings_save_workers_for_quit = settings_save_workers_for_quit.clone();
         let quit_subscription = cx.on_app_quit(move |app| {
+            let sysinfo_task = sysinfo_for_quit.take().map(|provider| {
+                app.background_executor().spawn(async move { drop(provider) })
+            });
             let mut timer = None;
             let mut gesture = None;
             let mut pad_recovery = None;
@@ -21728,6 +21738,7 @@ pub(crate) fn run_foundation_window(
                 if let Some(shutdown) = screen_draw_shutdown { shutdown.await; }
                 if let Some(driver) = recording_shutdown { driver.await; }
                 if let Some(shutdown) = pin_shutdown { shutdown.await; }
+                if let Some(task) = sysinfo_task { task.await; }
                 if let Some(task) = timer_task { let _ = task.await; }
                 if let Some(task) = gesture_task { let _ = task.await; }
                 if let Some(task) = recovery_task && let Err(error) = task.await {
@@ -22182,7 +22193,7 @@ pub(crate) fn run_foundation_window(
                 })
             });
             appearance_subscription_sink.borrow_mut().push(sheet_subscription);
-            root.update(cx, |root, cx| { root.start_omni_watch(cx); root.rebuild_omni_catalog(cx); root.start_application_index(cx); root.start_notes_owner(cx); root.start_todo_wake(cx); root.start_calendar_wake(cx); root.start_dashboard_wake(dashboard_wake_for_root.clone(), cx); });
+            root.update(cx, |root, cx| { root.start_sysinfo_watch(cx); root.start_omni_watch(cx); root.rebuild_omni_catalog(cx); root.start_application_index(cx); root.start_notes_owner(cx); root.start_todo_wake(cx); root.start_calendar_wake(cx); root.start_dashboard_wake(dashboard_wake_for_root.clone(), cx); });
             #[cfg(windows)]
             {
                 let keypad_subscription = root.update(cx, |_, cx| {
@@ -24500,7 +24511,9 @@ pub(crate) fn run_foundation_window(
                         if !was_visible && root_activation_accepted && !restart_admission_for_hotkey.is_fenced() {
                             let _ = root_view.update(&mut *cx, |root, cx| {
                                 let query = root.query.read(cx).value().to_string();
-                                if root.search_catalog.providers.browser_tabs.needs_resume(&query) {
+                                if root.search_catalog.providers.browser_tabs.needs_resume(&query)
+                                    || root.resume_sysinfo(&query)
+                                {
                                     root.refresh_launcher_results_with_viewport(query, false, cx);
                                     cx.notify();
                                 }

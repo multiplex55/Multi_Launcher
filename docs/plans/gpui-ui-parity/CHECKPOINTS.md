@@ -4215,3 +4215,7 @@ The file-only shared interface passed review and seven focused shared tests. The
 ## P3.09 retained file-only Image Comparison
 
 Five launcher and seven shared cases passed. Paired native Search, exact owned PNG loading, A/B/Difference, replacement failure and true Close passed after correcting the first-pair accessibility panic. Continue P3.10 G24 aggregate System Information through the canonical worker and a counter-only sampler. The passive stock Search reference is captured. [Validation](VALIDATION_LOG.md#p309-attached-file-only-image-comparison) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.10 aggregate SysInfo Search
+
+Counter-only GPUI Search passed eight combined tests and paired Windows aggregate ordering, subquery filtering and passive retirement. Continue the canonical Brightness service with exact monitor ownership, Refresh, Level draft, Cancel and checked Set. Positive monitor mutation stays in fake verification. [Validation](VALIDATION_LOG.md#p310-aggregate-only-sysinfo-search) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

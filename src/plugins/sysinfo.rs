@@ -1,20 +1,66 @@
 use crate::actions::Action;
 use crate::plugin::{Plugin, PluginSearchUpdates};
 use crate::plugins::system_data::{SystemDataCache, SystemDataRuntime, SystemDataSnapshot};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Display basic system usage statistics using the `info` prefix.
 pub struct SysInfoPlugin {
-    cache: SystemDataCache,
-    _runtime: Option<SystemDataRuntime>,
+    source: SysInfoSource,
+}
+
+enum SysInfoSource {
+    Shared(SystemDataCache),
+    Standalone(SystemDataRuntime),
+    Aggregate {
+        runtime: OnceLock<SystemDataRuntime>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum AggregateQuery {
+    All,
+    Cpu,
+    Memory,
+    Disk,
+}
+
+impl AggregateQuery {
+    fn parse(query: &str) -> Option<Self> {
+        let mut words = query.split_whitespace();
+        if !query.starts_with("info") || words.next()? != "info" {
+            return None;
+        }
+        match (words.next(), words.next()) {
+            (None, None) => Some(Self::All),
+            (Some(word), None) if word.eq_ignore_ascii_case("cpu") => Some(Self::Cpu),
+            (Some(word), None) if word.eq_ignore_ascii_case("mem") => Some(Self::Memory),
+            (Some(word), None) if word.eq_ignore_ascii_case("disk") => Some(Self::Disk),
+            _ => None,
+        }
+    }
 }
 
 impl SysInfoPlugin {
     pub(crate) fn new(cache: SystemDataCache) -> Self {
         Self {
-            cache,
-            _runtime: None,
+            source: SysInfoSource::Shared(cache),
         }
+    }
+
+    /// The aggregate Search surface has no process-list authority. Merely
+    /// installing the plugin or reading its commands starts no worker.
+    pub fn aggregate_with_wake(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            source: SysInfoSource::Aggregate {
+                runtime: OnceLock::new(),
+                wake,
+            },
+        }
+    }
+
+    pub fn is_aggregate_query(query: &str) -> bool {
+        AggregateQuery::parse(query).is_some()
     }
 
     fn cpu_action(snapshot: &SystemDataSnapshot) -> Action {
@@ -68,10 +114,8 @@ impl SysInfoPlugin {
 impl Default for SysInfoPlugin {
     fn default() -> Self {
         let runtime = SystemDataRuntime::start(Arc::new(PluginSearchUpdates::default()));
-        let cache = runtime.cache();
         Self {
-            cache,
-            _runtime: Some(runtime),
+            source: SysInfoSource::Standalone(runtime),
         }
     }
 }
@@ -81,29 +125,42 @@ impl Plugin for SysInfoPlugin {
         if !query.starts_with("info") {
             return Vec::new();
         }
-        let trimmed = query.trim().to_lowercase();
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if let ["info", "cpu", "list", count] = parts.as_slice() {
-            return count
-                .parse::<usize>()
-                .ok()
-                .map(Self::cpu_list_action)
-                .into_iter()
-                .collect();
+        let query_kind = AggregateQuery::parse(query);
+        if query_kind.is_none() {
+            if matches!(self.source, SysInfoSource::Aggregate { .. }) {
+                return Vec::new();
+            }
+            let trimmed = query.trim().to_lowercase();
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if let ["info", "cpu", "list", count] = parts.as_slice() {
+                return count
+                    .parse::<usize>()
+                    .ok()
+                    .map(Self::cpu_list_action)
+                    .into_iter()
+                    .collect();
+            }
         }
-        let Some(snapshot) = self.cache.snapshot_and_refresh() else {
+        let snapshot = match &self.source {
+            SysInfoSource::Shared(cache) => cache.snapshot_and_refresh(),
+            SysInfoSource::Standalone(runtime) => runtime.cache().snapshot_and_refresh(),
+            SysInfoSource::Aggregate { runtime, wake } => runtime
+                .get_or_init(|| SystemDataRuntime::start_aggregate(Arc::clone(wake)))
+                .cache()
+                .snapshot_and_refresh(),
+        };
+        let (Some(snapshot), Some(query_kind)) = (snapshot, query_kind) else {
             return Vec::new();
         };
-        match parts.as_slice() {
-            ["info"] => vec![
+        match query_kind {
+            AggregateQuery::All => vec![
                 Self::cpu_action(&snapshot),
                 Self::mem_action(&snapshot),
                 Self::disk_action(&snapshot),
             ],
-            ["info", "cpu"] => vec![Self::cpu_action(&snapshot)],
-            ["info", "mem"] => vec![Self::mem_action(&snapshot)],
-            ["info", "disk"] => vec![Self::disk_action(&snapshot)],
-            _ => Vec::new(),
+            AggregateQuery::Cpu => vec![Self::cpu_action(&snapshot)],
+            AggregateQuery::Memory => vec![Self::mem_action(&snapshot)],
+            AggregateQuery::Disk => vec![Self::disk_action(&snapshot)],
         }
     }
 
@@ -176,5 +233,31 @@ mod tests {
         let actions = plugin.search("info");
         assert_eq!(actions.len(), 3);
         assert_eq!(actions[0].label, "CPU usage 12%");
+        for (query, index) in [("info cpu", 0), ("info mem", 1), ("info disk", 2)] {
+            assert_eq!(plugin.search(query), [actions[index].clone()]);
+        }
+        assert_eq!(
+            plugin.search("info cpu list 3")[0].action,
+            "sysinfo:cpu_list:3"
+        );
+    }
+
+    #[test]
+    fn aggregate_search_ignores_process_requests_without_starting_a_worker() {
+        let plugin = SysInfoPlugin::aggregate_with_wake(Arc::new(|| {}));
+        assert_eq!(plugin.commands().len(), 4);
+        for query in [
+            "",
+            "information",
+            "info cpu list 3",
+            "info disk extra",
+            "info m",
+        ] {
+            assert!(plugin.search(query).is_empty());
+        }
+        let SysInfoSource::Aggregate { runtime, .. } = &plugin.source else {
+            unreachable!()
+        };
+        assert!(runtime.get().is_none());
     }
 }
