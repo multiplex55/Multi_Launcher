@@ -3978,3 +3978,8 @@ Review admits exact recorded Mouse Scroll, Mouse Down and Mouse Up through its r
 ## P1.09 Inherited Hash native comparison
 
 Windows verified exact GPUI inherited Hash restore, retained inputs, and hidden-root preservation. Stock requires manual restore. Fresh GPUI inherited geometry and the automatic behavior remain parity differences. [Paired replay](VALIDATION_LOG.md#p109-paired-minimized-inherited-hash).
+
+
+## P1.09 Fresh inherited Hash geometry
+
+Fresh hidden Hash candidates apply checked geometry before native show and activation. Saved bounds win over the measured stock client default. Existing popups skip placement. Astra Medium implemented the repair, and Sol Low review cleared the authority and geometry boundaries. Locked Nextest `36c4f2f5-a995-4efa-8ae6-2ecf751022aa` passed six focused cases. [Windows replay](VALIDATION_LOG.md#p109-paired-fresh-hash-geometry).

@@ -3099,3 +3099,10 @@ The same locked Windows launcher (SHA-256 `E98F3089263BF1212F1A91F6A6A7525573E97
 The paired visible-root run used SHA-256 `F0BE81D126BCBD32060C91A78D6779C12DC254E1B5F48CAFCA01A2DF83D5849C` without saved Hash geometry. From an independent File Search, GPUI restored the exact Hash HWND. The same file retained its independently verified SHA-256 and a changed file stayed idle until Calculate. Stock kept its exact Hash minimized and showed the same file and digest states after manual restore. Stock opened at 622 × 472. The GPUI inherited window opened at 1906 × 1052 and retained those bounds on restore. In a separate GPUI run on `E98F3089263BF1212F1A91F6A6A7525573E97845EA073C94107CB78656D9BC92`, the same popup restored without revealing the hidden launcher. Both source files retained their bytes. All owned processes were retired.
 
 [Paired screenshots](evidence/visual/file-search/README.md#minimized-hash-inherited-from-file-search).
+
+
+## P1.09 Paired fresh Hash geometry
+
+The matched disposable stock and GPUI runs used the locked launcher at SHA-256 `14E73EADDB6593DABA752AF9ACC2C4BD7300A1BA657075CECBB0E130091F1F77`. Fresh native Hash from independent File Search displayed 622 × 472 in both modes. The visible origin was (345, 338) in stock and (727, 368) in GPUI. GPUI restored the exact minimized Hash HWND at its existing bounds and preserved the Alpha digest. A saved 810 × 583 geometry entry took precedence, with a 796 × 576 visible crop and the saved entry intact. Ordinary Dock to Pop Out also displayed 622 × 472 and retained `P109 retained text`. A separate fresh inherited activation opened the corrected size while the launcher stayed hidden. The source file bytes remained unchanged and all owned test processes retired. Stock kept the earlier manual-restore behavior. Default placement, automatic restore, and broader Hash styling remain open.
+
+[Paired captures](evidence/visual/file-search/README.md#fresh-hash-popup-geometry).

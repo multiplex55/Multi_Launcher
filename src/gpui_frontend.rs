@@ -4397,9 +4397,10 @@ fn checked_hash_popup_visible(native: NativeWindow) -> bool {
 }
 
 fn prepare_direct_hash_popup(fresh: bool, state: Option<(bool, bool)>, mut current: impl FnMut() -> bool,
-    show: impl FnOnce() -> bool, displayed: impl FnOnce() -> bool) -> bool {
+    place: impl FnOnce() -> bool, show: impl FnOnce() -> bool, displayed: impl FnOnce() -> bool) -> bool {
     if !fresh && state.is_none_or(|(visible, _)| !visible) { return false; }
     if !current() { return false; }
+    if fresh && (!place() || !current()) { return false; }
     if (fresh || state.is_some_and(|(_, minimized)| minimized)) && !show() { return false; }
     displayed() && current()
 }
@@ -5269,7 +5270,9 @@ fn create_hash_generator_view(
 
 fn hash_popout_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(620.), px(440.)), cx)),
+        window_bounds: Some(WindowBounds::centered(
+            size(px(HASH_DOCK_FACTORY_SIZE.width), px(HASH_DOCK_FACTORY_SIZE.height)), cx,
+        )),
         window_min_size: Some(size(px(420.), px(320.))),
         titlebar: Some(TitlebarOptions {
             title: Some("Multi Launcher GPUI Hash Generator".into()),
@@ -5277,6 +5280,32 @@ fn hash_popout_window_options(cx: &App) -> WindowOptions {
         }),
         ..Default::default()
     }
+}
+
+fn hash_popup_geometry(
+    saved: Option<NativeWindowGeometry>,
+    metrics: impl FnOnce() -> Result<Option<NativeWindowMetrics>, String>,
+) -> Result<NativeWindowGeometry, String> {
+    if let Some(saved) = saved {
+        return Ok(saved);
+    }
+    let size = HASH_DOCK_FACTORY_SIZE;
+    metrics()?
+        .and_then(|metrics| utility_host::default_popup_geometry(metrics, (size.width, size.height)))
+        .ok_or_else(|| "The Hash Generator window has no usable native bounds.".to_owned())
+}
+
+// Hidden Windows candidates defer GPUI's initial bounds until GPUI activation.
+// Our checked native reveal bypasses that activation. Place the candidate outside
+// App, Window and entity borrows because SetWindowPos can dispatch WM_DPICHANGED.
+fn place_hidden_hash_popup(
+    native: NativeWindow,
+    saved: Option<NativeWindowGeometry>,
+) -> Result<(), String> {
+    let target = checked_geometry_target(native)
+        .ok_or_else(|| "The Hash Generator HWND could not be checked.".to_owned())?;
+    let geometry = hash_popup_geometry(saved, || native_window_metrics(target, 1.0))?;
+    restore_native_window_geometry(target, Some(geometry), (420, 320), 1.0).map(|_| ())
 }
 
 
@@ -8643,6 +8672,7 @@ impl RootWindow {
     fn schedule_hash_popout_setup(
         &self,
         native_window: NativeWindow,
+        geometry: Option<NativeWindowGeometry>,
         view: Entity<HashGeneratorWindow>,
         mount_generation: u64,
         session_epoch: u64,
@@ -8650,7 +8680,6 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         let target = checked_geometry_target(native_window);
-        let geometry = self.restored_hash_geometry();
         let active_mount_generation = Arc::clone(&self.hash_mount_generation);
         let session = Arc::clone(&self.hash_session);
         let restart_admission = Arc::clone(&self.restart_admission);
@@ -13558,6 +13587,7 @@ impl RootWindow {
         if let Some((native_window, view)) = popout_setup {
             self.schedule_hash_popout_setup(
                 native_window,
+                self.restored_hash_geometry(),
                 view,
                 mount_generation,
                 session_epoch,
@@ -13670,6 +13700,7 @@ impl RootWindow {
         let transition_revision = self.hash_rehost_revision.clone();
         let transition_session = self.hash_session.clone();
         let admission = self.restart_admission.clone();
+        let saved_geometry = existing.is_none().then(|| self.restored_hash_geometry()).flatten();
         let config = existing.is_none().then(|| HashMountConfig {
             jump_controller: self.search_jump_mode.fresh(), session: Arc::clone(&self.hash_session), wake_signal: Arc::clone(&self.hash_wake_signal),
             file_picker_pending: Arc::clone(&self.hash_file_picker_pending), clipboard_pending: Arc::clone(&self.hash_clipboard_pending),
@@ -13715,6 +13746,7 @@ impl RootWindow {
             };
             let state = checked_hash_popup_state(native);
             let target_unavailable = !fresh && state.is_none_or(|(visible, _)| !visible);
+            let mut placement_error = None;
             let prepared = prepare_direct_hash_popup(fresh, state, || {
                 root.update(cx, |root, cx| {
                     let target_current = if fresh { matches!(root.hash_window, HashWindowState::Closed) }
@@ -13727,6 +13759,9 @@ impl RootWindow {
                         && view.read(cx).native_window == Some(native) && native_window_is_valid(native)
                         && root.hash_inherited_origin_current(&origin, origin.native.identity, cx)
                 }).unwrap_or(false)
+            }, || {
+                placement_error = place_hidden_hash_popup(native, saved_geometry).err();
+                placement_error.is_none()
             }, || restore_direct_hash_popup(fresh, checked_hash_popup_state(native), || set_native_window_visible(native, true).is_ok()),
                 || checked_hash_popup_visible(native));
             let accepted = prepared && activate_for_secondary_window_if(&transition_revision, revision, native, Some(origin.native.identity), &|| {
@@ -13772,7 +13807,7 @@ impl RootWindow {
                     tool.set_editors_readonly(false, cx);
                     tool.focus_editable(window, cx);
                 });
-                if fresh { let _ = root.update(cx, |root, cx| root.schedule_hash_popout_setup(native, view, target_mount, candidate_epoch, _operation, cx)); }
+                if fresh { let _ = root.update(cx, |root, cx| root.schedule_hash_popout_setup(native, None, view, target_mount, candidate_epoch, _operation, cx)); }
                 return;
             }
             if fresh {
@@ -13780,11 +13815,12 @@ impl RootWindow {
                 if !remove_and_wait_for_hash_window(cx, candidate).await { let _ = root.update(cx, |root, _| root.hash_retiring_windows.push(candidate)); }
             }
             let _ = root.update(cx, |root, cx| {
-                let error = if target_unavailable { "The Hash Generator window is not available." }
-                    else { "File Search or Hash Generator changed before activation completed." };
+                let error = placement_error.as_deref().unwrap_or(if target_unavailable {
+                    "The Hash Generator window is not available."
+                } else { "Hash Generator could not be activated." });
                 if root.hash_rehost_revision.load(Ordering::Acquire) != revision { return; }
                 root.release_direct_inherited_hash_transition(target_mount, epoch, revision, cx);
-                root.report_inherited_hash_origin_error(&origin, if target_unavailable { error } else { "Hash Generator could not be activated." }, cx);
+                root.report_inherited_hash_origin_error(&origin, error, cx);
             });
         }).detach();
     }
@@ -14150,16 +14186,25 @@ impl RootWindow {
                     Some((window, close_subscription)),
                 ),
             };
+            let mut placement_error = None;
+            let mut place_candidate = |candidate| {
+                placement_error = place_hidden_hash_popup(candidate, restore_geometry).err();
+                placement_error.is_none()
+            };
             let destination_ready = if let Some(origin) = inherited.as_ref() {
-                let current = root.update(cx, |root, cx| {
+                let mut current = || root.update(cx, |root, cx| {
                     root.hash_rehost_pending.load(Ordering::Acquire)
                         && root.hash_rehost_revision.load(Ordering::Acquire) == revision
                         && root.hash_mount_generation.load(Ordering::Acquire) == source_mount_generation
                         && root.hash_window.mount_generation() == Some(source_mount_generation)
+                        && root.hash_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).epoch() == session_epoch
+                        && new_view.read(cx).native_window == candidate_native_window
                         && root.hash_inherited_origin_current(origin, origin.native.identity, cx)
                 }).unwrap_or(false);
                 if let Some(native) = candidate_native_window {
-                    current && native_window_is_valid(native)
+                    current() && native_window_is_valid(native)
+                        && place_candidate(native)
+                        && current() && native_window_is_valid(native)
                         && current_foreground_identity() == Some(origin.native.identity)
                         && set_native_window_visible(native, true).is_ok()
                         && current_foreground_identity() == Some(origin.native.identity)
@@ -14169,8 +14214,9 @@ impl RootWindow {
             } else if target == HashPresentationMode::Popout && cfg!(windows) {
                 match (candidate_native_window, dock_gesture.filter(|gesture| gesture.foreground_authorized)) {
                     (Some(candidate), Some(source)) => {
-                        let source_is_current = root.update(cx, |root, _| {
+                        let mut source_is_current = || root.update(cx, |root, cx| {
                             root.hash_rehost_pending.load(Ordering::Acquire)
+                                && new_view.read(cx).native_window == Some(candidate)
                                 && root.hash_rehost_revision.load(Ordering::Acquire) == revision
                                 && root.hash_mount_generation.load(Ordering::Acquire) == source_mount_generation
                                 && root.hash_window.mount_generation() == Some(source_mount_generation)
@@ -14181,7 +14227,10 @@ impl RootWindow {
                                 && native_window_is_valid(source.source)
                                 && current_foreground_identity() == Some(source.source.identity)
                         }).unwrap_or(false);
-                        source_is_current
+                        source_is_current()
+                            && native_window_is_valid(candidate)
+                            && place_candidate(candidate)
+                            && source_is_current()
                             && native_window_is_valid(candidate)
                             && set_native_window_visible(candidate, true).is_ok()
                             && current_foreground_identity() == Some(source.source.identity)
@@ -14221,6 +14270,9 @@ impl RootWindow {
                         == session_epoch;
                 if !still_current { return Err("The active Hash Generator mount changed before rehosting completed.".to_owned()); }
                 if !destination_ready {
+                    if let Some(error) = placement_error {
+                        return Err(format!("Could not position the Hash Generator popout: {error}"));
+                    }
                     return Err(if inherited.is_some() {
                         "The initiating File Search changed before rehosting completed.".to_owned()
                     } else {
@@ -14373,7 +14425,7 @@ impl RootWindow {
                 }
             };
 
-            if let Some(native_window) = candidate_native_window {
+            if candidate_native_window.is_some() {
                 let still_current = || {
                     setup_active_mount_generation.load(Ordering::Acquire)
                         == destination_mount_generation
@@ -14385,58 +14437,35 @@ impl RootWindow {
                         && !setup_restart_admission.is_fenced()
                 };
                 if still_current() {
-                    // Native placement can synchronously deliver WM_DPICHANGED,
-                    // so it must run after the root commit and outside every
-                    // App, Window, and entity update closure.
-                    let placement_error = checked_geometry_target(native_window)
-                        .ok_or_else(|| {
-                            "the Hash Generator HWND could not be checked".to_owned()
-                        })
-                        .and_then(|target| {
-                            restore_native_window_geometry(
-                                target,
-                                restore_geometry,
-                                (420, 320),
-                                1.0,
-                            )
-                            .map(|_| ())
-                        })
-                        .err()
-                        .map(|error| {
-                            format!("Could not restore the Hash Generator popout position: {error}")
-                        });
-                    if still_current() {
-                        let setup_error = new_view.update(cx, |tool, cx| {
-                            if !tool.is_current_mount() || !still_current() {
-                                return None;
-                            }
-                            let mut errors = Vec::new();
-                            if let Some(error) = tool.native_geometry_error.take() {
-                                errors.push(error);
-                            }
-                            if let Some(error) = placement_error.clone() {
-                                errors.push(error);
-                            }
-                            if let Err(error) = tool.attach_native_geometry() {
-                                errors.push(format!(
-                                    "Native move/resize persistence is unavailable: {error}"
-                                ));
-                            }
-                            let message = (!errors.is_empty()).then(|| errors.join(" "));
-                            tool.native_geometry_error = message.clone();
-                            cx.notify();
-                            message
-                        });
-                        if let Some(error) = setup_error {
-                            let _ = root.update(cx, |root, cx| {
-                                if root.hash_window.mount_generation()
-                                    == Some(destination_mount_generation)
-                                {
-                                    root.hash_native_geometry_error = Some(error);
-                                    cx.notify();
-                                }
-                            });
+                    // The hidden candidate was positioned before reveal. Only
+                    // attach persistence after the mount has committed.
+                    let setup_error = new_view.update(cx, |tool, cx| {
+                        if !tool.is_current_mount() || !still_current() {
+                            return None;
                         }
+                        let mut errors = Vec::new();
+                        if let Some(error) = tool.native_geometry_error.take() {
+                            errors.push(error);
+                        }
+                        if let Err(error) = tool.attach_native_geometry() {
+                            errors.push(format!(
+                                "Native move/resize persistence is unavailable: {error}"
+                            ));
+                        }
+                        let message = (!errors.is_empty()).then(|| errors.join(" "));
+                        tool.native_geometry_error = message.clone();
+                        cx.notify();
+                        message
+                    });
+                    if let Some(error) = setup_error {
+                        let _ = root.update(cx, |root, cx| {
+                            if root.hash_window.mount_generation()
+                                == Some(destination_mount_generation)
+                            {
+                                root.hash_native_geometry_error = Some(error);
+                                cx.notify();
+                            }
+                        });
                     }
                 }
             }
@@ -24662,30 +24691,65 @@ mod tests {
     }
 
     #[test]
+    fn inherited_hash_fresh_geometry_uses_stock_client_size_and_prefers_saved_bounds() {
+        use super::{NativeWindowMetrics, NativeWindowRect, hash_popup_geometry};
+        let default = hash_popup_geometry(None, || Ok(Some(NativeWindowMetrics {
+            outer: NativeWindowRect { left: 33, top: 26, right: 1939, bottom: 1078 },
+            client_width: 1904,
+            client_height: 1020,
+            scale_factor: 1.0,
+        }))).unwrap();
+        assert_eq!((default.size.width, default.size.height), (622.0, 472.0));
+        assert_eq!((default.position.x, default.position.y), (675.0, 316.0));
+        let mut saved = default;
+        saved.position.x = -980.0;
+        saved.size.width = 800.0;
+        assert_eq!(hash_popup_geometry(Some(saved), || panic!("unexpected measurement")), Ok(saved));
+        assert!(hash_popup_geometry(None, || Ok(None)).is_err());
+    }
+
+    #[test]
+    fn inherited_hash_fresh_placement_rechecks_authority_before_reveal() {
+        use super::prepare_direct_hash_popup as prepare;
+        use std::cell::Cell;
+        let placed = Cell::new(false);
+        assert!(prepare(true, Some((false, false)), || true,
+            || { placed.set(true); true }, || placed.get(), || true));
+        let current = Cell::new(true);
+        assert!(!prepare(true, Some((false, false)), || current.get(),
+            || { current.set(false); true }, || panic!("stale reveal"), || true));
+        assert!(!prepare(true, Some((false, false)), || true,
+            || false, || panic!("unpositioned reveal"), || true));
+    }
+
+    #[test]
     fn inherited_hash_restore_checks_origin_before_and_after_show() {
         use super::prepare_direct_hash_popup as prepare;
         use super::restore_direct_hash_popup as restore;
         use std::cell::{Cell, RefCell};
         let calls = RefCell::new(Vec::new());
         let authorized = Cell::new(true);
+        let no_resize = || panic!("an existing Hash window must retain its bounds");
         assert!(prepare(false, Some((true, true)),
             || { calls.borrow_mut().push("current"); authorized.get() },
+            no_resize,
             || { calls.borrow_mut().push("restore"); true },
             || { calls.borrow_mut().push("visible"); true }));
         assert_eq!(&*calls.borrow(), &["current", "restore", "visible", "current"]);
         calls.borrow_mut().clear();
         assert!(!prepare(false, Some((false, true)),
             || { calls.borrow_mut().push("current"); true },
+            no_resize,
             || { calls.borrow_mut().push("restore"); true }, || true));
         assert!(calls.borrow().is_empty());
-        assert!(!prepare(false, Some((true, true)), || true, || false, || true));
+        assert!(!prepare(false, Some((true, true)), || true, no_resize, || false, || true));
         let count = Cell::new(0);
         assert!(!prepare(false, Some((true, true)),
             || { count.set(count.get() + 1); count.get() == 1 },
-            || true, || true));
+            no_resize, || true, || true));
         assert_eq!(count.get(), 2);
         let called = Cell::new(false);
-        assert!(prepare(false, Some((true, false)), || true, || { called.set(true); true }, || true));
+        assert!(prepare(false, Some((true, false)), || true, no_resize, || { called.set(true); true }, || true));
         assert!(!called.get(), "a visible, unminimized window does not need restoration");
         assert!(restore(false, Some((true, false)), || { called.set(true); true }));
         assert!(!called.get(), "a window restored since sampling is not shown again");
