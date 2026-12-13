@@ -24,3 +24,18 @@ The attached GPUI raster clipped large nodes. Preview fit and camera, toolbox la
 - invalid · [egui](egui/p3-g17-egui-paired-mermaid-invalid.jpg) · [GPUI](gpui/p3-g17-gpui-paired-mermaid-invalid.jpg)
 - dirty review · [egui](egui/p3-g17-egui-paired-mermaid-dirty-review.jpg) · [GPUI](gpui/p3-g17-gpui-paired-mermaid-dirty-review.jpg)
 - dirty popout · [egui](egui/p3-g17-egui-paired-mermaid-dirty-popout.jpg) · [GPUI](gpui/p3-g17-gpui-paired-mermaid-dirty-popout.jpg)
+
+## Paired Windows Mermaid Viewer
+
+December 13, 2026, stable launcher SHA-256 `4717C21679D663405CF0949E153F48CCAC891369CA65F0585016BB877EDC52AE`. Both frontends used the same process-backed application ID, 1516 × 937 dark launcher and matched disposable Diagram Studio profiles with both Paste Sequence shortcuts unset.
+
+Both frontends opened a distinct attached Viewer with the current two-node Mermaid preview. Stock Fit read 231% and Zoom In changed it to 277% while stock Studio stayed at 100%. GPUI Fit read 81% and Zoom In changed it to 98%. Dirty parent Close opened Save, Discard and Cancel. Cancel retained the child and its zoom. Focus viewer raised the same child. Close viewer left Studio and its exact draft open.
+
+Both frontends reopened the child and retained the last good graph when the Studio source changed to `not a Mermaid graph`. GPUI moved its child to expose the parent source input. Stock reported the syntax location. GPUI reported a generic parse error. Discard on parent Close retired both windows. Subsequent typing went directly to GPUI Search. Both owned output folders were empty.
+
+Stock scene fit and GPUI raster fit have different scales and graph layout. Native Viewer hosting, eligible parent rehosting, pan, minimap, Visual observation and compact/resize replay stay open. GPUI Studio Pop Out is guarded while the attached child is open.
+
+- fit · [egui](egui/p304-viewer-egui-fit.jpg) · [GPUI](gpui/p304-viewer-gpui-fit.jpg)
+- dirty review · [egui](egui/p304-viewer-egui-dirty-review.jpg) · [GPUI](gpui/p304-viewer-gpui-dirty-review.jpg)
+- cancel retained · [egui](egui/p304-viewer-egui-cancel-retained.jpg) · [GPUI](gpui/p304-viewer-gpui-cancel-retained.jpg)
+- invalid · [egui](egui/p304-viewer-egui-invalid.jpg) · [GPUI](gpui/p304-viewer-gpui-invalid.jpg)

@@ -11,8 +11,9 @@ use preview::{Preview, PreviewKey, Request};
 mod floating;
 mod markdown_link;
 mod preview;
+mod viewer;
 pub(super) use floating::{
-    DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame,
+    DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, VIEWER_KEY, VIEWER_SIZE, render_current_frame,
 };
 
 const KEY: &str = "diagram-studio";
@@ -49,6 +50,7 @@ pub(super) struct DiagramStudio {
     source: Entity<TextareaState>,
     source_subscription: Subscription,
     preview: Preview,
+    viewer: Option<Entity<viewer::Viewer>>,
     mode: ViewMode,
     pub(super) open: bool,
     pub(super) popout: bool,
@@ -85,6 +87,7 @@ impl DiagramStudio {
         if outcome == TransitionOutcome::Applied {
             self.install_document(true, window, cx);
         }
+        self.publish_viewer(cx);
         cx.notify();
         Ok(())
     }
@@ -167,6 +170,7 @@ impl DiagramStudio {
             source,
             source_subscription,
             preview: Preview::default(),
+            viewer: None,
             mode: ViewMode::Split,
             open: true,
             popout: false,
@@ -208,12 +212,14 @@ impl DiagramStudio {
             Ok(_) => {
                 self.message = None;
                 self.refresh_preview(cx);
+                self.publish_viewer(cx);
                 cx.notify();
                 true
             }
             Err(error) => {
                 self.preview.clear(false);
                 self.message = Some(error.to_string());
+                self.publish_viewer(cx);
                 cx.notify();
                 false
             }
@@ -264,6 +270,7 @@ impl DiagramStudio {
                 studio.preview.complete(key, result);
                 if studio.open {
                     studio.start_preview(cx);
+                    studio.publish_viewer(cx);
                     cx.notify();
                 }
             });
@@ -349,7 +356,7 @@ impl DiagramStudio {
     }
 
     fn rehost(&mut self, target: bool, authorized: bool, cx: &mut Context<Self>) {
-        if !authorized || self.busy() || self.popout == target || self.pending() {
+        if !authorized || self.busy() || self.popout == target || self.pending() || self.viewer.is_some() {
             return;
         }
         let Some(root) = self.root.upgrade() else {
@@ -413,6 +420,7 @@ impl DiagramStudio {
                     .is_some_and(|view| view.entity_id() == owner && !view.read(cx).open)
                 {
                     root.floating_workspace.unmount(FLOATING_KEY);
+                    root.floating_workspace.unmount(VIEWER_KEY);
                     if restore_focus && window.is_window_active() && !window.has_active_dialog(cx) {
                         root.query.focus_handle(cx).focus(window, cx);
                     }
@@ -441,6 +449,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.retire_viewer(cx);
         self.mount_owner.retire();
         self.preview.clear(true);
         self.links = Links::default();
@@ -465,6 +474,7 @@ impl DiagramStudio {
         match document.request_close() {
             Ok(TransitionOutcome::Applied) => true,
             Ok(_) => {
+                self.publish_viewer(cx);
                 cx.notify();
                 false
             }
@@ -490,6 +500,7 @@ impl DiagramStudio {
             .and_then(DiagramDocumentController::session)
         else {
             self.preview.clear(true);
+            self.publish_viewer(cx);
             cx.notify();
             return;
         };
@@ -498,6 +509,7 @@ impl DiagramStudio {
                 .update(cx, |input, cx| input.set_value(session.draft(), window, cx));
         }
         self.refresh_preview(cx);
+        self.publish_viewer(cx);
         cx.notify();
     }
 
@@ -542,7 +554,10 @@ impl DiagramStudio {
         };
         match document.request_new() {
             Ok(TransitionOutcome::Applied) => self.install_document(true, window, cx),
-            Ok(_) => cx.notify(),
+            Ok(_) => {
+                self.publish_viewer(cx);
+                cx.notify();
+            }
             Err(error) => {
                 self.message = Some(error.to_string());
                 cx.notify();
@@ -615,6 +630,7 @@ impl DiagramStudio {
         let Some(mut document) = self.document.take() else {
             return;
         };
+        self.publish_viewer(cx);
         let mount = self.mount.clone();
         let worker_mount = mount.clone();
         let host = self.host;
@@ -673,6 +689,7 @@ impl DiagramStudio {
                         Err(error) => studio.message = Some(error.to_string()),
                         Ok(_) => {}
                     }
+                    studio.publish_viewer(cx);
                     cx.notify();
                 });
             });
@@ -839,10 +856,14 @@ impl Render for DiagramStudio {
                         cx.listener(|studio, _, window, cx| studio.edit_history(true, window, cx)),
                     ),
             )
+            .when(!self.popout && is_mermaid, |row| {
+                row.child(self.viewer_button(locked, cx))
+            })
             .child(
                 Button::new("diagram-studio-presentation")
                     .label(if self.popout { "Dock" } else { "Pop Out" })
-                    .disabled(locked)
+                    .disabled(locked || self.viewer.is_some())
+                    .when(self.viewer.is_some(), |button| button.tooltip("Close the viewer before moving Diagram Studio."))
                     .on_click(cx.listener(|studio, _, window, cx| {
                         studio.request_rehost(!studio.popout, window, cx)
                     })),
@@ -1083,5 +1104,6 @@ impl RootWindow {
             view.update(cx, |studio, cx| studio.shutdown(cx));
         }
         self.floating_workspace.unmount(FLOATING_KEY);
+        self.floating_workspace.unmount(VIEWER_KEY);
     }
 }

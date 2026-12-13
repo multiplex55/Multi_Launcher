@@ -6464,6 +6464,7 @@ impl RootWindow {
                     .markdown_studio.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 diagram_studio::FLOATING_KEY => self
                     .diagram_studio.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                diagram_studio::VIEWER_KEY => self.diagram_viewer(cx).is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 file_lock::FLOATING_KEY => self
                     .file_lock_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 todo_view::FLOATING_KEY => self
@@ -6883,6 +6884,7 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
                     }
                 }
+                diagram_studio::VIEWER_KEY => self.focus_diagram_viewer(false, window, cx),
                 file_lock::FLOATING_KEY => {
                     if let Some(view) = &self.file_lock_view {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -7030,6 +7032,7 @@ impl RootWindow {
                 | folder_size::FLOATING_KEY
                 | markdown_studio::FLOATING_KEY
                 | diagram_studio::FLOATING_KEY
+                | diagram_studio::VIEWER_KEY
                 | file_lock::FLOATING_KEY
                 | todo_view::FLOATING_KEY
                 | todo_quick_add::FLOATING_KEY
@@ -7185,6 +7188,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
+            diagram_studio::VIEWER_KEY => self.focus_diagram_viewer(false, window, cx),
             file_lock::FLOATING_KEY => {
                 if let Some(view) = &self.file_lock_view {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -7541,6 +7545,9 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
                 }
             }
+            diagram_studio::VIEWER_KEY => self.focus_diagram_viewer(
+                payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx,
+            ),
             file_lock::FLOATING_KEY => {
                 if let Some(view) = &self.file_lock_view {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
@@ -7955,6 +7962,11 @@ impl RootWindow {
                 diagram_studio::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, diagram_studio::DEFAULT_SIZE),
             )),
+            diagram_studio::VIEWER_KEY => Some((
+                diagram_studio::MIN_SIZE,
+                diagram_studio::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, diagram_studio::VIEWER_SIZE),
+            )),
             file_lock::FLOATING_KEY => Some((
                 file_lock::MIN_SIZE,
                 file_lock::MAX_SIZE,
@@ -8211,6 +8223,7 @@ impl RootWindow {
                 .markdown_studio.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             diagram_studio::FLOATING_KEY => self
                 .diagram_studio.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
+            diagram_studio::VIEWER_KEY => self.diagram_viewer(cx).is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             file_lock::FLOATING_KEY => self
                 .file_lock_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             duplicate_finder::FLOATING_KEY => self
@@ -8294,7 +8307,7 @@ impl RootWindow {
                 file_search::FLOATING_KEY => self.save_file_search_attached_size(preferred, cx),
                 folder_size::FLOATING_KEY => self.save_folder_size_attached_size(preferred, cx),
                 markdown_studio::FLOATING_KEY => self.save_markdown_studio_attached_size(preferred, cx),
-                diagram_studio::FLOATING_KEY => self.save_diagram_studio_attached_size(preferred, cx),
+                diagram_studio::FLOATING_KEY | diagram_studio::VIEWER_KEY => self.save_diagram_attached_size(key, preferred, cx),
                 file_lock::FLOATING_KEY => self.save_file_lock_attached_size(preferred, cx),
                 duplicate_finder::FLOATING_KEY => self.save_duplicate_finder_attached_size(preferred, cx),
                 #[cfg(windows)]
@@ -8385,7 +8398,7 @@ impl RootWindow {
                         file_search::FLOATING_KEY => self.save_file_search_attached_size(size, cx),
                         folder_size::FLOATING_KEY => self.save_folder_size_attached_size(size, cx),
                         markdown_studio::FLOATING_KEY => self.save_markdown_studio_attached_size(size, cx),
-                        diagram_studio::FLOATING_KEY => self.save_diagram_studio_attached_size(size, cx),
+                        diagram_studio::FLOATING_KEY | diagram_studio::VIEWER_KEY => self.save_diagram_attached_size(key, size, cx),
                         file_lock::FLOATING_KEY => self.save_file_lock_attached_size(size, cx),
                         duplicate_finder::FLOATING_KEY => self.save_duplicate_finder_attached_size(size, cx),
                         #[cfg(windows)]
@@ -8459,6 +8472,7 @@ impl RootWindow {
             | folder_size::FLOATING_KEY
             | markdown_studio::FLOATING_KEY
             | diagram_studio::FLOATING_KEY
+            | diagram_studio::VIEWER_KEY
             | file_lock::FLOATING_KEY
             | todo_view::FLOATING_KEY
             | todo_quick_add::FLOATING_KEY
@@ -8625,6 +8639,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
+            Some(diagram_studio::VIEWER_KEY) => self.focus_diagram_viewer(false, window, cx),
             Some(file_lock::FLOATING_KEY) => {
                 if let Some(view) = &self.file_lock_view {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -18024,7 +18039,8 @@ impl Render for RootWindow {
         let floating_file_search_frame = file_search::render_current_frame(self, cx, metrics, palette);
         let mut floating_folder_size = folder_size::render_current_frame(self, cx, metrics, palette);
         let mut floating_markdown_studio = markdown_studio::render_current_frame(self, cx, metrics, palette);
-        let mut floating_diagram_studio = diagram_studio::render_current_frame(self, cx, metrics, palette);
+        let mut floating_diagram_studio = diagram_studio::render_current_frame(self, diagram_studio::FLOATING_KEY, cx, metrics, palette);
+        let mut floating_diagram_viewer = diagram_studio::render_current_frame(self, diagram_studio::VIEWER_KEY, cx, metrics, palette);
         let mut floating_file_lock = file_lock::render_current_frame(self, cx, metrics, palette);
         let mut floating_todo = todo_view::render_current_frame(self, cx, metrics, palette);
         let mut floating_duplicate_finder = duplicate_finder::render_current_frame(self, cx, metrics, palette);
@@ -18608,6 +18624,7 @@ impl Render for RootWindow {
             || floating_folder_size.is_some()
             || floating_markdown_studio.is_some()
             || floating_diagram_studio.is_some()
+            || floating_diagram_viewer.is_some()
             || floating_file_lock.is_some()
             || floating_todo.is_some()
             || self.todo_quick_add.is_some()
@@ -18848,6 +18865,8 @@ impl Render for RootWindow {
             } else if key == markdown_studio::FLOATING_KEY && let Some(frame) = floating_markdown_studio.take() {
                 workspace = workspace.child(frame);
             } else if key == diagram_studio::FLOATING_KEY && let Some(frame) = floating_diagram_studio.take() {
+                workspace = workspace.child(frame);
+            } else if key == diagram_studio::VIEWER_KEY && let Some(frame) = floating_diagram_viewer.take() {
                 workspace = workspace.child(frame);
             } else if key == file_lock::FLOATING_KEY && let Some(frame) = floating_file_lock.take() {
                 workspace = workspace.child(frame);

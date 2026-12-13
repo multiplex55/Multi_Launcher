@@ -49,6 +49,7 @@ pub(super) enum FloatingWindowKey {
     RegexTester,
     MarkdownStudio,
     DiagramStudio,
+    DiagramViewer,
     ScreenshotEditor(u64),
     PinboardList,
     NotificationInbox,

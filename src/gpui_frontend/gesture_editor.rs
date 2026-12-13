@@ -1709,6 +1709,7 @@ fn floating_owner_has_focus(
         folder_size::FLOATING_KEY => root.folder_size_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         markdown_studio::FLOATING_KEY => root.studio_focus_is_active(window, cx),
         diagram_studio::FLOATING_KEY => root.diagram_studio_focus_is_active(window, cx),
+        diagram_studio::VIEWER_KEY => root.diagram_viewer(cx).is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         file_lock::FLOATING_KEY => root.file_lock_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         todo_view::FLOATING_KEY => root.todo_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         todo_quick_add::FLOATING_KEY => root.todo_quick_add.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),

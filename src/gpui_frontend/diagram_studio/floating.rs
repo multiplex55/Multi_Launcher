@@ -2,6 +2,19 @@ use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 
 pub(in crate::gpui_frontend) const KEY: FloatingWindowKey = FloatingWindowKey::DiagramStudio;
+pub(in crate::gpui_frontend) const VIEWER_KEY: FloatingWindowKey = FloatingWindowKey::DiagramViewer;
+pub(in crate::gpui_frontend) const VIEWER_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 920.0,
+    height: 700.0,
+};
+
+fn size_key(window: FloatingWindowKey) -> &'static str {
+    if window == VIEWER_KEY {
+        "diagram-viewer"
+    } else {
+        "diagram-studio"
+    }
+}
 pub(in crate::gpui_frontend) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 1180.0,
     height: 760.0,
@@ -68,9 +81,15 @@ impl RootWindow {
             self.floating_workspace.unmount(KEY);
             return None;
         };
-        if !self.floating_workspace.is_mounted(KEY, mount) {
-            self.floating_workspace.mount_preserving_focus(KEY, mount);
-            if let Ok(key) = multi_launcher::settings::UtilityToolKey::parse("diagram-studio") {
+        self.mount_diagram_frame(KEY, mount);
+        Some(mount)
+    }
+
+    pub(super) fn mount_diagram_frame(&mut self, window: FloatingWindowKey, mount: MountIdentity) {
+        if !self.floating_workspace.is_mounted(window, mount) {
+            self.floating_workspace
+                .mount_preserving_focus(window, mount);
+            if let Ok(key) = multi_launcher::settings::UtilityToolKey::parse(size_key(window)) {
                 let preference = self
                     .utility_size_store
                     .lock()
@@ -78,11 +97,10 @@ impl RootWindow {
                     .preference(key);
                 if let multi_launcher::settings::UtilitySizePreference::Preferred(size) = preference
                 {
-                    self.floating_workspace.seed_preferred_size(KEY, size);
+                    self.floating_workspace.seed_preferred_size(window, size);
                 }
             }
         }
-        Some(mount)
     }
 
     pub(in crate::gpui_frontend) fn raise_diagram_studio_workspace(
@@ -95,12 +113,13 @@ impl RootWindow {
         }
     }
 
-    pub(in crate::gpui_frontend) fn save_diagram_studio_attached_size(
+    pub(in crate::gpui_frontend) fn save_diagram_attached_size(
         &mut self,
+        window: FloatingWindowKey,
         size: PreferredWindowSize,
         cx: &mut Context<Self>,
     ) {
-        let Ok(key) = multi_launcher::settings::UtilityToolKey::parse("diagram-studio") else {
+        let Ok(key) = multi_launcher::settings::UtilityToolKey::parse(size_key(window)) else {
             return;
         };
         let result = self
@@ -114,7 +133,8 @@ impl RootWindow {
                 if let Some(view) = &self.diagram_studio {
                     view.update(cx, |view, cx| {
                         view.geometry_error = Some(format!(
-                            "Could not save Diagram Studio attached size: {error}"
+                            "Could not save {} attached size: {error}",
+                            size_key(window)
                         ));
                         cx.notify();
                     });
@@ -126,14 +146,28 @@ impl RootWindow {
 
 pub(in crate::gpui_frontend) fn render_current_frame(
     root: &mut RootWindow,
+    key: FloatingWindowKey,
     cx: &mut Context<RootWindow>,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
-    let mount = root.sync_diagram_studio_workspace_mount(cx)?;
+    let mount = if key == VIEWER_KEY {
+        let Some(mount) = root
+            .diagram_viewer(cx)
+            .and_then(|view| view.read(cx).mount())
+        else {
+            root.floating_workspace.unmount(VIEWER_KEY);
+            return None;
+        };
+        root.mount_diagram_frame(key, mount);
+        mount
+    } else {
+        root.sync_diagram_studio_workspace_mount(cx)?
+    };
     Some(
         AttachedFrame {
             root: cx.weak_entity(),
+            key,
             mount,
             metrics,
             palette,
@@ -145,6 +179,7 @@ pub(in crate::gpui_frontend) fn render_current_frame(
 #[derive(IntoElement)]
 struct AttachedFrame {
     root: WeakEntity<RootWindow>,
+    key: FloatingWindowKey,
     mount: MountIdentity,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
@@ -154,8 +189,8 @@ impl RenderOnce for AttachedFrame {
     fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
         self.root
             .update(app, |root, cx| {
-                if root.floating_workspace_mount_is_current(KEY, self.mount, cx) {
-                    build_frame(root, self.mount, cx, self.metrics, self.palette)
+                if root.floating_workspace_mount_is_current(self.key, self.mount, cx) {
+                    build_frame(root, self.key, self.mount, cx, self.metrics, self.palette)
                 } else {
                     None
                 }
@@ -169,22 +204,43 @@ impl RenderOnce for AttachedFrame {
 #[inline(never)]
 fn build_frame(
     root: &mut RootWindow,
+    key: FloatingWindowKey,
     mount: MountIdentity,
     cx: &mut Context<RootWindow>,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
     let view = root.diagram_studio.clone()?;
-    let resize_focus = view.read(cx).resize_focus.clone();
+    let (label, size, resize_focus, content, receipt) = if key == VIEWER_KEY {
+        let child = root.diagram_viewer(cx)?;
+        let viewer = child.read(cx);
+        (
+            "Diagram Viewer",
+            VIEWER_SIZE,
+            viewer.resize_focus.clone(),
+            child.clone().into_any_element(),
+            Some(viewer.receipt()),
+        )
+    } else {
+        (
+            "Diagram Studio",
+            DEFAULT_SIZE,
+            view.read(cx).resize_focus.clone(),
+            view.clone().into_any_element(),
+            None,
+        )
+    };
     let available = root
         .root_body_viewport
         .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
     let workspace = &mut root.floating_workspace;
-    let fitted = workspace.fitted_rect(KEY, DEFAULT_SIZE, available)?;
-    view.update(cx, |studio, _| studio.attached_width = fitted.fitted.width);
+    let fitted = workspace.fitted_rect(key, size, available)?;
+    if key == KEY {
+        view.update(cx, |studio, _| studio.attached_width = fitted.fitted.width);
+    }
     let workspace = &mut root.floating_workspace;
-    let movement = workspace.reserve_capture(KEY, mount, PointerKind::Move)?;
-    let resize = workspace.reserve_capture(KEY, mount, PointerKind::Resize)?;
+    let movement = workspace.reserve_capture(key, mount, PointerKind::Move)?;
+    let resize = workspace.reserve_capture(key, mount, PointerKind::Resize)?;
     let title_drag = div()
         .id("diagram-studio-title-drag")
         .flex()
@@ -192,7 +248,7 @@ fn build_frame(
         .h_full()
         .items_center()
         .justify_center()
-        .child(Label::new("Diagram Studio").text_size(px(metrics.heading_text_size)));
+        .child(Label::new(label).text_size(px(metrics.heading_text_size)));
     let close = view.downgrade();
     let title = div()
         .flex()
@@ -206,15 +262,22 @@ fn build_frame(
         .child(
             Button::new("diagram-studio-title-close")
                 .label("×")
-                .accessibility_label("Close Diagram Studio")
+                .accessibility_label(format!("Close {label}"))
                 .tab_stop(false)
                 .on_click(cx.listener(move |root, _, window, cx| {
                     if !root.floating_workspace_host_is_current()
-                        || !root.floating_workspace_mount_is_current(KEY, mount, cx)
+                        || !root.floating_workspace_mount_is_current(key, mount, cx)
+                        || window.has_active_prompt()
+                        || window.has_active_dialog(cx)
+                        || !root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
                     {
                         return;
                     }
-                    root.raise_floating_utility_preserving_child_focus(KEY, mount, window, cx);
+                    root.raise_floating_utility_preserving_child_focus(key, mount, window, cx);
+                    if let Some(receipt) = &receipt {
+                        root.close_diagram_viewer(receipt, window, cx);
+                        return;
+                    }
                     let close = close.clone();
                     window.defer(cx, move |window, app| {
                         let _ = close.update(app, |view, cx| {
@@ -235,14 +298,14 @@ fn build_frame(
         .size(px(20.0))
         .cursor(CursorStyle::ResizeUpLeftDownRight)
         .role(Role::Button)
-        .aria_label("Resize Diagram Studio")
+        .aria_label(format!("Resize {label}"))
         .track_focus(&resize_focus)
         .tab_index(0)
         .key_context("FileLockPane")
         .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
             if event.keystroke.modifiers == Modifiers::default()
                 && root.resize_floating_workspace_by_key(
-                    KEY,
+                    key,
                     mount,
                     event.keystroke.key.as_str(),
                     window,
@@ -259,12 +322,12 @@ fn build_frame(
         .flex_1()
         .min_h(px(0.0))
         .min_w(px(0.0))
-        .child(view)
+        .child(content)
         .child(floating_workspace::pointer_region(grip, resize, fitted, cx));
     Some(
         floating_workspace::floating_frame(
-            "diagram-studio-floating-frame".into(),
-            "Diagram Studio",
+            size_key(key).into(),
+            label,
             fitted,
             appearance::to_hsla(palette.panel_surface),
             appearance::to_hsla(palette.control_border),
@@ -276,14 +339,14 @@ fn build_frame(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |root, _, window, cx| {
-                root.raise_floating_utility_preserving_child_focus(KEY, mount, window, cx);
+                root.raise_floating_utility_preserving_child_focus(key, mount, window, cx);
             }),
         )
         .on_drag_move(cx.listener(
             move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
                 let payload = event.drag(cx).clone();
                 root.update_floating_workspace_pointer_drag(
-                    KEY,
+                    key,
                     &payload,
                     event.event.position,
                     cx,

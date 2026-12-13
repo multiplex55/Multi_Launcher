@@ -4171,3 +4171,7 @@ Astra Medium integrated the retained source, explicit parser, checked filter, so
 ## P0.09 P3.03 standalone Studio Search
 
 Luna Max restored both installed providers, with independent Sol Low review and four passing targeted launcher cases. Paired Windows covered Search, the primary retained authoring surface, dirty review, Pop Out and Dock. Both Studios reach Stage 2 for the evidenced scope. Continue G17 P3.04 with the separate Mermaid Viewer and current retained preview. [Validation](VALIDATION_LOG.md#p009-p303-installed-studio-search-and-paired-draft-lifecycle) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.04 attached Mermaid Viewer
+
+Astra Medium delivered the checked child lifecycle and shared retained preview. Sol Low reviewed the mount and prompt boundaries. Eight targeted launcher cases and paired Windows replay passed. Keep native Viewer hosting, Visual observation and remaining geometry and canvas criteria open. Continue the G16 interactive Convert Panel against the stock physical and signed Base reference. [Validation](VALIDATION_LOG.md#p304-attached-mermaid-viewer-and-retained-child-lifecycle) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
