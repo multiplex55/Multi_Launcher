@@ -3988,3 +3988,8 @@ Fresh hidden Hash candidates apply checked geometry before native show and activ
 ## P1.10 JSON native Text viewport
 
 The native Text editor now fills the available body. The source-only filling Jump wrapper keeps its bounds and badge aligned while retaining the existing editor and transfer receipts. Luna Max implemented the layout. Sol Low review caught the auto-height Jump wrapper and cleared the correction. Locked Nextest `20fa9e7c-5f0b-447e-82b3-4c954e24a554` passed all 10 focused tests. [Paired replay](VALIDATION_LOG.md#p110-paired-json-native-text-viewport).
+
+
+## P1.11 XML overwrite native comparison
+
+Windows verified two-stage confirmation and exact distinct Source and Output bytes. GPUI also verified Escape cancellation and transfer through Dock and Pop Out before a fresh Enter. The reference stock review lost actionable controls after Dock. Its modal placement, text and button order differ from GPUI. Frozen payload, stale-host and duplicate submission retain existing focused evidence. [Paired replay](VALIDATION_LOG.md#p111-paired-xml-overwrite).
