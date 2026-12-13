@@ -215,7 +215,7 @@ A GUI cannot be accepted while a mandatory row is merely Implemented or Validati
 | [Volume Widget](gui/dashboard-widget-volume.md) | DASH-VOLUME-01 | G23 | Specified | Source registered widget, settings and action scope mapped. Native and GPUI remain pending. |
 | [Stopwatch Widget](gui/dashboard-widget-stopwatch.md) | DASH-STOPWATCH-01 | G23 | Specified | Source registered widget, settings and action scope mapped. Native and GPUI remain pending. |
 | [Volume](gui/volume.md) | VOLUME-01–VOLUME-02 | G24 | Specified | Source independent master/session state and explicit actions mapped. Native and GPUI remain pending. |
-| [Brightness](gui/brightness.md) | BRIGHTNESS-01–BRIGHTNESS-02 | G24 | Specified | Source exact target, helper refresh and cleanup mapped. Native and GPUI remain pending. |
+| [Brightness](gui/brightness.md) | BRIGHTNESS-01–BRIGHTNESS-02 | G24 | In implementation | Paired exact attached Search, monitor readback, Refresh, draft, Cancel and helper retirement. Checked Set and unknown retirement verified with fake helper. Actual Set, Settings focus, direct command and native host stay open. [Paired evidence](evidence/visual/brightness/README.md#paired-windows-refresh-draft-and-cancel) |
 | [CPU Usage List](gui/cpu-list.md) | CPU-LIST-01 | G24 | Specified | Source read-only ranked process list mapped. Native and GPUI remain pending. |
 | [Browser Tabs Plugin Settings](gui/plugin-settings-browser-tabs.md) | BROWSER-TABS-SETTINGS-01 | G24 | Specified | Source cache option and common Settings owner mapped. Native and GPUI remain pending. |
 | [Network Plugin Settings](gui/plugin-settings-network.md) | NETWORK-SETTINGS-01 | G24 | Specified | Source refresh, units and live application mapped. Native and GPUI remain pending. |
