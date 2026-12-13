@@ -4131,3 +4131,7 @@ Astra Medium extracted the stock worker and selector ownership, then registered 
 ## P2.17 retained Notification Inbox read and unread
 
 Astra Medium exposed a narrow canonical snapshot and receipt path and integrated the retained GPUI Inbox. Sol Low review identified durable submission during restart fencing, corrected with the existing checked admission and one worker. Paired Windows verified selection, Mark read, cold reopen and Mark unread of the exact timer fact with Windows capture Off. Leave wider event routing and remaining original G23 controls open. Continue the G18 QR Generator preview and checked export preparation. [Validation](VALIDATION_LOG.md#p217-checked-notification-inbox-read-state) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.17 shared Links query and projection
+
+Luna Max extracted the stock classifier and action projection. The exact anchor-building rule remains in the stock builder. Expose its Note projection for the existing versioned GPUI Notes cache, extend the single watcher demand and wake policy for independent Link capability, and bind only exact local Note rows to the checked Note owner. Continue the active QR preview and PNG package before the next root lease. [Validation](VALIDATION_LOG.md#p217-shared-standalone-links-query-contract) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
