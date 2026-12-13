@@ -4227,3 +4227,7 @@ Three canonical service tests and four launcher cases passed. Paired Windows ver
 ## P3.10 checked master Volume endpoint
 
 The shared endpoint key and checked write passed five fake endpoint cases plus two provider tests. Continue the attached master-only presenter and asynchronous exact authority. [Validation](VALIDATION_LOG.md#p310-checked-master-volume-endpoint) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.10 attached checked master Volume
+
+Seven shared and four launcher tests passed, plus paired native read, local draft and Cancel. Real Set remains outside this replay. Continue CPU Usage List exact typed admission and shared ranking with bounded CPU-only sampling after explicit open. Keep aggregate SysInfo process-free. [Validation](VALIDATION_LOG.md#p310-attached-checked-master-volume) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

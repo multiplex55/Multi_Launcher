@@ -4437,6 +4437,7 @@ impl Render for NoteEditor {
             | screen_recorder::KEY
             | image_compare::KEY
             | brightness::KEY
+            | volume_host::KEY
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)
@@ -5994,6 +5995,7 @@ impl RootWindow {
             | screen_recorder::KEY
             | image_compare::KEY
             | brightness::KEY
+            | volume_host::KEY
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)

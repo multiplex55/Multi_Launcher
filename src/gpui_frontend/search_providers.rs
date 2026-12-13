@@ -1104,6 +1104,7 @@ impl InstalledLauncherProviders {
             Some(&multi_launcher::plugins::recording::RecordingPlugin as &dyn multi_launcher::plugin::Plugin),
             Some(&multi_launcher::plugins::image_compare::ImageComparePlugin as &dyn multi_launcher::plugin::Plugin),
             Some(&multi_launcher::plugins::brightness::BrightnessPlugin as &dyn multi_launcher::plugin::Plugin),
+            Some(&multi_launcher::plugins::volume::VolumeDialogPlugin as &dyn multi_launcher::plugin::Plugin),
             Some(&self.unit_convert as &dyn multi_launcher::plugin::Plugin),
             Some(&self.base_convert as &dyn multi_launcher::plugin::Plugin),
             Some(&self.convert_panel as &dyn multi_launcher::plugin::Plugin),

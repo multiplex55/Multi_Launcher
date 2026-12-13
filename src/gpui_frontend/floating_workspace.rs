@@ -25,6 +25,7 @@ pub(super) enum FloatingWindowKey {
     ScreenRecorderSetup,
     ImageCompare,
     Brightness,
+    Volume,
     QuickNotes(QuickNotesWindowId),
     NoteEditor(NoteEditorWindowId),
     NoteImageViewer(super::gpui::EntityId),
@@ -237,6 +238,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::ScreenRecorderSetup
                 | FloatingWindowKey::ImageCompare
                 | FloatingWindowKey::Brightness
+                | FloatingWindowKey::Volume
                 | FloatingWindowKey::NoteEditor(_)
                 | FloatingWindowKey::QuickNotes(_)
                 | FloatingWindowKey::MultiManager
