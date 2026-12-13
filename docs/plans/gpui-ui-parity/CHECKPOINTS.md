@@ -4211,3 +4211,7 @@ The exact owned Window acquisition, independent Stop, active Discard and GPUI co
 ## P3.09 G18 shared file-only Image Comparison session
 
 The file-only shared interface passed review and seven focused shared tests. The GPUI A/B/Difference presenter, chooser receipt and renderer retirement are a separate integration checkpoint. [Validation](VALIDATION_LOG.md#p309-g18-shared-file-only-image-comparison-session) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.09 retained file-only Image Comparison
+
+Five launcher and seven shared cases passed. Paired native Search, exact owned PNG loading, A/B/Difference, replacement failure and true Close passed after correcting the first-pair accessibility panic. Continue P3.10 G24 aggregate System Information through the canonical worker and a counter-only sampler. The passive stock Search reference is captured. [Validation](VALIDATION_LOG.md#p309-attached-file-only-image-comparison) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

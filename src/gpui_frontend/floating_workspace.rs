@@ -23,6 +23,7 @@ pub(super) enum FloatingWindowKey {
     DateTimeStudio,
     PasswordGenerator,
     ScreenRecorderSetup,
+    ImageCompare,
     QuickNotes(QuickNotesWindowId),
     NoteEditor(NoteEditorWindowId),
     NoteImageViewer(super::gpui::EntityId),
@@ -233,6 +234,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::DateTimeStudio
                 | FloatingWindowKey::PasswordGenerator
                 | FloatingWindowKey::ScreenRecorderSetup
+                | FloatingWindowKey::ImageCompare
                 | FloatingWindowKey::NoteEditor(_)
                 | FloatingWindowKey::QuickNotes(_)
                 | FloatingWindowKey::MultiManager
