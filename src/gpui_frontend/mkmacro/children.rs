@@ -231,9 +231,16 @@ impl MouseButtonChoice {
                 || !window.is_window_active() || window.has_active_dialog(cx)
                 || !pane.native_host.is_some_and(|native| native_window_is_valid(native)
                     && current_foreground_identity() == Some(native.identity))
-                || !pane.manager.upgrade().is_some_and(|manager| manager.read(cx).action_editor
-                    .as_ref().is_some_and(|editor| editor.entity_id() == cx.entity_id()))
             {
+                return false;
+            }
+            let owner_is_current = if pane.review.is_some() {
+                pane.scope_current(cx)
+            } else {
+                pane.manager.upgrade().is_some_and(|manager| manager.read(cx).action_editor
+                    .as_ref().is_some_and(|editor| editor.entity_id() == cx.entity_id()))
+            };
+            if !owner_is_current {
                 return false;
             }
             let stack = window.context_stack();
@@ -1259,6 +1266,9 @@ impl Pane {
         let action_draft::Payload::MouseScroll { axis, i32_delta } = &editor.payload else {
             return Empty.into_any_element();
         };
+        let mount = self.mount.clone();
+        let receipt = self.receipt;
+        let draft = editor.comment.entity_id();
         let enabled = self.interactive(cx);
         let direction = mouse_scroll_direction(*axis, *i32_delta);
         let directions = [
@@ -1282,6 +1292,7 @@ impl Pane {
                     .gap_1()
                     .children(directions.into_iter().enumerate().map(
                         |(index, (label, choice))| {
+                            let mount = mount.clone();
                             Button::new(("mkmacro-mouse-scroll-direction", index))
                                 .label(label)
                                 .xsmall()
@@ -1289,10 +1300,14 @@ impl Pane {
                                 .disabled(!enabled)
                                 .tab_stop(enabled)
                                 .on_click(cx.listener(move |pane, _, window, cx| {
-                                    if !pane.interactive(cx) {
+                                    if !mount.is_current() || !mount.matches(&pane.mount)
+                                        || pane.receipt != receipt || !pane.in_host(window)
+                                        || !pane.interactive(cx)
+                                    {
                                         return;
                                     }
                                     if let Some(editor) = pane.editor.as_mut()
+                                        .filter(|editor| editor.comment.entity_id() == draft)
                                         && let action_draft::Payload::MouseScroll {
                                             axis,
                                             i32_delta,

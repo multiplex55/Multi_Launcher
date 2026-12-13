@@ -26,7 +26,8 @@ impl Offer {
         let id = *session.selection().first()?;
         let original = session.step_for_editor(id)?;
         if !matches!(&original.action, MkAction::Delay(_) | MkAction::Text(_)
-            | MkAction::KeyPress(_) | MkAction::KeyDown(_) | MkAction::KeyUp(_))
+            | MkAction::KeyPress(_) | MkAction::KeyDown(_) | MkAction::KeyUp(_)
+            | MkAction::MouseDown(_) | MkAction::MouseUp(_) | MkAction::MouseScroll { .. })
         {
             return None;
         }
@@ -345,7 +346,8 @@ fn delivery_current(shown: &MountReceipt, current: &MountReceipt, moving: bool) 
 mod tests {
     use super::*;
     use multi_launcher::mkmacro::{
-        MkKey, MkMouseButton, MkTextMode, MkTextPayload, PlannedStep, RecordingProvenance, RecordingResult,
+        MkCoordinateTarget, MkKey, MkMouseButton, MkMousePayload, MkMouseScrollAxis,
+        MkPoint, MkTextMode, MkTextPayload, PlannedStep, RecordingProvenance, RecordingResult,
         RecordingReviewMode, RecordingSourceSpan,
     };
 
@@ -369,14 +371,49 @@ mod tests {
         };
         let mut delay = row(MkAction::Delay(MkDelayPayload { fixed_ms: 2200, ..Default::default() }));
         delay.metadata.label = "QA trial delay 2 · 2200 ms".into();
+        let mut mouse_down = row(MkAction::MouseDown(MkMouseButton::Left));
+        mouse_down.metadata.label = "QA recorded mouse down".into();
+        mouse_down.metadata.comment = "Recorded button edge".into();
+        mouse_down.repeat = 3;
+        mouse_down.delay_after_ms = 17;
+        let mut mouse_up = row(MkAction::MouseUp(MkMouseButton::Middle));
+        mouse_up.metadata.label = "QA recorded mouse up".into();
+        mouse_up.metadata.comment = "Recorded release edge".into();
+        mouse_up.repeat = 2;
+        mouse_up.delay_after_ms = 11;
+        let mut mouse_scroll = row(MkAction::MouseScroll {
+            axis: MkMouseScrollAxis::Vertical,
+            i32_delta: -120,
+        });
+        mouse_scroll.metadata.label = "QA recorded wheel".into();
+        mouse_scroll.metadata.comment = "One signed notch".into();
+        mouse_scroll.repeat = 4;
+        mouse_scroll.delay_after_ms = 23;
+        let mut raw_mouse_scroll = row(MkAction::MouseScroll {
+            axis: MkMouseScrollAxis::Horizontal,
+            i32_delta: 37,
+        });
+        raw_mouse_scroll.metadata.label = "QA raw wheel".into();
+        raw_mouse_scroll.metadata.comment = "Unnormalized wheel units".into();
+        raw_mouse_scroll.repeat = 5;
+        raw_mouse_scroll.delay_after_ms = 31;
+        let mouse_click = row(MkAction::MouseClick(MkMousePayload {
+            target: MkCoordinateTarget::Screen { point: MkPoint::default() },
+            button: MkMouseButton::Left,
+            clicks: 1,
+        }));
         let mut review = RecordingReviewSession::new(RecordingResult {
             target: draft.recording_target(macro_id, None).unwrap(),
             literal_steps: Vec::new(),
             plan: RecordingPlan { steps: vec![
                 row(MkAction::KeyPress(MkKey::Character("a".into()))),
                 delay,
-                row(MkAction::MouseDown(MkMouseButton::Left)),
+                mouse_down,
                 row(MkAction::Text(MkTextPayload { text: "sample".into(), mode: MkTextMode::Type })),
+                mouse_up,
+                mouse_scroll,
+                mouse_click,
+                raw_mouse_scroll,
             ] },
             suggestions: Vec::new(),
             clipboard_observations: Vec::new(),
@@ -457,6 +494,147 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn mkmacro_review_editor_edits_exact_recorded_mouse_button_edges_with_local_history() {
+        for (id, replacement, expected) in [
+            (3, MkMouseButton::Right, MkAction::MouseDown(MkMouseButton::Right)),
+            (5, MkMouseButton::X1, MkAction::MouseUp(MkMouseButton::X1)),
+        ] {
+            let mut review = session(1);
+            review.select(ReviewStepId(id), false, false);
+            let parent = MountOwner::default().attach();
+            let offer = Offer::capture(&review, parent.clone())
+                .expect("single selected recorded button edge is editable");
+            let before = review.proposed_steps().to_vec();
+            let original = offer.original.clone();
+            let mut payload = action_draft::Payload::from_action(original.action.clone())
+                .expect("recorded mouse button has the ordinary editor payload");
+            *payload.mouse_button_mut().expect("mouse button field") = replacement;
+            let values = payload.values();
+            let action = payload.compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+                .expect("button selection composes without extra fields");
+            assert_eq!(action, expected);
+            let wrong_edge = match id {
+                3 => MkAction::MouseUp(MkMouseButton::Right),
+                5 => MkAction::MouseDown(MkMouseButton::X1),
+                _ => unreachable!("test covers only mouse button edges"),
+            };
+            assert!(offer.apply(
+                &mut review,
+                &parent,
+                wrong_edge,
+                step_fields::Common::read(&original),
+                action_draft::StepSettings::from_step(&original),
+            ).is_err(), "a button edit cannot change the recorded edge type");
+            assert_eq!(review.proposed_steps(), before);
+
+            offer.apply(
+                &mut review,
+                &parent,
+                action.clone(),
+                step_fields::Common::read(&original),
+                action_draft::StepSettings::from_step(&original),
+            ).expect("the exact offered button edge can be replaced");
+
+            let mut expected_steps = before.clone();
+            expected_steps[(id - 1) as usize].action = action;
+            assert_eq!(review.proposed_steps(), expected_steps);
+            assert_eq!(review.proposed_steps()[(id - 1) as usize].metadata, original.metadata);
+            assert_eq!(review.proposed_steps()[(id - 1) as usize].repeat, original.repeat);
+            assert_eq!(review.proposed_steps()[(id - 1) as usize].delay_after_ms, original.delay_after_ms);
+            assert!(review.undo(), "button edit has one Review undo entry");
+            assert_eq!(review.proposed_steps(), before);
+            assert!(review.redo(), "button edit can be restored from Review history");
+            assert_eq!(review.proposed_steps(), expected_steps);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_review_editor_edits_signed_scroll_and_preserves_raw_delta_during_common_edits() {
+        let mut review = session(1);
+        review.select(ReviewStepId(6), false, false);
+        let parent = MountOwner::default().attach();
+        let offer = Offer::capture(&review, parent.clone())
+            .expect("single selected recorded wheel row is editable");
+        let before = review.proposed_steps().to_vec();
+        let original = offer.original.clone();
+        let mut payload = action_draft::Payload::from_action(original.action.clone())
+            .expect("recorded wheel row has the ordinary editor payload");
+        let action_draft::Payload::MouseScroll { axis, i32_delta } = &mut payload else {
+            panic!("expected mouse scroll payload");
+        };
+        assert_eq!(
+            multi_launcher::mkmacro::editor_mutation::mouse_scroll_direction(*axis, *i32_delta),
+            multi_launcher::mkmacro::editor_mutation::MouseScrollDirection::VerticalDown,
+        );
+        multi_launcher::mkmacro::editor_mutation::apply_mouse_scroll_direction(
+            axis,
+            i32_delta,
+            multi_launcher::mkmacro::editor_mutation::MouseScrollDirection::HorizontalLeft,
+        );
+        let values = payload.values();
+        assert_eq!(values[0], "1");
+        let action = payload.compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+            .expect("selected direction retains the captured notch magnitude");
+        assert_eq!(action, MkAction::MouseScroll { axis: MkMouseScrollAxis::Horizontal, i32_delta: -120 });
+        offer.apply(
+            &mut review,
+            &parent,
+            action.clone(),
+            step_fields::Common::read(&original),
+            action_draft::StepSettings::from_step(&original),
+        ).expect("the exact offered wheel row can be replaced");
+        let mut expected_steps = before.clone();
+        expected_steps[5].action = action;
+        assert_eq!(review.proposed_steps(), expected_steps);
+        assert_eq!(review.proposed_steps()[5].metadata, original.metadata);
+        assert_eq!(review.proposed_steps()[5].repeat, original.repeat);
+        assert_eq!(review.proposed_steps()[5].delay_after_ms, original.delay_after_ms);
+        assert!(review.undo());
+        assert_eq!(review.proposed_steps(), before);
+        assert!(review.redo());
+        assert_eq!(review.proposed_steps(), expected_steps);
+
+        let mut raw_review = session(1);
+        raw_review.select(ReviewStepId(8), false, false);
+        let stale_offer = Offer::capture(&raw_review, parent.clone())
+            .expect("single selected raw wheel row is editable");
+        raw_review.select(ReviewStepId(6), false, false);
+        assert!(!stale_offer.current(&raw_review, &parent));
+        raw_review.select(ReviewStepId(8), false, false);
+        let raw_offer = Offer::capture(&raw_review, parent.clone())
+            .expect("single selected raw wheel row is editable");
+        let raw_original = raw_offer.original.clone();
+        let raw_payload = action_draft::Payload::from_action(raw_original.action.clone())
+            .expect("raw wheel row uses the ordinary editor payload");
+        let raw_values = raw_payload.values();
+        assert_eq!(raw_values, vec![String::new(); 3]);
+        let raw_action = raw_payload.compose(raw_values.iter().map(String::as_str).collect::<Vec<_>>())
+            .expect("unrepresentable raw delta remains unchanged on a no-op payload round trip");
+        assert_eq!(raw_action, raw_original.action);
+        let raw_before = raw_review.proposed_steps().to_vec();
+        let mut common = step_fields::Common::read(&raw_original);
+        common.repeat += 1;
+        common.delay += 1;
+        raw_offer.apply(
+            &mut raw_review,
+            &parent,
+            raw_action,
+            common,
+            action_draft::StepSettings::from_step(&raw_original),
+        ).expect("an unrelated common-field edit preserves the signed raw wheel payload");
+        let mut raw_expected = raw_before.clone();
+        raw_expected[7].repeat = common.repeat;
+        raw_expected[7].delay_after_ms = common.delay;
+        assert_eq!(raw_review.proposed_steps(), raw_expected);
+        assert_eq!(raw_review.proposed_steps()[7].action, raw_original.action);
+        assert_eq!(raw_review.proposed_steps()[7].metadata, raw_original.metadata);
+        assert!(raw_review.undo());
+        assert_eq!(raw_review.proposed_steps(), raw_before);
+        assert!(raw_review.redo());
+        assert_eq!(raw_review.proposed_steps(), raw_expected);
+    }
+
+    #[::core::prelude::v1::test]
     fn mkmacro_review_editor_rejects_changed_epoch_mount_selection_view_and_unsupported_actions() {
         let mut review = session(1);
         let owner = MountOwner::default();
@@ -471,7 +649,7 @@ mod tests {
         assert_eq!(review.primary(), None);
         assert_eq!(capture(&review).unwrap().id, ReviewStepId(2));
         assert!(offer.current(&review, &mount));
-        review.select(ReviewStepId(3), false, false);
+        review.select(ReviewStepId(7), false, false);
         assert!(capture(&review).is_none());
         for id in [1, 4] {
             review.select(ReviewStepId(id), false, false);

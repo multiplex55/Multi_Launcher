@@ -3968,3 +3968,8 @@ The GPUI Universal Action Sheet now admits the registry Close Window action for 
 ## G19 Review Action Editor rehost
 
 The Review-owned editor uses the ordinary checked Action Editor workspace lane, with separate proposal ownership. The retained editor matches the target offer and fields across Dock and Pop Out and ignores stale mount callbacks. The shared lane excludes overlapping Manager and Review editors. Astra Medium implemented the transfer and Sol Low reviewed the mount, rollback and commit paths. Locked Nextest `1cdc54ec-a6f9-4a09-83d3-d39b815d91c2` passed all 10 scoped cases. [Paired replay](VALIDATION_LOG.md#g19-paired-review-action-editor-rehost).
+
+
+## G19 Recorded wheel and button edit
+
+Review admits exact recorded Mouse Scroll, Mouse Down and Mouse Up through its retained Action Editor. Button choices route to the exact Review pane. Wheel direction validates host, mount, receipt and draft before changing that row. Untouched raw deltas and metadata are preserved. Luna Max implemented the routes. Sol Low review identified the Review menu owner and stale native direction callback. The implementer corrected both, and the coordinator fixed per-direction mount capture from the compiler diagnostic. Locked Nextest `bdf87c35-cd9a-475b-8498-aebf02f64228` passed all 10 focused cases. [Paired replay](VALIDATION_LOG.md#g19-paired-recorded-wheel-and-button-edit)

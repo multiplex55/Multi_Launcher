@@ -666,3 +666,12 @@ Both Windows frontends ran the same locked launcher (SHA-256 `F0BE81D126BCBD3206
 GPUI retained the marked Duration field through the rehosts. Its attached frame sits lower in the root than stock, the title chrome differs, and Accent and On error still use different controls. Failed-transfer recovery is covered by the scoped tests. Native failure injection and exact caret replay remain open.
 
 [Stock Dock](g19-review-rehost-egui-docked.jpg) · [GPUI Dock](g19-review-rehost-gpui-docked.jpg) · [Stock Pop Out](g19-review-rehost-egui-native.jpg) · [GPUI Pop Out](g19-review-rehost-gpui-native.jpg) · [GPUI stacked with Review](g19-review-rehost-gpui-stacked.jpg)
+
+
+## Recorded wheel and button edit
+
+The same locked Windows launcher (SHA-256 `E98F3089263BF1212F1A91F6A6A7525573E97845EA073C94107CB78656D9BC92`) recorded two wheel directions and both stationary button edges in an owned fixture. Both valid captures produced eight raw events and the same four proposals. An initial GPUI capture was empty because the interaction preceded activation of the recording hook. It was cancelled and repeated after the active recorder status. Both frontends changed Vertical Up +120 to Horizontal Left −120, and separately changed Mouse Down and Mouse Up from Left to Right. The first Vertical Down −120 row stayed intact. Stock Undo and Redo restored and reapplied the wheel change. GPUI Undo and Redo restored and reapplied the Mouse Up change. Review Apply left the original store at SHA-256 `FBCA355AC893427D17707F5A5B75F9151401C1FA9B349CC428DFAFADFE6CE2EA`. Explicit Manager Save produced the same `1DC500AFC94DA0888B006483F1D603F088F22BBE61B7869274A619542822ECCC` store bytes in both modes. The four recorded steps were never played. Both launchers and owned fixtures retired.
+
+Stock uses direction radio controls and a compact Notches control. GPUI uses direction buttons and a labeled field. Both show the same directions and five button choices. Preview playback of mouse actions and coordinate-based action editing remain open.
+
+[Stock wheel](g19-review-mouse-egui-wheel.jpg) · [GPUI wheel](g19-review-mouse-gpui-wheel.jpg) · [Stock menu](g19-review-mouse-egui-button.jpg) · [GPUI menu](g19-review-mouse-gpui-button.jpg) · [Stock proposals](g19-review-mouse-egui-proposal.jpg) · [GPUI proposals](g19-review-mouse-gpui-proposal.jpg)
