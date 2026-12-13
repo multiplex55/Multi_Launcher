@@ -32,3 +32,7 @@ Same Windows candidate and disposable profile as GPUI Create ZIP. [Folder draft]
 ## GPUI Downloads handoff
 
 The dark Windows replay shows the [attached catalog](gpui/downloads-attached.jpg), [delivery to the existing native popup](gpui/downloads-existing-popup.jpg), and [retained catalog and keyboard focus after Dock](gpui/downloads-docked.jpg). The captures include the native frame and measure 1518 × 969 attached and 902 × 652 native. [Candidate and verification](../../../VALIDATION_LOG.md#g10-and-g11-checked-downloads-triage-to-zip)
+
+## Paired complete output review
+
+December 13, 2026, stable artifact `49D09F267B1C63A29960C30C64C9D472D264DFDEC490495CF1F9F230EA51BF98`. The 49-entry fixture had 51 outputs. The [stock first rows](egui/p204-full-egui-first.jpg) and [stock final witness](egui/p204-full-egui-end.jpg) established the whole-plan scroll behavior. GPUI reached the [final output using the keyboard](gpui/p204-full-gpui-keyboard-end.jpg), [panned the long path](gpui/p204-full-gpui-horizontal.jpg), and kept the position in its [native host](gpui/p204-full-gpui-native-end.jpg). A [replacement preview](gpui/p204-full-gpui-replaced-first.jpg) began at the top with confirmation disabled. [Validation](../../../VALIDATION_LOG.md#p204-zip-full-output-review)

@@ -4043,3 +4043,7 @@ Separate Inspect and Refresh use the shared checked inspection path. Copy snapsh
 ## P2.03 Duplicate Finder Diagnostics disclosure
 
 The Diagnostic count and body use a distinct stock-style disclosure and a bounded scroll area with state local to each host. Three focused tests, independent review and paired Windows confirm the overlapping-root warning, unchanged group, fresh native collapse and attached expansion restored after Dock. The compact footer and member actions are reachable. [Validation](VALIDATION_LOG.md#p203-duplicate-finder-diagnostics-disclosure) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.04 ZIP complete output review
+
+The GPUI Extract preview virtualizes the whole output plan and supports two-axis wheel and directional keyboard review. Three focused tests and paired Windows verify the final long path, guarded acknowledgement and retained plan without output. A replacement preview gets a new scroll state. Exact stock scroll lifetimes and compact layout remain open. [Validation](VALIDATION_LOG.md#p204-zip-full-output-review) · [Windowing](DAILY_DRIVER_WINDOWING.md)

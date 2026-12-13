@@ -10,8 +10,8 @@ use gpui_kit::EntityInputHandler;
 use multi_launcher::archive::create::{ArchiveCreateSession, CreateRevision};
 use multi_launcher::archive::{ArchiveCatalog, ArchiveEntryId, EntryKind, SelectionTarget};
 use multi_launcher::archive::extract::{
-    ArchiveExtractSession, ExtractAcknowledgement, ExtractPreviewId, ExtractRevision, ExtractSnapshot,
-    suggested_extract_destination,
+    ArchiveExtractSession, ExtractAcknowledgement, ExtractPreview, ExtractPreviewId, ExtractRevision,
+    ExtractSnapshot, suggested_extract_destination,
 };
 use multi_launcher::commands::ZipExtractorCommand;
 use multi_launcher::file_transfer::EntrySnapshot;
@@ -122,6 +122,30 @@ struct SelectedRows {
     folders: Arc<HashSet<ArchiveEntryId>>,
 }
 
+#[derive(Default)]
+struct PreviewOutputViewport {
+    preview_id: Option<ExtractPreviewId>,
+    rows: gpui_kit::UniformListScrollHandle,
+    horizontal: ScrollHandle,
+    content_width: Pixels,
+}
+
+impl PreviewOutputViewport {
+    fn sync(&mut self, preview: Option<&ExtractPreview>) {
+        let preview_id = preview.map(|preview| preview.id);
+        if self.preview_id == preview_id {
+            return;
+        }
+
+        self.preview_id = preview_id;
+        self.rows = gpui_kit::UniformListScrollHandle::new();
+        self.horizontal = ScrollHandle::new();
+        self.content_width = preview
+            .map(|preview| layout::preview_output_content_width(&preview.outputs))
+            .unwrap_or(px(0.0));
+    }
+}
+
 pub(super) struct ZipExtractorView {
     pub(super) open: bool,
     pub(super) root: WeakEntity<RootWindow>,
@@ -158,6 +182,8 @@ pub(super) struct ZipExtractorView {
     selected_rows: Option<SelectedRows>,
     catalog_scroll: gpui_kit::UniformListScrollHandle,
     body_scroll: ScrollHandle,
+    output_focus: FocusHandle,
+    output_viewport: PreviewOutputViewport,
     message: Option<String>,
 }
 
@@ -178,7 +204,8 @@ impl ZipExtractorView {
             input_host: host.window_id(), prepared: None, subscriptions: Vec::new(), focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(), picker: None, picker_attempt: 0, sort_by_name: false,
             rows: CatalogRows::default(), selected_rows: None, catalog_scroll: Default::default(),
-            body_scroll: ScrollHandle::new(), message: None,
+            body_scroll: ScrollHandle::new(), output_focus: cx.focus_handle(),
+            output_viewport: PreviewOutputViewport::default(), message: None,
         };
         view.subscribe_inputs(cx);
         view
@@ -226,6 +253,7 @@ impl ZipExtractorView {
         self.native = native;
         self.focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
+        self.output_focus = cx.focus_handle();
     }
     pub(super) fn prepare_editor_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let inputs = new_inputs(window, cx, self.inputs.filter.read(cx).value(), self.inputs.destination.read(cx).value());
@@ -260,7 +288,9 @@ impl ZipExtractorView {
         self.focus.is_focused(window)
     }
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.open && (self.focus.contains_focused(window, cx) || (!self.popout && self.resize_focus.is_focused(window)))
+        self.open && (self.focus.contains_focused(window, cx)
+            || self.output_focus.contains_focused(window, cx)
+            || (!self.popout && self.resize_focus.is_focused(window)))
     }
     fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.is_mounted_in(window.window_handle().window_id(), self.popout) && !self.rehosting
@@ -675,7 +705,9 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use multi_launcher::archive::SelectionTarget;
+    use super::{layout, PreviewOutputViewport};
+    use super::gpui::{point, px};
+    use multi_launcher::archive::{EntryKind, SelectionTarget};
     use multi_launcher::archive::create::{ArchiveCreateSession, CreationPhase};
     use multi_launcher::archive::extract::{ArchiveExtractSession, suggested_extract_destination};
     use multi_launcher::downloads_triage::{is_zip, scan_profile};
@@ -737,6 +769,85 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), original);
         session.clear_selection(ready.revision).unwrap();
         assert!(session.snapshot().preview.is_none());
+        session.close();
+    }
+
+    #[test]
+    fn zip_preview_output_rows_include_late_paths_and_directory_suffixes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("many-outputs.zip");
+        let witness = "zz-final-review-witness-with-a-long-name-for-horizontal-scrolling/zz-continued-output-path-with-another-component/zz-final-output-after-row-forty-eight.txt";
+        let mut zip = ZipWriter::new(fs::File::create(&source).unwrap());
+        zip.add_directory("nested/", SimpleFileOptions::default()).unwrap();
+        for index in 0..30 {
+            zip.start_file(format!("entry-{index:02}.txt"), SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"x").unwrap();
+        }
+        zip.start_file("nested/member.txt", SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"nested").unwrap();
+        zip.start_file(witness, SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"last").unwrap();
+        zip.finish().unwrap();
+
+        let original = fs::read(&source).unwrap();
+        let destination = fixture.path().join("extracted");
+        let profile = AppDataRoot::from_settings_path(fixture.path().join("settings.json")).unwrap();
+        let mut session = ArchiveExtractSession::new(profile);
+        session.open(source.clone()).unwrap();
+        session.set_destination(Some(destination.clone())).unwrap();
+        settle(&mut session);
+        let catalog = session.snapshot();
+        session.select_all(catalog.revision).unwrap();
+        let selected = session.snapshot();
+        session.preview(selected.revision).unwrap();
+        settle(&mut session);
+
+        let ready = session.snapshot();
+        let preview = ready.preview.as_ref().expect("read-only output plan");
+        assert!(preview.outputs.len() > 24);
+        let witness_index = preview.outputs.iter().position(|output| output.path().as_str() == witness).unwrap();
+        assert!(witness_index > 24);
+        assert_eq!(layout::planned_output_label(&preview.outputs[witness_index]), witness);
+        let directory = preview.outputs.iter().find(|output| output.kind() == EntryKind::Directory).unwrap();
+        assert!(layout::planned_output_label(directory).ends_with('/'));
+        assert!(!destination.exists(), "previewing every output does not write the destination");
+        assert_eq!(fs::read(&source).unwrap(), original, "the ZIP source remains unchanged");
+        session.close();
+    }
+
+    #[test]
+    fn zip_preview_output_viewport_retains_current_plan_and_resets_replaced_plans() {
+        let (fixture, source) = archive_fixture();
+        let profile = AppDataRoot::from_settings_path(fixture.path().join("settings.json")).unwrap();
+        let mut session = ArchiveExtractSession::new(profile);
+        session.open(source).unwrap();
+        session.set_destination(Some(fixture.path().join("extracted"))).unwrap();
+        settle(&mut session);
+        let catalog = session.snapshot();
+        session.select_all(catalog.revision).unwrap();
+        let selected = session.snapshot();
+
+        session.preview(selected.revision).unwrap();
+        settle(&mut session);
+        let first_preview = session.snapshot().preview.unwrap();
+        let mut viewport = PreviewOutputViewport::default();
+        viewport.sync(Some(&first_preview));
+        viewport.rows.0.borrow().base_handle.set_offset(point(px(0.0), px(-35.0)));
+        viewport.horizontal.set_offset(point(px(-52.0), px(0.0)));
+        viewport.sync(Some(&first_preview));
+        assert_eq!(viewport.rows.0.borrow().base_handle.offset(), point(px(0.0), px(-35.0)));
+        assert_eq!(viewport.horizontal.offset(), point(px(-52.0), px(0.0)));
+
+        session.preview(selected.revision).unwrap();
+        settle(&mut session);
+        let replacement = session.snapshot().preview.unwrap();
+        assert_ne!(first_preview.id, replacement.id);
+        viewport.sync(Some(&replacement));
+        assert_eq!(viewport.rows.0.borrow().base_handle.offset(), point(px(0.0), px(0.0)));
+        assert_eq!(viewport.horizontal.offset(), point(px(0.0), px(0.0)));
+
+        viewport.sync(None);
+        assert_eq!(viewport.preview_id, None);
         session.close();
     }
 

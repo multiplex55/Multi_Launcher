@@ -3,6 +3,47 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::archive::extract::{entry_support_label, format_bytes, plan_issue_label};
 
+const ASCII_OUTPUT_CHARACTER_WIDTH: f32 = 14.0;
+const NON_ASCII_OUTPUT_CHARACTER_WIDTH: f32 = 26.0;
+const OUTPUT_ROW_PADDING_WIDTH: f32 = 16.0;
+
+pub(super) fn planned_output_label(output: &multi_launcher::archive::PlannedOutput) -> String {
+    let suffix = if output.kind() == EntryKind::Directory {
+        "/"
+    } else {
+        ""
+    };
+    format!("{}{suffix}", output.path().as_str())
+}
+
+pub(super) fn preview_output_content_width(
+    outputs: &[multi_launcher::archive::PlannedOutput],
+) -> Pixels {
+    let width = outputs
+        .iter()
+        .map(|output| {
+            output
+                .path()
+                .as_str()
+                .chars()
+                .map(|character| {
+                    if character.is_ascii() {
+                        ASCII_OUTPUT_CHARACTER_WIDTH
+                    } else {
+                        NON_ASCII_OUTPUT_CHARACTER_WIDTH
+                    }
+                })
+                .sum::<f32>()
+                + if output.kind() == EntryKind::Directory {
+                    ASCII_OUTPUT_CHARACTER_WIDTH
+                } else {
+                    0.0
+                }
+        })
+        .fold(0.0_f32, f32::max);
+    px((width + OUTPUT_ROW_PADDING_WIDTH).max(360.0))
+}
+
 impl ZipExtractorView {
     fn row_selection(&mut self, snapshot: &ExtractSnapshot) -> (&Arc<HashSet<ArchiveEntryId>>, &Arc<HashSet<ArchiveEntryId>>) {
         let selection = self.selected_rows.get_or_insert_with(|| selected_rows(snapshot));
@@ -96,6 +137,7 @@ impl ZipExtractorView {
     #[inline(never)]
     fn render_extract(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let snapshot = self.session.snapshot();
+        self.output_viewport.sync(snapshot.preview.as_ref());
         let busy = self.session.busy();
         let locked = self.rehosting || self.picker.is_some();
         let idle_controls_locked = locked || busy;
@@ -192,19 +234,78 @@ impl ZipExtractorView {
                         }
                     });
                 });
-            let mut paths = div().id("zip-preview-output").flex().flex_col().flex_shrink_0().max_h(px(150.0)).overflow_y_scroll();
-            for (index, output) in preview.outputs.iter().take(24).enumerate() {
-                let suffix = if output.kind() == EntryKind::Directory { "/" } else { "" };
-                paths = paths.child(Label::new(format!("{}{suffix}", output.path().as_str())).id(("zip-output", index)));
-            }
-            if preview.outputs.len() > 24 {
-                paths = paths.child(Label::new(format!("{} more planned outputs", preview.outputs.len() - 24)));
-            }
+            let outputs = preview.outputs.clone();
+            let output_width = self.output_viewport.content_width;
+            let path_rows = gpui_kit::uniform_list("zip-preview-output-rows", outputs.len(), move |range, _, _| {
+                range.filter_map(|index| {
+                    let output = outputs.get(index)?;
+                    Some(div().id(("zip-output", index)).h(px(20.0)).w_full().flex().items_center()
+                        .child(Label::new(planned_output_label(output)).whitespace_nowrap().flex_shrink_0())
+                        .into_any_element())
+                }).collect::<Vec<_>>()
+            }).track_scroll(&self.output_viewport.rows).w_full().min_w(output_width).h(px(140.0));
+            let pointer_mount = self.mount.clone();
+            let keyboard_mount = self.mount.clone();
+            let output_focus = self.output_focus.clone();
+            let output_scroll = self.output_viewport.horizontal.clone();
+            let output_rows = self.output_viewport.rows.clone();
+            let output_viewport = div().id("zip-preview-output").key_context("ZipPreviewOutput")
+                .aria_label("Planned ZIP output paths").tab_stop(true).track_focus(&self.output_focus)
+                .w_full().min_w(px(0.0)).h(px(140.0)).overflow_x_scroll()
+                .track_scroll(&self.output_viewport.horizontal)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
+                    if pointer_mount.is_current() && pointer_mount.matches(&view.mount)
+                        && view.output_viewport.preview_id == Some(preview_id)
+                        && view.current(window, cx)
+                    {
+                        output_focus.focus(window, cx);
+                    }
+                }))
+                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                    if window.default_prevented() || !keyboard_mount.is_current() || !keyboard_mount.matches(&view.mount)
+                        || view.mode != Mode::Extract || view.mode_epoch != epoch
+                        || view.output_viewport.preview_id != Some(preview_id)
+                        || !view.output_focus.is_focused(window) || !view.current(window, cx)
+                        || event.keystroke.modifiers != Modifiers::default()
+                    {
+                        return;
+                    }
+                    let delta = match event.keystroke.key.as_str() {
+                        "down" => Some((px(0.0), px(-30.0))),
+                        "up" => Some((px(0.0), px(30.0))),
+                        "right" => Some((px(-40.0), px(0.0))),
+                        "left" => Some((px(40.0), px(0.0))),
+                        _ => None,
+                    };
+                    let Some((horizontal_delta, vertical_delta)) = delta else { return; };
+                    let vertical = output_rows.0.borrow().base_handle.clone();
+                    let vertical_offset = vertical.offset();
+                    let vertical_limit = vertical.max_offset();
+                    let next_vertical = point(
+                        vertical_offset.x,
+                        (vertical_offset.y + vertical_delta).clamp(-vertical_limit.y, px(0.0)),
+                    );
+                    let horizontal_offset = output_scroll.offset();
+                    let horizontal_limit = output_scroll.max_offset();
+                    let next_horizontal = point(
+                        (horizontal_offset.x + horizontal_delta).clamp(-horizontal_limit.x, px(0.0)),
+                        horizontal_offset.y,
+                    );
+                    let moved = next_vertical != vertical_offset || next_horizontal != horizontal_offset;
+                    if moved {
+                        vertical.set_offset(next_vertical);
+                        output_scroll.set_offset(next_horizontal);
+                        cx.notify();
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }))
+                .child(path_rows);
             body = body.child(div().flex().flex_col().flex_shrink_0().border_t_1().border_color(border).pt_1()
                 .child(Label::new("Preview").font_semibold())
                 .child(Label::new(format!("{} outputs: {} files, {} folders", preview.outputs.len(), preview.file_count, preview.directory_count)))
                 .child(Label::new(format!("Destination: {}", preview.destination_path.display())))
-                .child(paths)
+                .child(output_viewport)
                 .child(Label::new(format!("Declared output: {} · actual limits: {} per file, {} total",
                     format_bytes(preview.declared_output_bytes), format_bytes(preview.captured_policy.max_actual_entry_output_bytes),
                     format_bytes(preview.captured_policy.max_actual_total_output_bytes))))
