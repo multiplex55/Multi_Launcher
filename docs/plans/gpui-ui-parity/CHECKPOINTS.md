@@ -3953,3 +3953,8 @@ The configured Astra Medium worker extended ordinary Favorites Search with check
 ## P1.05 Saved local-folder Favorites in Search
 
 Astra Medium reused the exact Favorites Search and association receipt for local folder candidates with canonical directory validation at effect. Sol Low review verified both worker scope and stale presentation guards. Thirteen focused launcher tests and paired Windows verification covered exact list and filter, Click and Enter, exact Explorer destinations, and missing or wrong-kind refusal. Real association leaves the query in place and records one History and usage entry. Folder names with suffixes reserved by the current document, executable or shortcut classifications and unsupported regular-file projection still need parity. Continue literal saved HTTP or HTTPS Favorites using the existing checked URL association, separate from local file validation. [Paired replay](VALIDATION_LOG.md#p105-paired-saved-folder-favorites) · [Priorities](USER_PRIORITIES.md)
+
+
+## P1.05 Saved literal URL Favorites in Search
+
+The exact Favorite Search receipt now forwards saved literal HTTP and HTTPS URLs using the existing checked OS association. It rechecks the canonical store and one-shot admission. URL arguments, userinfo, templates and malformed or unsupported schemes are refused. Luna Max implemented the projection and Sol Low review cleared it. Locked Nextest `49f67e75-3fee-4447-9b92-d23bca8cdc80` passed all 15 focused cases. The final linked build passed after removing a redundant conditional return. [Paired replay](VALIDATION_LOG.md#p105-paired-saved-url-favorites).

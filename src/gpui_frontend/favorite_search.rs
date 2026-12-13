@@ -84,6 +84,7 @@ fn is_executable(_: &Action) -> bool {
 pub(super) enum Association {
     Document,
     Folder,
+    Url,
 }
 
 // Favorites store literal targets without a type. Keep Search free of filesystem
@@ -92,15 +93,46 @@ pub(super) fn association(
     action: &Action,
 ) -> Option<(Association, multi_launcher::commands::ExternalCommand)> {
     #[cfg(windows)]
-    if local_favorite(action) && action.args.is_none() {
-        if let Some(command) = external_launch::saved_document(action) {
-            return Some((Association::Document, command));
+    {
+        if local_favorite(action) && action.args.is_none() {
+            if let Some(command) = external_launch::saved_document(action) {
+                return Some((Association::Document, command));
+            }
+            if let Some(command) = saved_folder::candidate(action) {
+                return Some((Association::Folder, command));
+            }
         }
-        return saved_folder::candidate(action).map(|command| (Association::Folder, command));
+
+        saved_url(action).map(|command| (Association::Url, command))
     }
     #[cfg(not(windows))]
-    let _ = action;
-    None
+    {
+        let _ = action;
+        None
+    }
+}
+
+#[cfg(windows)]
+fn saved_url(action: &Action) -> Option<multi_launcher::commands::ExternalCommand> {
+    if action.desc != "Fav" || action.args.is_some() {
+        return None;
+    }
+    let command = external_launch::saved_url(action)?;
+    if command.args.is_some()
+        || command
+            .target
+            .chars()
+            .any(|ch| matches!(ch, '{' | '}' | '<' | '>'))
+    {
+        return None;
+    }
+
+    // Inspect a parsed view only for userinfo; keep the original target for the
+    // checked OS association. A configured Favorite must be a public literal URL.
+    let parsed = url::Url::parse(&command.target).ok()?;
+    let authority = command.target.split_once("://")?.1.split(['/', '?', '#']).next()?;
+    (parsed.username().is_empty() && parsed.password().is_none() && !authority.contains('@'))
+        .then_some(command)
 }
 
 #[derive(Clone)]
@@ -184,6 +216,7 @@ pub(super) fn claim_association(
         match kind {
             Association::Document => multi_launcher::actions::exec::checked_local_file(target)?,
             Association::Folder => multi_launcher::actions::exec::checked_local_directory(target)?,
+            Association::Url => {}
         }
     }
     #[cfg(not(windows))]
@@ -259,7 +292,7 @@ mod tests {
             args: None,
         };
         let unsupported = Action {
-            action: "https://example.com".into(),
+            action: "ftp://example.com".into(),
             ..executable.clone()
         };
         let provider = Fixture(vec![executable.clone(), unsupported]);
@@ -308,6 +341,19 @@ mod tests {
     fn favorite_folder_list_and_filter_keep_exact_provider_row_and_generation() {
         let amber = favorite("Amber", r"C:\Saved\Amber Folder");
         let cobalt = favorite("Cobalt", r"C:\Saved\Cobalt Folder");
+        assert_list_and_filter(amber, cobalt);
+    }
+
+    #[test]
+    fn favorite_url_list_and_filter_keep_exact_provider_row_and_generation() {
+        let amber = favorite(
+            "Amber",
+            "http://127.0.0.1:8123/a%2Fb?q=Silver%20Lake&x=1%2f2",
+        );
+        let cobalt = favorite(
+            "Cobalt",
+            "https://example.test/search?q=Mixed%2FCase&next=%2f",
+        );
         assert_list_and_filter(amber, cobalt);
     }
 
@@ -400,10 +446,107 @@ mod tests {
             r"C:\Docs\NUL.txt",
             r"C:\Docs\report.lnk",
             "report.txt",
-            "https://example.com/report.txt",
         ] {
             assert!(association(&favorite("Report", target)).is_none(), "{target}");
         }
+    }
+
+    #[test]
+    fn favorite_url_admits_only_exact_literal_http_without_credentials_or_arguments() {
+        let literal = "HTTPS://Example.test:443/a%2Fb?q=Silver%20Lake&x=1%2f2#Exact";
+        let action = favorite("Search", literal);
+        let (kind, command) = association(&action).expect("literal HTTP(S) Favorite");
+        assert_eq!(kind, Association::Url);
+        assert_eq!(command.target, literal);
+        assert!(command.args.is_none());
+
+        for target in [
+            "ftp://example.test/resource",
+            "file:///C:/resource.txt",
+            "mailto:person@example.test",
+            "javascript:alert(1)",
+            "https:example.test/path",
+            "example.test/path",
+            "https://",
+            "https:///example.test",
+            "https://user:secret@example.test/path",
+            "https://@example.test/path",
+            "https://example.test/{query}",
+            "https://example.test/%",
+            "query:fav list",
+            "fav:remove:Search",
+        ] {
+            assert!(association(&favorite("Unsupported", target)).is_none(), "{target}");
+        }
+
+        assert!(
+            association(&Action {
+                args: Some(String::new()),
+                ..action.clone()
+            })
+            .is_none()
+        );
+        assert!(
+            association(&Action {
+                args: Some("--extra".into()),
+                ..action
+            })
+            .is_none()
+        );
+        assert!(
+            association(&Action {
+                desc: "Other".into(),
+                ..favorite("Search", literal)
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn favorite_url_claim_rechecks_exact_store_staleness_and_one_shot_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("fav.json");
+        let path = store.to_str().unwrap();
+        let target = "http://127.0.0.1:8123/lookup?q=Blue%20Lake&path=%2Fowned";
+        let action = favorite("Loopback", target);
+        let (kind, command) = association(&action).unwrap();
+        assert_eq!(kind, Association::Url);
+        assert_eq!(command.target, target);
+        let entry = FavEntry {
+            label: action.label.clone(),
+            action: action.action.clone(),
+            args: None,
+        };
+        let write = |entries: &[FavEntry]| {
+            std::fs::write(&store, serde_json::to_vec(entries).unwrap()).unwrap()
+        };
+        let gate = EffectGate::default();
+        for changed in [
+            FavEntry {
+                label: "Changed label".into(),
+                ..entry.clone()
+            },
+            FavEntry {
+                action: "http://127.0.0.1:8123/other".into(),
+                ..entry.clone()
+            },
+            FavEntry {
+                args: Some("--extra".into()),
+                ..entry.clone()
+            },
+        ] {
+            write(&[changed]);
+            assert!(claim_association(&action, &command, path, &gate, || true).is_err());
+        }
+        write(&[entry.clone()]);
+        assert!(claim_association(&action, &command, path, &gate, || false).is_err());
+        assert!(!gate.is_entered());
+        let mut changed = command.clone();
+        changed.target.push_str("&added=1");
+        assert!(claim_association(&action, &changed, path, &gate, || true).is_err());
+        claim_association(&action, &command, path, &gate, || true).unwrap();
+        assert!(gate.is_entered());
+        assert!(claim_association(&action, &command, path, &gate, || true).is_err());
     }
 
     #[test]

@@ -26,3 +26,10 @@ The final locked executable built in 1 min 28 s (SHA-256 `32686EE590D0E0946090D7
 [GPUI Browse](gpui/browse.jpg) · [Raised over Hash](gpui/moved-resized-with-hash.jpg) · [Exact Beta form](gpui/edit-retained-frame.jpg) · [Collapsed draft](gpui/collapsed-draft.jpg) · [Unpinned title close](gpui/unpinned-title-close-retires-frame.jpg)
 
 Final locked Nextest `011255fa-e534-4aef-a6b6-5775e3a010f4` passed all 12 scoped cases, including the checked Favorites remount, title Close, pin acknowledgement and saved-pin order and ownership. Stock and GPUI use attached hosting. The GPUI Kit controls remain taller and its long captions wrap, while the matched grouping, independent frame and compact footer remain reachable.
+
+
+## Saved literal URLs in Search
+
+The same locked 1516 × 937 Windows launcher (SHA-256 `3E5045347AB65C76F19D1D26A2D80CB6B2614AB51F5E0389628FC9C7FCE76AB4`) ran both disposable profiles with Paste Sequence shortcuts unset. Clicking Amber Link in `fav list` sent `/ml-p105-amber?token=a%2Bb&pair=1` to the loopback witness. Down and Enter in `fav Cobalt` sent `/ml-p105-cobalt?token=c%2Fd&pair=2`. Chrome displayed the exact page titles. Both modes retained the query and recorded the literal target, original query and activation source in History and usage. An extra deliberate stock-side retry of Amber after a controller error produced its own request and History entry. GPUI recorded exactly one request and one usage per activation. Both `fav.json` files retained SHA-256 `0D67D8A2DA674C27D21A539ADBA05D61DF89D0A38BD0D4EDE046879A612ADF58`. GPUI omitted the URL with arguments. HTTPS passed focused tests. Live replay used HTTP loopback. Both launchers and the listener retired. The browser tabs were left open.
+
+[Stock list](egui/saved-url-list.jpg) · [GPUI list](gpui/saved-url-list.jpg) · [Stock filtered Search](egui/saved-url-filter.jpg) · [GPUI filtered Search](gpui/saved-url-filter.jpg)
