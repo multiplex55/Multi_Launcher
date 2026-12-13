@@ -75,8 +75,8 @@ impl multi_launcher::plugin::Plugin for PinboardListBare {
     }
 }
 
-/// Restrict the stock Screen Draw provider to the idle toolbar opener. The
-/// remaining stock commands require capture admission not yet wired into GPUI.
+/// Start and Close require live provider admission. Only the idle toolbar
+/// opener can be included in the generic command catalog.
 pub(super) struct ScreenDrawBare;
 
 impl multi_launcher::plugin::Plugin for ScreenDrawBare {
@@ -108,7 +108,10 @@ impl multi_launcher::plugin::Plugin for ScreenDrawBare {
             query,
         )
         .into_iter()
-        .filter(screen_draw_toolbar_action)
+        .filter(|action| {
+            super::screen_draw_capture::search_available(action, false)
+                || super::screen_draw_capture::search_available(action, true)
+        })
         .collect()
     }
 
@@ -1439,7 +1442,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_draw_admits_only_exact_idle_toolbar_aliases() {
+    fn screen_draw_admits_only_exact_toolbar_start_and_close_aliases() {
         use multi_launcher::plugin::Plugin;
 
         let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
@@ -1466,11 +1469,33 @@ mod tests {
             ));
         }
 
+        for (query, wire, busy) in [
+            ("sd", "screen_draw:start", false),
+            ("sa", "screen_draw:start", false),
+            ("sd start", "screen_draw:start", false),
+            (" SA  START ", "screen_draw:start", false),
+            ("sd close", "screen_draw:close", true),
+            ("sa close", "screen_draw:close", true),
+        ] {
+            let rows = super::search_routed(providers.plugins(), query, Some(&enabled), None);
+            let [(provider, row)] = rows.as_slice() else { panic!("expected one stock row for {query}") };
+            assert_eq!(provider, "screen_draw");
+            assert_eq!(row.action, wire);
+            assert!(super::super::screen_draw_toolbar::current_provider(query, row, Some(&enabled), None));
+            assert!(super::super::screen_draw_capture::search_available(row, busy));
+            assert!(!super::super::screen_draw_capture::search_available(row, !busy));
+            assert!(!super::super::is_supported_launcher_search_action(row));
+            assert!(!super::super::screen_draw_toolbar::current_provider("sd open", row, Some(&enabled), None));
+            let mut forged = row.clone();
+            forged.label.push('!');
+            assert!(!super::super::screen_draw_toolbar::current_provider(query, &forged, Some(&enabled), None));
+        }
+
         for query in [
-            "sd",
-            "sa",
-            "sd start",
+            "sa start extra",
+            "sd close --flag",
             "sd new",
+            "sd clear",
             "sa ghost",
             "sa done",
             "sd toolbar extra",
@@ -1485,6 +1510,10 @@ mod tests {
 
         assert!(super::search_routed(providers.plugins(), "sd toolbar", Some(&HashSet::new()), None).is_empty());
         let no_search = HashMap::from([("screen_draw".to_owned(), Vec::new())]);
+        for query in ["sd", "sa start", "sd close"] {
+            assert!(super::search_routed(providers.plugins(), query, Some(&HashSet::new()), None).is_empty());
+            assert!(super::search_routed(providers.plugins(), query, Some(&enabled), Some(&no_search)).is_empty());
+        }
         assert!(super::search_routed(providers.plugins(), "sa open", Some(&enabled), Some(&no_search)).is_empty());
         assert_eq!(
             super::admitted_commands(&providers.screen_draw),

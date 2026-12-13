@@ -137,6 +137,7 @@ pub struct ScreenDrawController {
     region_suppression: Option<crate::mouse_gestures::service::GestureSuppressionGuard>,
     pending_editor_handoff: Option<ScreenDrawEditorHandoff>,
     pending_new_capture: Option<PendingNewCapture>,
+    pending_close: Option<PendingClose>,
     settings: ScreenDrawSettings,
     clock: Arc<dyn MonotonicClock>,
     recovery_bridge: Arc<ScreenDrawRecoveryBridge>,
@@ -157,12 +158,20 @@ struct PendingCapture {
     parking_requested: bool,
     parking_deadline: Option<Instant>,
     capture_deadline: Option<Instant>,
+    // Cooperative cancellation does not prove that desktop readback ended.
+    // Keep this generation active until the matching worker completion arrives.
+    exit: Option<CaptureStartupExit>,
 }
 
 struct PendingNewCapture {
     generation: ScreenDrawGeneration,
     deadline: Instant,
     timed_out: bool,
+}
+
+struct PendingClose {
+    deadline: Option<Instant>,
+    failure: Option<String>,
 }
 
 struct CaptureCompletion {
@@ -329,6 +338,7 @@ impl ScreenDrawController {
             region_suppression: None,
             pending_editor_handoff: None,
             pending_new_capture: None,
+            pending_close: None,
             settings: ScreenDrawSettings::default(),
             clock,
             recovery_bridge: Arc::new(ScreenDrawRecoveryBridge::default()),
@@ -458,6 +468,14 @@ impl ScreenDrawController {
     pub fn request_new_capture(
         &mut self,
     ) -> Result<ScreenDrawGeneration, ScreenDrawTransitionError> {
+        if self.pending_close.is_some()
+            || self
+                .pending_capture
+                .as_ref()
+                .is_some_and(|pending| pending.exit.is_some())
+        {
+            return Err(self.invalid("replace a closing session"));
+        }
         if self.native_worker.is_none() {
             return Ok(self.stage_capture());
         }
@@ -524,7 +542,7 @@ impl ScreenDrawController {
         {
             return Err(self.invalid("fail capture"));
         }
-        self.finish_capture_startup(generation, CaptureStartupExit::Failed(message.into()));
+        self.request_capture_exit(generation, CaptureStartupExit::Failed(message.into()));
         Ok(())
     }
 
@@ -540,7 +558,7 @@ impl ScreenDrawController {
         {
             return Err(self.invalid("cancel capture startup"));
         }
-        Ok(self.finish_capture_startup(generation, CaptureStartupExit::Cancelled))
+        Ok(self.request_capture_exit(generation, CaptureStartupExit::Cancelled))
     }
 
     pub(crate) fn fail_capture_startup(
@@ -556,7 +574,27 @@ impl ScreenDrawController {
         {
             return Err(self.invalid("fail capture startup"));
         }
-        Ok(self.finish_capture_startup(generation, CaptureStartupExit::Failed(message.into())))
+        Ok(self.request_capture_exit(generation, CaptureStartupExit::Failed(message.into())))
+    }
+
+    fn request_capture_exit(
+        &mut self,
+        generation: ScreenDrawGeneration,
+        exit: CaptureStartupExit,
+    ) -> ScreenDrawCapturePoll {
+        if let Some(pending) = self.pending_capture.as_mut()
+            && pending.generation == generation
+        {
+            if pending.exit.is_some() {
+                return ScreenDrawCapturePoll::default();
+            }
+            if pending.capture_deadline.take().is_some() {
+                pending.exit = Some(exit);
+                pending.cancellation.store(true, Ordering::Release);
+                return ScreenDrawCapturePoll::default();
+            }
+        }
+        self.finish_capture_startup(generation, exit)
     }
 
     /// Advances parking verification and consumes capture completions without
@@ -570,11 +608,17 @@ impl ScreenDrawController {
         if let Some(poll) = self.poll_native_worker(Arc::clone(&request_repaint)) {
             return poll;
         }
-        if let Some(poll) = self.poll_capture_timeout() {
-            return poll;
-        }
+        let timed_out = self.poll_capture_timeout();
         if let Some(poll) = self.poll_capture_completion(Arc::clone(&request_repaint)) {
             return poll;
+        }
+        if timed_out {
+            return ScreenDrawCapturePoll {
+                diagnostic: Some(
+                    "Screen Draw capture timed out. Waiting for readback to stop.".into(),
+                ),
+                ..ScreenDrawCapturePoll::default()
+            };
         }
         if let Some(poll) = self.dispatch_pending_region_preview() {
             return poll;
@@ -704,7 +748,7 @@ impl ScreenDrawController {
 
     /// Forwards the toolbar's ephemeral native identity and physical bounds to
     /// the current worker without adding it to user-visible runtime state.
-    pub(crate) fn set_toolbar_window(
+    pub fn set_toolbar_window(
         &self,
         info: Option<ToolbarWindowInfo>,
     ) -> Result<(), ScreenDrawTransitionError> {
@@ -906,7 +950,45 @@ impl ScreenDrawController {
         self.send_native(NativeSessionCommand::SetBackground(background))
     }
 
+    /// Request nonblocking retirement of this exact native canvas. Preserve
+    /// the recovery owner and snapshot until SessionClosed acknowledges that
+    /// input and surfaces have been disarmed, even on a command-channel error.
+    pub fn request_close(
+        &mut self,
+        generation: ScreenDrawGeneration,
+    ) -> Result<(), ScreenDrawTransitionError> {
+        if self.state.generation() != Some(generation) {
+            return Err(self.invalid("close a stale session"));
+        }
+        if self.pending_close.is_some() {
+            return Ok(());
+        }
+        if self.native_worker.is_none()
+            || self.export_in_flight
+            || !matches!(
+                self.state,
+                ScreenDrawState::Drawing { .. }
+                    | ScreenDrawState::Ghost { .. }
+                    | ScreenDrawState::Finish { .. }
+                    | ScreenDrawState::DisplayChanged { .. }
+            )
+        {
+            return Err(self.invalid("close a native session"));
+        }
+        self.begin_native_close(generation, None);
+        self.send_native(NativeSessionCommand::Shutdown)
+    }
+
+    fn begin_native_close(&mut self, generation: ScreenDrawGeneration, failure: Option<String>) {
+        self.pending_close = Some(PendingClose {
+            deadline: Some(self.clock.now() + NATIVE_TEARDOWN_TIMEOUT),
+            failure,
+        });
+        self.set_state(ScreenDrawState::AwaitingNativeTeardown { generation });
+    }
+
     pub fn close(&mut self) {
+        self.pending_close = None;
         self.cancel_pending_capture();
         self.teardown_native_worker();
         self.session_snapshot = None;
@@ -977,6 +1059,7 @@ impl ScreenDrawController {
             parking_requested: false,
             parking_deadline: None,
             capture_deadline: None,
+            exit: None,
         });
         self.set_state(ScreenDrawState::AwaitingLauncherParking { generation });
     }
@@ -1018,20 +1101,26 @@ impl ScreenDrawController {
         }
     }
 
-    fn poll_capture_timeout(&mut self) -> Option<ScreenDrawCapturePoll> {
-        if !matches!(self.state, ScreenDrawState::Capturing { .. }) {
-            return None;
+    fn poll_capture_timeout(&mut self) -> bool {
+        let ScreenDrawState::Capturing { generation } = self.state else {
+            return false;
+        };
+        if self.pending_capture.as_ref().is_some_and(|pending| {
+            pending.generation == generation
+                && pending
+                    .capture_deadline
+                    .is_some_and(|deadline| self.clock.now() >= deadline)
+        }) {
+            self.request_capture_exit(
+                generation,
+                CaptureStartupExit::Failed(
+                    "Screen Draw desktop capture did not complete before the capture timeout"
+                        .into(),
+                ),
+            );
+            return true;
         }
-        let pending = self.pending_capture.as_ref()?;
-        let deadline = pending.capture_deadline?;
-        let now = self.clock.now();
-        if now >= deadline {
-            return Some(self.fail_pending_capture(
-                pending.generation,
-                "Screen Draw desktop capture did not complete before the capture timeout".into(),
-            ));
-        }
-        None
+        false
     }
 
     fn poll_capture_completion(
@@ -1043,6 +1132,15 @@ impl ScreenDrawController {
                 || !matches!(self.state, ScreenDrawState::Capturing { .. })
             {
                 continue;
+            }
+            if let Some(exit) = self
+                .pending_capture
+                .as_mut()
+                .and_then(|pending| pending.exit.take())
+            {
+                // Even successful pixels arriving after cancellation must
+                // never reach the native factory.
+                return Some(self.finish_capture_startup(completion.generation, exit));
             }
             return Some(match completion.result {
                 Ok(capture) => {
@@ -1153,6 +1251,7 @@ impl ScreenDrawController {
         request_repaint: Arc<dyn Fn() + Send + Sync>,
     ) -> Option<ScreenDrawCapturePoll> {
         let mut terminal_error = None;
+        let mut native_closed = false;
         let mut export_completed = None;
         let mut export_failure = None;
         let mut region_picker_ready = None;
@@ -1162,6 +1261,15 @@ impl ScreenDrawController {
         let mut emergency_paused = false;
         if let Some(worker) = self.native_worker.as_mut() {
             while let Some(event) = worker.try_recv() {
+                // Queued mode and tool events cannot revive a retiring canvas.
+                if self.pending_close.is_some() {
+                    match event {
+                        NativeSessionEvent::Error(message) => terminal_error = Some(message),
+                        NativeSessionEvent::SessionClosed => native_closed = true,
+                        _ => {}
+                    }
+                    continue;
+                }
                 match event {
                     NativeSessionEvent::SessionStarted(state) => self.runtime_state = Some(state),
                     NativeSessionEvent::ModeChanged(mode) => {
@@ -1230,6 +1338,7 @@ impl ScreenDrawController {
                         }
                     }
                     NativeSessionEvent::SessionClosed => {
+                        native_closed = true;
                         if self.pending_editor_handoff.is_some() {
                             editor_teardown_complete = true;
                         } else if self.pending_new_capture.is_some() {
@@ -1307,6 +1416,48 @@ impl ScreenDrawController {
             }
             let _ = worker.poll_finished();
         }
+        // Error and SessionClosed are distinct notifications. The GUI may
+        // drain the first before the worker publishes its cleanup receipt.
+        if !native_closed
+            && terminal_error.is_some()
+            && self.pending_close.is_none()
+            && let Some(generation) = self.state.generation()
+        {
+            self.begin_native_close(generation, terminal_error.take());
+        }
+        if let Some(pending) = self.pending_close.as_mut() {
+            if terminal_error.is_some() {
+                pending.failure = terminal_error.take();
+            }
+            if !native_closed {
+                let remaining = pending
+                    .deadline
+                    .map(|deadline| deadline.saturating_duration_since(self.clock.now()));
+                if remaining == Some(Duration::ZERO) {
+                    pending.deadline = None;
+                    let message =
+                        "Screen Draw is still waiting for native canvas cleanup.".to_string();
+                    self.latest_runtime_warning = Some(message.clone());
+                    return Some(ScreenDrawCapturePoll {
+                        diagnostic: Some(message),
+                        ..ScreenDrawCapturePoll::default()
+                    });
+                }
+                return Some(ScreenDrawCapturePoll {
+                    repoll_after: remaining,
+                    ..ScreenDrawCapturePoll::default()
+                });
+            }
+            terminal_error = pending.failure.take();
+            self.pending_close = None;
+            if terminal_error.is_none() {
+                self.retire_closed_worker();
+                return Some(ScreenDrawCapturePoll {
+                    session_completed: true,
+                    ..ScreenDrawCapturePoll::default()
+                });
+            }
+        }
         if emergency_paused {
             self.reconcile_emergency_pause();
         }
@@ -1337,7 +1488,7 @@ impl ScreenDrawController {
                 .pending_editor_handoff
                 .take()
                 .expect("teardown completion requires a pending editor handoff");
-            self.finalize_editor_handoff();
+            self.retire_closed_worker();
             return Some(ScreenDrawCapturePoll {
                 restore_launcher: true,
                 editor_handoff: Some(handoff),
@@ -1476,7 +1627,7 @@ impl ScreenDrawController {
         }
     }
 
-    fn finalize_editor_handoff(&mut self) {
+    fn retire_closed_worker(&mut self) {
         self.cancel_pending_capture();
         self.native_worker.take();
         self.recovery_bridge.clear_emergency_handle();
@@ -1937,6 +2088,71 @@ mod tests {
     }
 
     #[test]
+    fn checked_close_retains_native_owner_until_ack_and_rejects_stale_requests() {
+        let native = Arc::new(CountingNativeFactory::default());
+        let clock = Arc::new(FakeClock::new(Instant::now()));
+        let mut controller = capture_controller_with_clock(
+            Arc::new(FakeCaptureBackend::successful()),
+            [Ok(true)],
+            native.clone(),
+            clock.clone(),
+        );
+        let recovery = Arc::new(ScreenDrawRecoveryBridge::default());
+        controller.set_recovery_bridge(recovery.clone());
+        let (_, repaint) = repaint_counter();
+        let cancelled = controller.request_start().unwrap();
+        assert!(controller.request_close(cancelled).is_err());
+        controller.cancel_capture_startup(cancelled).unwrap();
+        let generation = controller.request_start().unwrap();
+        controller.poll_capture(Some(1), repaint.clone());
+        controller.poll_capture(Some(1), repaint.clone());
+        poll_until(&mut controller, &repaint, |poll| poll.capture_completed);
+        assert_eq!(
+            controller.session_snapshot().unwrap().capture().origin,
+            (-2, -1)
+        );
+        assert!(controller.request_close(cancelled).is_err());
+        assert!(native.commands.lock().unwrap()[0].try_recv().is_err());
+        controller.request_close(generation).unwrap();
+        controller.request_close(generation).unwrap();
+        assert!(controller.request_new_capture().is_err());
+        assert!(controller.request_start().is_err());
+        let events = native.events.lock().unwrap()[0].clone();
+        events.send(NativeSessionEvent::DisplayChanged).unwrap();
+        let waiting = controller.poll_capture(Some(1), repaint.clone());
+        assert_eq!(waiting.repoll_after, Some(NATIVE_TEARDOWN_TIMEOUT));
+        assert!(!waiting.session_completed);
+        assert_eq!(
+            controller.state(),
+            &ScreenDrawState::AwaitingNativeTeardown { generation }
+        );
+        clock.advance(NATIVE_TEARDOWN_TIMEOUT);
+        let timeout = controller.poll_capture(Some(1), repaint.clone());
+        assert!(timeout.diagnostic.is_some());
+        assert!(!timeout.session_completed && !timeout.restore_launcher);
+        assert!(controller.session_snapshot().is_some());
+        assert!(recovery.is_active() && recovery.has_emergency_handle());
+        events.send(NativeSessionEvent::SessionClosed).unwrap();
+        let closed = controller.poll_capture(Some(1), repaint.clone());
+        assert!(closed.session_completed);
+        assert!(closed.diagnostic.is_none());
+        assert_eq!(controller.state(), &ScreenDrawState::NoSession);
+        assert!(!recovery.is_active() && !recovery.has_emergency_handle());
+        assert!(controller.session_snapshot().is_none());
+        assert_eq!(
+            native.commands.lock().unwrap()[0]
+                .try_iter()
+                .collect::<Vec<_>>(),
+            vec![NativeSessionCommand::Shutdown]
+        );
+        let replacement = controller.request_start().unwrap();
+        assert!(events.send(NativeSessionEvent::SessionClosed).is_err());
+        assert!(controller.request_close(generation).is_err());
+        assert_eq!(controller.state().generation(), Some(replacement));
+        controller.cancel_capture_startup(replacement).unwrap();
+    }
+
+    #[test]
     fn toolbar_window_forwarding_precedes_resume_when_ui_synchronizes_lifecycle() {
         use crate::screen_draw::{DesktopRect, NativeWindowHandle, ToolbarWindowInfo};
 
@@ -1982,6 +2198,13 @@ mod tests {
 
         native.events.lock().unwrap()[0]
             .send(NativeSessionEvent::Error("fixture native failure".into()))
+            .unwrap();
+        let waiting = controller.poll_capture(Some(1), Arc::clone(&repaint));
+        assert!(!waiting.restore_launcher && !waiting.session_completed);
+        assert!(controller.session_snapshot().is_some());
+        assert!(controller.recovery_bridge.is_active());
+        native.events.lock().unwrap()[0]
+            .send(NativeSessionEvent::SessionClosed)
             .unwrap();
         let failure = controller.poll_capture(Some(1), Arc::clone(&repaint));
         assert!(failure.restore_launcher);
@@ -2619,6 +2842,100 @@ mod tests {
     }
 
     #[test]
+    fn in_flight_cancel_and_timeout_hold_ownership_until_late_pixels_are_discarded() {
+        struct DelayedReadback {
+            started: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+            stopped: mpsc::Sender<bool>,
+        }
+        impl DesktopCaptureBackend for DelayedReadback {
+            fn virtual_desktop(&self) -> Result<ScreenRect, String> {
+                Ok(ScreenRect::new(-2, -1, 4, 3))
+            }
+
+            fn capture_desktop(
+                &self,
+                cancelled: &dyn Fn() -> bool,
+            ) -> Result<CapturedRegion, String> {
+                self.started.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                self.stopped.send(cancelled()).unwrap();
+                // Simulate a GDI read that returns pixels despite cancellation.
+                Ok(CapturedRegion {
+                    image: RgbaImage::new(4, 3),
+                    origin: (-2, -1),
+                })
+            }
+        }
+
+        for timeout in [false, true] {
+            let (started, entered) = mpsc::channel();
+            let (release, blocked) = mpsc::channel();
+            let (stopped, acknowledged) = mpsc::channel();
+            let native = Arc::new(CountingNativeFactory::default());
+            let clock = Arc::new(FakeClock::new(Instant::now()));
+            let mut controller = ScreenDrawController::with_runtime_dependencies_and_clock(
+                Arc::new(DelayedReadback {
+                    started,
+                    release: Mutex::new(blocked),
+                    stopped,
+                }),
+                Arc::new(FakeVisibilityProbe::new([Ok(true)])),
+                native.clone(),
+                clock.clone(),
+            );
+            let generation = controller.request_start().unwrap();
+            let (_, repaint) = repaint_counter();
+            controller.poll_capture(Some(1), repaint.clone());
+            assert!(
+                controller
+                    .poll_capture(Some(1), repaint.clone())
+                    .capture_started
+            );
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            if timeout {
+                clock.advance(DESKTOP_CAPTURE_TIMEOUT);
+                let pending = controller.poll_capture(Some(1), repaint.clone());
+                assert!(!pending.restore_launcher && pending.diagnostic.is_some());
+            }
+            // A repeated Close must neither release ownership nor replace a timeout.
+            for _ in 0..2 {
+                assert!(
+                    !controller
+                        .cancel_capture_startup(generation)
+                        .unwrap()
+                        .restore_launcher
+                );
+            }
+            assert!(controller.recovery_bridge.is_active());
+            assert!(controller.request_start().is_err());
+            assert!(controller.request_new_capture().is_err());
+            assert_eq!(
+                controller.state(),
+                &ScreenDrawState::Capturing { generation }
+            );
+            assert_eq!(
+                controller.poll_capture(Some(1), repaint.clone()),
+                ScreenDrawCapturePoll::default()
+            );
+            release.send(()).unwrap();
+            assert!(acknowledged.recv_timeout(Duration::from_secs(5)).unwrap());
+            let terminal = poll_until(&mut controller, &repaint, |poll| poll.restore_launcher);
+            assert_eq!(terminal.diagnostic.is_some(), timeout);
+            assert!(!controller.recovery_bridge.is_active());
+            assert!(controller.session_snapshot().is_none());
+            assert_eq!(native.spawns.load(Ordering::SeqCst), 0);
+            let replacement = controller.request_start().unwrap();
+            assert!(controller.cancel_capture_startup(generation).is_err());
+            controller.cancel_capture_startup(replacement).unwrap();
+        }
+    }
+
+    #[test]
     fn capture_timeout_cancels_without_joining_and_allows_retry() {
         let backend = Arc::new(FakeCaptureBackend {
             desktop_calls: AtomicUsize::new(0),
@@ -2651,7 +2968,7 @@ mod tests {
         }
 
         clock.advance(DESKTOP_CAPTURE_TIMEOUT);
-        let timeout = controller.poll_capture(Some(1), Arc::clone(&repaint));
+        let timeout = poll_until(&mut controller, &repaint, |poll| poll.restore_launcher);
         assert!(timeout.restore_launcher);
         assert!(timeout.diagnostic.unwrap().contains("capture timeout"));
         assert!(matches!(

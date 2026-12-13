@@ -18,6 +18,16 @@ pub struct ToolbarWindowInfo {
     pub bounds: DesktopRect,
 }
 
+impl ToolbarWindowInfo {
+    /// Inspect only the host's exact toolbar HWND on the owning GUI thread.
+    /// The system backend checks process, thread and title before reading
+    /// signed physical outer bounds. No handle search or activation occurs.
+    pub fn inspect_current_thread(hwnd: usize) -> Option<Self> {
+        let handle = NativeWindowHandle::from_raw(hwnd as isize)?;
+        SystemToolbarWindowBackend.inspect(handle, TOOLBAR_WINDOW_TITLE)
+    }
+}
+
 /// Opaque native window identity used only for Screen Draw layer coordination.
 ///
 /// The value is deliberately stored as an integer so it can cross internal
@@ -816,6 +826,7 @@ mod tests {
 
     #[test]
     fn rejects_null_and_invalid_toolbar_handles() {
+        assert_eq!(ToolbarWindowInfo::inspect_current_thread(0), None);
         assert_eq!(NativeWindowHandle::from_raw(0), None);
         let backend = FakeBackend::default();
         let mut ceiling = ToolbarZOrderCeiling::default();

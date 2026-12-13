@@ -1,13 +1,15 @@
-//! Independent, fixed native host for the idle Screen Draw toolbar.
+//! Independent, fixed native host for the Screen Draw toolbar.
 //!
 //! This host owns one ScreenDrawController across toolbar close/reopen cycles.
-//! It deliberately exposes only the idle preference surface; capture admission,
-//! native canvas hosting, Ghost mode, and export remain later G22 work.
+//! The native canvas belongs to that controller. The toolbar can request a
+//! session through the root's admission hook, never by spawning its own worker.
 
+use super::screen_draw_capture::{Mount, Progress, Session, ToolbarDisposition};
 use super::screen_draw_toolbar::{Effect, EffectHandler, ScreenDrawToolbar};
 use super::*;
 use multi_launcher::screen_draw::{
-    DesktopPoint, ScreenDrawController, ScreenDrawSettings, ScreenDrawState, ToolbarOrientation,
+    DesktopPoint, ScreenDrawController, ScreenDrawGeneration, ScreenDrawSettings, ScreenDrawState,
+    ToolbarOrientation,
 };
 use multi_launcher::settings::{
     NativeWindowGeometry, PreferredWindowSize, SavedWindowPosition, Settings,
@@ -32,7 +34,11 @@ pub(super) struct ScreenDrawHost {
 struct ScreenDrawOwner {
     settings_path: PathBuf,
     controller: ScreenDrawController,
+    session: Option<Session>,
+    start: Option<StartHandler>,
 }
+
+pub(super) type StartHandler = Rc<dyn Fn(Mount, &mut App) -> Result<(), String>>;
 
 struct ToolbarWindow {
     window: AnyWindowHandle,
@@ -119,9 +125,218 @@ impl ScreenDrawHost {
             owner: Rc::new(RefCell::new(ScreenDrawOwner {
                 settings_path: settings_path.into(),
                 controller,
+                session: None,
+                start: None,
             })),
             toolbar: Rc::new(RefCell::new(None)),
         }
+    }
+
+    pub(super) fn with_start_handler(self, start: StartHandler) -> Self {
+        self.owner.borrow_mut().start = Some(start);
+        self
+    }
+
+    pub(super) fn is_busy(&self) -> bool {
+        self.owner.borrow().session.is_some()
+    }
+
+    pub(super) fn request_close(&self) {
+        if let Some(session) = self.owner.borrow_mut().session.as_mut() {
+            session.request_close();
+        }
+    }
+
+    pub(super) fn observe_search_publication(&self, publication: u64) {
+        if let Some(session) = self.owner.borrow_mut().session.as_mut() {
+            session.search_publication = Some(publication);
+        }
+    }
+
+    pub(super) fn close_from_search(&self, publication: u64) -> Result<(), String> {
+        let mut owner = self.owner.borrow_mut();
+        let session = owner
+            .session
+            .as_mut()
+            .filter(|session| session.search_publication == Some(publication))
+            .ok_or("The Screen Draw session changed after this Close action was published.")?;
+        session.request_close();
+        Ok(())
+    }
+
+    /// Normal quit is gated by the root close blocker. An unsolicited app
+    /// shutdown cannot be cancelled and GPUI destroys all windows before it
+    /// awaits quit observers. Request shutdown now and transfer only the
+    /// remaining acknowledgement work, never a window restoration.
+    pub(super) fn shutdown_capture(&self) -> Option<impl Future<Output = ()> + use<>> {
+        let owner = self.owner.clone();
+        let mut session = owner.borrow_mut().session.take()?;
+        let (generation, wake) = session.driver();
+        session.shutdown();
+        let mut progress = session.poll(generation, &mut owner.borrow_mut().controller, None, None);
+        Some(async move {
+            while matches!(progress, Progress::Pending { .. }) && wake.wait().await {
+                progress = session.poll(generation, &mut owner.borrow_mut().controller, None, None);
+            }
+        })
+    }
+
+    /// A toolbar click has already flushed preferences in its own window
+    /// update. A Search invocation must settle an existing toolbar here, or
+    /// create a hidden mount that never flashes into the frozen desktop.
+    pub(super) fn start_capture(
+        &mut self,
+        root: Mount,
+        source: Option<Mount>,
+        visibility: &RootVisibility,
+        permit: EffectPermit,
+        app: &mut App,
+    ) -> Result<(ScreenDrawGeneration, Arc<HashWakeSignal>), String> {
+        if self.is_busy() {
+            return Err("Screen Draw already has a session.".into());
+        }
+        let created = source.is_none() && self.current_toolbar().is_none();
+        if created {
+            self.mount_toolbar(false, app)?;
+        } else if source.is_none() {
+            self.settle_idle_toolbar(app)?;
+        }
+        let result = (|| {
+            let toolbar = self
+                .toolbar
+                .borrow()
+                .as_ref()
+                .filter(|host| !host.retiring.get())
+                .map(|host| (host.window.window_id(), host.native))
+                .filter(|mount| source.is_none_or(|source| source == *mount))
+                .ok_or("The Screen Draw toolbar changed before Start.")?;
+            let mut owner = self.owner.borrow_mut();
+            let session = Session::start(
+                &mut owner.controller,
+                root,
+                toolbar,
+                source.unwrap_or(root).1,
+                visibility,
+                permit,
+            )?;
+            let driver = session.driver();
+            owner.session = Some(session);
+            Ok(driver)
+        })();
+        if created && result.is_err() {
+            self.close(app)?;
+        }
+        result
+    }
+
+    fn checked_mount(&self, app: &mut App) -> Result<Option<Mount>, String> {
+        let Some((handle, _, native, retiring)) = self.current_toolbar() else {
+            return Ok(None);
+        };
+        if retiring.get() || !native_window_is_valid(native) {
+            return Ok(None);
+        }
+        handle
+            .update(app, |_, window, _| {
+                let current = checked_native_window(window)?
+                    .ok_or("Could not verify the Screen Draw toolbar window.")?;
+                Ok((current == native).then_some((handle.window_id(), native)))
+            })
+            .map_err(|error| format!("Could not inspect the Screen Draw toolbar: {error}"))?
+    }
+
+    pub(super) fn poll_capture(
+        &mut self,
+        expected: ScreenDrawGeneration,
+        root: Option<Mount>,
+        app: &mut App,
+    ) -> Progress {
+        let checked = self.checked_mount(app);
+        let toolbar = checked.as_ref().ok().copied().flatten();
+        let (mut progress, mut state) = {
+            let mut owner = self.owner.borrow_mut();
+            let ScreenDrawOwner {
+                controller,
+                session,
+                ..
+            } = &mut *owner;
+            let Some(session) = session.as_mut() else {
+                return Progress::Stale;
+            };
+            let progress = session.poll(expected, controller, root, toolbar);
+            (progress, controller.state().clone())
+        };
+        if let Progress::Finished {
+            toolbar: disposition,
+            ..
+        } = &progress
+        {
+            let retirement = match disposition {
+                ToolbarDisposition::Retire(mount) => self.retire_toolbar(*mount, app),
+                ToolbarDisposition::Idle(_) => Ok(()),
+                // A failed GPUI lookup with a still-live native window is
+                // not evidence that the toolbar has been destroyed.
+                ToolbarDisposition::Detached => checked.map(|_| ()),
+            };
+            if let Err(error) = retirement {
+                let mut owner = self.owner.borrow_mut();
+                let Some(session) = owner.session.as_mut() else {
+                    return Progress::Stale;
+                };
+                progress = session.recovery_failed(expected, toolbar, error);
+            }
+        }
+        let diagnostic = match &progress {
+            Progress::Stale => return progress,
+            Progress::Pending { diagnostic, .. } => diagnostic.clone(),
+            Progress::RestoreFailed { error, .. } => {
+                // Keep Close bound to the retiring generation while a retry
+                // is required. Idle actions cannot replace that ownership.
+                state = ScreenDrawState::AwaitingNativeTeardown {
+                    generation: expected,
+                };
+                Some(error.clone())
+            }
+            Progress::Finished { diagnostic, .. } => {
+                self.owner.borrow_mut().session.take();
+                diagnostic.clone()
+            }
+        };
+        if let Some((handle, view, native, retiring)) = self.current_toolbar()
+            && !retiring.get()
+            && toolbar == Some((handle.window_id(), native))
+            && !matches!(
+                &progress,
+                Progress::Finished {
+                    toolbar: ToolbarDisposition::Detached,
+                    ..
+                }
+            )
+        {
+            view.update(app, |view, cx| view.present(state, diagnostic, cx));
+        }
+        progress
+    }
+
+    fn retire_toolbar(&self, mount: Mount, app: &mut App) -> Result<(), String> {
+        let Some((handle, view, native, retiring)) = self.current_toolbar() else {
+            return Ok(());
+        };
+        if (handle.window_id(), native) != mount || retiring.get() {
+            return Ok(());
+        }
+        handle
+            .update(app, |_, window, app| {
+                if checked_native_window(window)? != Some(native) || !native_window_is_valid(native)
+                {
+                    return Err("The Screen Draw toolbar changed before retirement.".into());
+                }
+                view.update(app, |toolbar, cx| toolbar.flush_pending_effects(window, cx))?;
+                retiring.set(true);
+                window.remove_window();
+                Ok(())
+            })
+            .map_err(|error| format!("Could not retire the Screen Draw toolbar: {error}"))?
     }
 
     /// Settle actual idle preference and verified-position changes before a
@@ -131,7 +346,14 @@ impl ScreenDrawHost {
         &mut self,
         app: &mut App,
     ) -> Result<Option<(AnyWindowHandle, NativeWindow)>, String> {
-        if !controller_is_idle(&self.owner.borrow().controller) {
+        self.settle_idle_toolbar(app)
+    }
+
+    fn settle_idle_toolbar(
+        &mut self,
+        app: &mut App,
+    ) -> Result<Option<(AnyWindowHandle, NativeWindow)>, String> {
+        if self.is_busy() || !controller_is_idle(&self.owner.borrow().controller) {
             return Err("Screen Draw has an active session and cannot restart yet.".into());
         }
         let Some((window, view, native, retiring)) = self.current_toolbar() else {
@@ -161,7 +383,11 @@ impl ScreenDrawHost {
     /// Open the one idle toolbar, or reveal and focus its exact existing HWND.
     /// Opening and raising only read canonical Settings; neither writes them.
     pub(super) fn open(&mut self, app: &mut App) -> Result<(), String> {
-        if !controller_is_idle(&self.owner.borrow().controller) {
+        self.mount_toolbar(true, app)
+    }
+
+    fn mount_toolbar(&mut self, reveal: bool, app: &mut App) -> Result<(), String> {
+        if self.is_busy() || !controller_is_idle(&self.owner.borrow().controller) {
             return Err(
                 "The idle Screen Draw toolbar is unavailable during a capture session.".into(),
             );
@@ -185,11 +411,13 @@ impl ScreenDrawHost {
                 view.update(app, |toolbar, cx| {
                     toolbar.sync_settings_if_no_pending_change(settings.clone(), window, cx);
                 });
-                if !native_window_is_visible(native)? {
-                    set_native_window_visible(native, true)?;
+                if reveal {
+                    if !native_window_is_visible(native)? {
+                        set_native_window_visible(native, true)?;
+                    }
+                    activate_native_window(native)?;
+                    view.update(app, |toolbar, cx| toolbar.focus(window, cx));
                 }
-                activate_native_window(native)?;
-                view.update(app, |toolbar, cx| toolbar.focus(window, cx));
                 Ok(())
             });
             result
@@ -235,9 +463,26 @@ impl ScreenDrawHost {
 
             let close_owner = owner.clone();
             let close_view = view.clone();
+            let close_slot = Rc::downgrade(&toolbar_slot);
             window.on_window_should_close(app, move |window, app| {
                 let Some(native) = native else { return false };
-                if checked_native_window(window).ok().flatten() != Some(native) {
+                if checked_native_window(window).ok().flatten() != Some(native)
+                    || !close_slot.upgrade().is_some_and(|slot| {
+                        slot.borrow().as_ref().is_some_and(|host| {
+                            host.native == native
+                                && host.window.window_id() == window.window_handle().window_id()
+                        })
+                    })
+                {
+                    return false;
+                }
+                let Some(owner) = close_owner.upgrade() else {
+                    return true;
+                };
+                if let Some(session) = owner.borrow_mut().session.as_mut() {
+                    // Do not let preferences prevent native input shutdown.
+                    // The acknowledged retirement flushes any pending move.
+                    session.request_close();
                     return false;
                 }
                 if !matches!(
@@ -248,9 +493,6 @@ impl ScreenDrawHost {
                 ) {
                     return false;
                 }
-                let Some(owner) = close_owner.upgrade() else {
-                    return true;
-                };
                 let mut owner = owner.borrow_mut();
                 if !controller_is_idle(&owner.controller) {
                     return false;
@@ -283,7 +525,9 @@ impl ScreenDrawHost {
                     }
                     if let Some(owner) = closed_owner.upgrade() {
                         let mut owner = owner.borrow_mut();
-                        if controller_is_idle(&owner.controller) {
+                        if let Some(session) = owner.session.as_mut() {
+                            session.request_close();
+                        } else if controller_is_idle(&owner.controller) {
                             owner.controller.close();
                         }
                     }
@@ -314,12 +558,16 @@ impl ScreenDrawHost {
                 }
                 let moves = ToolbarMoves::attach(native, window.window_handle().window_id())?;
                 view.update(app, |toolbar, cx| toolbar.observe_moves(moves, window, cx));
-                set_native_window_visible(native, true)?;
-                activate_native_window(native)?;
+                if reveal {
+                    set_native_window_visible(native, true)?;
+                    activate_native_window(native)?;
+                }
                 // Synchronous WM_SIZE cannot reenter this GPUI update. Read
                 // the final platform viewport before the first visible draw.
                 window.bounds_changed(app);
-                view.update(app, |toolbar, cx| toolbar.focus(window, cx));
+                if reveal {
+                    view.update(app, |toolbar, cx| toolbar.focus(window, cx));
+                }
                 Ok(ToolbarWindow {
                     window: window.window_handle(),
                     view: view.clone(),
@@ -346,7 +594,7 @@ impl ScreenDrawHost {
     /// Retire an idle toolbar through the same controller transition used by
     /// both the native titlebar Close and the in-toolbar Close button.
     pub(super) fn close(&mut self, app: &mut App) -> Result<(), String> {
-        if !controller_is_idle(&self.owner.borrow().controller) {
+        if self.is_busy() || !controller_is_idle(&self.owner.borrow().controller) {
             return Err("Screen Draw cannot close its toolbar while a session is active.".into());
         }
         let current = self.current_toolbar();
@@ -417,25 +665,36 @@ fn effect_handler(
         let toolbar_slot = toolbar
             .upgrade()
             .ok_or_else(|| "The Screen Draw toolbar is no longer available.".to_owned())?;
+        let id = window.window_handle().window_id();
+        let expected = toolbar_slot
+            .borrow()
+            .as_ref()
+            .filter(|host| !host.retiring.get() && host.window.window_id() == id)
+            .map(|host| host.native)
+            .ok_or("The Screen Draw toolbar mount is no longer current.")?;
+        if checked_native_window(window)? != Some(expected) || !native_window_is_valid(expected) {
+            return Err("The Screen Draw toolbar HWND is no longer current.".into());
+        }
 
         match effect {
+            Effect::Start => {
+                let start = {
+                    let owner = owner.borrow();
+                    if owner.session.is_some() || !controller_is_idle(&owner.controller) {
+                        return Err("A Screen Draw session is already active.".into());
+                    }
+                    owner
+                        .start
+                        .clone()
+                        .ok_or("The launcher is unavailable for Screen Draw.")?
+                };
+                start((id, expected), app)?;
+                Ok(None)
+            }
             Effect::SettingsChanged(mut desired) => {
-                let expected = toolbar_slot
-                    .borrow()
-                    .as_ref()
-                    .filter(|host| !host.retiring.get())
-                    .map(|host| host.native)
-                    .ok_or_else(|| {
-                        "The Screen Draw toolbar HWND is no longer current.".to_owned()
-                    })?;
-                if checked_native_window(window)? != Some(expected)
-                    || !native_window_is_valid(expected)
-                {
-                    return Err("The Screen Draw toolbar HWND changed before saving.".into());
-                }
                 let baseline = {
                     let owner = owner.borrow();
-                    if !controller_is_idle(&owner.controller) {
+                    if owner.session.is_some() || !controller_is_idle(&owner.controller) {
                         return Err(
                             "Idle Screen Draw preferences cannot change during a session.".into(),
                         );
@@ -460,21 +719,19 @@ fn effect_handler(
                 Ok(Some(merged))
             }
             Effect::NativePositionChanged { native, position } => {
-                if checked_native_window(window)? != Some(native)
-                    || !native_window_is_valid(native)
-                    || !toolbar_slot
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|host| host.native == native && !host.retiring.get())
-                {
+                if expected != native {
                     return Err("The measured Screen Draw toolbar position is stale.".into());
                 }
                 let baseline = {
                     let owner = owner.borrow();
-                    if !controller_is_idle(&owner.controller) {
-                        return Err(
-                            "The Screen Draw toolbar position changed during a session.".into()
-                        );
+                    if let Some(session) = owner.session.as_ref()
+                        && owner.controller.runtime_state().is_some()
+                        && !matches!(
+                            owner.controller.state(),
+                            ScreenDrawState::AwaitingNativeTeardown { .. }
+                        )
+                    {
+                        session.sync_toolbar(&owner.controller, Some((id, native)))?;
                     }
                     owner.controller.settings().clone()
                 };
@@ -491,25 +748,20 @@ fn effect_handler(
                     .update_settings(merged.clone());
                 Ok(Some(merged))
             }
-            Effect::CloseToolbar => {
-                if checked_native_window(window).ok().flatten().is_none()
-                    || !controller_is_idle(&owner.borrow().controller)
-                {
-                    return Err(
-                        "Screen Draw cannot close its toolbar while a session is active.".into(),
-                    );
+            Effect::CloseToolbar(generation) => {
+                let mut owner = owner.borrow_mut();
+                if let Some(session) = owner.session.as_mut() {
+                    if generation != Some(session.driver().0) {
+                        return Err("The Screen Draw session changed before Close.".into());
+                    }
+                    session.request_close();
+                    return Ok(None);
                 }
-                let expected = toolbar_slot
-                    .borrow()
-                    .as_ref()
-                    .map(|host| host.native)
-                    .ok_or_else(|| {
-                        "The Screen Draw toolbar HWND is no longer current.".to_owned()
-                    })?;
-                if checked_native_window(window)? != Some(expected) {
-                    return Err("The Screen Draw toolbar HWND changed before closing.".into());
+                if generation.is_some() || !controller_is_idle(&owner.controller) {
+                    return Err("The Screen Draw session is no longer current.".into());
                 }
-                owner.borrow_mut().controller.close();
+                owner.controller.close();
+                drop(owner);
                 if let Some(host) = toolbar_slot.borrow().as_ref() {
                     host.retiring.set(true);
                 }

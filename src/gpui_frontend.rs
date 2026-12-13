@@ -95,6 +95,7 @@ mod regex_inspectors;
 mod regex_syntax;
 mod regex_jump;
 mod clipboard_history;
+mod screen_draw_capture;
 mod screen_draw_host;
 mod screen_draw_toolbar;
 mod pinboard_list;
@@ -2195,39 +2196,6 @@ fn dispatch_hash_open(
         Command::HashGenerator(command) => handle_hash_generator(&command, open_hash),
         _ => Err("The selected launcher action is not an installed Hash Generator route.".into()),
     }
-}
-
-struct ScreenDrawToolbarCommandHost<'a> {
-    host: &'a mut screen_draw_host::ScreenDrawHost,
-    app: &'a mut App,
-}
-
-impl ScreenDrawCommandHost for ScreenDrawToolbarCommandHost<'_> {
-    fn execute_screen_draw_command(&mut self, command: ScreenDrawCommand) -> Result<(), String> {
-        match command {
-            ScreenDrawCommand::OpenToolbar => self.host.open(self.app),
-            _ => Err("Only the idle Screen Draw toolbar is available in this GPUI slice.".into()),
-        }
-    }
-}
-
-fn dispatch_screen_draw_toolbar(
-    invocation: CommandInvocation,
-    host: &mut screen_draw_host::ScreenDrawHost,
-    app: &mut App,
-) -> Result<(), String> {
-    let Command::ScreenDraw(command @ ScreenDrawCommand::OpenToolbar) = invocation.command else {
-        return Err("The selected launcher action is not the idle Screen Draw toolbar route.".into());
-    };
-    let mut command_host = ScreenDrawToolbarCommandHost { host, app };
-    let outcome = handle_screen_draw(&mut command_host, &command)
-        .map_err(|error| error.to_string())?;
-    if !matches!(outcome.visibility, VisibilityPolicy::Keep)
-        || !matches!(outcome.history, HistoryPolicy::Skip)
-    {
-        return Err("The Screen Draw toolbar command returned an unexpected Search outcome.".into());
-    }
-    Ok(())
 }
 
 struct PinboardListCommandHost<'a, 'cx> {
@@ -4439,6 +4407,7 @@ enum RootCloseBlocker {
     ImageCropOperation,
     ColorPick,
     Ocr,
+    ScreenDraw,
     SettingsScreenshotDraft,
     SettingsColorPickerDraft,
     SettingsCalculatorDraft,
@@ -9265,6 +9234,7 @@ impl RootWindow {
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_omni::WAIT.to_owned()); }
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
         if self.screenshot_countdown.is_busy() { return Err(screenshot_countdown::WAIT.to_owned()); }
+        if self.screen_draw_host.is_busy() { return Err(screen_draw_capture::WAIT.to_owned()); }
         if self.ocr_session.is_some() { return Err(ocr_selection::WAIT.to_owned()); }
         if self.color_pick.is_busy() { return Err(color_pick::WAIT.to_owned()); }
         if self.screenshot_reconciliation { return Err("Screenshot Settings need reconciliation. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()); }
@@ -11609,6 +11579,11 @@ impl RootWindow {
                     date_search::classify(provider, action).is_some()
                 } else if provider == "base_convert" {
                     base_convert_search::classify(provider, action).is_some()
+                } else if provider == "screen_draw" {
+                    screen_draw_capture::search_available(action, self.screen_draw_host.is_busy())
+                        && screen_draw_toolbar::current_provider(
+                            &query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                        )
                 } else if provider == "ocr" {
                     ocr_selection::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "color_picker" {
@@ -11759,6 +11734,7 @@ impl RootWindow {
             .replace(query.clone(), actions, layout, self.search_catalog.page_jump);
         self.arm_stopwatch_search_refresh(&query, &stopwatch_rows, cx);
         if let Some(index) = ocr_selection { self.launcher_results.selected = Some(index); }
+        self.screen_draw_host.observe_search_publication(self.launcher_results.generation);
         self.reconcile_note_remove_results(&query);
         self.clipboard_modify_startup.published = self.clipboard_modify_startup.projection.take()
             .filter(|(projected, _, catalog)| projected == &query
@@ -13567,7 +13543,7 @@ impl RootWindow {
                     Some("GPUI is closing; screenshots can no longer be captured.".to_owned());
             } else if screen_draw_toolbar_open {
                 self.launcher_search_error = Some(
-                    "GPUI is closing; the Screen Draw toolbar can no longer be opened.".to_owned(),
+                    "GPUI is closing. Screen Draw is unavailable.".to_owned(),
                 );
             } else if pinboard_list_route {
                 self.launcher_search_error = Some(
@@ -13589,14 +13565,8 @@ impl RootWindow {
                 );
             }
             InstalledSearchRoute::ScreenDrawToolbar => {
-                drop(operation);
-                if let Err(error) = dispatch_screen_draw_toolbar(
-                    invocation,
-                    &mut self.screen_draw_host,
-                    cx,
-                ) {
-                    self.launcher_search_error =
-                        Some(format!("Could not open Screen Draw toolbar: {error}"));
+                if let Err(error) = self.dispatch_screen_draw(invocation, query, operation, window, cx) {
+                    self.launcher_search_error = Some(error);
                     cx.notify();
                 }
             }
@@ -16031,6 +16001,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsOmniDraft) => { self.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::ScreenshotCapture) => { let _ = self.cancel_delayed_screenshot_editor(); self.restart_status = Some(screenshot_countdown::WAIT.to_owned()); }
             Some(RootCloseBlocker::ImageCropOperation) => { self.cancel_screenshot_crop(); self.restart_status = Some(image_crop::WAIT.to_owned()); }
+            Some(RootCloseBlocker::ScreenDraw) => self.cancel_screen_draw_for_close(cx),
             Some(RootCloseBlocker::Ocr) => self.cancel_ocr_for_close(cx),
             Some(RootCloseBlocker::ColorPick) => { self.color_pick.cancel(); self.restart_status = Some(color_pick::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotSave) => { self.restart_status = Some(settings_screenshot::WAIT.to_owned()); }
@@ -16440,6 +16411,7 @@ impl RootWindow {
     ) -> Option<RootCloseBlocker> {
         if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
         if self.image_crop_busy { return Some(RootCloseBlocker::ImageCropOperation); }
+        if self.screen_draw_host.is_busy() { return Some(RootCloseBlocker::ScreenDraw); }
         if self.ocr_session.is_some() { return Some(RootCloseBlocker::Ocr); }
         if self.color_pick.is_busy() { return Some(RootCloseBlocker::ColorPick); }
         if self.timer_busy.load(Ordering::Acquire) { return Some(RootCloseBlocker::TimerOperation); }
@@ -17646,6 +17618,9 @@ impl Render for RootWindow {
                     )
                 {
                     root.close_command_help(window, cx, true);
+                    cx.stop_propagation();
+                } else if root.screen_draw_host.is_busy() {
+                    root.screen_draw_host.request_close();
                     cx.stop_propagation();
                 } else if root.ocr_session.is_some() && root.ocr_results.mount().is_none() {
                     root.cancel_ocr_selection(cx);
@@ -20652,10 +20627,12 @@ pub(crate) fn run_foundation_window(
             let mut timer = None;
             let mut gesture = None;
             let mut pad_recovery = None;
+            let mut screen_draw_shutdown = None;
             if let Some(root) = root_for_quit_callback.borrow().clone() {
                 let _ = root.update(app, |root, cx| {
                     pad_recovery = root.calculation_pad_view.as_ref().map(|view| view.read(cx).recovery_shutdown_drain());
-                    if let Err(error) = root.screen_draw_host.close(cx) {
+                    screen_draw_shutdown = root.screen_draw_host.shutdown_capture();
+                    if screen_draw_shutdown.is_none() && let Err(error) = root.screen_draw_host.close(cx) {
                         root.restart_failure.borrow_mut().replace(format!(
                             "Screen Draw could not settle its idle preferences during GPUI shutdown: {error}"
                         ));
@@ -20737,6 +20714,7 @@ pub(crate) fn run_foundation_window(
             let gesture_task = gesture.map(|gesture| app.background_executor().spawn(async move { gesture.shutdown_checked() }));
             let recovery_task = pad_recovery.map(|recovery| app.background_executor().spawn(async move { recovery.finish(true) }));
             async move {
+                if let Some(shutdown) = screen_draw_shutdown { shutdown.await; }
                 if let Some(task) = timer_task { let _ = task.await; }
                 if let Some(task) = gesture_task { let _ = task.await; }
                 if let Some(task) = recovery_task && let Err(error) = task.await {
@@ -21154,7 +21132,8 @@ pub(crate) fn run_foundation_window(
                 secondary_revision: Arc::new(AtomicU64::new(0)),
                 secondary_close_subscription: None,
                 secondary_error: None,
-                screen_draw_host: screen_draw_host_for_root,
+                screen_draw_host: screen_draw_host_for_root
+                    .with_start_handler(screen_draw_capture::toolbar_start(cx.weak_entity())),
                 coordinate_hud_probe_controller: controller_for_root,
                 coordinate_hud_probe_closing: closing_for_root,
                 coordinate_hud_probe_pending: false,
@@ -21672,6 +21651,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsOmniDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenshotCapture) => { let _ = root_for_window_close.update(app, |root, cx| { let _ = root.cancel_delayed_screenshot_editor(); root.restart_status = Some(screenshot_countdown::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.cancel_screenshot_crop(); root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::ScreenDraw) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_screen_draw_for_close(cx)); false }
                     Some(RootCloseBlocker::Ocr) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_ocr_for_close(cx)); false }
                     Some(RootCloseBlocker::ColorPick) => { let _ = root_for_window_close.update(app, |root, cx| { root.color_pick.cancel(); root.restart_status = Some(color_pick::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_screenshot::WAIT.to_owned()); cx.notify(); }); false }
@@ -22289,6 +22269,9 @@ pub(crate) fn run_foundation_window(
                         } else {
                             continue;
                         };
+                    // An accepted visibility revision supersedes the temporary
+                    // capture parking, even if the native canvas is idle.
+                    root_view.update(&mut *cx, |root, _| root.screen_draw_host.request_close());
                     let quick_notes_template_prior_state = quick_notes_template_reveal
                         .as_ref()
                         .and_then(|_| gesture_query::prior_window_state(native_window));

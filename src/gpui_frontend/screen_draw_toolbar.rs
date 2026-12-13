@@ -1,12 +1,8 @@
-//! Idle Screen Draw toolbar presentation.
+//! Screen Draw toolbar presentation.
 //!
 //! The launcher owns the controller and the native window. This view keeps a
 //! short-lived settings snapshot for presentation and reports explicit effects
 //! so the owner can update that single controller or retire the toolbar.
-//!
-//! A functional Start / New Capture control remains a production criterion;
-//! it must be added only when the shared capture admission and parking path is
-//! connected to this toolbar.
 
 use super::screen_draw_host::ToolbarMoves;
 use super::*;
@@ -16,15 +12,14 @@ use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPick
 use gpui_kit::component::select::{SelectItem, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use multi_launcher::screen_draw::{
-    CanvasBackground, DesktopPoint, RgbaColor, ScreenDrawSettings, ScreenDrawTool,
-    ToolbarOrientation,
+    CanvasBackground, DesktopPoint, RgbaColor, ScreenDrawGeneration, ScreenDrawSettings,
+    ScreenDrawState, ScreenDrawTool, ToolbarOrientation,
 };
 use std::time::Duration;
 
 const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(750);
 
-/// Admit only the current exact idle-toolbar action emitted by the restricted
-/// Screen Draw Search provider.
+/// Admit only the exact current action emitted by the restricted stock provider.
 pub(super) fn current_provider(
     query: &str,
     action: &Action,
@@ -37,7 +32,9 @@ pub(super) fn current_provider(
         && matches!(
             parse_action(action),
             Ok(Command::ScreenDraw(
-                multi_launcher::commands::ScreenDrawCommand::OpenToolbar
+                ScreenDrawCommand::OpenToolbar
+                    | ScreenDrawCommand::Start
+                    | ScreenDrawCommand::Close
             ))
         )
         && search_providers::search_routed(
@@ -66,12 +63,13 @@ const TOOLS: [ScreenDrawTool; 10] = [
 /// Effects the Screen Draw owner must apply to its canonical controller.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Effect {
+    Start,
     SettingsChanged(ScreenDrawSettings),
     NativePositionChanged {
         native: NativeWindow,
         position: DesktopPoint,
     },
-    CloseToolbar,
+    CloseToolbar(Option<ScreenDrawGeneration>),
 }
 
 #[derive(Clone, Copy)]
@@ -111,7 +109,7 @@ fn retain_failed_effect(
                 *pending_position = Some((*native, *position));
             }
         }
-        Effect::CloseToolbar => {}
+        Effect::Start | Effect::CloseToolbar(_) => {}
     }
 }
 
@@ -164,6 +162,7 @@ const BACKGROUNDS: [BackgroundChoice; 4] = [
 ];
 
 pub(super) struct ScreenDrawToolbar {
+    state: ScreenDrawState,
     settings: ScreenDrawSettings,
     persisted_settings: ScreenDrawSettings,
     effects: EffectHandler,
@@ -292,6 +291,7 @@ impl ScreenDrawToolbar {
         ));
 
         Self {
+            state: ScreenDrawState::NoSession,
             persisted_settings: settings.clone(),
             settings,
             effects,
@@ -309,6 +309,19 @@ impl ScreenDrawToolbar {
             thickness,
             color_picker,
             _subscriptions: subscriptions,
+        }
+    }
+
+    pub(super) fn present(
+        &mut self,
+        state: ScreenDrawState,
+        diagnostic: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state != state || diagnostic.is_some() {
+            self.state = state;
+            self.error = diagnostic;
+            cx.notify();
         }
     }
 
@@ -411,7 +424,7 @@ impl ScreenDrawToolbar {
                 self.pending_position = Some((*native, *position));
                 (DebouncedEffect::Position, self.position_epoch)
             }
-            Effect::CloseToolbar => return,
+            Effect::Start | Effect::CloseToolbar(_) => return,
         };
 
         let view = cx.entity().downgrade();
@@ -570,6 +583,18 @@ impl ScreenDrawToolbar {
         self.native
     }
 
+    fn lifecycle(&mut self, effect: Effect, window: &mut Window, cx: &mut Context<Self>) {
+        // Active Close must disarm native input even if saving a recent move
+        // fails. The host settles that move after the worker acknowledges.
+        if !matches!(effect, Effect::CloseToolbar(Some(_)))
+            && self.flush_pending_effects(window, cx).is_err()
+        {
+            return;
+        }
+        let result = (self.effects)(effect.clone(), window, cx);
+        self.complete_effect(effect, result, window, cx);
+    }
+
     fn select_palette_color(
         &mut self,
         color: RgbaColor,
@@ -673,9 +698,33 @@ impl ScreenDrawToolbar {
     }
 }
 
+fn active_generation(state: &ScreenDrawState) -> Option<ScreenDrawGeneration> {
+    match state {
+        ScreenDrawState::NoSession | ScreenDrawState::Failed { .. } => None,
+        state => state.generation(),
+    }
+}
+
+fn state_label(state: &ScreenDrawState) -> &'static str {
+    match state {
+        ScreenDrawState::NoSession => "Idle",
+        ScreenDrawState::AwaitingLauncherParking { .. } => "Preparing capture",
+        ScreenDrawState::Capturing { .. } => "Capturing",
+        ScreenDrawState::Drawing { .. } => "Drawing",
+        ScreenDrawState::Ghost { .. } => "Ghost",
+        ScreenDrawState::Finish { .. } => "Finish",
+        ScreenDrawState::SelectingRegion { .. } => "Selecting region",
+        ScreenDrawState::AwaitingNativeTeardown { .. } => "Closing previous capture",
+        ScreenDrawState::DisplayChanged { .. } => "Display changed",
+        ScreenDrawState::Failed { .. } => "Capture failed",
+    }
+}
+
 impl Render for ScreenDrawToolbar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let horizontal = self.settings.toolbar_orientation == ToolbarOrientation::Horizontal;
+        let generation = active_generation(&self.state);
+        let idle = generation.is_none();
         let mut contents = div()
             .id("screen-draw-idle-toolbar")
             .size_full()
@@ -702,62 +751,90 @@ impl Render for ScreenDrawToolbar {
                             .items_center()
                             .justify_between()
                             .child(Label::new("Screen Draw").id("screen-draw-title"))
-                            .child(
-                                Button::new("screen-draw-toggle-orientation")
-                                    .accessibility_label(match self.settings.toolbar_orientation {
-                                        ToolbarOrientation::Vertical => "Use horizontal layout",
-                                        ToolbarOrientation::Horizontal => "Use vertical layout",
-                                    })
-                                    .ghost()
-                                    .small()
-                                    .label("↔")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.settings.toolbar_orientation =
-                                            match view.settings.toolbar_orientation {
+                            .when(idle, |title| {
+                                title.child(
+                                    Button::new("screen-draw-toggle-orientation")
+                                        .accessibility_label(
+                                            match self.settings.toolbar_orientation {
                                                 ToolbarOrientation::Vertical => {
-                                                    ToolbarOrientation::Horizontal
+                                                    "Use horizontal layout"
                                                 }
                                                 ToolbarOrientation::Horizontal => {
-                                                    ToolbarOrientation::Vertical
+                                                    "Use vertical layout"
                                                 }
-                                            };
-                                        view.emit_settings(window, cx);
-                                    })),
-                            ),
+                                            },
+                                        )
+                                        .ghost()
+                                        .small()
+                                        .label("↔")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.settings.toolbar_orientation =
+                                                match view.settings.toolbar_orientation {
+                                                    ToolbarOrientation::Vertical => {
+                                                        ToolbarOrientation::Horizontal
+                                                    }
+                                                    ToolbarOrientation::Horizontal => {
+                                                        ToolbarOrientation::Vertical
+                                                    }
+                                                };
+                                            view.emit_settings(window, cx);
+                                        })),
+                                )
+                            }),
                     )
-                    .child(Label::new("Idle").id("screen-draw-state")),
+                    .child(Label::new(state_label(&self.state)).id("screen-draw-state")),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
+            .when(idle, |contents| {
+                contents
                     .child(
-                        Button::new("screen-draw-defaults-toggle")
-                            .ghost()
-                            .label("Defaults")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.defaults_expanded = !view.defaults_expanded;
-                                cx.notify();
+                        Button::new("screen-draw-start")
+                            .when(!horizontal, |button| {
+                                button.self_start().h(px(28.)).mt(px(4.))
+                            })
+                            .label("Start / New Capture")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.lifecycle(Effect::Start, window, cx);
                             })),
                     )
-                    .when(self.defaults_expanded, |panel| {
-                        panel.child(self.render_defaults(cx))
-                    }),
-            )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                Button::new("screen-draw-defaults-toggle")
+                                    .ghost()
+                                    .accessibility_label("Defaults")
+                                    .when(!horizontal, |button| button.self_start().h(px(28.)))
+                                    .label(if horizontal {
+                                        "Defaults"
+                                    } else if self.defaults_expanded {
+                                        "▼ Defaults"
+                                    } else {
+                                        "▶ Defaults"
+                                    })
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.defaults_expanded = !view.defaults_expanded;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(self.defaults_expanded, |panel| {
+                                panel.child(self.render_defaults(cx))
+                            }),
+                    )
+            })
             .child(
                 Button::new("screen-draw-close-toolbar")
-                    .label("Close Toolbar")
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if let Err(error) = view.flush_pending_effects(window, cx) {
-                            view.error = Some(error);
-                            cx.notify();
-                            return;
-                        }
-                        if let Err(error) = (view.effects)(Effect::CloseToolbar, window, cx) {
-                            view.error = Some(error);
-                            cx.notify();
-                        }
+                    .when(idle && !horizontal, |button| {
+                        button.self_start().h(px(28.)).mt(px(2.))
+                    })
+                    .label(if idle {
+                        "Close Toolbar"
+                    } else {
+                        "Close Screen Draw"
+                    })
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.lifecycle(Effect::CloseToolbar(generation), window, cx);
                     })),
             )
             .when_some(self.error.clone(), |content, error| {
@@ -822,6 +899,43 @@ mod tests {
         Effect, ForegroundIdentity, NativeWindow, merge_acknowledged_settings, retain_failed_effect,
     };
     use multi_launcher::screen_draw::{DesktopPoint, ScreenDrawSettings, ScreenDrawTool};
+
+    #[test]
+    fn toolbar_close_tracks_the_live_generation_and_failure_restores_idle_actions() {
+        use multi_launcher::screen_draw::{ScreenDrawController, ScreenDrawState};
+
+        let mut controller = ScreenDrawController::default();
+        let generation = controller.request_start().unwrap();
+        assert_eq!(
+            super::active_generation(controller.state()),
+            Some(generation)
+        );
+        controller.launcher_parked(generation).unwrap();
+        assert_eq!(
+            super::active_generation(controller.state()),
+            Some(generation)
+        );
+        controller
+            .capture_failed(generation, "capture failed")
+            .unwrap();
+        assert_eq!(super::active_generation(controller.state()), None);
+        let replacement = controller.request_start().unwrap();
+        controller.launcher_parked(replacement).unwrap();
+        controller.capture_succeeded(replacement).unwrap();
+        assert_eq!(
+            super::active_generation(controller.state()),
+            Some(replacement)
+        );
+        assert_ne!(generation, replacement);
+        assert_eq!(
+            super::active_generation(&ScreenDrawState::AwaitingNativeTeardown {
+                generation: replacement
+            }),
+            Some(replacement)
+        );
+        controller.close();
+        assert_eq!(super::active_generation(controller.state()), None);
+    }
 
     #[test]
     fn position_acknowledgement_preserves_a_newer_pending_preference_draft() {

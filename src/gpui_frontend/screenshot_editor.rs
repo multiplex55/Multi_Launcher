@@ -1435,6 +1435,9 @@ impl RootWindow {
     }
 
     pub(super) fn ensure_screenshot_settings_reconciled(&self) -> Result<(), String> {
+        if self.screen_draw_host.is_busy() {
+            return Err(super::screen_draw_capture::WAIT.into());
+        }
         if self.screenshot_reconciliation {
             return Err("Screenshot Settings need reconciliation; close Multi Launcher and manually relaunch from the canonical Settings file before capturing a screenshot.".to_owned());
         }

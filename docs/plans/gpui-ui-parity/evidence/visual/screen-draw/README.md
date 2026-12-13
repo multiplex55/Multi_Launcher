@@ -1,5 +1,11 @@
 # Screen Draw visual evidence
 
+## Paired Start entry without desktop readback
+
+Explicit egui and GPUI ran `24204E0DCFA6E9477ECE25596126A2AA9040027342BE586DE73A86C5169B8FF8` with matched disposable Screen Draw profiles and both Paste Sequence shortcuts unset. `sd start` published the stock Screen Draw result in both modes. `sd toolbar` separately opened the idle native toolbar. A matching saved origin of `450,400` made both toolbar bodies addressable for the captures. After the GPUI layout correction, both showed the enabled, compact left-aligned Start / New Capture above Defaults and Close Toolbar. The orientation control placement and exact native chrome still differ. Stock closed through the native title, and GPUI Close Toolbar removed the related window. [Stock Search](egui/p217-draw-egui-start-search.jpg) · [GPUI Search](gpui/p217-draw-gpui-start-search.jpg) · [Stock toolbar](egui/p217-draw-egui-start-toolbar.jpg) · [GPUI toolbar](gpui/p217-draw-gpui-start-toolbar.jpg)
+
+This replay did not activate Start. Positive drawing, capture exclusion and retirement with a real canvas still need a controlled desktop for the whole-desktop readback. New Capture, Ghost and export remain open.
+
 ## Stock independent toolbar preflight
 
 December 13, 2026. Stable SHA-256 `01F71828C40D55C89BEDCDC27CED381972F26E6FBAD66E17B3B38C7AEBE7AE91`. The [vertical idle toolbar](egui/p215-screen-draw-egui-idle-preflight.jpg) was 266 × 732 physical pixels. The [expanded Defaults](egui/p215-screen-draw-egui-defaults-preflight.jpg) show its Pen, 3.0 thickness and Frozen background. Both exact routes opened the toolbar. Close Toolbar and title Close retired it independently of the launcher. [Validation](../../../VALIDATION_LOG.md#p215-stock-screen-draw-idle-toolbar-preflight)

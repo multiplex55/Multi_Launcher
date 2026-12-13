@@ -1,6 +1,6 @@
 # G22 — Pinboard, Screen Draw, OCR, and coordinate overlays
 
-**Status: not started.** Checkpoints A–D are not started. Work on the single initiative branch. Preserve no-argument egui and opt-in native GPUI.
+**Status: in implementation.** The passive Pin List, OCR admission and worker recognition, and checked Screen Draw Start and terminal cleanup have scoped evidence. Positive native region selection, whole-desktop drawing and the remaining A–D criteria stay open. Work on the single initiative branch. Preserve no-argument egui and opt-in native GPUI. [Validation log](../VALIDATION_LOG.md#p215-screen-draw-checked-start-and-terminal-cleanup)
 
 ## Objective and dependencies
 

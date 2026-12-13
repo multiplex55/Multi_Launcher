@@ -194,6 +194,7 @@ fn fail_closed_on_wake_error(
 pub struct NativeSessionHandle {
     command_tx: mpsc::Sender<NativeSessionCommand>,
     event_rx: mpsc::Receiver<NativeSessionEvent>,
+    shutdown_sent: AtomicBool,
     wake: Arc<CommandWake>,
     finished: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -268,6 +269,7 @@ impl NativeSessionHandle {
         Ok(Self {
             command_tx,
             event_rx,
+            shutdown_sent: AtomicBool::new(false),
             wake,
             finished,
             join: Some(join),
@@ -275,10 +277,20 @@ impl NativeSessionHandle {
     }
 
     pub fn send(&self, command: NativeSessionCommand) -> Result<(), String> {
+        let shutdown = matches!(command, NativeSessionCommand::Shutdown);
+        if shutdown && self.shutdown_sent.load(Ordering::Acquire) {
+            return Ok(());
+        }
         self.command_tx
             .send(command)
             .map_err(|_| "Screen Draw native worker is closed".to_string())?;
-        fail_closed_on_wake_error(self.wake.signal(), || self.wake.force_quit())
+        fail_closed_on_wake_error(self.wake.signal(), || self.wake.force_quit())?;
+        // Only successful delivery disarms the Drop fallback. This handle
+        // owns the single event receiver and cannot be shared across threads.
+        if shutdown {
+            self.shutdown_sent.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub fn emergency_handle(&self) -> NativeEmergencyHandle {
@@ -324,6 +336,7 @@ impl NativeSessionHandle {
             Self {
                 command_tx,
                 event_rx,
+                shutdown_sent: AtomicBool::new(false),
                 wake: Arc::new(CommandWake::new()),
                 finished: Arc::new(AtomicBool::new(false)),
                 join: None,
@@ -1390,6 +1403,9 @@ mod tests {
         let (handle, commands) = NativeSessionHandle::test_stub();
         handle.request_shutdown();
         assert_eq!(commands.recv().unwrap(), NativeSessionCommand::Shutdown);
+        handle.request_shutdown();
+        drop(handle);
+        assert_eq!(commands.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]
