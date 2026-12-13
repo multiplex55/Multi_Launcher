@@ -4456,6 +4456,7 @@ impl Render for NoteEditor {
             | file_lock::FLOATING_KEY
             | duplicate_finder::FLOATING_KEY
             | diff_view::KEY
+            | batch_rename::KEY
             | unused_note_assets::KEY
             | legacy_macros::KEY
             | json_utility::KEY
@@ -5996,6 +5997,7 @@ impl RootWindow {
             | file_lock::FLOATING_KEY
             | duplicate_finder::FLOATING_KEY
             | diff_view::KEY
+            | batch_rename::KEY
             | unused_note_assets::KEY
             | legacy_macros::KEY
             | json_utility::KEY

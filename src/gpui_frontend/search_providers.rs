@@ -629,6 +629,7 @@ pub(super) struct InstalledLauncherProviders {
     legacy_macros: LegacyMacroProvider,
     folder_size: multi_launcher::plugins::folder_size::FolderSizePlugin,
     diff: super::diff_view::DiffOpener,
+    batch_rename: multi_launcher::plugins::batch_rename::BatchRenamePlugin,
     duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
     #[cfg(windows)]
     zip_extractor: multi_launcher::plugins::zip_extractor::ZipExtractorPlugin,
@@ -842,6 +843,7 @@ impl InstalledLauncherProviders {
             ),
             folder_size: multi_launcher::plugins::folder_size::FolderSizePlugin,
             diff: super::diff_view::DiffOpener::default(),
+            batch_rename: multi_launcher::plugins::batch_rename::BatchRenamePlugin,
             duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
             #[cfg(windows)]
             zip_extractor: multi_launcher::plugins::zip_extractor::ZipExtractorPlugin,
@@ -899,6 +901,7 @@ impl InstalledLauncherProviders {
             Some(&self.legacy_macros as &dyn multi_launcher::plugin::Plugin),
             Some(&self.folder_size as &dyn multi_launcher::plugin::Plugin),
             Some(&self.diff as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.batch_rename as &dyn multi_launcher::plugin::Plugin),
             Some(&self.duplicate_finder as &dyn multi_launcher::plugin::Plugin),
             #[cfg(windows)]
             Some(&self.zip_extractor as &dyn multi_launcher::plugin::Plugin),

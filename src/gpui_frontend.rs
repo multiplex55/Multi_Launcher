@@ -28,6 +28,7 @@ mod folder_size;
 mod file_lock;
 mod diff_binary;
 mod diff_view;
+mod batch_rename;
 mod duplicate_finder;
 #[cfg(windows)]
 mod zip_extractor;
@@ -2821,6 +2822,7 @@ struct RootWindow {
     diagram_studio: Option<Entity<diagram_studio::DiagramStudio>>,
     file_lock_view: Option<Entity<file_lock::FileLockView>>,
     diff_view: Option<Entity<diff_view::DiffView>>,
+    batch_rename_view: Option<Entity<batch_rename::BatchRenameView>>,
     unused_note_assets: Option<Entity<unused_note_assets::UnusedAssets>>,
     diff_sequence: u64,
     diff_running: Rc<std::cell::Cell<bool>>,
@@ -3844,6 +3846,7 @@ fn intercept_root_pane_escape(
     let todo_view = context_stack_has_primary(&event.context_stack, "TodoViewPane");
     let duplicate_finder = context_stack_has_primary(&event.context_stack, "DuplicateFinderPane");
     let diff = context_stack_has_primary(&event.context_stack, "DiffPane");
+    let batch_rename = context_stack_has_primary(&event.context_stack, "BatchRenamePane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
     let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane")
         || context_stack_has_primary(&event.context_stack, "QuickNotesWindow");
@@ -3856,7 +3859,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4007,6 +4010,9 @@ fn intercept_root_pane_escape(
     if diff {
         return root.update(cx, |root, cx| root.handle_diff_escape(window, cx, receipt.held));
     }
+    if batch_rename {
+        return root.update(cx, |root, cx| root.handle_batch_rename_escape(window, cx, receipt.held));
+    }
     if duplicate_finder {
         let view = state.duplicate_finder_view.clone();
         let handled = view.is_some_and(|view| view.update(cx, |view, cx| view.handle_escape(window, cx, receipt.held)));
@@ -4070,6 +4076,7 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "TodoViewPane")
         && !context_stack_has_primary(context_stack, "DuplicateFinderPane")
         && !context_stack_has_primary(context_stack, "DiffPane")
+        && !context_stack_has_primary(context_stack, "BatchRenamePane")
         && !context_stack_has_primary(context_stack, "ZipExtractorPane")
         && !context_stack_has_primary(context_stack, "QuickNotesPane")
         && !context_stack_has_primary(context_stack, "QuickNotesWindow")
@@ -6129,6 +6136,10 @@ impl RootWindow {
                 file_search_preview::FLOATING_KEY => self
                     .attached_file_preview(cx).is_some_and(|(_, current)| current == mount),
                 diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).mount == mount),
+                batch_rename::KEY => self.batch_rename_view.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    view.open && view.mount == mount
+                }),
                 unused_note_assets::KEY => self.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                     .gesture_settings.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
@@ -6541,6 +6552,7 @@ impl RootWindow {
                     }
                 }
                 diff_view::KEY => { if let Some(view) = &self.diff_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+                batch_rename::KEY => { if let Some(view) = &self.batch_rename_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                     if let Some(view) = &self.gesture_settings {
@@ -6589,6 +6601,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::Timer
                 | floating_workspace::FloatingWindowKey::MouseGestures
                 | diff_view::KEY
+                | batch_rename::KEY
                 | unused_note_assets::KEY
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
                 | floating_workspace::FloatingWindowKey::DashboardEditor
@@ -6823,6 +6836,7 @@ impl RootWindow {
                 }
             }
             diff_view::KEY => { if let Some(view) = &self.diff_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+            batch_rename::KEY => { if let Some(view) = &self.batch_rename_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                 if let Some(view) = &self.gesture_settings {
@@ -7158,6 +7172,14 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
                 }
             }
+            batch_rename::KEY => {
+                if let Some(view) = &self.batch_rename_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.focus(window, cx),
+                        floating_workspace::PointerKind::Resize => view.resize_focus.focus(window, cx),
+                    });
+                }
+            }
             diff_view::KEY => {
                 if let Some(view) = &self.diff_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -7474,6 +7496,11 @@ impl RootWindow {
                 let (minimum, maximum, default) = mkmacro::children::dimensions(child);
                 Some((minimum, maximum, self.floating_workspace.preferred_size(child, default)))
             },
+            batch_rename::KEY => Some((
+                batch_rename::MIN_SIZE,
+                batch_rename::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, batch_rename::DEFAULT_SIZE),
+            )),
             diff_view::KEY => Some((
                 diff_view::MIN_SIZE,
                 diff_view::MAX_SIZE,
@@ -7644,6 +7671,7 @@ impl RootWindow {
             file_search_preview::FLOATING_KEY => self
                 .attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).resize_focused(window)),
             diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            batch_rename::KEY => self.batch_rename_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             unused_note_assets::KEY => self.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                 .gesture_settings.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
@@ -7835,6 +7863,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::Timer
             | floating_workspace::FloatingWindowKey::MouseGestures
             | diff_view::KEY
+            | batch_rename::KEY
             | unused_note_assets::KEY
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::DashboardEditor
@@ -8063,6 +8092,11 @@ impl RootWindow {
             Some(floating_workspace::FloatingWindowKey::MkMacroStepSearch) => self.focus_mkmacro_find(None, window, cx),
             Some(key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY)) => {
                 if let Some(view) = self.mkmacro_child(key, cx) {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }
+            Some(batch_rename::KEY) => {
+                if let Some(view) = &self.batch_rename_view {
                     view.update(cx, |view, cx| view.focus(window, cx));
                 }
             }
@@ -11213,6 +11247,8 @@ impl RootWindow {
                     zip_provider_is_current(provider, &query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "diff" {
                     diff_view::provider_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                } else if provider == "batch_rename" {
+                    batch_rename::provider_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "duplicate_finder" {
                     duplicate_finder::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "MultiManager" {
@@ -12481,6 +12517,12 @@ impl RootWindow {
                 && self.enabled_capabilities.as_ref().is_none_or(|caps| caps.get("downloads_triage").is_none_or(|caps| caps.iter().any(|cap| cap == "search")))
             {
                 self.open_downloads_triage(window, cx);
+            }
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "batch_rename") {
+            if batch_rename::provider_is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+                self.open_batch_rename_view(window, cx);
             }
             return;
         }
@@ -16708,6 +16750,7 @@ impl Render for RootWindow {
         let floating_favorites_frame = favorites::render_current_frame(self, cx, metrics, palette);
         let floating_file_preview_frame = file_search_preview::render_current_frame(self, cx, metrics, palette);
         let mut floating_diff_frame = diff_view::render_frame(self, cx, metrics, palette);
+        let mut floating_batch_rename_frame = batch_rename::render_frame(self, cx, metrics, palette);
         let mut floating_unused_assets_frame = unused_note_assets::render_frame(self, cx, metrics, palette);
         let floating_gesture_settings_frame =
             gesture_settings::render_current_frame(self, cx, metrics, palette);
@@ -16942,7 +16985,9 @@ impl Render for RootWindow {
                     return;
                 }
                 if event.is_held && root.pane_escape_latched { window.prevent_default(); cx.stop_propagation(); return; }
-                if root.handle_diff_escape(window, cx, event.is_held) {
+                if root.handle_diff_escape(window, cx, event.is_held)
+                    || root.handle_batch_rename_escape(window, cx, event.is_held)
+                {
                     window.prevent_default();
                     cx.stop_propagation();
                     return;
@@ -17187,6 +17232,7 @@ impl Render for RootWindow {
             || floating_timer.is_some()
             || floating_gesture_editor_frame.is_some()
             || floating_diff_frame.is_some()
+            || floating_batch_rename_frame.is_some()
             || floating_unused_assets_frame.is_some()
             || floating_gesture_settings_frame.is_some()
             || floating_dashboard_editor_frame.is_some()
@@ -17465,6 +17511,8 @@ impl Render for RootWindow {
             } else if key == floating_workspace::FloatingWindowKey::MkMacroWindowPicker && let Some(frame) = floating_mkmacro_picker.take() {
                 workspace = workspace.child(frame);
             } else if key == diff_view::KEY && let Some(frame) = floating_diff_frame.take() {
+                workspace = workspace.child(frame);
+            } else if key == batch_rename::KEY && let Some(frame) = floating_batch_rename_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == unused_note_assets::KEY && let Some(frame) = floating_unused_assets_frame.take() {
                 workspace = workspace.child(frame);
@@ -20313,6 +20361,7 @@ pub(crate) fn run_foundation_window(
                 diagram_studio: None,
                 file_lock_view: None,
                 diff_view: None,
+                batch_rename_view: None,
                 unused_note_assets: None,
                 diff_sequence: 0,
                 diff_running: Rc::default(),

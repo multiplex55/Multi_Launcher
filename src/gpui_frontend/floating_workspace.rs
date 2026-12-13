@@ -61,6 +61,7 @@ pub(super) enum FloatingWindowKey {
     FolderSize,
     FileLock,
     Diff,
+    BatchRename,
     UnusedNoteAssets,
     DuplicateFinder,
     #[cfg(windows)]

@@ -1714,6 +1714,7 @@ fn floating_owner_has_focus(
         todo_quick_add::FLOATING_KEY => root.todo_quick_add.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         duplicate_finder::FLOATING_KEY => root.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         diff_view::KEY => root.diff_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
+        batch_rename::KEY => root.batch_rename_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         unused_note_assets::KEY => root.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         #[cfg(windows)]
         zip_extractor::FLOATING_KEY => root.zip_extractor_owns_focus(window, cx),

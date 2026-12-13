@@ -1,0 +1,1511 @@
+//! Attached, read-only Batch Renamer. Only the shared scanner can issue a
+//! verified snapshot, and only the shared rule engine computes proposed paths.
+use super::*;
+use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use multi_launcher::{
+    batch_rename::{
+        EntryInclusion, ExplicitDirectoryRoot, ExtensionPolicy, PreviewReadiness, PreviewRowStatus,
+        RenameRule, RenameRuleSet, RulesRevision, SnapshotEntryKind, SnapshotEntryRef,
+        SnapshotError,
+    },
+    commands::BatchRenameCommand,
+    file_operations::{
+        RenameScanCoordinator, RenameScanGeneration, RenameScanResult, RenameScanStatus,
+        RenameScanTicket, ScanAcceptanceError, VerifiedRenamePreview, VerifiedRenameSnapshot,
+    },
+    plugin::Plugin,
+    plugins::batch_rename::BatchRenamePlugin,
+};
+
+pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::BatchRename;
+pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 520.,
+    height: 360.,
+};
+pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 2400.,
+    height: 1600.,
+};
+pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 1060.,
+    height: 740.,
+};
+
+pub(super) fn provider_is_current(
+    query: &str,
+    action: &Action,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    matches!(
+        parse_action(action),
+        Ok(Command::BatchRename(BatchRenameCommand::Open))
+    ) && search_providers::search_routed(
+        [&BatchRenamePlugin as &dyn Plugin],
+        query,
+        enabled,
+        capabilities,
+    )
+    .into_iter()
+    .any(|(name, current)| name == "batch_rename" && current == *action)
+}
+
+type EntryUpdate = (SnapshotEntryRef, Option<bool>, Option<EntryInclusion>);
+
+struct Review {
+    snapshot: Arc<VerifiedRenameSnapshot>,
+    // Directory and other entries remain in the proof for collision checks.
+    files: Arc<HashMap<SnapshotEntryRef, PathBuf>>,
+    selected: Arc<HashSet<SnapshotEntryRef>>,
+    projection: Option<Arc<Projection>>,
+    visible: Arc<Vec<usize>>,
+}
+
+struct Projection {
+    preview: VerifiedRenamePreview,
+    rows: Vec<(usize, String)>,
+    totals: String,
+}
+
+impl Projection {
+    fn build(
+        snapshot: &VerifiedRenameSnapshot,
+        files: &HashMap<SnapshotEntryRef, PathBuf>,
+        rules: &RenameRuleSet,
+    ) -> Self {
+        let preview = snapshot.preview(rules);
+        let mut rows = Vec::with_capacity(files.len());
+        let (mut selected, mut actionable, mut unchanged, mut excluded, mut invalid, mut conflicts) =
+            (0, 0, 0, 0, 0, 0);
+        for (index, row) in preview.preview().rows().iter().enumerate() {
+            let Some(relative) = files.get(&row.entry_ref()) else {
+                continue;
+            };
+            match row.status() {
+                PreviewRowStatus::Ready => {
+                    selected += 1;
+                    actionable += 1;
+                }
+                PreviewRowStatus::NoOp => {
+                    selected += 1;
+                    unchanged += 1;
+                }
+                PreviewRowStatus::Excluded => excluded += 1,
+                PreviewRowStatus::Invalid(_) => {
+                    selected += 1;
+                    invalid += 1;
+                }
+                PreviewRowStatus::Conflict(_) => {
+                    selected += 1;
+                    conflicts += 1;
+                }
+                PreviewRowStatus::Unselected | PreviewRowStatus::Ineligible => {}
+            }
+            rows.push((
+                index,
+                format!("{}\n{}", relative.display(), row.source_path().display()).to_lowercase(),
+            ));
+        }
+        let totals = format!(
+            "{selected} selected • {excluded} excluded • {actionable} actionable • {unchanged} unchanged • {invalid} invalid • {conflicts} conflicts"
+        );
+        Self {
+            preview,
+            rows,
+            totals,
+        }
+    }
+
+    fn filter(&self, query: &str) -> Vec<usize> {
+        let query = query.trim().to_lowercase();
+        self.rows
+            .iter()
+            .filter_map(|(index, text)| text.contains(&query).then_some(*index))
+            .collect()
+    }
+}
+
+impl Review {
+    fn accept(result: RenameScanResult, generation: RenameScanGeneration) -> Result<Self, String> {
+        let files = result
+            .rows()
+            .iter()
+            .filter(|row| row.kind() == SnapshotEntryKind::File)
+            .map(|row| (row.entry_ref(), row.relative_path().to_owned()))
+            .collect();
+        let snapshot = result.accept(generation).map_err(|error| match error {
+            ScanAcceptanceError::StaleGeneration { .. } => "The scan was replaced.".to_owned(),
+            ScanAcceptanceError::Incomplete(status) => {
+                let reason = match status {
+                    RenameScanStatus::Complete => "missing verification data",
+                    RenameScanStatus::Partial => "partial scan",
+                    RenameScanStatus::InvalidRoot => "invalid root",
+                    RenameScanStatus::Inaccessible => "folder inaccessible",
+                    RenameScanStatus::Unsupported => "unsupported folder",
+                    RenameScanStatus::Cancelled => "scan cancelled",
+                    RenameScanStatus::ResourceLimit => "resource limit reached",
+                    RenameScanStatus::ChangedDuringScan => "folder changed during scan",
+                };
+                format!("Preview unavailable ({reason}).")
+            }
+        })?;
+        Ok(Self {
+            snapshot: Arc::new(snapshot),
+            files: Arc::new(files),
+            selected: Arc::default(),
+            projection: None,
+            visible: Arc::default(),
+        })
+    }
+
+    fn visible_updates(
+        &self,
+        rendered: &Arc<Vec<usize>>,
+        select: bool,
+    ) -> Option<Vec<EntryUpdate>> {
+        // Filtering replaces the displayed indices without rebuilding the verified preview.
+        if !Arc::ptr_eq(rendered, &self.visible) {
+            return None;
+        }
+        let rows = self.projection.as_ref()?.preview.preview().rows();
+        Some(
+            rendered
+                .iter()
+                .filter_map(|&i| rows.get(i))
+                .map(|row| (row.entry_ref(), Some(select), None))
+                .collect(),
+        )
+    }
+
+    fn update(&mut self, updates: &[EntryUpdate]) -> Result<(), String> {
+        let snapshot = self
+            .snapshot
+            .with_entry_updates(updates)
+            .map_err(|err| match err {
+                SnapshotError::TooManySelected { count, limit } => {
+                    format!("Selection limit reached. {count} files requested, limit {limit}.")
+                }
+                _ => format!("The file selection could not be updated ({err:?})."),
+            })?;
+        let selected = Arc::make_mut(&mut self.selected);
+        for &(entry, state, _) in updates {
+            match state {
+                Some(true) => {
+                    selected.insert(entry);
+                }
+                Some(false) => {
+                    selected.remove(&entry);
+                }
+                None => {}
+            }
+        }
+        self.snapshot = Arc::new(snapshot);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScanReceipt {
+    mount: MountIdentity,
+    generation: RenameScanGeneration,
+}
+
+impl ScanReceipt {
+    fn current(
+        self,
+        open: bool,
+        mount: MountIdentity,
+        pending: Option<RenameScanGeneration>,
+    ) -> bool {
+        open && self.mount == mount && pending == Some(self.generation)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreviewReceipt {
+    scan: ScanReceipt,
+    revision: u64,
+}
+
+pub(super) struct BatchRenameView {
+    pub(super) open: bool,
+    pub(super) mount: MountIdentity,
+    pub(super) resize_focus: FocusHandle,
+    focus: FocusHandle,
+    root: WeakEntity<RootWindow>,
+    admission: Arc<RestartAdmission>,
+    root_path: Option<ExplicitDirectoryRoot>,
+    recursive: bool,
+    protect: bool,
+    has_prefix: bool,
+    prefix: Entity<InputState>,
+    filter: Entity<InputState>,
+    _subscriptions: [Subscription; 2],
+    scroll: UniformListScrollHandle,
+    picker: Option<Arc<AtomicBool>>,
+    worker: Option<RenameScanCoordinator>,
+    pending: Option<Rc<RenameScanTicket>>,
+    summary: Option<String>,
+    error: Option<String>,
+    review: Option<Review>,
+    revision: u64,
+    preview_running: bool,
+}
+
+impl BatchRenameView {
+    fn new(
+        root: WeakEntity<RootWindow>,
+        admission: Arc<RestartAdmission>,
+        mount: MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let prefix = cx.new(|cx| InputState::new(window, cx).placeholder("Prefix"));
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Name, path, or extension"));
+        let subscriptions = [
+            cx.subscribe(&prefix, |view: &mut Self, _, event: &InputEvent, cx| {
+                if view.open && view.has_prefix && matches!(event, InputEvent::Change) {
+                    view.request_preview(cx);
+                }
+            }),
+            cx.subscribe(&filter, |view: &mut Self, _, event: &InputEvent, cx| {
+                if view.open && matches!(event, InputEvent::Change) {
+                    view.refilter(cx);
+                }
+            }),
+        ];
+        cx.on_release(|view, app| {
+            view.retire();
+            if let Some(worker) = view.worker.take() {
+                worker.request_shutdown();
+                app.background_executor()
+                    .spawn(async move {
+                        if let Err(error) = worker.shutdown() {
+                            tracing::warn!(%error, "Batch Renamer scan worker shutdown failed");
+                        }
+                    })
+                    .detach();
+            }
+        })
+        .detach();
+        Self {
+            open: true,
+            mount,
+            root,
+            admission,
+            focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
+            root_path: None,
+            recursive: false,
+            protect: true,
+            has_prefix: false,
+            prefix,
+            filter,
+            _subscriptions: subscriptions,
+            scroll: Default::default(),
+            picker: None,
+            worker: None,
+            pending: None,
+            summary: None,
+            error: None,
+            review: None,
+            revision: 0,
+            preview_running: false,
+        }
+    }
+
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open && !self.owns_focus(window, cx) {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.open
+            && (self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window))
+    }
+
+    fn current(&self, mount: MountIdentity) -> bool {
+        self.open && self.mount == mount && !self.admission.is_fenced()
+    }
+
+    fn clear_scan(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.cancel();
+        }
+        self.review = None;
+        self.summary = None;
+        self.error = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn retire(&mut self) {
+        self.open = false;
+        if let Some(picker) = self.picker.take() {
+            picker.store(false, Ordering::Release);
+        }
+        self.clear_scan();
+    }
+
+    fn choose_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open || self.picker.is_some() {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let root = root.read(cx);
+        let host = window.window_handle();
+        if !root.floating_workspace.is_mounted(KEY, self.mount)
+            || root
+                .root_window
+                .is_none_or(|w| w.window_id() != host.window_id())
+        {
+            return;
+        }
+        let Some(native) = checked_active_dialog_owner(window)
+            .ok()
+            .flatten()
+            .filter(|n| Some(*n) == root.native_window)
+        else {
+            self.error = Some("Activate Batch Renamer before choosing a folder.".into());
+            cx.notify();
+            return;
+        };
+        let visibility = root.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let Some(permit) = self.admission.admit() else {
+            return;
+        };
+        let admission = self.admission.clone();
+        let mount = self.mount;
+        let active = Arc::new(AtomicBool::new(true));
+        self.picker = Some(active.clone());
+        let lease = active.clone();
+        let picker = rfd::FileDialog::new().set_parent(&*window);
+        let worker_visibility = visibility.clone();
+        let task = cx.background_executor().spawn(async move {
+            if !lease.load(Ordering::Acquire)
+                || admission.is_fenced()
+                || current_foreground_identity() != Some(native.identity)
+                || !json_utility::native_host_current(
+                    &worker_visibility,
+                    revision,
+                    Some(native),
+                    false,
+                )
+            {
+                return None;
+            }
+            picker.pick_folder()
+        });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let path = task.await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                if !view
+                    .picker
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &active))
+                {
+                    return;
+                }
+                view.picker = None;
+                cx.notify();
+                if !view.current(mount)
+                    || window.window_handle().window_id() != host.window_id()
+                    || !json_utility::native_host_current(
+                        &visibility,
+                        revision,
+                        Some(native),
+                        false,
+                    )
+                    || !view.root.upgrade().is_some_and(|root| {
+                        let root = root.read(cx);
+                        root.native_window == Some(native)
+                            && root.floating_workspace.is_mounted(KEY, mount)
+                    })
+                {
+                    return;
+                }
+                if let Some(path) = path {
+                    match ExplicitDirectoryRoot::new(path) {
+                        Ok(root) => {
+                            view.root_path = Some(root);
+                            view.scan(cx);
+                        }
+                        Err(err) => {
+                            view.error = Some(format!("Choose an explicit folder ({err:?})."))
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn scan(&mut self, cx: &mut Context<Self>) {
+        if !self.open || self.picker.is_some() {
+            return;
+        }
+        let Some(root) = self.root_path.clone() else {
+            return;
+        };
+        let Some(permit) = self.admission.admit() else {
+            return;
+        };
+        self.clear_scan();
+        cx.notify();
+        if self.worker.is_none() {
+            match RenameScanCoordinator::new() {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => {
+                    self.error = Some(format!("Cannot start the scan worker. {error}"));
+                    return;
+                }
+            }
+        }
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        let ticket = match worker.submit(root, self.recursive) {
+            Ok(ticket) => Rc::new(ticket),
+            Err(error) => {
+                self.error = Some(format!("Cannot start the scan. {error}"));
+                return;
+            }
+        };
+        let issued = ScanReceipt {
+            mount: self.mount,
+            generation: ticket.generation(),
+        };
+        self.pending = Some(ticket.clone());
+        // Keep admission until the shared worker acknowledges cancellation, even after Close.
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = loop {
+                match ticket.try_recv() {
+                    Ok(Some(result)) => break Ok(result),
+                    Ok(None) => cx.background_executor().timer(Duration::from_millis(40)).await,
+                    Err(err) => break Err(err),
+                }
+            };
+            let _ = weak.update(cx, |view, cx| {
+                let pending = view.pending.as_ref().map(|p| p.generation());
+                if !issued.current(view.open, view.mount, pending) || view.admission.is_fenced() {
+                    return;
+                }
+                view.pending = None;
+                match result {
+                    Ok(result) if result.generation() == issued.generation => {
+                        let summary = result.summary();
+                        view.summary = Some(format!(
+                            "{} file(s), {} folder(s), {} other entries • {} reparse point(s) excluded • {} issue(s). {}",
+                            summary.files_seen(), summary.directories_seen(), summary.other_entries_seen(),
+                            summary.reparse_entries_excluded(), summary.issue_count(),
+                            summary.issues().first().map_or("", |i| i.message()),
+                        ));
+                        match Review::accept(result, issued.generation) {
+                            Ok(review) => {
+                                if let Ok(root) = ExplicitDirectoryRoot::new(review.snapshot.canonical_root()) {
+                                    view.root_path = Some(root);
+                                }
+                                view.review = Some(review);
+                                view.request_preview(cx);
+                            }
+                            Err(error) => view.error = Some(error),
+                        }
+                    }
+                    Ok(_) => view.error = Some("The scan was replaced.".into()),
+                    Err(err) => view.error = Some(format!("The scan worker disconnected. {err}")),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn refilter(&mut self, cx: &mut Context<Self>) {
+        if let Some(review) = &mut self.review
+            && let Some(projection) = &review.projection
+        {
+            review.visible = Arc::new(projection.filter(self.filter.read(cx).value().as_str()));
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
+    fn receipt(&self) -> Option<PreviewReceipt> {
+        self.open.then_some(PreviewReceipt {
+            scan: ScanReceipt {
+                mount: self.mount,
+                generation: self.review.as_ref()?.snapshot.generation(),
+            },
+            revision: self.revision,
+        })
+    }
+
+    fn request_preview(&mut self, cx: &mut Context<Self>) {
+        self.revision = self.revision.wrapping_add(1);
+        if let Some(review) = &mut self.review {
+            review.projection = None;
+        }
+        self.launch_preview(cx);
+        cx.notify();
+    }
+
+    fn launch_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview_running {
+            return;
+        }
+        let Some(receipt) = self.receipt() else {
+            return;
+        };
+        let Some(review) = &self.review else {
+            return;
+        };
+        let Some(permit) = self.admission.admit() else {
+            return;
+        };
+        let snapshot = review.snapshot.clone();
+        let files = review.files.clone();
+        let rules = RenameRuleSet::new(
+            if self.protect {
+                ExtensionPolicy::Preserve
+            } else {
+                ExtensionPolicy::Edit
+            },
+            self.has_prefix
+                .then(|| RenameRule::Prefix(self.prefix.read(cx).value().to_string()))
+                .into_iter()
+                .collect(),
+        )
+        .with_revision(RulesRevision(receipt.revision));
+        self.preview_running = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { Projection::build(&snapshot, &files, &rules) });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let projection = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.preview_running = false;
+                if view.admission.is_fenced() {
+                    return;
+                }
+                if view.receipt() == Some(receipt) {
+                    if let Some(review) = &mut view.review {
+                        review.visible =
+                            Arc::new(projection.filter(view.filter.read(cx).value().as_str()));
+                        review.projection = Some(Arc::new(projection));
+                    }
+                    cx.notify();
+                } else {
+                    // Coalesce rapid edits into one fresh job after this receipt retires.
+                    view.launch_preview(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn update_rows(
+        &mut self,
+        receipt: PreviewReceipt,
+        updates: &[EntryUpdate],
+        cx: &mut Context<Self>,
+    ) {
+        if self.receipt() != Some(receipt) || self.admission.is_fenced() || updates.is_empty() {
+            return;
+        }
+        let Some(review) = &mut self.review else {
+            return;
+        };
+        match review.update(updates) {
+            Ok(()) => {
+                self.error = None;
+                self.request_preview(cx);
+            }
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn select_visible(
+        &mut self,
+        receipt: PreviewReceipt,
+        rendered: &Arc<Vec<usize>>,
+        select: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(review) = &self.review else {
+            return;
+        };
+        let Some(updates) = review.visible_updates(rendered, select) else {
+            return;
+        };
+        self.update_rows(receipt, &updates, cx);
+    }
+}
+
+fn checkbox(id: &'static str, label: &'static str, checked: bool) -> Checkbox {
+    Checkbox::new(id)
+        .checked(checked)
+        .accessibility_label(label)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(CheckboxIndicator::new().checked(checked))
+                .child(Label::new(label).id(id)),
+        )
+}
+
+impl BatchRenameView {
+    #[inline(never)]
+    fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mount = self.mount;
+        let weak = cx.weak_entity();
+        let picking = self.picker.is_some();
+        let scope = if self.recursive {
+            "recursive"
+        } else {
+            "direct children"
+        };
+        let path = self
+            .root_path
+            .as_ref()
+            .map(|r| r.as_path().display().to_string())
+            .unwrap_or_else(|| "No folder selected".into());
+        let banner = if self.pending.is_some() {
+            "Scanning…"
+        } else if self.review.is_some() {
+            "Complete scan. Preview is read-only."
+        } else if self.root_path.is_some() {
+            "Rescan to create a preview."
+        } else {
+            "Choose a root folder to scan files."
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("rename-root")
+                            .label("Choose root folder…")
+                            .disabled(picking)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.current(mount) {
+                                    view.choose_root(window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        checkbox("rename-recursive", "Include subfolders", self.recursive)
+                            .disabled(picking)
+                            .on_change(move |state, _, _, app| {
+                                let _ = weak.update(app, |view, cx| {
+                                    let recursive = state == CheckboxState::Checked;
+                                    if view.current(mount)
+                                        && view.picker.is_none()
+                                        && view.recursive != recursive
+                                    {
+                                        view.recursive = recursive;
+                                        view.scan(cx);
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("rename-rescan")
+                            .label("Rescan")
+                            .disabled(picking || self.root_path.is_none())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.current(mount) {
+                                    view.scan(cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(Label::new(format!("Root: {path}    Scope: {scope}")))
+            .child(Label::new(banner))
+            .when_some(self.summary.clone(), |body, text| {
+                body.child(Label::new(text))
+            })
+            .when_some(self.error.clone(), |body, text| {
+                body.child(Label::new(text))
+            })
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn rules(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mount = self.mount;
+        let weak = cx.weak_entity();
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_1()
+            .child(Label::new("Ordered filename rules"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        checkbox(
+                            "rename-protect",
+                            "Protect extension (default)",
+                            self.protect,
+                        )
+                        .on_change(move |state, _, _, app| {
+                            let _ = weak.update(app, |view, cx| {
+                                if view.current(mount) {
+                                    view.protect = state == CheckboxState::Checked;
+                                    view.request_preview(cx);
+                                }
+                            });
+                        }),
+                    )
+                    .child(Label::new("Prefix").id("rename-rule-kind"))
+                    .child(
+                        Button::new("rename-add")
+                            .label("Add rule")
+                            .disabled(self.has_prefix)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.current(mount) && !view.has_prefix {
+                                    view.has_prefix = true;
+                                    view.prefix.focus_handle(cx).focus(window, cx);
+                                    view.request_preview(cx);
+                                }
+                            })),
+                    ),
+            )
+            .when(self.has_prefix, |rules| {
+                rules.child(
+                    div()
+                        .id("rename-prefix-rule")
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Label::new("1. Prefix").id("rename-rule-name"))
+                        .child(
+                            Button::new("rename-remove")
+                                .label("×")
+                                .accessibility_label("Remove Prefix rule")
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if view.current(mount) && view.has_prefix {
+                                        view.has_prefix = false;
+                                        view.prefix.update(cx, |input, cx| {
+                                            input.set_value(String::new(), window, cx)
+                                        });
+                                        view.request_preview(cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w(px(350.))
+                                .max_w_full()
+                                .child(Input::new(&self.prefix).aria_label("Prefix")),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn results(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(receipt) = self.receipt() else {
+            return Empty.into_any_element();
+        };
+        let Some(review) = &self.review else {
+            return Empty.into_any_element();
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_1()
+            .min_w(px(0.));
+        let selectable = !review.visible.is_empty() && review.projection.is_some();
+        let select_rows = review.visible.clone();
+        let clear_rows = review.visible.clone();
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(Label::new("Filter files"))
+                .child(
+                    div()
+                        .w(px(280.))
+                        .max_w_full()
+                        .child(Input::new(&self.filter).aria_label("Filter files")),
+                )
+                .child(
+                    Button::new("rename-select-visible")
+                        .label("Select visible")
+                        .disabled(!selectable)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.select_visible(receipt, &select_rows, true, cx)
+                        })),
+                )
+                .child(
+                    Button::new("rename-clear-visible")
+                        .label("Clear visible")
+                        .disabled(!selectable)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.select_visible(receipt, &clear_rows, false, cx)
+                        })),
+                ),
+        );
+        let Some(projection) = review.projection.clone() else {
+            return body
+                .child(Label::new("Building preview…"))
+                .into_any_element();
+        };
+        let readiness = match projection.preview.preview().readiness() {
+            PreviewReadiness::Ready => "The selected preview has no naming conflicts.",
+            PreviewReadiness::Invalid => "Resolve every invalid name or conflict.",
+            PreviewReadiness::EmptySelection => "Select files to create a preview.",
+            PreviewReadiness::AllNoOp => "The selected names are unchanged.",
+        };
+        body = body
+            .child(Label::new(format!(
+                "{} visible • {}",
+                review.visible.len(),
+                projection.totals
+            )))
+            .child(Label::new(readiness));
+        if let Some(error) = projection.preview.preview().rule_errors().first() {
+            body = body.child(Label::new(format!("Rule error: {error:?}")));
+        }
+        let visible = review.visible.clone();
+        let selected = review.selected.clone();
+        let files = review.files.clone();
+        let owner = cx.weak_entity();
+        // Kit labels default to the constructor call site. Scope each repeated
+        // cell by its column within the header or stable scan-entry row.
+        let headings = div()
+            .id("rename-headings")
+            .flex()
+            .items_center()
+            .child(cell("include", "Include", 70.))
+            .child(cell("select", "Select", 65.))
+            .child(cell("filename", "Original filename", 165.))
+            .child(cell("relative", "Relative path", 165.))
+            .child(cell("source", "Original full path", 255.))
+            .child(cell("target", "Proposed path", 255.))
+            .child(cell("status", "Status", 250.));
+        let list = gpui_kit::uniform_list("rename-files", visible.len(), move |range, _, _| {
+            range
+                .filter_map(|i| {
+                    let row = projection.preview.preview().rows().get(*visible.get(i)?)?;
+                    let entry = row.entry_ref();
+                    let relative = files.get(&entry)?;
+                    let included = !matches!(row.status(), PreviewRowStatus::Excluded);
+                    let is_selected = selected.contains(&entry);
+                    let file = row.source_name().to_string_lossy();
+                    let check = |include: bool, checked: bool| {
+                        let weak = owner.clone();
+                        let action = if include { "Include" } else { "Select" };
+                        Checkbox::new((action, entry.0 as usize))
+                            .checked(checked)
+                            .accessibility_label(format!("{action} {file}"))
+                            .child(CheckboxIndicator::new().checked(checked))
+                            .on_change(move |state, _, _, app| {
+                                let checked = state == CheckboxState::Checked;
+                                let update = if include {
+                                    (
+                                        entry,
+                                        None,
+                                        Some(if checked {
+                                            EntryInclusion::Included
+                                        } else {
+                                            EntryInclusion::Excluded
+                                        }),
+                                    )
+                                } else {
+                                    (entry, Some(checked), None)
+                                };
+                                let _ = weak.update(app, |view, cx| {
+                                    view.update_rows(receipt, &[update], cx)
+                                });
+                            })
+                    };
+                    let status: String = match row.status() {
+                        PreviewRowStatus::Ready => "Ready".into(),
+                        PreviewRowStatus::NoOp => "No-op (unchanged)".into(),
+                        PreviewRowStatus::Unselected => "Not selected".into(),
+                        PreviewRowStatus::Excluded => "Excluded from preview".into(),
+                        PreviewRowStatus::Ineligible => "Cannot be renamed".into(),
+                        PreviewRowStatus::Invalid(reason) => format!("Invalid: {reason:?}"),
+                        PreviewRowStatus::Conflict(reason) => format!("Conflict: {reason:?}"),
+                    };
+                    Some(
+                        div()
+                            .id(("rename-row", entry.0 as usize))
+                            .h(px(30.))
+                            .flex()
+                            .items_center()
+                            .child(div().w(px(70.)).child(check(true, included)))
+                            .child(div().w(px(65.)).child(check(false, is_selected)))
+                            .child(cell("filename", file.into_owned(), 165.))
+                            .child(cell("relative", relative.display().to_string(), 165.))
+                            .child(path_cell("source", entry, row.source_path()))
+                            .child(match row.proposed_path() {
+                                Some(path) => path_cell("target", entry, path),
+                                None => cell("target", "—", 255.).into_any_element(),
+                            })
+                            .child(cell("status", status, 250.))
+                            .into_any_element(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .track_scroll(&self.scroll)
+        .h(px(240.))
+        .w_full();
+        body.child(
+            div()
+                .id("rename-horizontal")
+                .min_w(px(0.))
+                .max_w_full()
+                .overflow_x_scroll()
+                .child(
+                    div()
+                        .w(px(1225.))
+                        .flex()
+                        .flex_col()
+                        .child(headings)
+                        .child(list),
+                ),
+        )
+        .into_any_element()
+    }
+}
+
+fn path_cell(kind: &'static str, entry: SnapshotEntryRef, path: &std::path::Path) -> AnyElement {
+    let full = path.display().to_string();
+    let label = if full.chars().count() > 31 {
+        let tail = full
+            .chars()
+            .rev()
+            .take(29)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<String>();
+        format!("…{tail}")
+    } else {
+        full.clone()
+    };
+    div()
+        .id((kind, entry.0 as usize))
+        .w(px(255.))
+        .flex_shrink_0()
+        .pr_1()
+        .overflow_hidden()
+        .tooltip(move |_, cx| {
+            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(full.clone()))
+                .into()
+        })
+        .child(Label::new(label).id(kind).truncate())
+        .into_any_element()
+}
+
+fn cell(id: &'static str, text: impl Into<SharedString>, width: f32) -> impl IntoElement {
+    div()
+        .w(px(width))
+        .flex_shrink_0()
+        .pr_1()
+        .overflow_hidden()
+        .child(Label::new(text).id(id).truncate())
+}
+
+impl Render for BatchRenameView {
+    #[inline(never)]
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mount = self.mount;
+        let root = self.root.clone();
+        div()
+            .id("batch-rename-pane")
+            .role(Role::Group)
+            .aria_label("Batch Renamer")
+            .key_context("BatchRenamePane")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .size_full()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .p_2()
+            .child(
+                div()
+                    .id("rename-body")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .gap_2()
+                    .overflow_y_scroll()
+                    .child(self.toolbar(cx))
+                    .child(self.rules(cx))
+                    .child(self.results(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .justify_between()
+                    .items_center()
+                    .pr_5()
+                    .child(Button::new("rename-close").label("Close").on_click(
+                        move |_, window, app| {
+                            let root = root.clone();
+                            window.defer(app, move |window, app| {
+                                let _ = root.update(app, |root, cx| {
+                                    root.close_batch_rename_view(mount, window, cx)
+                                });
+                            });
+                        },
+                    ))
+                    .child(
+                        Button::new("rename-preview")
+                            .label("Preview")
+                            .disabled(self.review.is_none())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.current(mount) && view.review.is_some() {
+                                    view.request_preview(cx);
+                                }
+                            })),
+                    ),
+            )
+    }
+}
+
+impl RootWindow {
+    #[inline(never)]
+    pub(super) fn open_batch_rename_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_admission.is_fenced()
+            || window.has_active_dialog(cx)
+            || self
+                .root_window
+                .is_none_or(|host| host.window_id() != window.window_handle().window_id())
+        {
+            return;
+        }
+        let mount = if let Some(view) = &self.batch_rename_view {
+            view.update(cx, |view, cx| {
+                if !view.open {
+                    let next = view.mount.generation.wrapping_add(1).max(1);
+                    view.mount = MountIdentity {
+                        generation: next,
+                        session_epoch: next,
+                    };
+                    view.open = true;
+                    cx.notify();
+                }
+                view.mount
+            })
+        } else {
+            let mount = MountIdentity {
+                generation: 1,
+                session_epoch: 1,
+            };
+            let root = cx.weak_entity();
+            let admission = self.restart_admission.clone();
+            self.batch_rename_view =
+                Some(cx.new(|cx| BatchRenameView::new(root, admission, mount, window, cx)));
+            mount
+        };
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount(KEY, mount);
+        }
+        self.raise_floating_workspace_window(KEY, mount, window, cx);
+        cx.notify();
+    }
+
+    fn close_batch_rename_view(
+        &mut self,
+        mount: MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.floating_workspace_mount_is_current(KEY, mount, cx) {
+            return;
+        }
+        if let Some(view) = &self.batch_rename_view {
+            view.update(cx, |view, cx| {
+                view.retire();
+                cx.notify();
+            });
+        }
+        self.floating_workspace.unmount(KEY);
+        self.focus_focused_floating_window(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn handle_batch_rename_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        held: bool,
+    ) -> bool {
+        let Some(view) = self.batch_rename_view.as_ref().map(|v| v.read(cx)) else {
+            return false;
+        };
+        let mount = view.mount;
+        if !view.owns_focus(window, cx)
+            || !self.floating_workspace_mount_is_current(KEY, mount, cx)
+            || window.has_active_dialog(cx)
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+        {
+            return false;
+        }
+        if !held {
+            self.pane_escape_latched = true;
+            self.close_batch_rename_view(mount, window, cx);
+        }
+        true
+    }
+}
+
+pub(super) fn render_frame(
+    root: &mut RootWindow,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let view = root.batch_rename_view.as_ref()?.read(cx);
+    if !view.open {
+        return None;
+    }
+    let mount = view.mount;
+    Some(
+        AttachedFrame {
+            root: cx.weak_entity(),
+            mount,
+            metrics,
+            palette,
+        }
+        .into_any_element(),
+    )
+}
+
+#[derive(IntoElement)]
+struct AttachedFrame {
+    root: WeakEntity<RootWindow>,
+    mount: MountIdentity,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for AttachedFrame {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .update(app, |root, cx| {
+                if root.floating_workspace_mount_is_current(KEY, self.mount, cx) {
+                    build_frame(root, self.mount, cx, self.metrics, self.palette)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+#[inline(never)]
+fn build_frame(
+    root: &mut RootWindow,
+    mount: MountIdentity,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let view = root.batch_rename_view.clone()?;
+    let resize_focus = view.read(cx).resize_focus.clone();
+    let available = root
+        .root_body_viewport
+        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let workspace = &mut root.floating_workspace;
+    let fitted = workspace.fitted_rect(KEY, DEFAULT_SIZE, available)?;
+    let movement = workspace.reserve_capture(KEY, mount, PointerKind::Move)?;
+    let resize = workspace.reserve_capture(KEY, mount, PointerKind::Resize)?;
+    let title_drag = div()
+        .id("batch-rename-title-drag")
+        .flex()
+        .flex_1()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .child(Label::new("Batch Renamer").text_size(px(metrics.heading_text_size)));
+    let title = div()
+        .flex()
+        .flex_shrink_0()
+        .h(px(36.0))
+        .items_center()
+        .px_2()
+        .child(floating_workspace::pointer_region(
+            title_drag, movement, fitted, cx,
+        ))
+        .child(
+            Button::new("batch-rename-close")
+                .label("×")
+                .accessibility_label("Close Batch Renamer")
+                .tab_stop(false)
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    root.close_batch_rename_view(mount, window, cx)
+                })),
+        );
+    let grip = div()
+        .id("batch-rename-resize")
+        .absolute()
+        .bottom_0()
+        .right_0()
+        .size(px(20.0))
+        .cursor(CursorStyle::ResizeUpLeftDownRight)
+        .role(Role::Button)
+        .aria_label("Resize Batch Renamer")
+        .track_focus(&resize_focus)
+        .tab_index(0)
+        .key_context("BatchRenamePane")
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers == Modifiers::default()
+                && root.resize_floating_workspace_by_key(
+                    KEY,
+                    mount,
+                    event.keystroke.key.as_str(),
+                    window,
+                    cx,
+                )
+            {
+                cx.stop_propagation();
+            }
+        }))
+        .child(Label::new("↘"));
+    let body = div()
+        .relative()
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .child(view)
+        .child(floating_workspace::pointer_region(grip, resize, fitted, cx));
+    Some(
+        floating_workspace::floating_frame(
+            "batch-rename-floating-frame".into(),
+            "Batch Renamer",
+            fitted,
+            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(palette.control_border),
+            metrics.corner_radius,
+            title,
+            body,
+        )
+        .capture_any_mouse_down(cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _, window, cx| {
+                root.raise_floating_utility_preserving_child_focus(KEY, mount, window, cx);
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                let payload = event.drag(cx).clone();
+                root.update_floating_workspace_pointer_drag(
+                    KEY,
+                    &payload,
+                    event.event.position,
+                    cx,
+                );
+            },
+        ))
+        .into_any_element(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MountIdentity, RenameScanGeneration, ScanReceipt, provider_is_current, search_providers,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn batch_rename_scan_receipts_retire_on_replace_close_and_reopen() {
+        let mount = MountIdentity {
+            generation: 1,
+            session_epoch: 1,
+        };
+        let generation = RenameScanGeneration(7);
+        let issued = ScanReceipt { mount, generation };
+        assert!(issued.current(true, mount, Some(generation)));
+        assert!(!issued.current(true, mount, Some(RenameScanGeneration(8))));
+        assert!(!issued.current(true, mount, None));
+        assert!(!issued.current(false, mount, Some(generation)));
+        let reopened = MountIdentity {
+            generation: 2,
+            session_epoch: 2,
+        };
+        assert!(!issued.current(true, reopened, Some(generation)));
+    }
+
+    #[test]
+    fn batch_rename_requires_the_exact_enabled_provider_result() {
+        let enabled = HashSet::from(["batch_rename".to_owned()]);
+        let installed =
+            search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let rows =
+            search_providers::search_routed(installed.plugins(), " ReNaMe ", Some(&enabled), None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "batch_rename");
+        let mut action = rows[0].1.clone();
+        assert!(provider_is_current(
+            " ReNaMe ",
+            &action,
+            Some(&enabled),
+            None
+        ));
+        assert!(!provider_is_current(
+            "rename extra",
+            &action,
+            Some(&enabled),
+            None
+        ));
+        assert!(!provider_is_current(
+            "rename",
+            &action,
+            Some(&HashSet::new()),
+            None
+        ));
+        let disabled = HashMap::from([("batch_rename".to_owned(), Vec::new())]);
+        assert!(!provider_is_current(
+            "rename",
+            &action,
+            Some(&enabled),
+            Some(&disabled)
+        ));
+        action.args = Some("untrusted".into());
+        assert!(!provider_is_current(
+            "rename",
+            &action,
+            Some(&enabled),
+            None
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_rename_replaces_scope_rejects_stale_scans_and_previews_without_writing() {
+        use super::{
+            EntryInclusion, ExplicitDirectoryRoot, ExtensionPolicy, PreviewReadiness, Projection,
+            RenameRule, RenameRuleSet, Review,
+        };
+        use multi_launcher::file_operations::{
+            RenameScanRequest, ScanCancellation, scan_rename_root,
+        };
+        use std::sync::Arc;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::create_dir(dir.join("Nested")).unwrap();
+        let files = ["alpha.txt", "beta.txt", "Nested/nested.txt"];
+        for file in files {
+            std::fs::write(dir.join(file), file).unwrap();
+        }
+        let root = ExplicitDirectoryRoot::new(dir.to_owned()).unwrap();
+        let scan = |recursive, generation| {
+            scan_rename_root(
+                RenameScanRequest::new(root.clone(), recursive, RenameScanGeneration(generation)),
+                &ScanCancellation::new(),
+            )
+        };
+        assert!(Review::accept(scan(false, 1), RenameScanGeneration(2)).is_err());
+        let rules = RenameRuleSet::new(
+            ExtensionPolicy::Preserve,
+            vec![RenameRule::Prefix("pre-".into())],
+        );
+        for (recursive, generation, count) in [(false, 2, 2), (true, 3, 3)] {
+            let mut review = Review::accept(
+                scan(recursive, generation),
+                RenameScanGeneration(generation),
+            )
+            .unwrap();
+            let initial = Projection::build(&review.snapshot, &review.files, &rules);
+            assert_eq!(
+                initial.preview.preview().readiness(),
+                PreviewReadiness::EmptySelection
+            );
+            assert_eq!(initial.filter("").len(), count);
+            assert_eq!(initial.filter("ALPHA").len(), 1);
+            assert_eq!(initial.filter("nested.txt").len(), usize::from(recursive));
+            let initial = Arc::new(initial);
+            review.projection = Some(initial.clone());
+            review.visible = Arc::new(initial.filter("alpha.txt"));
+            let rendered = review.visible.clone();
+            assert_eq!(review.visible_updates(&rendered, true).unwrap().len(), 1);
+            review.visible = Arc::new(initial.filter("beta.txt"));
+            assert!(review.visible_updates(&rendered, true).is_none());
+            assert!(review.visible_updates(&rendered, false).is_none());
+            review.visible = Arc::new(initial.filter("alpha.txt"));
+            assert!(review.visible_updates(&rendered, true).is_none());
+            review.visible = Arc::new(initial.filter(""));
+            let updates = review.visible_updates(&review.visible, true).unwrap();
+            review.update(&updates).unwrap();
+            let ready = Projection::build(&review.snapshot, &review.files, &rules);
+            assert_eq!(ready.preview.preview().readiness(), PreviewReadiness::Ready);
+            let actions = ready.preview.preview().plan().unwrap().actions();
+            assert_eq!(actions.len(), count);
+            for action in actions {
+                let name = action.source_path().file_name().unwrap().to_string_lossy();
+                assert_eq!(
+                    action.target_path(),
+                    action.source_path().with_file_name(format!("pre-{name}"))
+                );
+                assert!(!action.target_path().exists());
+            }
+            let entry = updates[0].0;
+            review
+                .update(&[(entry, None, Some(EntryInclusion::Excluded))])
+                .unwrap();
+            assert!(review.selected.contains(&entry));
+            assert_eq!(
+                review
+                    .snapshot
+                    .preview(&rules)
+                    .preview()
+                    .plan()
+                    .unwrap()
+                    .actions()
+                    .len(),
+                count - 1
+            );
+        }
+        for file in files {
+            assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), file);
+        }
+    }
+}

@@ -4055,3 +4055,7 @@ Attached GPUI Diff now stages each file or folder through a native owned picker.
 ## P2.02 File Lock fresh native geometry
 
 File Lock applies stock client size before native reveal and preserves saved placement. Focused tests and paired Windows verify 762 × 552 fresh dimensions, idle Dock state and saved bounds. Exact origin and clipboard stay open. [Validation](VALIDATION_LOG.md#p202-file-lock-fresh-native-geometry) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.06 Batch Renamer read-only Prefix preview
+
+First attached GPUI scan and preview parity increment. Exact opener, root picker, generation-checked scan, recursion, bulk selection and protected-extension Prefix preview use the shared engine. Three focused cases, source review and paired Windows cover the read-only path. Native transfer, other rules and guarded mutations remain part of G09. [Validation](VALIDATION_LOG.md#p206-batch-renamer-read-only-prefix-preview) · [Windowing](DAILY_DRIVER_WINDOWING.md)
