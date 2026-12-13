@@ -4459,6 +4459,7 @@ impl Render for NoteEditor {
             | batch_rename::KEY
             | search_replace::KEY
             | explorer_tabs::KEY
+            | todo_list::KEY
             | hotfolder::KEY
             | unused_note_assets::KEY
             | legacy_macros::KEY
@@ -6003,6 +6004,7 @@ impl RootWindow {
             | batch_rename::KEY
             | search_replace::KEY
             | explorer_tabs::KEY
+            | todo_list::KEY
             | hotfolder::KEY
             | unused_note_assets::KEY
             | legacy_macros::KEY

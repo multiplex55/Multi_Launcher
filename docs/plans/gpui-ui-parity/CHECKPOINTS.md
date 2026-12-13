@@ -4091,3 +4091,7 @@ The Luna Max implementer retained exact Day/Week results and occurrence ownershi
 ## P2.11 Hot Folder path wrapping
 
 Astra Medium corrected the clipped selected-directory suffix in the draft and saved rule. Windows verified the full long path at default and compact GPUI widths, and the stock comparison preserved the same directory. Both sanitized profiles kept the exact saved rule bytes and no execution receipt. [Validation](VALIDATION_LOG.md#p211-hot-folder-full-watched-directory) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.13 Standalone Todo Add
+
+The Astra Medium implementer integrated exact standalone `todo` through the shared checked Todo owner and retained stock Add, priority, Tags, filtering and Close reset. Independent Sol Low review identified a queued Add could outlive its pane focus. The implementer added request-scoped focus and activation revocation checked at the append boundary and kept committed completion independent of current focus. Native replay then caught the duplicate Label ID, fixed by the same worker. Two library and four corrected launcher cases, Windows paired authoring, and stock cold readback passed. Next shared integration is P2.14 OCR, retaining the documented native selector gate. [Validation](VALIDATION_LOG.md#p213-standalone-todo-checked-add) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

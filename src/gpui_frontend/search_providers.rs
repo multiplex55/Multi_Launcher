@@ -71,7 +71,9 @@ impl multi_launcher::plugin::Plugin for TodoViewBare {
     fn capabilities(&self) -> &[&str] { &["search"] }
     fn query_prefixes(&self) -> &[&str] { &["todo"] }
     fn search(&self, query: &str) -> Vec<Action> {
-        if query.trim().eq_ignore_ascii_case("todo view") {
+        if query.trim().eq_ignore_ascii_case("todo") {
+            vec![multi_launcher::plugins::todo::todo_dialog_action()]
+        } else if query.trim().eq_ignore_ascii_case("todo view") {
             vec![multi_launcher::plugins::todo::todo_view_action()]
         } else { Vec::new() }
     }

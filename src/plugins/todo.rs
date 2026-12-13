@@ -342,6 +342,16 @@ pub fn project_todo_list(todos: &[TodoEntry], filter: &str) -> Vec<Action> {
     }).collect()
 }
 
+/// The standalone Todos form can be projected without starting the legacy watcher.
+pub fn todo_dialog_action() -> Action {
+    Action {
+        label: "todo: edit todos".into(),
+        desc: "Todo".into(),
+        action: "todo:dialog".into(),
+        args: None,
+    }
+}
+
 /// The stock direct View action, shared with frontends that do not install the
 /// legacy Todo plugin (and therefore do not start its global watcher).
 pub fn todo_view_action() -> Action {
@@ -704,20 +714,10 @@ impl TodoPlugin {
     fn search_internal(&self, trimmed: &str) -> Vec<Action> {
         if let Some(rest) = crate::common::strip_prefix_ci(trimmed, "todo") {
             if rest.is_empty() {
-                return vec![Action {
-                    label: "todo: edit todos".into(),
-                    desc: "Todo".into(),
-                    action: "todo:dialog".into(),
-                    args: None,
-                }];
+                return vec![todo_dialog_action()];
             }
             if rest.trim().is_empty() {
-                let mut actions = vec![Action {
-                    label: "todo: edit todos".into(),
-                    desc: "Todo".into(),
-                    action: "todo:dialog".into(),
-                    args: None,
-                }];
+                let mut actions = vec![todo_dialog_action()];
                 actions.extend([
                     Action {
                         label: "todo edit".into(),
@@ -822,12 +822,7 @@ impl TodoPlugin {
 
         if trimmed.eq_ignore_ascii_case("todo add") {
             return vec![
-                Action {
-                    label: "todo: edit todos".into(),
-                    desc: "Todo".into(),
-                    action: "todo:dialog".into(),
-                    args: None,
-                },
+                todo_dialog_action(),
                 usage_action(TODO_ADD_USAGE, "todo add "),
             ];
         }

@@ -1655,6 +1655,9 @@ impl RootWindow {
                     .update(cx, |root, cx| {
                         root.note_editors.refresh_backlinks(cx);
                         root.note_editors.refresh_preview_todos(&root.todo_owner, cx);
+                        if let Some(view) = &root.todo_list_view {
+                            view.update(cx, |_, cx| cx.notify());
+                        }
                         if let Some(view) = &root.todo_view {
                             view.update(cx, |_, cx| cx.notify());
                         }

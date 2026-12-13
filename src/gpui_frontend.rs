@@ -33,6 +33,7 @@ mod search_replace;
 #[cfg(windows)]
 mod file_operations_center;
 mod explorer_tabs;
+mod todo_list;
 mod hotfolder;
 mod duplicate_finder;
 #[cfg(windows)]
@@ -2832,6 +2833,7 @@ struct RootWindow {
     #[cfg(windows)]
     file_operations_center_view: Option<Entity<file_operations_center::FileOperationsCenterView>>,
     explorer_tabs_view: Option<Entity<explorer_tabs::ExplorerTabsView>>,
+    todo_list_view: Option<Entity<todo_list::TodoListView>>,
     hotfolder_view: Option<Entity<hotfolder::HotFolderView>>,
     unused_note_assets: Option<Entity<unused_note_assets::UnusedAssets>>,
     diff_sequence: u64,
@@ -3860,6 +3862,7 @@ fn intercept_root_pane_escape(
     let search_replace = context_stack_has_primary(&event.context_stack, "SearchReplacePane");
     let file_operations_center = context_stack_has_primary(&event.context_stack, "FileOperationsCenterPane");
     let explorer_tabs = context_stack_has_primary(&event.context_stack, "ExplorerTabsPane");
+    let todo_list = context_stack_has_primary(&event.context_stack, "TodoListPane");
     let hotfolder = context_stack_has_primary(&event.context_stack, "HotFolderPane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
     let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane")
@@ -3873,7 +3876,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !todo_list && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4037,6 +4040,9 @@ fn intercept_root_pane_escape(
     if explorer_tabs {
         return root.update(cx, |root, cx| root.handle_explorer_tabs_escape(window, cx, receipt.held));
     }
+    if todo_list {
+        return root.update(cx, |root, cx| root.handle_todo_list_escape(window, cx, receipt.held));
+    }
     if hotfolder {
         return root.update(cx, |root, cx| root.handle_hotfolder_escape(window, cx, receipt.held));
     }
@@ -4107,6 +4113,7 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "SearchReplacePane")
         && !context_stack_has_primary(context_stack, "FileOperationsCenterPane")
         && !context_stack_has_primary(context_stack, "ExplorerTabsPane")
+        && !context_stack_has_primary(context_stack, "TodoListPane")
         && !context_stack_has_primary(context_stack, "HotFolderPane")
         && !context_stack_has_primary(context_stack, "ZipExtractorPane")
         && !context_stack_has_primary(context_stack, "QuickNotesPane")
@@ -6184,6 +6191,10 @@ impl RootWindow {
                     let view = view.read(cx);
                     view.open && view.mount == mount
                 }),
+                todo_list::KEY => self.todo_list_view.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    view.open && view.mount == mount
+                }),
                 hotfolder::KEY => self.hotfolder_view.as_ref().is_some_and(|view| {
                     let view = view.read(cx);
                     view.open && view.mount == mount
@@ -6605,6 +6616,7 @@ impl RootWindow {
                 #[cfg(windows)]
                 file_operations_center::KEY => { if let Some(view) = &self.file_operations_center_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 explorer_tabs::KEY => { if let Some(view) = &self.explorer_tabs_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+                todo_list::KEY => { if let Some(view) = &self.todo_list_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 hotfolder::KEY => { if let Some(view) = &self.hotfolder_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => {
@@ -6657,6 +6669,7 @@ impl RootWindow {
                 | batch_rename::KEY
                 | search_replace::KEY
                 | explorer_tabs::KEY
+                | todo_list::KEY
                 | hotfolder::KEY
                 | unused_note_assets::KEY
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
@@ -6897,6 +6910,7 @@ impl RootWindow {
             #[cfg(windows)]
             file_operations_center::KEY => { if let Some(view) = &self.file_operations_center_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             explorer_tabs::KEY => { if let Some(view) = &self.explorer_tabs_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+            todo_list::KEY => { if let Some(view) = &self.todo_list_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             hotfolder::KEY => { if let Some(view) = &self.hotfolder_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
@@ -7266,6 +7280,14 @@ impl RootWindow {
                     });
                 }
             }
+            todo_list::KEY => {
+                if let Some(view) = &self.todo_list_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.focus(window, cx),
+                        floating_workspace::PointerKind::Resize => view.resize_focus.focus(window, cx),
+                    });
+                }
+            }
             hotfolder::KEY => {
                 if let Some(view) = &self.hotfolder_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -7611,6 +7633,11 @@ impl RootWindow {
                 explorer_tabs::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, explorer_tabs::DEFAULT_SIZE),
             )),
+            todo_list::KEY => Some((
+                todo_list::MIN_SIZE,
+                todo_list::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, todo_list::DEFAULT_SIZE),
+            )),
             hotfolder::KEY => Some((
                 hotfolder::MIN_SIZE,
                 hotfolder::MAX_SIZE,
@@ -7791,6 +7818,7 @@ impl RootWindow {
             #[cfg(windows)]
             file_operations_center::KEY => self.file_operations_center_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             explorer_tabs::KEY => self.explorer_tabs_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            todo_list::KEY => self.todo_list_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             hotfolder::KEY => self.hotfolder_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             unused_note_assets::KEY => self.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => self
@@ -7986,6 +8014,7 @@ impl RootWindow {
             | batch_rename::KEY
             | search_replace::KEY
             | explorer_tabs::KEY
+            | todo_list::KEY
             | hotfolder::KEY
             | unused_note_assets::KEY
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
@@ -8236,6 +8265,11 @@ impl RootWindow {
             }
             Some(explorer_tabs::KEY) => {
                 if let Some(view) = &self.explorer_tabs_view {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }
+            Some(todo_list::KEY) => {
+                if let Some(view) = &self.todo_list_view {
                     view.update(cx, |view, cx| view.focus(window, cx));
                 }
             }
@@ -8992,6 +9026,9 @@ impl RootWindow {
             return Err(blocker.to_owned());
         }
         if let Some(blocker) = self.explorer_tabs_view.as_ref().and_then(|view| view.read(cx).restart_blocker(cx)) {
+            return Err(blocker.to_owned());
+        }
+        if let Some(blocker) = self.todo_list_view.as_ref().and_then(|view| view.read(cx).restart_blocker(cx)) {
             return Err(blocker.to_owned());
         }
         if let Some(blocker) = self.hotfolder_view.as_ref().and_then(|view| view.read(cx).restart_blocker(cx)) {
@@ -10393,6 +10430,7 @@ impl RootWindow {
             || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.todo_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.todo_quick_add.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.todo_list_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.zip_extractor_owns_focus(window, cx)
             || self.downloads_triage_owns_focus(window, cx)
@@ -12757,7 +12795,11 @@ impl RootWindow {
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "todo") {
             if todo_view::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
-                self.open_todo_view(window, cx);
+                match parse_action(&result.action) {
+                    Ok(Command::Todo(multi_launcher::commands::TodoCommand::Dialog)) => self.open_todo_list_view(window, cx),
+                    Ok(Command::Todo(multi_launcher::commands::TodoCommand::View)) => self.open_todo_view(window, cx),
+                    _ => {}
+                }
             }
             return;
         }
@@ -16943,6 +16985,7 @@ impl Render for RootWindow {
         #[cfg(not(windows))]
         let floating_file_operations_center_frame: Option<AnyElement> = None;
         let mut floating_explorer_tabs_frame = explorer_tabs::render_frame(self, cx, metrics, palette);
+        let mut floating_todo_list_frame = todo_list::render_frame(self, cx, metrics, palette);
         let mut floating_hotfolder_frame = hotfolder::render_frame(self, cx, metrics, palette);
         let mut floating_unused_assets_frame = unused_note_assets::render_frame(self, cx, metrics, palette);
         let floating_gesture_settings_frame =
@@ -17188,6 +17231,7 @@ impl Render for RootWindow {
                     || root.handle_batch_rename_escape(window, cx, event.is_held)
                     || root.handle_search_replace_escape(window, cx, event.is_held)
                     || root.handle_explorer_tabs_escape(window, cx, event.is_held)
+                    || root.handle_todo_list_escape(window, cx, event.is_held)
                     || root.handle_hotfolder_escape(window, cx, event.is_held)
                 {
                     window.prevent_default();
@@ -17438,6 +17482,7 @@ impl Render for RootWindow {
             || floating_search_replace_frame.is_some()
             || floating_file_operations_center_frame.is_some()
             || floating_explorer_tabs_frame.is_some()
+            || floating_todo_list_frame.is_some()
             || floating_hotfolder_frame.is_some()
             || floating_unused_assets_frame.is_some()
             || floating_gesture_settings_frame.is_some()
@@ -17728,6 +17773,8 @@ impl Render for RootWindow {
             } else if key == search_replace::KEY && let Some(frame) = floating_search_replace_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == explorer_tabs::KEY && let Some(frame) = floating_explorer_tabs_frame.take() {
+                workspace = workspace.child(frame);
+            } else if key == todo_list::KEY && let Some(frame) = floating_todo_list_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == hotfolder::KEY && let Some(frame) = floating_hotfolder_frame.take() {
                 workspace = workspace.child(frame);
@@ -20583,6 +20630,7 @@ pub(crate) fn run_foundation_window(
                 #[cfg(windows)]
                 file_operations_center_view: None,
                 explorer_tabs_view: None,
+                todo_list_view: None,
                 hotfolder_view: None,
                 unused_note_assets: None,
                 diff_sequence: 0,

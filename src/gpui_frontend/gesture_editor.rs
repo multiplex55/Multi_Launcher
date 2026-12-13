@@ -1719,6 +1719,7 @@ fn floating_owner_has_focus(
         #[cfg(windows)]
         file_operations_center::KEY => root.file_operations_center_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         explorer_tabs::KEY => root.explorer_tabs_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
+        todo_list::KEY => root.todo_list_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         hotfolder::KEY => root.hotfolder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         unused_note_assets::KEY => root.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         #[cfg(windows)]
