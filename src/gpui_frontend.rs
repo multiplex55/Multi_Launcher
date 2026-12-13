@@ -88,6 +88,7 @@ mod xml_utility;
 mod regex_tester;
 mod screenshot_editor;
 mod qr_generator;
+mod table_utility;
 mod image_crop;
 mod ocr_results;
 mod ocr_selection;
@@ -2034,6 +2035,8 @@ fn provider_action_is_publishable(
         pinboard_list::current_provider(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "notification_inbox" {
         notification_inbox::current_provider(query, action, enabled_plugins, enabled_capabilities)
+    } else if matches!(provider, "table_utility" | "csv") {
+        table_utility::current_profile(provider, query, action, enabled_plugins, enabled_capabilities).is_some()
     } else if matches!(provider, "text_case" | "emoji" | "asciiart" | "lorem") {
         text_emoji_search::is_current(
             provider,
@@ -2891,6 +2894,8 @@ struct RootWindow {
     xml_view: Option<Entity<xml_utility::XmlWorkspace>>,
     regex_view: Option<Entity<regex_tester::RegexWorkspace>>,
     qr_generator_view: Option<Entity<qr_generator::QrGeneratorView>>,
+    table_utility_view: Option<Entity<table_utility::TableUtilityView>>,
+    table_resources: multi_launcher::settings::TableUtilityResourcePreferences,
     screenshot_editors: HashMap<u64, Entity<screenshot_editor::ScreenshotEditor>>,
     image_crop: Option<image_crop::ImageCrop>,
     image_crop_sequence: u64,
@@ -4111,6 +4116,7 @@ fn intercept_root_pane_escape(
     let todo_list = context_stack_has_primary(&event.context_stack, "TodoListPane");
     let pinboard_list = context_stack_has_primary(&event.context_stack, "ScreenshotPinsPane");
     let notification_inbox = context_stack_has_primary(&event.context_stack, "NotificationInboxPane");
+    let table = context_stack_has_primary(&event.context_stack, "TableUtilityPane");
     let hotfolder = context_stack_has_primary(&event.context_stack, "HotFolderPane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
     let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane")
@@ -4124,7 +4130,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4300,6 +4306,9 @@ fn intercept_root_pane_escape(
             pinboard_list::handle_escape(root, &view, window, cx, receipt.held)
         }));
         return handled;
+    }
+    if table {
+        return root.update(cx, |root, cx| root.handle_table_escape(window, cx, receipt.held));
     }
     if notification_inbox {
         let view = state.notification_inbox_view.clone();
@@ -6394,6 +6403,8 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::HashGenerator => false,
                 qr_generator::FLOATING_KEY => self.qr_generator_view.as_ref()
                     .is_some_and(|view| view.read(cx).is_current(mount)),
+                table_utility::FLOATING_KEY => self.table_utility_view.as_ref()
+                    .is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
                     self.note_image_viewer_session(id).is_some_and(|session| session.attached_mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NotePrint(id) =>
@@ -6748,6 +6759,7 @@ impl RootWindow {
         }
         if self.floating_workspace.raise(key) {
             match key {
+                table_utility::FLOATING_KEY => self.focus_table_utility(window, cx),
                 qr_generator::FLOATING_KEY => {
                     if let Some(view) = &self.qr_generator_view {
                         view.update(cx, |view, cx| view.focus(mount, window, cx));
@@ -6985,6 +6997,7 @@ impl RootWindow {
         if (!matches!(
             key,
             qr_generator::FLOATING_KEY
+                | table_utility::FLOATING_KEY
                 | floating_workspace::FloatingWindowKey::ClipboardModify(_)
                 | floating_workspace::FloatingWindowKey::Snippets(_)
                 | floating_workspace::FloatingWindowKey::QuickNotes(_)
@@ -7042,6 +7055,7 @@ impl RootWindow {
             return;
         }
         match key {
+            table_utility::FLOATING_KEY => self.focus_table_utility(window, cx),
             qr_generator::FLOATING_KEY => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| {
@@ -7701,6 +7715,14 @@ impl RootWindow {
                 }
             }
             floating_workspace::FloatingWindowKey::TimerFinished => {}
+            table_utility::FLOATING_KEY => {
+                if let Some(view) = &self.table_utility_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.focus_source(window, cx),
+                        floating_workspace::PointerKind::Resize => view.resize_focus.focus(window, cx),
+                    });
+                }
+            }
             qr_generator::FLOATING_KEY => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -8079,6 +8101,11 @@ impl RootWindow {
                 note_image_viewer::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, note_image_viewer::DEFAULT_SIZE),
             )),
+            table_utility::FLOATING_KEY => Some((
+                table_utility::MIN_SIZE,
+                table_utility::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, table_utility::DEFAULT_SIZE),
+            )),
             qr_generator::FLOATING_KEY => Some((
                 qr_generator::MIN_SIZE,
                 qr_generator::MAX_SIZE,
@@ -8230,6 +8257,8 @@ impl RootWindow {
                 .is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::TimerFinished => false,
             qr_generator::FLOATING_KEY => self.qr_generator_view.as_ref()
+                .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            table_utility::FLOATING_KEY => self.table_utility_view.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
@@ -8442,6 +8471,7 @@ impl RootWindow {
             | regex_tester::floating::KEY
             | floating_workspace::FloatingWindowKey::ScreenshotEditor(_)
             | qr_generator::FLOATING_KEY
+            | table_utility::FLOATING_KEY
             | image_crop::KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
@@ -8476,6 +8506,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_content(window, cx));
                 }
             }
+            Some(table_utility::FLOATING_KEY) => self.focus_table_utility(window, cx),
             Some(qr_generator::FLOATING_KEY) => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| view.focus(view.mount, window, cx));
@@ -10408,6 +10439,7 @@ impl RootWindow {
         self.drain_zip_extractor_geometry(cx, true);
         self.drain_file_preview_geometry(cx, true);
         if let Some(view) = self.file_search.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
+        if let Some(view) = self.table_utility_view.take() { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = self.mkmacro.clone() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.folder_size_view.clone() { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = self.file_lock_view.clone() { view.update(cx, |view, _| view.shutdown()); }
@@ -13379,6 +13411,15 @@ impl RootWindow {
             return;
         }
         let search_command_epoch = self.claim_search_command_epoch();
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if matches!(name.as_str(), "table_utility" | "csv")) {
+            if let Some(profile) = table_utility::current_activation(
+                origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            ) && let Err(error) = self.open_table_utility(profile, window, cx) {
+                self.launcher_search_error = Some(error);
+                cx.notify();
+            }
+            return;
+        }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "browser_tabs") {
             self.start_browser_tab(generation, index, query, result.action, source, origin, window, cx);
             return;
@@ -16935,6 +16976,7 @@ impl RootWindow {
         self.paste_playback.retire(&self.invocation);
         if let Some(view) = &self.paste_sequences { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = &self.file_search { view.update(cx, |view, cx| view.shutdown(cx)); }
+        if let Some(view) = self.table_utility_view.take() { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = &self.mkmacro { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = &self.regex_view { view.update(cx, |view, _| view.shutdown()); }
         self.window_search.retire();
@@ -18651,6 +18693,7 @@ impl Render for RootWindow {
         }
         workspace = workspace.child(root_scroll);
         let mut floating_qr_frame = floating_qr_frame;
+        let mut floating_table_frame = table_utility::render_current_frame(self, cx, metrics, palette);
         let mut floating_hash_frame = floating_hash_frame;
         let mut floating_quick_notes_frame = floating_quick_notes_frame;
         let mut floating_multi_manager_frame = floating_multi_manager_frame;
@@ -18710,7 +18753,11 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
                 continue;
             }
-            if key == qr_generator::FLOATING_KEY
+            if key == table_utility::FLOATING_KEY
+                && let Some(frame) = floating_table_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == qr_generator::FLOATING_KEY
                 && let Some(frame) = floating_qr_frame.take()
             {
                 workspace = workspace.child(frame);
@@ -21085,6 +21132,7 @@ pub(crate) fn run_foundation_window(
     settings_save_workers: SettingsSaveWorkerRegistry,
 ) -> Result<Option<RestartPlan>, String> {
     let screenshot_history_limit_for_root = startup_settings.history_limit;
+    let table_resources = startup_settings.table_utility_resources;
     let screenshot_editor_enabled_for_root = startup_settings.screenshot_use_editor;
     let screenshot_output_dir_for_root = startup_settings
         .screenshot_dir
@@ -21684,6 +21732,8 @@ pub(crate) fn run_foundation_window(
                 xml_view: None,
                 regex_view: None,
                 qr_generator_view: None,
+                table_utility_view: None,
+                table_resources,
                 screenshot_editors: HashMap::new(),
                 image_crop: None,
                 image_crop_sequence: 0,
@@ -24588,6 +24638,61 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn table_and_csv_stock_search_publish_and_dispatch_only_the_current_profile() {
+        use super::{
+            ActivationSource, LauncherResultActivationOrigin as Origin, LauncherResultOrigin,
+            LauncherSearchResults, ResolvedQueryResultsLayout, provider_action_is_publishable,
+            search_providers, table_utility,
+        };
+        use multi_launcher::table_utility::TableUtilityProfile;
+        use std::collections::{HashMap, HashSet};
+
+        let enabled = HashSet::from(["table_utility".to_owned(), "csv".to_owned()]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        for (query, provider, other, profile) in [
+            ("table", "table_utility", "csv", TableUtilityProfile::Table),
+            ("csv", "csv", "table_utility", TableUtilityProfile::Csv),
+        ] {
+            let rows = search_providers::search_routed(
+                catalog.providers.plugins(), query, Some(&enabled), None,
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, provider);
+            let action = &rows[0].1;
+            let denied = HashMap::from([(provider.to_owned(), Vec::new())]);
+            let publish = |name: &str, query: &str, action: &multi_launcher::actions::Action,
+                           plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>| {
+                provider_action_is_publishable(&catalog.providers, name, query, action, plugins, caps)
+            };
+            assert!(publish(provider, query, action, Some(&enabled), None));
+            assert!(!publish(other, query, action, Some(&enabled), None));
+            assert!(!publish("history", query, action, Some(&enabled), None));
+            assert!(!publish(provider, "table extra", action, Some(&enabled), None));
+            assert!(!publish(provider, query, action, Some(&HashSet::new()), None));
+            assert!(!publish(provider, query, action, Some(&enabled), Some(&denied)));
+            assert!(!super::is_supported_launcher_search_action(action));
+            let mut forged = action.clone();
+            forged.label.push('!');
+            assert!(!publish(provider, query, &forged, Some(&enabled), None));
+            let composed = catalog.compose(query, rows, false);
+            assert_eq!(composed.len(), 1);
+            assert_eq!(composed[0].origin, LauncherResultOrigin::Provider(provider.into()));
+            let mut results = LauncherSearchResults::default();
+            results.replace(query.to_owned(), composed, ResolvedQueryResultsLayout::default(), 0);
+            assert!(results.resolve_result(results.generation.wrapping_add(1), 0, query).is_none());
+            let mut result = results.resolve_result(results.generation, 0, query).unwrap();
+            let activate = |origin, source, result: &super::LauncherSearchResult| {
+                table_utility::current_activation(origin, source, query, result, Some(&enabled), None)
+            };
+            assert_eq!(activate(Origin::DeferredSearchEnter, ActivationSource::Enter, &result), Some(profile));
+            assert_eq!(activate(Origin::ResultWidget, ActivationSource::Click, &result), Some(profile));
+            assert_eq!(activate(Origin::DeferredGesture, ActivationSource::Gesture, &result), None);
+            result.origin = LauncherResultOrigin::CachedCommand;
+            assert_eq!(activate(Origin::ResultWidget, ActivationSource::Click, &result), None);
+        }
     }
 
     #[test]

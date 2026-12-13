@@ -7,3 +7,20 @@ December 13, 2026, explicit egui on stable launcher SHA-256 `D11B593F0DDD36ECDFB
 Bare `csv` opened the strict CSV Viewer with comma delimiter and Has Header on. Typing `name,value`, `Alpha,2`, and `Beta,5` into the source left the output empty until Parse / Refresh. Parsing yielded two rows across two columns. Literal filter `Beta` left one visible, selected row across two columns. [Empty](egui/p3-table-egui-csv-empty.jpg) · [Parsed](egui/p3-table-egui-csv-parsed.jpg) · [Filtered](egui/p3-table-egui-csv-filtered.jpg)
 
 Title Close followed by bare `table` opened Table Utility with the same source, accepted data and filter. Its new options were Auto delimiter, Has Header off and Lenient row widths, and the status identified the previous CSV parse. Clearing the filter and parsing `name,value,flag`, `Alpha,2,yes`, and `Beta,5` yielded three rows and three columns, with one parse diagnostic for the shorter row. No file or clipboard action was invoked. [Retained data](egui/p3-table-egui-table-open.jpg) · [Lenient result](egui/p3-table-egui-table-lenient.jpg)
+
+## Paired Windows typed workflow
+
+December 13, 2026, stable launcher SHA-256 `106488BE04E5308E0B41819850E9B2ED8CA719C874A9FDCD19325F0E9C891782` from `0c758c0c` and the Table/CSV changes committed with this record. Both frontends used identical starting settings, the dark 1516 × 937 launcher, and the same Computer Use application and clean shortcut configuration above.
+
+Both frontends kept the CSV source unparsed until Parse / Refresh. Both CSV views loaded the same two rows and columns, sorted the value column descending, and filtered to Beta. Toggling the visible row moved between zero and one selected row across two columns. Title Close preserved the held source, filter and last accepted table for the subsequent Table Utility route. GPUI title Close and Escape restored Search focus.
+
+Both Table profiles accepted the uneven fixture as three rows by three columns and showed the same diagnostic for the padded third record. GPUI column selection reduced the output to three rows by two columns. The attached GPUI view follows stock window size and section order. Initial placement, checkbox styling, spoken status, compact/move/resize replay, file and clipboard controls, JSON output and native hosting remain open.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| CSV descending sort | [Capture](egui/p3-table-egui-paired-csv-sorted.jpg) | [Capture](gpui/p3-table-gpui-paired-csv-sorted.jpg) |
+| Beta filter | [Capture](egui/p3-table-egui-paired-csv-filtered.jpg) | [Capture](gpui/p3-table-gpui-paired-csv-filtered.jpg) |
+| Table with retained CSV result | [Capture](egui/p3-table-egui-paired-table-open.jpg) | [Capture](gpui/p3-table-gpui-paired-table-open.jpg) |
+| Uneven-row diagnostic | [Capture](egui/p3-table-egui-paired-table-diagnostic.jpg) | [Capture](gpui/p3-table-gpui-paired-table-diagnostic.jpg) |
+
+[Typed draft before Parse](gpui/p3-table-gpui-paired-csv-unparsed.jpg) · [Deselected row](gpui/p3-table-gpui-paired-csv-deselected.jpg) · [Deselected column](gpui/p3-table-gpui-paired-table-columns.jpg)

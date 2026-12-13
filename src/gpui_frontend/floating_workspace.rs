@@ -18,6 +18,7 @@ const POINTER_DRAG_THRESHOLD: f32 = 2.0;
 pub(super) enum FloatingWindowKey {
     HashGenerator,
     QrGenerator,
+    TableUtility,
     QuickNotes(QuickNotesWindowId),
     NoteEditor(NoteEditorWindowId),
     NoteImageViewer(super::gpui::EntityId),
@@ -222,6 +223,7 @@ impl FloatingWorkspace {
         matches!(
             key,
             FloatingWindowKey::QrGenerator
+                | FloatingWindowKey::TableUtility
                 | FloatingWindowKey::NoteEditor(_)
                 | FloatingWindowKey::QuickNotes(_)
                 | FloatingWindowKey::MultiManager
