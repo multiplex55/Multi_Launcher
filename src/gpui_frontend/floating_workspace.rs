@@ -49,6 +49,7 @@ pub(super) enum FloatingWindowKey {
     DiagramStudio,
     ScreenshotEditor(u64),
     PinboardList,
+    NotificationInbox,
     ImageCrop,
     OcrResults,
     PasteSequences,
@@ -1735,6 +1736,31 @@ mod tests {
         assert!(!workspace.begin_capture(stale, 20.0, 22.0, geometry));
         assert!(workspace.is_mounted(alias, mount(1)));
         assert_eq!(workspace.mounted_order(), [alias, create]);
+    }
+
+    #[test]
+    fn inbox_mount_retires_only_its_own_capture_and_restores_timer_focus() {
+        let mut workspace = FloatingWorkspace::default();
+        let timer = FloatingWindowKey::Timer;
+        let inbox = FloatingWindowKey::NotificationInbox;
+        workspace.mount(timer, mount(1));
+        workspace.mount(inbox, mount(2));
+        let resize = workspace.reserve_capture(inbox, mount(2), PointerKind::Resize).unwrap();
+        let geometry = workspace.fitted_rect(
+            inbox,
+            super::super::notification_inbox::DEFAULT_SIZE,
+            AppliedWindowSize { width: 1100., height: 800. },
+        ).unwrap();
+        assert!(workspace.begin_capture(resize, geometry.fitted.x, geometry.fitted.y, geometry));
+        assert!(workspace.capture_is_current(resize));
+        assert_eq!(workspace.mounted_order(), [timer, inbox]);
+        workspace.unmount(inbox);
+        assert_eq!(workspace.focused_window(), Some(timer));
+        assert!(workspace.is_mounted(timer, mount(1)));
+        workspace.mount(inbox, mount(3));
+        assert!(!workspace.capture_is_current(resize));
+        assert!(!workspace.is_mounted(inbox, mount(2)));
+        assert!(workspace.is_mounted(inbox, mount(3)));
     }
 
     #[test]

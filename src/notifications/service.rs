@@ -206,6 +206,13 @@ impl InboxService {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+    pub(crate) fn try_snapshot(&self) -> Option<Arc<InboxServiceSnapshot>> {
+        match self.shared.snapshot.try_read() {
+            Ok(snapshot) => Some(snapshot.clone()),
+            Err(TryLockError::Poisoned(error)) => Some(error.into_inner().clone()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
     pub(crate) fn submit(&self, command: InboxCommand) -> Result<u64, SubmitError> {
         if self.shared.stopped.load(Ordering::Acquire) {
             return Err(SubmitError::Closed);

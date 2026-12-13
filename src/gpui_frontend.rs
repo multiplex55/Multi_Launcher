@@ -101,6 +101,7 @@ mod screen_draw_toolbar;
 mod pinboard_capture;
 mod pinboard_host;
 mod pinboard_list;
+mod notification_inbox;
 mod snippets;
 mod snippet_fill;
 mod clipboard_modify_view;
@@ -2009,6 +2010,8 @@ fn provider_action_is_publishable(
 ) -> bool {
     if provider == "pinboard" {
         pinboard_list::current_provider(query, action, enabled_plugins, enabled_capabilities)
+    } else if provider == "notification_inbox" {
+        notification_inbox::current_provider(query, action, enabled_plugins, enabled_capabilities)
     } else if matches!(provider, "text_case" | "emoji" | "asciiart" | "lorem") {
         text_emoji_search::is_current(
             provider,
@@ -2853,6 +2856,7 @@ struct RootWindow {
     pinboard: Entity<multi_launcher::pinboard::Pinboard>,
     pinboard_host: pinboard_host::Host,
     pinboard_list_view: Option<Entity<pinboard_list::PinboardListView>>,
+    notification_inbox_view: Option<Entity<notification_inbox::InboxView>>,
     json_view: Option<Entity<json_utility::JsonWorkspace>>,
     xml_view: Option<Entity<xml_utility::XmlWorkspace>>,
     regex_view: Option<Entity<regex_tester::RegexWorkspace>>,
@@ -4052,6 +4056,7 @@ fn intercept_root_pane_escape(
     let ocr_results = context_stack_has_primary(&event.context_stack, "OcrResultPane");
     let todo_list = context_stack_has_primary(&event.context_stack, "TodoListPane");
     let pinboard_list = context_stack_has_primary(&event.context_stack, "ScreenshotPinsPane");
+    let notification_inbox = context_stack_has_primary(&event.context_stack, "NotificationInboxPane");
     let hotfolder = context_stack_has_primary(&event.context_stack, "HotFolderPane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
     let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane")
@@ -4065,7 +4070,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4242,6 +4247,13 @@ fn intercept_root_pane_escape(
         }));
         return handled;
     }
+    if notification_inbox {
+        let view = state.notification_inbox_view.clone();
+        let handled = view.is_some_and(|view| root.update(cx, |root, cx| {
+            notification_inbox::handle_escape(root, &view, window, cx, receipt.held)
+        }));
+        return handled;
+    }
     if hotfolder {
         return root.update(cx, |root, cx| root.handle_hotfolder_escape(window, cx, receipt.held));
     }
@@ -4315,6 +4327,7 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "OcrResultPane")
         && !context_stack_has_primary(context_stack, "TodoListPane")
         && !context_stack_has_primary(context_stack, "ScreenshotPinsPane")
+        && !context_stack_has_primary(context_stack, "NotificationInboxPane")
         && !context_stack_has_primary(context_stack, "HotFolderPane")
         && !context_stack_has_primary(context_stack, "ZipExtractorPane")
         && !context_stack_has_primary(context_stack, "QuickNotesPane")
@@ -6443,6 +6456,10 @@ impl RootWindow {
                     .pinboard_list_view
                     .as_ref()
                     .is_some_and(|view| view.read(cx).is_current(mount)),
+                notification_inbox::KEY => self
+                    .notification_inbox_view
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).is_current(mount)),
                 todo_list::KEY => self.todo_list_view.as_ref().is_some_and(|view| {
                     let view = view.read(cx);
                     view.open && view.mount == mount
@@ -6871,6 +6888,7 @@ impl RootWindow {
                 ocr_results::KEY => self.ocr_results.focus(floating_workspace::PointerKind::Move, window, cx),
                 todo_list::KEY => { if let Some(view) = &self.todo_list_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 pinboard_list::KEY => { if let Some(view) = &self.pinboard_list_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+                notification_inbox::KEY => { if let Some(view) = &self.notification_inbox_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 hotfolder::KEY => { if let Some(view) = &self.hotfolder_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => {
@@ -6926,6 +6944,7 @@ impl RootWindow {
                 | ocr_results::KEY
                 | todo_list::KEY
                 | pinboard_list::KEY
+                | notification_inbox::KEY
                 | hotfolder::KEY
                 | unused_note_assets::KEY
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
@@ -7169,6 +7188,7 @@ impl RootWindow {
             ocr_results::KEY => self.ocr_results.focus(floating_workspace::PointerKind::Move, window, cx),
             todo_list::KEY => { if let Some(view) = &self.todo_list_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             pinboard_list::KEY => { if let Some(view) = &self.pinboard_list_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+            notification_inbox::KEY => { if let Some(view) = &self.notification_inbox_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             hotfolder::KEY => { if let Some(view) = &self.hotfolder_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
@@ -7555,6 +7575,14 @@ impl RootWindow {
                     });
                 }
             }
+            notification_inbox::KEY => {
+                if let Some(view) = &self.notification_inbox_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.focus(window, cx),
+                        floating_workspace::PointerKind::Resize => view.resize_focus.focus(window, cx),
+                    });
+                }
+            }
             hotfolder::KEY => {
                 if let Some(view) = &self.hotfolder_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -7916,6 +7944,12 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, pinboard_list::DEFAULT_SIZE),
             )),
+            notification_inbox::KEY => Some((
+                notification_inbox::MIN_SIZE,
+                notification_inbox::MAX_SIZE,
+                self.floating_workspace
+                    .preferred_size(key, notification_inbox::DEFAULT_SIZE),
+            )),
             hotfolder::KEY => Some((
                 hotfolder::MIN_SIZE,
                 hotfolder::MAX_SIZE,
@@ -8099,6 +8133,7 @@ impl RootWindow {
             ocr_results::KEY => self.ocr_results.resize_focused(window),
             todo_list::KEY => self.todo_list_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             pinboard_list::KEY => self.pinboard_list_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            notification_inbox::KEY => self.notification_inbox_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             hotfolder::KEY => self.hotfolder_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             unused_note_assets::KEY => self.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => self
@@ -8297,6 +8332,7 @@ impl RootWindow {
             | ocr_results::KEY
             | todo_list::KEY
             | pinboard_list::KEY
+            | notification_inbox::KEY
             | hotfolder::KEY
             | unused_note_assets::KEY
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
@@ -8558,6 +8594,11 @@ impl RootWindow {
             }
             Some(pinboard_list::KEY) => {
                 if let Some(view) = &self.pinboard_list_view {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }
+            Some(notification_inbox::KEY) => {
+                if let Some(view) = &self.notification_inbox_view {
                     view.update(cx, |view, cx| view.focus(window, cx));
                 }
             }
@@ -10733,6 +10774,7 @@ impl RootWindow {
             || self.ocr_results.owns_focus(window, cx)
             || self.todo_list_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.pinboard_list_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.notification_inbox_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.zip_extractor_owns_focus(window, cx)
             || self.downloads_triage_owns_focus(window, cx)
@@ -12848,6 +12890,15 @@ impl RootWindow {
             return;
         }
         let search_command_epoch = self.claim_search_command_epoch();
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "notification_inbox") {
+            if notification_inbox::current_activation(
+                origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            ) && let Err(error) = self.open_notification_inbox(window, cx) {
+                self.launcher_search_error = Some(error);
+                cx.notify();
+            }
+            return;
+        }
         if let LauncherResultOrigin::StopwatchSearch(entry) = &result.origin {
             self.start_stopwatch_search_action(
                 entry.clone(),
@@ -17435,6 +17486,9 @@ impl Render for RootWindow {
         let mut floating_pinboard_list_frame = self.pinboard_list_view.as_ref().and_then(|view| {
             pinboard_list::render_frame(view, cx, metrics, palette)
         });
+        let mut floating_notification_inbox_frame = self.notification_inbox_view.as_ref().and_then(|view| {
+            notification_inbox::render_frame(view, cx, metrics, palette)
+        });
         let mut floating_hotfolder_frame = hotfolder::render_frame(self, cx, metrics, palette);
         let mut floating_unused_assets_frame = unused_note_assets::render_frame(self, cx, metrics, palette);
         let floating_gesture_settings_frame =
@@ -17684,6 +17738,9 @@ impl Render for RootWindow {
                     || root.handle_todo_list_escape(window, cx, event.is_held)
                     || root.pinboard_list_view.clone().is_some_and(|view| {
                         pinboard_list::handle_escape(root, &view, window, cx, event.is_held)
+                    })
+                    || root.notification_inbox_view.clone().is_some_and(|view| {
+                        notification_inbox::handle_escape(root, &view, window, cx, event.is_held)
                     })
                     || root.handle_hotfolder_escape(window, cx, event.is_held)
                 {
@@ -17947,6 +18004,7 @@ impl Render for RootWindow {
             || floating_ocr_frame.is_some()
             || floating_todo_list_frame.is_some()
             || floating_pinboard_list_frame.is_some()
+            || floating_notification_inbox_frame.is_some()
             || floating_hotfolder_frame.is_some()
             || floating_unused_assets_frame.is_some()
             || floating_gesture_settings_frame.is_some()
@@ -18243,6 +18301,8 @@ impl Render for RootWindow {
             } else if key == todo_list::KEY && let Some(frame) = floating_todo_list_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == pinboard_list::KEY && let Some(frame) = floating_pinboard_list_frame.take() {
+                workspace = workspace.child(frame);
+            } else if key == notification_inbox::KEY && let Some(frame) = floating_notification_inbox_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == hotfolder::KEY && let Some(frame) = floating_hotfolder_frame.take() {
                 workspace = workspace.child(frame);
@@ -21060,6 +21120,7 @@ pub(crate) fn run_foundation_window(
                 pinboard: pinboard_for_root,
                 pinboard_host: Default::default(),
                 pinboard_list_view: None,
+                notification_inbox_view: None,
                 json_view: None,
                 xml_view: None,
                 regex_view: None,
@@ -25079,6 +25140,41 @@ mod tests {
                 .any(|row| row.action == fallback)
         );
         assert!(catalog.compose("G Café+Tea", Vec::new(), true).is_empty());
+    }
+
+    #[test]
+    fn inbox_search_keeps_only_current_explicit_provider_activation() {
+        let enabled = HashSet::from(["notification_inbox".to_owned()]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        let disabled = HashMap::from([("notification_inbox".to_owned(), Vec::new())]);
+        for query in ["inbox", "notifications", "Notification Inbox"] {
+            let rows = super::search_providers::search_routed(
+                catalog.providers.plugins(), query, Some(&enabled), None,
+            ).into_iter().filter(|(provider, action)| {
+                super::provider_action_is_publishable(provider, query, action, Some(&enabled), None)
+            }).collect();
+            let projected = catalog.compose(query, rows, false);
+            let [row] = projected.as_slice() else { panic!("expected one Inbox provider result") };
+            assert_eq!(row.origin, super::LauncherResultOrigin::Provider("notification_inbox".into()));
+            assert_eq!(super::parse_action(&row.action).unwrap(), Command::Dialog(DialogCommand::NotificationInbox));
+            let accepts = |origin, source, result| super::notification_inbox::current_activation(
+                origin, source, query, result, Some(&enabled), None,
+            );
+            assert!(accepts(LauncherResultActivationOrigin::DeferredSearchEnter, ActivationSource::Enter, row));
+            assert!(accepts(LauncherResultActivationOrigin::ResultWidget, ActivationSource::Click, row));
+            assert!(!accepts(LauncherResultActivationOrigin::DeferredGesture, ActivationSource::Gesture, row));
+            assert!(!accepts(LauncherResultActivationOrigin::DashboardQuickTool, ActivationSource::Dashboard, row));
+            let mut saved = row.clone();
+            saved.origin = super::LauncherResultOrigin::Saved;
+            assert!(!accepts(LauncherResultActivationOrigin::ResultWidget, ActivationSource::Click, &saved));
+            assert!(!super::provider_action_is_publishable(
+                "notification_inbox", query, &row.action, Some(&enabled), Some(&disabled),
+            ));
+            assert!(super::supported_saved_search_actions(vec![row.action.clone()], &[]).is_empty());
+            for source in [ActivationSource::Dashboard, ActivationSource::Gesture] {
+                assert!(parse_installed_search_invocation(row.action.clone(), source).is_err());
+            }
+        }
     }
 
     #[test]

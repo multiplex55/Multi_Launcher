@@ -1700,6 +1700,7 @@ impl RootWindow {
                     if !root.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, &session)) {
                         return None;
                     }
+                    root.refresh_notification_inbox(cx);
                     if let Some(Err(error)) = result {
                         root.restart_status = Some(format!("Could not restore alarms: {error}"));
                     }

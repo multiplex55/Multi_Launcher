@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::notifications::InboxService;
+use crate::notifications::{
+    Content, FactId, InboxCommand, InboxCommandOutcome, InboxService, InboxServiceSnapshot,
+    PersistenceStatus, Record, SubmitError,
+};
 use crate::platform::app_data::AppDataRoot;
 use crate::plugins::timer::{self, ACTIVE_TIMERS};
 
@@ -75,6 +78,163 @@ impl DashboardTimerAction {
     }
 }
 
+/// Opaque identity of a fact in one live profile. Row positions are never identities.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InboxFactId {
+    session: [u8; 16],
+    fact: FactId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxPersistence {
+    Loading,
+    Durable,
+    MemoryOnly,
+    WriteFailed,
+}
+
+/// Retain only in the view that submitted the change. Closing that view discards
+/// its receipt ownership without cancelling work already accepted by the worker.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InboxReadRequest {
+    id: InboxFactId,
+    request: u64,
+    read: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxReadOutcome {
+    Applied,
+    MemoryOnly,
+    WriteFailed,
+    Stale,
+}
+
+#[derive(Clone)]
+pub struct InboxSnapshot {
+    session: [u8; 16],
+    published: Arc<InboxServiceSnapshot>,
+}
+
+#[derive(Clone, Copy)]
+pub struct InboxRecord<'a> {
+    session: [u8; 16],
+    record: &'a Record,
+}
+
+impl<'a> InboxRecord<'a> {
+    pub fn id(&self) -> InboxFactId {
+        InboxFactId {
+            session: self.session,
+            fact: self.record.id.clone(),
+        }
+    }
+
+    pub fn read(&self) -> bool {
+        self.record.read
+    }
+
+    pub fn occurred_at(&self) -> i64 {
+        self.record.occurred_at
+    }
+
+    pub fn updated_at(&self) -> i64 {
+        self.record.updated_at
+    }
+
+    pub fn summary(&self) -> &'a str {
+        match &self.record.content {
+            Content::Internal(fact) => fact.summary(),
+            Content::External { title, .. } => title.as_deref().unwrap_or("Windows notification"),
+        }
+    }
+
+    pub fn app(&self) -> Option<&'a str> {
+        match &self.record.id {
+            FactId::Windows { app, .. } => Some(app),
+            _ => None,
+        }
+    }
+
+    pub fn body(&self) -> Option<&'a str> {
+        match &self.record.content {
+            Content::External { body, .. } => body.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn source_details(&self) -> String {
+        format!(
+            "{:?} · {:?} · {:?}",
+            self.record.id.source(),
+            self.record.category,
+            self.record.status
+        )
+    }
+}
+
+impl InboxSnapshot {
+    pub fn persistence(&self) -> InboxPersistence {
+        match self.published.persistence {
+            PersistenceStatus::Loading => InboxPersistence::Loading,
+            PersistenceStatus::Durable => InboxPersistence::Durable,
+            PersistenceStatus::MemoryOnly => InboxPersistence::MemoryOnly,
+            PersistenceStatus::WriteFailed => InboxPersistence::WriteFailed,
+        }
+    }
+
+    pub fn windows_access_label(&self) -> &'static str {
+        self.published.windows_capture.access.label()
+    }
+
+    pub fn unread_count(&self) -> usize {
+        self.published.inbox.unmuted_unread_count()
+    }
+
+    pub fn records(&self) -> impl ExactSizeIterator<Item = InboxRecord<'_>> {
+        self.published.inbox.records().iter().map(move |record| InboxRecord {
+            session: self.session,
+            record,
+        })
+    }
+
+    pub fn record(&self, id: &InboxFactId) -> Option<InboxRecord<'_>> {
+        if id.session != self.session {
+            return None;
+        }
+        self.records().find(|row| row.record.id == id.fact)
+    }
+
+    /// None means pending. Never infer success from the read flag in isolation.
+    pub fn read_outcome(&self, pending: &InboxReadRequest) -> Option<InboxReadOutcome> {
+        if pending.id.session != self.session {
+            return Some(InboxReadOutcome::Stale);
+        }
+        let receipts = &self.published.receipts;
+        let Some(receipt) = receipts.iter().find(|r| r.request == pending.request) else {
+            // TimerSession serializes submissions to this worker. A later receipt
+            // in the bounded history means this request has already aged out.
+            return receipts
+                .last()
+                .filter(|r| r.request > pending.request)
+                .map(|_| InboxReadOutcome::Stale);
+        };
+        Some(match receipt.outcome {
+            InboxCommandOutcome::StoreFailed => InboxReadOutcome::WriteFailed,
+            InboxCommandOutcome::Applied
+                if self.record(&pending.id).is_some_and(|row| row.read() == pending.read) =>
+            {
+                if self.persistence() == InboxPersistence::MemoryOnly {
+                    InboxReadOutcome::MemoryOnly
+                } else {
+                    InboxReadOutcome::Applied
+                }
+            }
+            _ => InboxReadOutcome::Stale,
+        })
+    }
+}
+
 pub struct TimerSession {
     session: [u8; 16],
     alarm_path: String,
@@ -114,6 +274,34 @@ impl TimerSession {
             inbox: Mutex::new(Some(inbox)),
             restore_started: AtomicBool::new(false),
         })
+    }
+
+    /// During publication keep the previous view and retry on the worker wake.
+    pub fn try_inbox_snapshot(&self) -> Option<InboxSnapshot> {
+        let inbox = self.inbox.try_lock().ok()?;
+        Some(InboxSnapshot {
+            session: self.session,
+            published: inbox.as_ref()?.try_snapshot()?,
+        })
+    }
+
+    /// Submit only an explicit read change for an exact, currently displayed fact.
+    /// The worker checks retention and commits the canonical store before publishing.
+    pub fn set_inbox_read(&self, id: &InboxFactId, read: bool) -> Result<InboxReadRequest, String> {
+        if id.session != self.session {
+            return Err("This notification belongs to a previous session.".into());
+        }
+        let inbox = self.inbox.try_lock().map_err(|_| "Inbox is busy.")?;
+        let inbox = inbox.as_ref().ok_or("Inbox is closed.")?;
+        let request = inbox
+            .submit(InboxCommand::SetRead { id: id.fact.clone(), read })
+            .map_err(|error| match error {
+                SubmitError::Full => "Inbox is busy.",
+                SubmitError::Closed => "Inbox is closed.",
+                SubmitError::Invalid => "Invalid notification.",
+                SubmitError::Exhausted => "Inbox request limit reached.",
+            })?;
+        Ok(InboxReadRequest { id: id.clone(), request, read })
     }
 
     pub fn restore_alarms(&self) -> Result<(), String> {
@@ -333,10 +521,116 @@ impl Drop for TimerSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompletionRead, TimerSession};
+    use super::{CompletionRead, InboxPersistence, InboxReadOutcome, InboxSnapshot, TimerSession};
     use crate::platform::app_data::AppDataRoot;
     use crate::plugins::timer;
     use std::sync::Arc;
+
+    fn wait_for_inbox(session: &TimerSession, ready: impl Fn(&InboxSnapshot) -> bool) -> InboxSnapshot {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(snapshot) = session.try_inbox_snapshot()
+                && ready(&snapshot)
+            {
+                return snapshot;
+            }
+            assert!(std::time::Instant::now() < limit, "Inbox publication timed out");
+            std::thread::yield_now();
+        }
+    }
+
+    fn completed_timer_inbox(session: &TimerSession) -> InboxSnapshot {
+        let id = session.start_timer("1h", "local timer", "None").unwrap();
+        let generation = timer::session_heap_generation_for_test(id).unwrap();
+        timer::fire_session_timer_for_test(id, generation);
+        wait_for_inbox(session, |snapshot| snapshot.records().len() == 1)
+    }
+
+    #[test]
+    fn inbox_read_is_explicit_durable_and_bound_to_its_worker() {
+        let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_path(dir.path());
+        let session = TimerSession::start(root.clone(), Arc::new(|| {})).unwrap();
+        let before = completed_timer_inbox(&session);
+        assert_eq!(before.windows_access_label(), "Off");
+        assert_eq!(before.unread_count(), 1);
+        let id = before.records().next().unwrap().id();
+        let selected = before.record(&id).unwrap();
+        assert_eq!(selected.summary(), "Timer finished");
+        assert!(!selected.read());
+        let mark = session.set_inbox_read(&id, true).unwrap();
+        assert_eq!(before.read_outcome(&mark), None);
+        let after = wait_for_inbox(&session, |view| view.read_outcome(&mark).is_some());
+        assert_eq!(after.read_outcome(&mark), Some(InboxReadOutcome::Applied));
+        assert_eq!(after.unread_count(), 0);
+        assert!(after.record(&id).unwrap().read());
+        assert!(!selected.read());
+        session.shutdown().unwrap();
+        assert!(session.try_inbox_snapshot().is_none());
+        assert!(session.set_inbox_read(&id, false).is_err());
+
+        let reopened = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        let restored = wait_for_inbox(&reopened, |view| view.records().len() == 1);
+        assert!(restored.record(&id).is_none());
+        assert!(reopened.set_inbox_read(&id, false).is_err());
+        let row = restored.records().next().unwrap();
+        assert!(row.read());
+        let undo = reopened.set_inbox_read(&row.id(), false).unwrap();
+        let unread = wait_for_inbox(&reopened, |view| view.read_outcome(&undo).is_some());
+        assert_eq!(unread.read_outcome(&undo), Some(InboxReadOutcome::Applied));
+        assert_eq!(unread.read_outcome(&mark), Some(InboxReadOutcome::Stale));
+        assert_eq!(unread.unread_count(), 1);
+        // Simulate a removal queued before the view's stale click is processed.
+        let restored_id = row.id();
+        reopened
+            .inbox
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .submit(super::InboxCommand::Dismiss(restored_id.fact.clone()))
+            .unwrap();
+        let deleted = reopened.set_inbox_read(&restored_id, true).unwrap();
+        let empty = wait_for_inbox(&reopened, |view| view.read_outcome(&deleted).is_some());
+        assert_eq!(empty.read_outcome(&deleted), Some(InboxReadOutcome::Stale));
+        assert_eq!(empty.read_outcome(&undo), Some(InboxReadOutcome::Stale));
+        assert_eq!(empty.records().len(), 0);
+        reopened.shutdown().unwrap();
+    }
+
+    #[test]
+    fn inbox_read_distinguishes_memory_only_from_failed_commit() {
+        let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        for memory_only in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(crate::notifications::HISTORY_FILE);
+            if memory_only {
+                std::fs::write(&path, b"{broken").unwrap();
+            }
+            let session = TimerSession::start(AppDataRoot::from_path(dir.path()), Arc::new(|| {})).unwrap();
+            let before = completed_timer_inbox(&session);
+            let id = before.records().next().unwrap().id();
+            if !memory_only {
+                // Block atomic replacement of the disposable history after initial adoption.
+                std::fs::rename(&path, dir.path().join("original.json")).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            let mark = session.set_inbox_read(&id, true).unwrap();
+            let after = wait_for_inbox(&session, |view| view.read_outcome(&mark).is_some());
+            if memory_only {
+                assert_eq!(after.persistence(), InboxPersistence::MemoryOnly);
+                assert_eq!(after.read_outcome(&mark), Some(InboxReadOutcome::MemoryOnly));
+                assert!(after.record(&id).unwrap().read());
+                assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+            } else {
+                assert_eq!(after.persistence(), InboxPersistence::WriteFailed);
+                assert_eq!(after.read_outcome(&mark), Some(InboxReadOutcome::WriteFailed));
+                assert!(!after.record(&id).unwrap().read());
+            }
+            session.shutdown().unwrap();
+        }
+    }
 
     #[test]
     fn typed_creation_checks_effect_before_publish_and_preserves_alarm_bytes() {
