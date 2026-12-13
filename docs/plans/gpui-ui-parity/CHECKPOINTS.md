@@ -4191,3 +4191,7 @@ Paired Windows and eight launcher tests passed for exact attached Between, date 
 ## P3.07 concealed Password Generator
 
 Exact stock admission, attached focus, canonical concealed generation and true retirement passed six launcher tests and paired Windows. Continue P3.08 across original G19-C Screen Recorder setup and current controller, with owned target admission and no acquisition on chooser cancellation. [Validation](VALIDATION_LOG.md#p307-concealed-password-generator) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.08 G19-C shared Window Recorder request freeze
+
+The reviewed library seam passed six targeted cases and can be retained independently. Continue checked attached Window GIF setup, exact stock Search and output chooser cancellation as G19-C1. Positive prepare and live independent Stop/Discard remain together in G19-C2 with reciprocal capture authority and controlled native witness. [Validation](VALIDATION_LOG.md#p308-g19-c-shared-window-recorder-request-freeze) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

@@ -120,6 +120,11 @@ impl WindowSwitchCatalog {
         self.updates.set_repaint_callback(callback);
     }
 
+    /// Share the existing discovery worker and its update callback with window pickers.
+    pub fn window_catalog(&self) -> &WindowCatalog {
+        &self.catalog
+    }
+
     /// Request an asynchronous refresh and enrich matching rows off the UI thread.
     pub fn search_switches(&self, query: &str) -> Vec<WindowSwitchRow> {
         self.search_switches_if_current(query, || true)
