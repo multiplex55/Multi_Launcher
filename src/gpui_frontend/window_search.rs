@@ -164,6 +164,15 @@ impl Plugin for SnapshotPlugin<'_> {
 }
 
 impl RootWindow {
+    pub(super) fn shared_window_catalog(&mut self) -> Arc<WindowSwitchCatalog> {
+        self.window_search.catalog.get_or_insert_with(|| {
+            let catalog = Arc::new(WindowSwitchCatalog::new());
+            let visibility = self.root_visibility.clone();
+            catalog.set_update_callback(Arc::new(move || visibility.notify_window_search()));
+            catalog
+        }).clone()
+    }
+
     pub(super) fn start_window_search(
         &mut self,
         query: String,
@@ -193,16 +202,7 @@ impl RootWindow {
         self.publish_launcher_provider_results(query.clone(), other.clone(), scroll, cx);
         let generation = self.launcher_results.generation;
         let epoch = self.window_search.epoch.load(Ordering::Acquire);
-        let catalog = self
-            .window_search
-            .catalog
-            .get_or_insert_with(|| {
-                let catalog = Arc::new(WindowSwitchCatalog::new());
-                let visibility = self.root_visibility.clone();
-                catalog.set_update_callback(Arc::new(move || visibility.notify_window_search()));
-                catalog
-            })
-            .clone();
+        let catalog = self.shared_window_catalog();
         let plugins = self.enabled_plugins.clone();
         let caps = self.enabled_capabilities.clone();
         let task_query = query.clone();

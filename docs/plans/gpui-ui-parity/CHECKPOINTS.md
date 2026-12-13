@@ -4195,3 +4195,7 @@ Exact stock admission, attached focus, canonical concealed generation and true r
 ## P3.08 G19-C shared Window Recorder request freeze
 
 The reviewed library seam passed six targeted cases and can be retained independently. Continue checked attached Window GIF setup, exact stock Search and output chooser cancellation as G19-C1. Positive prepare and live independent Stop/Discard remain together in G19-C2 with reciprocal capture authority and controlled native witness. [Validation](VALIDATION_LOG.md#p308-g19-c-shared-window-recorder-request-freeze) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.08 G19-C1 checked Window GIF setup
+
+The engaged setup and chooser Cancel passed eight focused launcher tests and paired Windows with the exact owned synthetic Window. Keep Stage 1 while capture remains unavailable. Continue G19-C2 with positive admission, the prepared canonical run owner, hidden-aware independent controller and exact Stop/Discard retirement. [Validation](VALIDATION_LOG.md#p308-g19-c1-checked-window-gif-setup-and-output-chooser-cancel) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

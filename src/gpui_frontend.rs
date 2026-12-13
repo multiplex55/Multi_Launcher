@@ -66,6 +66,8 @@ mod settings_host;
 mod date_search;
 mod date_time_studio;
 mod password_generator;
+mod screen_recorder;
+mod screen_recorder_setup;
 mod calculator_search;
 mod calculation_pad;
 mod calculation_pad_host;
@@ -2048,6 +2050,8 @@ fn provider_action_is_publishable(
         convert_panel::current_row(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "random" {
         providers.password_opener.current_row(query, action, enabled_plugins, enabled_capabilities)
+    } else if provider == "recording" {
+        screen_recorder::current_row(query, action, enabled_plugins, enabled_capabilities).is_some()
     } else if matches!(provider, "text_case" | "emoji" | "asciiart" | "lorem") {
         text_emoji_search::is_current(
             provider,
@@ -2913,6 +2917,7 @@ struct RootWindow {
     convert_panel: Option<Entity<convert_panel::ConvertPanel>>,
     date_time_studio: date_time_studio::Host,
     password_generator: password_generator::Host,
+    screen_recorder: screen_recorder::Host,
     table_resources: multi_launcher::settings::TableUtilityResourcePreferences,
     screenshot_editors: HashMap<u64, Entity<screenshot_editor::ScreenshotEditor>>,
     image_crop: Option<image_crop::ImageCrop>,
@@ -4138,6 +4143,7 @@ fn intercept_root_pane_escape(
     let convert = context_stack_has_primary(&event.context_stack, "ConvertPanelPane");
     let date_studio = context_stack_has_primary(&event.context_stack, "DateTimeStudioPane");
     let password_generator = context_stack_has_primary(&event.context_stack, "PasswordGeneratorPane");
+    let screen_recorder = context_stack_has_primary(&event.context_stack, "ScreenRecorderSetupPane");
     let hotfolder = context_stack_has_primary(&event.context_stack, "HotFolderPane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
     let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane")
@@ -4151,7 +4157,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !password_generator && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !password_generator && !screen_recorder && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4339,6 +4345,9 @@ fn intercept_root_pane_escape(
     }
     if password_generator {
         return root.update(cx, |root, cx| root.handle_password_generator_escape(window, cx, receipt.held));
+    }
+    if screen_recorder {
+        return root.update(cx, |root, cx| root.handle_screen_recorder_escape(window, cx, receipt.held));
     }
     if notification_inbox {
         let view = state.notification_inbox_view.clone();
@@ -6441,6 +6450,8 @@ impl RootWindow {
                     .is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 password_generator::KEY => self.password_generator.view.as_ref()
                     .is_some_and(|view| view.read(cx).mount() == Some(mount)),
+                screen_recorder::KEY => self.screen_recorder.view.as_ref()
+                    .is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
                     self.note_image_viewer_session(id).is_some_and(|session| session.attached_mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NotePrint(id) =>
@@ -6800,6 +6811,7 @@ impl RootWindow {
                 convert_panel::KEY => self.focus_convert_panel(false, window, cx),
                 date_time_studio::KEY => self.focus_date_studio(false, window, cx),
                 password_generator::KEY => self.focus_password_generator(false, window, cx),
+                screen_recorder::KEY => self.focus_screen_recorder(false, window, cx),
                 qr_generator::FLOATING_KEY => {
                     if let Some(view) = &self.qr_generator_view {
                         view.update(cx, |view, cx| view.focus(mount, window, cx));
@@ -7042,6 +7054,7 @@ impl RootWindow {
                 | convert_panel::KEY
                 | date_time_studio::KEY
                 | password_generator::KEY
+                | screen_recorder::KEY
                 | floating_workspace::FloatingWindowKey::ClipboardModify(_)
                 | floating_workspace::FloatingWindowKey::Snippets(_)
                 | floating_workspace::FloatingWindowKey::QuickNotes(_)
@@ -7104,6 +7117,7 @@ impl RootWindow {
             convert_panel::KEY => self.focus_convert_panel(false, window, cx),
             date_time_studio::KEY => self.focus_date_studio(false, window, cx),
             password_generator::KEY => self.focus_password_generator(false, window, cx),
+            screen_recorder::KEY => self.focus_screen_recorder(false, window, cx),
             qr_generator::FLOATING_KEY => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| {
@@ -7770,6 +7784,7 @@ impl RootWindow {
             convert_panel::KEY => self.focus_convert_panel(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             date_time_studio::KEY => self.focus_date_studio(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             password_generator::KEY => self.focus_password_generator(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
+            screen_recorder::KEY => self.focus_screen_recorder(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             table_utility::FLOATING_KEY => {
                 if let Some(view) = &self.table_utility_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -8181,6 +8196,11 @@ impl RootWindow {
                 password_generator::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, password_generator::DEFAULT_SIZE),
             )),
+            screen_recorder::KEY => Some((
+                screen_recorder::MIN_SIZE,
+                screen_recorder::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, screen_recorder::DEFAULT_SIZE),
+            )),
             qr_generator::FLOATING_KEY => Some((
                 qr_generator::MIN_SIZE,
                 qr_generator::MAX_SIZE,
@@ -8341,6 +8361,8 @@ impl RootWindow {
             date_time_studio::KEY => self.date_time_studio.view.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             password_generator::KEY => self.password_generator.view.as_ref()
+                .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            screen_recorder::KEY => self.screen_recorder.view.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
@@ -8558,6 +8580,7 @@ impl RootWindow {
             | convert_panel::KEY
             | date_time_studio::KEY
             | password_generator::KEY
+            | screen_recorder::KEY
             | image_crop::KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
@@ -8596,6 +8619,7 @@ impl RootWindow {
             Some(convert_panel::KEY) => self.focus_convert_panel(false, window, cx),
             Some(date_time_studio::KEY) => self.focus_date_studio(false, window, cx),
             Some(password_generator::KEY) => self.focus_password_generator(false, window, cx),
+            Some(screen_recorder::KEY) => self.focus_screen_recorder(false, window, cx),
             Some(qr_generator::FLOATING_KEY) => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| view.focus(view.mount, window, cx));
@@ -10531,6 +10555,7 @@ impl RootWindow {
         if let Some(view) = self.file_search.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = self.table_utility_view.take() { view.update(cx, |view, _| view.shutdown()); }
         self.shutdown_password_generator();
+        self.screen_recorder.retire();
         if let Some(view) = self.mkmacro.clone() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.folder_size_view.clone() { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = self.file_lock_view.clone() { view.update(cx, |view, _| view.shutdown()); }
@@ -13520,6 +13545,14 @@ impl RootWindow {
                 origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
             ) {
                 self.open_password_generator(window, cx);
+            }
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "recording") {
+            if let Some(command) = screen_recorder::current_activation(
+                origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            ) {
+                self.activate_screen_recorder(command, window, cx);
             }
             return;
         }
@@ -17110,6 +17143,7 @@ impl RootWindow {
         if let Some(view) = &self.file_search { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = self.table_utility_view.take() { view.update(cx, |view, _| view.shutdown()); }
         self.shutdown_password_generator();
+        self.screen_recorder.retire();
         if let Some(view) = &self.mkmacro { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = &self.regex_view { view.update(cx, |view, _| view.shutdown()); }
         self.window_search.retire();
@@ -18832,6 +18866,7 @@ impl Render for RootWindow {
         let mut floating_convert_frame = convert_panel::render_current_frame(self, cx, metrics, palette);
         let mut floating_date_studio = date_time_studio::render_current_frame(self, cx, metrics, palette);
         let mut floating_password_generator = password_generator::render_current_frame(self, cx, metrics, palette);
+        let mut floating_screen_recorder = screen_recorder::render_current_frame(self, cx, metrics, palette);
         let mut floating_hash_frame = floating_hash_frame;
         let mut floating_quick_notes_frame = floating_quick_notes_frame;
         let mut floating_multi_manager_frame = floating_multi_manager_frame;
@@ -18900,6 +18935,8 @@ impl Render for RootWindow {
             } else if key == date_time_studio::KEY && let Some(frame) = floating_date_studio.take() {
                 workspace = workspace.child(frame);
             } else if key == password_generator::KEY && let Some(frame) = floating_password_generator.take() {
+                workspace = workspace.child(frame);
+            } else if key == screen_recorder::KEY && let Some(frame) = floating_screen_recorder.take() {
                 workspace = workspace.child(frame);
             } else if key == qr_generator::FLOATING_KEY
                 && let Some(frame) = floating_qr_frame.take()
@@ -21883,6 +21920,7 @@ pub(crate) fn run_foundation_window(
                 convert_panel: None,
                 date_time_studio: date_time_studio::Host::default(),
                 password_generator: password_generator::Host::new(generator_preferences),
+                screen_recorder: screen_recorder::Host::default(),
                 table_resources,
                 screenshot_editors: HashMap::new(),
                 image_crop: None,
@@ -22980,6 +23018,9 @@ pub(crate) fn run_foundation_window(
                     }
 
                     if visibility.window_search_update.swap(false, Ordering::AcqRel) {
+                        let _ = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
+                            root.publish_recorder_windows(window, cx);
+                        });
                         let _ = root_view.update(&mut *cx, |root, cx| {
                             let query = root.query.read(cx).value().to_string();
                             if root.root_visibility.visible.load(Ordering::Acquire)
@@ -26514,6 +26555,51 @@ mod tests {
         assert!(cached.iter().any(|row| row.action.action == "query:conv "));
         let cached = catalog.compose("convert", Vec::new(), true);
         assert!(cached.iter().any(|row| row.action.action == "query:convert "));
+    }
+
+    #[test]
+    fn screen_recorder_stock_search_admits_only_exact_current_open_and_stop() {
+        use super::{
+            ActivationSource, LauncherResultActivationOrigin as Origin, LauncherResultOrigin,
+            LauncherSearchResults, ResolvedQueryResultsLayout, provider_action_is_publishable,
+            screen_recorder, search_providers,
+        };
+        use multi_launcher::commands::RecordingCommand;
+        let name = "recording";
+        let enabled = HashSet::from([name.to_owned()]);
+        let denied = HashMap::from([(name.to_owned(), Vec::new())]);
+        let query = "RECORD";
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        let rows = search_providers::search_routed(catalog.providers.plugins(), query, Some(&enabled), None);
+        assert_eq!(rows.len(), 2);
+        for ((provider, row), command) in rows.iter().zip([RecordingCommand::Open, RecordingCommand::Stop]) {
+            assert_eq!(provider, name);
+            assert!(provider_action_is_publishable(&catalog.providers, name, query, row, Some(&enabled), None));
+            assert_eq!(screen_recorder::current_row("record !id:unrelated", row, Some(&enabled), None), Some(command));
+            assert!(screen_recorder::current_row(&format!("record !id:{}", row.action), row, Some(&enabled), None).is_none());
+            assert!(screen_recorder::current_row("record open", row, Some(&enabled), None).is_none());
+            assert!(screen_recorder::current_row(query, row, Some(&enabled), Some(&denied)).is_none());
+            assert!(screen_recorder::current_row(query, row, Some(&HashSet::new()), None).is_none());
+            let mut forged = row.clone();
+            forged.label.push('!');
+            assert!(screen_recorder::current_row(query, &forged, Some(&enabled), None).is_none());
+        }
+        let composed = catalog.compose(query, rows, false);
+        assert_eq!(composed.len(), 2);
+        let mut results = LauncherSearchResults::default();
+        results.replace(query.to_owned(), composed, ResolvedQueryResultsLayout::default(), 0);
+        assert!(results.resolve_result(results.generation.wrapping_add(1), 0, query).is_none());
+        for (index, command) in [RecordingCommand::Open, RecordingCommand::Stop].into_iter().enumerate() {
+            let mut result = results.resolve_result(results.generation, index, query).unwrap();
+            let activate = |origin, source, result: &super::LauncherSearchResult| {
+                screen_recorder::current_activation(origin, source, query, result, Some(&enabled), None)
+            };
+            assert_eq!(activate(Origin::DeferredSearchEnter, ActivationSource::Enter, &result), Some(command));
+            assert_eq!(activate(Origin::ResultWidget, ActivationSource::Click, &result), Some(command));
+            assert!(activate(Origin::DeferredGesture, ActivationSource::Gesture, &result).is_none());
+            result.origin = LauncherResultOrigin::CachedCommand;
+            assert!(activate(Origin::ResultWidget, ActivationSource::Click, &result).is_none());
+        }
     }
 
     #[test]

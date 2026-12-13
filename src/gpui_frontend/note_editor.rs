@@ -4434,6 +4434,7 @@ impl Render for NoteEditor {
             | convert_panel::KEY
             | date_time_studio::KEY
             | password_generator::KEY
+            | screen_recorder::KEY
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)
@@ -5988,6 +5989,7 @@ impl RootWindow {
             | convert_panel::KEY
             | date_time_studio::KEY
             | password_generator::KEY
+            | screen_recorder::KEY
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)
