@@ -4147,3 +4147,7 @@ Astra Medium added the checked shared terminal operation and fake effect case. S
 ## P2.17 checked local Note Link
 
 Luna Max delivered the standalone projection draft. Astra Medium shared the stock Note-only catalog and integrated the existing GPUI Notes owner, publisher, exact editor admission, and close-safe readback. Sol Low found no blocking issue. Focused shared and launcher tests and paired Windows with only Links enabled passed their stated scope. Continue the G11 Recycle Bin presenter and worker integration. G24 Browser Tabs follows with an instance-owned cache and checked native scope. [Validation](VALIDATION_LOG.md#p217-checked-standalone-note-link-search) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P2.17 Browser Tabs instance cache and checked discovery scope
+
+Astra Medium exposed the existing worker through an exact instance and bounded discovery. Sol Low caught same-process page tabs in the first scope, then confirmed the verified ancestry correction. The combined library run passed. The isolated checked SelectionItem worker and GPUI owner preparation follow outside this checkpoint. Continue G11 Recycle Bin launcher verification before advancing the G24 shared Search lease. [Validation](VALIDATION_LOG.md#p217-scoped-browser-tabs-cache-owner) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

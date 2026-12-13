@@ -6,7 +6,8 @@
 //! browsers may not expose their tabs as `TabItem` controls and will therefore
 //! not appear in search results.
 //!
-//! Only top-level windows on the active desktop session are scanned. Tabs in
+//! GPUI restricts enumeration to verified browser windows. The legacy plugin
+//! retains its desktop-wide UIA search. Tabs in
 //! minimized or non‑UIA compliant windows might be missed, and changes in a
 //! browser's accessibility implementation could break enumeration.
 //!
@@ -63,7 +64,10 @@ mod imp {
         fn enumerate(&mut self) -> Vec<TabInfo>;
     }
 
-    struct ProductionTabProvider;
+    enum ProductionTabProvider {
+        LegacyDesktop,
+        BrowserWindows,
+    }
 
     impl TabProvider for ProductionTabProvider {
         fn enumerate(&mut self) -> Vec<TabInfo> {
@@ -74,7 +78,7 @@ mod imp {
                 return Vec::new();
             }
             let _guard = ProductionEnumerationGuard(&PRODUCTION_ENUMERATION_ACTIVE);
-            enumerate_tabs()
+            enumerate_tabs(self)
         }
     }
 
@@ -104,7 +108,15 @@ mod imp {
 
     impl BrowserTabsCache {
         pub(super) fn start(updates: Arc<PluginSearchUpdates>) -> Self {
-            Self::start_with_provider(ProductionTabProvider, updates)
+            let cache = Self::start_with_provider(ProductionTabProvider::LegacyDesktop, updates);
+            if let Ok(mut current) = CURRENT.lock() {
+                *current = Arc::downgrade(&cache.shared);
+            }
+            cache
+        }
+
+        pub(super) fn scoped(updates: Arc<PluginSearchUpdates>) -> Self {
+            Self::start_with_provider(ProductionTabProvider::BrowserWindows, updates)
         }
 
         fn start_with_provider(
@@ -137,9 +149,6 @@ mod imp {
                     terminate_worker(&cleanup);
                 })
                 .expect("start Browser Tabs refresh worker");
-            if let Ok(mut current) = CURRENT.lock() {
-                *current = Arc::downgrade(&shared);
-            }
             Self {
                 shared,
                 worker: Mutex::new(Some(worker)),
@@ -147,7 +156,13 @@ mod imp {
         }
 
         pub(super) fn cached_actions(&self, filter: &str, force: bool) -> Vec<Action> {
-            self.request_refresh(force);
+            if let Some(ticket) = self.request_refresh(force) {
+                crate::plugin::record_search_refresh_ticket("browser_tabs", ticket);
+            }
+            self.snapshot(filter)
+        }
+
+        pub(super) fn snapshot(&self, filter: &str) -> Vec<Action> {
             let tabs = self
                 .shared
                 .state
@@ -157,30 +172,11 @@ mod imp {
             materialize_actions(&tabs, filter)
         }
 
-        fn request_refresh(&self, force: bool) -> Option<u64> {
-            let Ok(mut state) = self.shared.state.lock() else {
-                return None;
-            };
-            if state.refresh_disabled || (!force && state.last_refresh.elapsed() <= CACHE_TTL) {
-                return None;
-            }
-            let ticket = self.shared.updates.schedule_or_join("browser_tabs");
-            crate::plugin::record_search_refresh_ticket("browser_tabs", ticket.id);
-            if !ticket.start {
-                return Some(ticket.id);
-            }
-            state.in_flight = true;
-            state.in_flight_ticket = Some(ticket.id);
-            if self.shared.wake.try_send(()).is_err() {
-                state.in_flight = false;
-                state.in_flight_ticket = None;
-                state.refresh_disabled = true;
-                self.shared.updates.cancel_ticket("browser_tabs", ticket.id);
-            }
-            Some(ticket.id)
+        pub(super) fn request_refresh(&self, force: bool) -> Option<u64> {
+            request_shared(&self.shared, force)
         }
 
-        fn clear(&self) {
+        pub(super) fn clear(&self) {
             clear_shared(&self.shared);
         }
 
@@ -240,14 +236,18 @@ mod imp {
 
     fn run_worker(receiver: Receiver<()>, shared: Arc<Shared>, mut provider: impl TabProvider) {
         while receiver.recv().is_ok() {
-            if shared
-                .state
-                .lock()
-                .map(|state| state.shutting_down)
-                .unwrap_or(true)
-            {
-                break;
-            }
+            let requested = {
+                let Ok(state) = shared.state.lock() else {
+                    break;
+                };
+                if state.shutting_down {
+                    break;
+                }
+                let Some(ticket) = state.in_flight_ticket else {
+                    continue;
+                };
+                ticket
+            };
             let result = catch_unwind(AssertUnwindSafe(|| provider.enumerate()));
             let panicked = result.is_err();
             let Ok(_publication) = shared.publication.lock() else {
@@ -256,6 +256,10 @@ mod imp {
             let ticket = if let Ok(mut state) = shared.state.lock() {
                 if state.shutting_down {
                     break;
+                }
+                if state.in_flight_ticket != Some(requested) {
+                    // Clear revoked this result. A new ticket may already be queued.
+                    continue;
                 }
                 state.in_flight = false;
                 if let Ok(tabs) = result {
@@ -349,31 +353,58 @@ mod imp {
     }
 
     pub(super) fn rebuild_current() {
-        if let Some(shared) = current()
-            && let Ok(mut state) = shared.state.lock()
-            && !state.in_flight
-        {
-            let ticket = shared.updates.schedule_or_join("browser_tabs");
-            if !ticket.start {
-                return;
-            }
-            state.in_flight = true;
-            state.in_flight_ticket = Some(ticket.id);
-            if shared.wake.try_send(()).is_err() {
-                state.in_flight = false;
-                state.in_flight_ticket = None;
-                shared.updates.cancel_ticket("browser_tabs", ticket.id);
-            }
+        if let Some(shared) = current() {
+            request_shared(&shared, true);
         }
     }
 
+    fn request_shared(shared: &Shared, force: bool) -> Option<u64> {
+        let _publication = shared.publication.lock().ok()?;
+        let Ok(mut state) = shared.state.lock() else {
+            return None;
+        };
+        if state.shutting_down
+            || state.refresh_disabled
+            || (!force && state.last_refresh.elapsed() <= CACHE_TTL)
+        {
+            return None;
+        }
+        let ticket = shared.updates.schedule_or_join("browser_tabs");
+        if !ticket.start {
+            return Some(ticket.id);
+        }
+        state.in_flight = true;
+        state.in_flight_ticket = Some(ticket.id);
+        // A queued wake from a revoked request can service its successor.
+        if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = shared.wake.try_send(()) {
+            state.in_flight = false;
+            state.in_flight_ticket = None;
+            state.refresh_disabled = true;
+            drop(state);
+            shared.updates.cancel_ticket("browser_tabs", ticket.id);
+            return None;
+        }
+        Some(ticket.id)
+    }
+
     fn clear_shared(shared: &Shared) {
-        if let Ok(mut state) = shared.state.lock() {
+        let Ok(_publication) = shared.publication.lock() else {
+            return;
+        };
+        let ticket = if let Ok(mut state) = shared.state.lock() {
             state.tabs = Arc::new(Vec::new());
             state.last_refresh = Instant::now() - Duration::from_secs(60);
             state.messages.push("Tab cache cleared".into());
+            state.in_flight = false;
+            state.in_flight_ticket.take()
+        } else {
+            return;
+        };
+        if let Some(ticket) = ticket {
+            shared.updates.cancel_ticket("browser_tabs", ticket);
+        } else {
+            shared.updates.notify("browser_tabs");
         }
-        shared.updates.notify("browser_tabs");
     }
 
     pub(super) fn clear_current() {
@@ -394,13 +425,60 @@ mod imp {
         }
     }
 
-    fn enumerate_tabs() -> Vec<TabInfo> {
+    use crate::window_catalog::{WindowNativeIdentity, native_window_identity};
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomation, IUIAutomationCondition, IUIAutomationElement, UIA_CONTROLTYPE_ID,
+    };
+
+    const BROWSER_CLASS: &str = "Chrome_WidgetWin_1";
+
+    fn supported_browser(class: &str, path: &str) -> bool {
+        let exe = path.rsplit(['\\', '/']).next().unwrap_or_default();
+        class == BROWSER_CLASS
+            && (exe.eq_ignore_ascii_case("chrome.exe") || exe.eq_ignore_ascii_case("msedge.exe"))
+    }
+
+    fn browser_identity(hwnd: HWND) -> Option<WindowNativeIdentity> {
+        use crate::multi_manager::win::{window_class_name, window_process_path};
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindowVisible};
+        let handle = hwnd.0 as usize;
+        let native = native_window_identity(handle)?;
+        let class = window_class_name(handle)?;
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd
+            || class != BROWSER_CLASS
+            || !supported_browser(&class, &window_process_path(handle)?)
+            || native_window_identity(handle)? != native
+        {
+            return None;
+        }
+        Some(native)
+    }
+
+    fn top_level_handles() -> Vec<HWND> {
+        use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+        unsafe extern "system" fn collect(hwnd: HWND, param: LPARAM) -> BOOL {
+            // EnumWindows calls synchronously with the vector supplied below.
+            unsafe { &mut *(param.0 as *mut Vec<HWND>) }.push(hwnd);
+            BOOL(1)
+        }
+        let mut handles = Vec::new();
+        let param = LPARAM((&mut handles as *mut Vec<HWND>) as isize);
+        if let Err(error) = unsafe { EnumWindows(Some(collect), param) } {
+            log_enum_error("EnumWindows failed", error);
+            return Vec::new();
+        }
+        handles
+    }
+
+    fn enumerate_tabs(scope: &ProductionTabProvider) -> Vec<TabInfo> {
         use windows::Win32::System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
             CoUninitialize,
         };
         use windows::Win32::UI::Accessibility::*;
-        use windows::core::{BSTR, VARIANT};
+        use windows::core::VARIANT;
 
         let mut out = Vec::new();
         unsafe {
@@ -420,14 +498,6 @@ mod imp {
                     return out;
                 }
             };
-            let root = match automation.GetRootElement() {
-                Ok(value) => value,
-                Err(e) => {
-                    log_enum_error("GetRootElement failed", e);
-                    CoUninitialize();
-                    return out;
-                }
-            };
             let cond = match automation.CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
                 &VARIANT::from(UIA_TabItemControlTypeId.0),
@@ -435,24 +505,148 @@ mod imp {
                 Ok(value) => value,
                 Err(e) => {
                     warn!(?e, "BrowserTabsPlugin: CreatePropertyCondition failed");
+                    drop(automation);
                     CoUninitialize();
                     return out;
                 }
             };
-            let tabs = match root.FindAll(TreeScope_Subtree, &cond) {
+            match scope {
+                ProductionTabProvider::LegacyDesktop => match automation.GetRootElement() {
+                    Ok(root) => collect_tabs(&automation, &root, &cond, None, &mut out),
+                    Err(e) => log_enum_error("GetRootElement failed", e),
+                },
+                ProductionTabProvider::BrowserWindows => {
+                    for hwnd in top_level_handles() {
+                        let Some(identity) = browser_identity(hwnd) else {
+                            continue;
+                        };
+                        let Ok(root) = automation.ElementFromHandle(hwnd) else {
+                            continue;
+                        };
+                        if root.CurrentNativeWindowHandle().ok() != Some(hwnd)
+                            || root.CurrentProcessId().ok() != Some(identity.pid as i32)
+                            || browser_identity(hwnd) != Some(identity)
+                        {
+                            continue;
+                        }
+                        let start = out.len();
+                        collect_tabs(&automation, &root, &cond, Some(identity), &mut out);
+                        if browser_identity(hwnd) != Some(identity) {
+                            out.truncate(start);
+                        }
+                    }
+                }
+            }
+            drop(cond);
+            drop(automation);
+            CoUninitialize();
+        }
+        out
+    }
+
+    struct ChromeNode {
+        pid: i32,
+        kind: UIA_CONTROLTYPE_ID,
+        class: String,
+        verified_root: bool,
+    }
+
+    // Chromium Views exports the class name separately from the localized Name.
+    // Require the native Tab and its tab-list region, then prove the rest of the
+    // raw ancestry reaches this exact window without passing through web content.
+    fn trusted_tab_path(pid: i32, path: impl Iterator<Item = ChromeNode>) -> bool {
+        use windows::Win32::UI::Accessibility::*;
+        let mut strip = false;
+        for (depth, node) in path.take(32).enumerate() {
+            if node.pid != pid || node.kind == UIA_DocumentControlTypeId {
+                return false;
+            }
+            if node.verified_root {
+                return strip;
+            }
+            if depth == 0 {
+                if node.kind != UIA_TabItemControlTypeId || node.class != "Tab" {
+                    return false;
+                }
+            } else if node.kind == UIA_TabControlTypeId {
+                if strip
+                    || !matches!(
+                        node.class.as_str(),
+                        "TabStripRegionView" | "HorizontalTabStripRegionView"
+                    )
+                {
+                    return false;
+                }
+                strip = true;
+            } else if node.kind == UIA_TabItemControlTypeId
+                || matches!(
+                    node.class.as_str(),
+                    "WebView" | "ContentsContainerView" | "Chrome_RenderWidgetHostHWND"
+                )
+            {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn is_browser_tab(
+        automation: &IUIAutomation,
+        root: &IUIAutomationElement,
+        element: &IUIAutomationElement,
+        expected: WindowNativeIdentity,
+    ) -> bool {
+        // Walk the raw tree so a filtered control view cannot skip a Document.
+        // Any unavailable property, disconnection or incomplete path fails closed.
+        unsafe {
+            let Ok(walker) = automation.RawViewWalker() else {
+                return false;
+            };
+            let mut current = Some(element.clone());
+            let path = std::iter::from_fn(|| {
+                let node = current.take()?;
+                let verified_root = automation.CompareElements(&node, root).ok()?.as_bool();
+                if verified_root {
+                    if node.CurrentNativeWindowHandle().ok()?.0 as usize != expected.hwnd {
+                        return None;
+                    }
+                } else {
+                    current = Some(walker.GetParentElement(&node).ok()?);
+                }
+                Some(ChromeNode {
+                    pid: node.CurrentProcessId().ok()?,
+                    kind: node.CurrentControlType().ok()?,
+                    class: node.CurrentClassName().ok()?.to_string(),
+                    verified_root,
+                })
+            });
+            trusted_tab_path(expected.pid as i32, path)
+                && native_window_identity(expected.hwnd) == Some(expected)
+        }
+    }
+
+    fn collect_tabs(
+        automation: &IUIAutomation,
+        root: &IUIAutomationElement,
+        cond: &IUIAutomationCondition,
+        identity: Option<WindowNativeIdentity>,
+        out: &mut Vec<TabInfo>,
+    ) {
+        use windows::Win32::UI::Accessibility::*;
+        use windows::core::BSTR;
+        unsafe {
+            let tabs = match root.FindAll(TreeScope_Subtree, cond) {
                 Ok(value) => value,
                 Err(e) => {
                     warn!(?e, "BrowserTabsPlugin: FindAll failed");
-                    CoUninitialize();
-                    return out;
+                    return;
                 }
             };
             let count = match tabs.Length() {
                 Ok(value) => value,
                 Err(e) => {
                     warn!(?e, "BrowserTabsPlugin: tabs.Length failed");
-                    CoUninitialize();
-                    return out;
+                    return;
                 }
             };
             for i in 0..count {
@@ -463,6 +657,14 @@ mod imp {
                         continue;
                     }
                 };
+                if let Some(expected) = identity {
+                    if native_window_identity(expected.hwnd) != Some(expected) {
+                        return;
+                    }
+                    if !is_browser_tab(automation, root, &elem, expected) {
+                        continue;
+                    }
+                }
                 let title = elem.CurrentName().unwrap_or_default().to_string();
                 let mut url = String::new();
                 if let Ok(value) =
@@ -497,9 +699,7 @@ mod imp {
                     });
                 }
             }
-            CoUninitialize();
         }
-        out
     }
 
     #[cfg(test)]
@@ -532,6 +732,99 @@ mod imp {
                 self.started.send(()).unwrap();
                 self.release.recv().unwrap()
             }
+        }
+
+        #[test]
+        fn same_process_document_cannot_impersonate_the_browser_tab_strip() {
+            use windows::Win32::UI::Accessibility::*;
+            let node = |kind, class: &str, verified_root| ChromeNode {
+                pid: 400,
+                kind,
+                class: class.into(),
+                verified_root,
+            };
+            let tab = || node(UIA_TabItemControlTypeId, "Tab", false);
+            let strip = || node(UIA_TabControlTypeId, "HorizontalTabStripRegionView", false);
+            let root = || node(UIA_WindowControlTypeId, BROWSER_CLASS, true);
+            let document = node(UIA_DocumentControlTypeId, "", false);
+            assert!(trusted_tab_path(400, [tab(), strip(), root()].into_iter()));
+            assert!(!trusted_tab_path(
+                400,
+                [tab(), strip(), document, root()].into_iter()
+            ));
+            let generic = node(UIA_TabControlTypeId, "TabControl", false);
+            assert!(!trusted_tab_path(400, [tab(), generic, root()].into_iter()));
+            assert!(!trusted_tab_path(400, [tab(), strip()].into_iter()));
+            assert!(!trusted_tab_path(400, [tab(), root()].into_iter()));
+        }
+
+        #[test]
+        fn scoped_browser_requires_matching_executable_and_window_class() {
+            assert!(supported_browser(BROWSER_CLASS, r"C:\Browser\Chrome.EXE"));
+            assert!(supported_browser(BROWSER_CLASS, r"C:\Browser\msedge.exe"));
+            assert!(!supported_browser(
+                BROWSER_CLASS,
+                r"C:\Browser\otherchrome.exe"
+            ));
+            assert!(!supported_browser(
+                "CabinetWClass",
+                r"C:\Browser\chrome.exe"
+            ));
+            assert!(!supported_browser(BROWSER_CLASS, ""));
+        }
+
+        #[test]
+        fn clear_revokes_exact_ticket_and_keeps_other_instance_untouched() {
+            let (started_tx, started_rx) = channel();
+            let (release_tx, release_rx) = channel();
+            let (wake_tx, wake_rx) = channel();
+            let updates = Arc::new(PluginSearchUpdates::default());
+            updates.set_repaint_callback(Arc::new(move || wake_tx.send(()).unwrap()));
+            let plugin = BrowserTabsPlugin {
+                recalc_each_query: false,
+                cache: BrowserTabsCache::start_with_provider(
+                    ControlledProvider {
+                        started: started_tx,
+                        release: release_rx,
+                    },
+                    Arc::clone(&updates),
+                ),
+                last_forced_refresh: Mutex::new(None),
+            };
+            let other = BrowserTabsCache::start_with_provider(
+                PanicProvider,
+                Arc::new(PluginSearchUpdates::default()),
+            );
+            let tab = |id| TabInfo {
+                title: format!("Docs {id}"),
+                url: String::new(),
+                runtime_id: vec![id],
+            };
+            other.install_snapshot(vec![tab(7)]);
+            let (rows, first) = plugin.search_tabs("tab Docs");
+            assert!(rows.is_empty());
+            let first = first.unwrap();
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(plugin.rebuild_tabs(), Some(first));
+            plugin.clear_tabs();
+            wake_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(updates.ticket_resolved("browser_tabs", first));
+            assert!(plugin.cached_tab_actions("").is_empty());
+            assert_eq!(updates.active_ticket("browser_tabs"), None);
+            let next = plugin.rebuild_tabs().unwrap();
+            assert_ne!(next, first);
+            release_tx.send(vec![tab(1)]).unwrap();
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(plugin.cached_tab_actions("").is_empty());
+            assert_eq!(updates.active_ticket("browser_tabs"), Some(next));
+            assert_eq!(updates.published_ticket("browser_tabs"), None);
+            assert_eq!(plugin.take_tab_messages(), ["Tab cache cleared"]);
+            release_tx.send(vec![tab(2)]).unwrap();
+            wake_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(updates.published_ticket("browser_tabs"), Some(next));
+            assert_eq!(plugin.cached_tab_actions("DOCS")[0].action, "tab:switch:2");
+            assert_eq!(other.snapshot("")[0].action, "tab:switch:7");
+            assert_eq!(updates.generation(), 2);
         }
 
         #[test]
@@ -605,8 +898,8 @@ mod imp {
                 },
                 Arc::clone(&updates),
             );
-            rebuild_current();
-            let ticket = updates.active_ticket("browser_tabs").unwrap();
+            let ticket = cache.request_refresh(true).unwrap();
+            assert_eq!(updates.active_ticket("browser_tabs"), Some(ticket));
             started_rx.recv().unwrap();
             release_tx.send(Vec::new()).unwrap();
             repaint_rx.recv().unwrap();
@@ -764,6 +1057,49 @@ mod imp {
 }
 
 impl BrowserTabsPlugin {
+    /// One scoped worker per enabled GPUI provider. The callback should only
+    /// enqueue a wake, since it can run on the worker or during cancellation.
+    pub fn for_gpui(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let updates = Arc::new(PluginSearchUpdates::default());
+        updates.set_repaint_callback(wake);
+        Self {
+            recalc_each_query: false,
+            cache: imp::BrowserTabsCache::scoped(updates),
+            last_forced_refresh: Mutex::new(None),
+        }
+    }
+
+    /// Admit a full launcher query and return its exact refresh ticket, even
+    /// when the worker has already finished by the time the caller receives it.
+    pub fn search_tabs(&self, query: &str) -> (Vec<Action>, Option<u64>) {
+        let (actions, tickets) =
+            crate::plugin::capture_search_refresh_tickets(|| self.search(query));
+        (
+            actions,
+            tickets
+                .into_iter()
+                .find_map(|(source, ticket)| (source == "browser_tabs").then_some(ticket)),
+        )
+    }
+
+    /// Passive readback after a wake or Clear. Only an admitted search_tabs
+    /// query or explicit rebuild should initiate browser discovery.
+    pub fn cached_tab_actions(&self, filter: &str) -> Vec<Action> {
+        self.cache.snapshot(&filter.trim().to_lowercase())
+    }
+
+    pub fn rebuild_tabs(&self) -> Option<u64> {
+        self.cache.request_refresh(true)
+    }
+
+    pub fn clear_tabs(&self) {
+        self.cache.clear();
+    }
+
+    pub fn take_tab_messages(&self) -> Vec<String> {
+        self.cache.take_messages()
+    }
+
     pub(crate) fn with_updates(updates: Arc<PluginSearchUpdates>) -> Self {
         Self {
             recalc_each_query: false,

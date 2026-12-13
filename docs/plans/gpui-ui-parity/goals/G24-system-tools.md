@@ -2,6 +2,8 @@
 
 **Status: In implementation.** MultiManager has focused evidence for authoring, checked placement and capture, source paths and automatic startup Reconnect. Matched Windows replay and the remaining system tools stay open. [Startup Reconnect checkpoint](../CHECKPOINTS.md#p010-automatic-multimanager-reconnect-on-launcher-load)
 
+The Browser Tabs worker exposes an instance-bound cache for GPUI and checks the exact supported browser window and browser tab-strip ancestry before reading tab metadata. Focused tests cover independent instances, refresh and Clear races, and rejection of same-process webpage tabs. GPUI Search registration, exact tab selection and paired isolated Windows replay remain open. [Browser Tabs validation](../VALIDATION_LOG.md#p217-scoped-browser-tabs-cache-owner)
+
 ## Objective and dependencies
 
 Recreate MultiManager and its settings, CPU/process-related views, volume/brightness controls, Hotkey Directory, and specialized system/plugin settings. Preserve saved layout and shell execution integrations and every existing system-action route. Complete the residual system-UI inventory without inventing new interfaces for command-only functions.
