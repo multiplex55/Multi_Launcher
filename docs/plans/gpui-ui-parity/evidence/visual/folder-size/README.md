@@ -34,3 +34,7 @@ Both explicit frontends used artifact SHA-256 `EBC6B69B8C11FBDD5DE8B31C1C480A764
 
 - Stock [Idle controls](egui/p201-scan-egui-idle.jpg) · [Scan](egui/p201-scan-egui-complete.jpg) · [Refresh](egui/p201-scan-egui-refresh.jpg) · [Native report](egui/p201-scan-egui-native.jpg) · [Active scan](egui/p201-scan-egui-active.jpg) · [Cancelled](egui/p201-scan-egui-cancel.jpg)
 - GPUI [Idle controls](gpui/p201-scan-gpui-idle.jpg) · [Scan](gpui/p201-scan-gpui-complete.jpg) · [Refresh](gpui/p201-scan-gpui-refresh.jpg) · [Native report](gpui/p201-scan-gpui-native.jpg) · [Active scan](gpui/p201-scan-gpui-active.jpg) · [Cancelled](gpui/p201-scan-gpui-cancel.jpg) · [Compact attached controls](gpui/p201-scan-gpui-compact.jpg)
+
+## Paired fresh Folder Size native geometry
+
+December 13, 2026, stable launcher SHA-256 `49D09F267B1C63A29960C30C64C9D472D264DFDEC490495CF1F9F230EA51BF98`. Both frontends popped out a completed 12-byte report with the same four top-level rows. The [stock](egui/p201-geometry-egui-native.jpg) and [GPUI](gpui/p201-geometry-gpui-native.jpg) frames were both 902 × 652. The default origins differ. Dock preserved the report. A cold GPUI remembered Pop Out with empty geometry also used 902 × 652. The [saved bounds](gpui/p201-geometry-gpui-saved.jpg) case used the saved origin and dimensions after the measured DWM frame inset. [Validation](../../../VALIDATION_LOG.md#p201-folder-size-fresh-native-geometry)

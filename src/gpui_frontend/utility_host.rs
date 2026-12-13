@@ -2498,6 +2498,31 @@ fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
     super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
+// Native reveal bypasses GPUI's deferred placement of a hidden window.
+fn initial_native_popup_geometry<T: HostedUtility>(
+    saved: Option<NativeWindowGeometry>,
+    metrics: impl FnOnce() -> Option<NativeWindowMetrics>,
+) -> Option<NativeWindowGeometry> {
+    use utility_mount::UtilityKind;
+
+    saved.or_else(|| {
+        if requires_checked_native_host(T::KIND)
+            || matches!(
+                T::KIND,
+                UtilityKind::FileSearch
+                    | UtilityKind::FolderSize
+                    | UtilityKind::Json
+                    | UtilityKind::QuickNotes
+                    | UtilityKind::Timer
+            )
+        {
+            default_popup_geometry(metrics()?, T::INITIAL)
+        } else {
+            None
+        }
+    })
+}
+
 struct UtilityShell<T: HostedUtility> {
     workspace: Entity<T>,
     _activation: Subscription,
@@ -4170,21 +4195,8 @@ impl RootWindow {
                 if let Some(native) = native {
                     if mounted_receipt.is_current() && native_window_is_valid(native) {
                         if let Some(target) = checked_geometry_target(native) {
-                            // The native show path bypasses GPUI's deferred hidden-window placement.
-                            let geometry = geometry.or_else(|| {
-                                if !requires_checked_native_host(T::KIND)
-                                    && !matches!(
-                                        T::KIND,
-                                        utility_mount::UtilityKind::FileSearch
-                                            | utility_mount::UtilityKind::Json
-                                            | utility_mount::UtilityKind::QuickNotes
-                                            | utility_mount::UtilityKind::Timer
-                                    )
-                                {
-                                    return None;
-                                }
+                            let geometry = initial_native_popup_geometry::<T>(geometry, || {
                                 native_window_metrics(target, 1.0).ok().flatten()
-                                    .and_then(|metrics| default_popup_geometry(metrics, T::INITIAL))
                             });
                             if let Some(geometry) = geometry
                                 && let Err(error) = restore_native_window_geometry(
@@ -4742,6 +4754,45 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn folder_size_popup_uses_stock_client_size_unless_bounds_are_saved() {
+        use super::super::folder_size::FolderSizeView;
+        use super::{
+            NativeWindowMetrics, NativeWindowRect, default_popup_geometry, initial_native_popup_geometry,
+        };
+
+        let metrics = NativeWindowMetrics {
+            outer: NativeWindowRect { left: 0, top: 0, right: 1906, bottom: 1052 },
+            client_width: 1904,
+            client_height: 1020,
+            scale_factor: 1.0,
+        };
+        let fresh = initial_native_popup_geometry::<FolderSizeView>(None, || Some(metrics)).unwrap();
+        assert_eq!((fresh.size.width, fresh.size.height), (902.0, 652.0));
+        assert_eq!((fresh.position.x, fresh.position.y), (502.0, 200.0));
+
+        let saved = default_popup_geometry(metrics, (1100.0, 720.0)).unwrap();
+        assert_eq!(
+            initial_native_popup_geometry::<FolderSizeView>(Some(saved), || unreachable!()),
+            Some(saved)
+        );
+    }
+
+    #[test]
+    fn folder_size_placement_keeps_existing_native_host_policies() {
+        use super::super::{file_lock::FileLockView, file_search::FileSearchView};
+        use super::{initial_native_popup_geometry, requires_checked_native_host};
+
+        assert!(!requires_checked_native_host(utility_mount::UtilityKind::FolderSize));
+        assert!(initial_native_popup_geometry::<FileLockView>(None, || unreachable!()).is_none());
+        let mut queried = false;
+        let missing = initial_native_popup_geometry::<FileSearchView>(None, || {
+            queried = true;
+            None
+        });
+        assert!(queried && missing.is_none());
+    }
+
     #[test]
     fn default_popup_keeps_client_size_and_centers_in_logical_coordinates() {
         use super::{NativeWindowMetrics, NativeWindowRect, default_popup_geometry};

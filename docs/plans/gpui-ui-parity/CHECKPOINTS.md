@@ -4031,3 +4031,7 @@ Both frontends share pure scalar projection. GPUI claims the normal automatic hi
 ## G10 P2.01 Folder Size Scan Refresh and Cancel
 
 The toolbar now uses separate Scan and Refresh controls against the exact admitted session and uses the stock status wording. Scoped tests and paired native replay verified staged idle controls, matched 8- and 12-byte reports, native rehosting and active Cancel. Fresh native geometry and separate cancellation notices remain open. Continue the independent File Lock Inspect and Refresh package while investigating the Folder Size native opening discrepancy. [Validation](VALIDATION_LOG.md#p201-paired-folder-size-scan-refresh-and-cancel)
+
+## P2.01 Folder Size fresh native geometry
+
+Folder Size now applies the stock client size before a fresh native reveal. Saved geometry retains precedence. Independent review, three targeted geometry cases in the 14-case locked launcher run, and same-artifact Windows corroborate the 902 × 652 fresh manual and remembered sizes and saved-bounds precedence. Default placement origin, original report and pointer-menu presentation, and clipboard verification remain open. [Validation](VALIDATION_LOG.md#p201-folder-size-fresh-native-geometry) · [Windowing](DAILY_DRIVER_WINDOWING.md)
