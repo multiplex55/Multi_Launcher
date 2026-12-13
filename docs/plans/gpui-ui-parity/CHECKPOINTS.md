@@ -3973,3 +3973,8 @@ The Review-owned editor uses the ordinary checked Action Editor workspace lane, 
 ## G19 Recorded wheel and button edit
 
 Review admits exact recorded Mouse Scroll, Mouse Down and Mouse Up through its retained Action Editor. Button choices route to the exact Review pane. Wheel direction validates host, mount, receipt and draft before changing that row. Untouched raw deltas and metadata are preserved. Luna Max implemented the routes. Sol Low review identified the Review menu owner and stale native direction callback. The implementer corrected both, and the coordinator fixed per-direction mount capture from the compiler diagnostic. Locked Nextest `bdf87c35-cd9a-475b-8498-aebf02f64228` passed all 10 focused cases. [Paired replay](VALIDATION_LOG.md#g19-paired-recorded-wheel-and-button-edit)
+
+
+## P1.09 Inherited Hash native comparison
+
+Windows verified exact GPUI inherited Hash restore, retained inputs, and hidden-root preservation. Stock requires manual restore. Fresh GPUI inherited geometry and the automatic behavior remain parity differences. [Paired replay](VALIDATION_LOG.md#p109-paired-minimized-inherited-hash).

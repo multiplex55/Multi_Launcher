@@ -3092,3 +3092,10 @@ Both Windows frontends ran the same locked launcher (SHA-256 `F0BE81D126BCBD3206
 The same locked Windows launcher (SHA-256 `E98F3089263BF1212F1A91F6A6A7525573E97845EA073C94107CB78656D9BC92`) recorded two wheel directions and both stationary button edges in an owned fixture. Both valid captures produced eight raw events and the same four proposals. An initial GPUI capture was empty because the interaction preceded activation of the recording hook. It was cancelled and repeated after the active recorder status. Both frontends changed Vertical Up +120 to Horizontal Left −120, and separately changed Mouse Down and Mouse Up from Left to Right. The first Vertical Down −120 row stayed intact. Stock Undo and Redo restored and reapplied the wheel change. GPUI Undo and Redo restored and reapplied the Mouse Up change. Review Apply left the original store at SHA-256 `FBCA355AC893427D17707F5A5B75F9151401C1FA9B349CC428DFAFADFE6CE2EA`. Explicit Manager Save produced the same `1DC500AFC94DA0888B006483F1D603F088F22BBE61B7869274A619542822ECCC` store bytes in both modes. The four recorded steps were never played. Both launchers and owned fixtures retired.
 
 [Paired captures](evidence/visual/mkmacro/README.md#recorded-wheel-and-button-edit).
+
+
+## P1.09 Paired minimized inherited Hash
+
+The paired visible-root run used SHA-256 `F0BE81D126BCBD32060C91A78D6779C12DC254E1B5F48CAFCA01A2DF83D5849C` without saved Hash geometry. From an independent File Search, GPUI restored the exact Hash HWND. The same file retained its independently verified SHA-256 and a changed file stayed idle until Calculate. Stock kept its exact Hash minimized and showed the same file and digest states after manual restore. Stock opened at 622 × 472. The GPUI inherited window opened at 1906 × 1052 and retained those bounds on restore. In a separate GPUI run on `E98F3089263BF1212F1A91F6A6A7525573E97845EA073C94107CB78656D9BC92`, the same popup restored without revealing the hidden launcher. Both source files retained their bytes. All owned processes were retired.
+
+[Paired screenshots](evidence/visual/file-search/README.md#minimized-hash-inherited-from-file-search).

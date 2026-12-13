@@ -243,3 +243,10 @@ Stable Windows launcher `E3381498755170E55F4D31D28548E502FD180CA2B35C2C62A111DCE
 ### Compact keyboard reveal without resize
 
 At 760 × 560, four Down presses from Search now show and focus NeedleFolder without resizing the attached GPUI pane. Three Up presses focus Needle.rs and keep it visible. The same native `0D970C` stock replay advanced selection in the compact table but its first two clipped rows remained visible at the end of the key sequence. The GPUI viewport reveals the selected row by scrolling the outer form as needed. [Stock compact keyboard](egui/dec11-file-search-egui-outer-reveal-last.jpg) · [GPUI last row](gpui/dec11-file-search-gpui-outer-reveal-last.jpg) · [GPUI first row](gpui/dec11-file-search-gpui-outer-reveal-first.jpg)
+
+
+## Minimized Hash inherited from File Search
+
+The paired visible-root run used SHA-256 `F0BE81D126BCBD32060C91A78D6779C12DC254E1B5F48CAFCA01A2DF83D5849C` without saved Hash geometry. From an independent File Search, GPUI restored the exact Hash HWND. The same file retained its independently verified SHA-256 and a changed file stayed idle until Calculate. Stock kept its exact Hash minimized and showed the same file and digest states after manual restore. Stock opened at 622 × 472. The GPUI inherited window opened at 1906 × 1052 and retained those bounds on restore. In a separate GPUI run on `E98F3089263BF1212F1A91F6A6A7525573E97845EA073C94107CB78656D9BC92`, the same popup restored without revealing the hidden launcher. Both source files retained their bytes. All owned processes were retired.
+
+[Stock same file](egui/hash-restore-same.jpg) · [GPUI same file](gpui/hash-restore-same.jpg) · [Stock changed file](egui/hash-restore-beta.jpg) · [GPUI changed file](gpui/hash-restore-beta.jpg) · [GPUI hidden root](gpui/hash-restore-hidden-root.jpg)
