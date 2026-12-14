@@ -44,6 +44,9 @@ pub(super) enum Target {
     ScreenshotAutoSave,
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    NoteSaveOnClose,
+    NoteConfirmDiscard,
+    NoteAlwaysOverwrite,
     NoteImagesAsLinks,
     NoteRichMarkdown,
     NoteSplitView,
@@ -95,6 +98,9 @@ impl Target {
             "plugin.screenshot.auto_save" => Self::ScreenshotAutoSave,
             "plugin.color_picker.color" => Self::ColorPickerColor,
             "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
+            "notes.save_on_close" => Self::NoteSaveOnClose,
+            "notes.confirm_discard" => Self::NoteConfirmDiscard,
+            "notes.always_overwrite" => Self::NoteAlwaysOverwrite,
             "notes.images_as_links" => Self::NoteImagesAsLinks,
             "notes.markdown" => Self::NoteRichMarkdown,
             "notes.split_view" => Self::NoteSplitView,
@@ -131,7 +137,8 @@ impl Target {
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
-            Self::NoteImagesAsLinks | Self::NoteRichMarkdown | Self::NoteSplitView
+            Self::NoteSaveOnClose | Self::NoteConfirmDiscard | Self::NoteAlwaysOverwrite
+            | Self::NoteImagesAsLinks | Self::NoteRichMarkdown | Self::NoteSplitView
             | Self::NoteTaskLists | Self::NoteInteractiveCheckboxes | Self::NoteCollapsibleSections
             | Self::NoteRememberCollapsedSections | Self::NoteCallouts | Self::NoteDefaultViewMode
             | Self::NoteOutlineSidebar | Self::NoteOutlineDefaultOpen | Self::NoteMaxOutlineDepth | Self::NoteExternalOpen => Some(MainSection::Notes),
@@ -902,6 +909,9 @@ mod tests {
     fn notes_preview_preferences_route_to_notes_settings() {
         let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
         for (query, id, expected) in [
+            ("save note on close", "notes.save_on_close", Target::NoteSaveOnClose),
+            ("confirm before discarding note changes", "notes.confirm_discard", Target::NoteConfirmDiscard),
+            ("always overwrite existing notes", "notes.always_overwrite", Target::NoteAlwaysOverwrite),
             ("display images as links", "notes.images_as_links", Target::NoteImagesAsLinks),
             ("rich markdown", "notes.markdown", Target::NoteRichMarkdown),
             ("split view", "notes.split_view", Target::NoteSplitView),

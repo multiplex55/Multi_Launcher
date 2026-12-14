@@ -114,6 +114,9 @@ pub enum ScopedSetting {
     ClipboardModifyHideAfterApply,
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    NoteSaveOnClose,
+    NoteConfirmDiscard,
+    NoteAlwaysOverwrite,
     NoteImagesAsLinks,
     NoteRichMarkdownEnabled,
     NoteSplitViewEnabled,
@@ -260,6 +263,9 @@ impl ScopedSetting {
             Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
             Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
             Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
+            Self::NoteSaveOnClose => ("note_save_on_close", None),
+            Self::NoteConfirmDiscard => ("note_confirm_discard_unsaved_changes", None),
+            Self::NoteAlwaysOverwrite => ("note_always_overwrite", None),
             Self::NoteImagesAsLinks => ("note_images_as_links", None),
             Self::NoteRichMarkdownEnabled => ("note", Some("rich_markdown_enabled")),
             Self::NoteSplitViewEnabled => ("note", Some("split_view_enabled")),
@@ -311,6 +317,9 @@ impl ScopedSetting {
             Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
             Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
             Self::CalculatorSaveOnEnter => Bool(settings.plugin_settings.get("calculator").and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
+            Self::NoteSaveOnClose => Bool(settings.note_save_on_close),
+            Self::NoteConfirmDiscard => Bool(settings.note_confirm_discard_unsaved_changes),
+            Self::NoteAlwaysOverwrite => Bool(settings.note_always_overwrite),
             Self::NoteImagesAsLinks => Bool(settings.note_images_as_links),
             Self::NoteRichMarkdownEnabled => Bool(settings.note.rich_markdown_enabled),
             Self::NoteSplitViewEnabled => Bool(settings.note.split_view_enabled),
@@ -358,6 +367,9 @@ impl ScopedSetting {
                 | Self::PasteSequencesEscapeCancelEnabled
                 | Self::PasteSequencesKeepDialogVisible
                 | Self::CalculatorSaveOnEnter
+                | Self::NoteSaveOnClose
+                | Self::NoteConfirmDiscard
+                | Self::NoteAlwaysOverwrite
                 | Self::NoteImagesAsLinks
                 | Self::NoteRichMarkdownEnabled
                 | Self::NoteSplitViewEnabled
@@ -1192,8 +1204,9 @@ impl Settings {
             ScopedSetting::NoteOutlineSidebarEnabled, ScopedSetting::NoteOutlineSidebarDefaultOpen, ScopedSetting::NoteMaxOutlineDepth]
             .into_iter().find(|field| seen.contains(field));
         let note_external = seen.contains(&ScopedSetting::NoteExternalOpen);
-        let note_field = seen.contains(&ScopedSetting::NoteImagesAsLinks)
-            .then_some(ScopedSetting::NoteImagesAsLinks).or(note_preview_field)
+        let note_field = [ScopedSetting::NoteSaveOnClose, ScopedSetting::NoteConfirmDiscard,
+            ScopedSetting::NoteAlwaysOverwrite, ScopedSetting::NoteImagesAsLinks]
+            .into_iter().find(|field| seen.contains(field)).or(note_preview_field)
             .or(note_external.then_some(ScopedSetting::NoteExternalOpen))
             .or(seen.contains(&ScopedSetting::NoteShowDetails).then_some(ScopedSetting::NoteShowDetails));
         let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
@@ -1490,6 +1503,34 @@ mod tests {
     use super::{
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, *,
     };
+
+    #[test]
+    fn note_save_policy_writes_only_the_requested_top_level_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"note_save_on_close":true,"note_confirm_discard_unsaved_changes":true,"note_always_overwrite":false,"note":{"opaque":{"wide":123456789012345678901}},"note_images_as_links":true}"#).unwrap();
+        let changes = [
+            change(Field::NoteSaveOnClose, Value::Bool(true), Value::Bool(false)),
+            change(Field::NoteConfirmDiscard, Value::Bool(true), Value::Bool(false)),
+            change(Field::NoteAlwaysOverwrite, Value::Bool(false), Value::Bool(true)),
+        ];
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, changes.iter().map(|change| (change.field, change.desired.clone())).collect::<Vec<_>>());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""note":{"opaque":{"wide":123456789012345678901}}"#));
+        let saved = Settings::read_current(&path).unwrap();
+        assert!(!saved.note_save_on_close && !saved.note_confirm_discard_unsaved_changes);
+        assert!(saved.note_always_overwrite && saved.note_images_as_links);
+        let matched = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(!matched.persisted);
+        assert_eq!(matched.values, ack.values);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        let duplicate = br#"{"note_always_overwrite":false,"opaque":1,"opaque":2}"#;
+        std::fs::write(&path, duplicate).unwrap();
+        assert!(Settings::save_scoped_preferences_checked(&path, &changes[2..]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), duplicate);
+    }
 
     #[test]
     fn typed_mouse_gesture_save_is_sparse_and_rejects_stale_changed_leaves() {

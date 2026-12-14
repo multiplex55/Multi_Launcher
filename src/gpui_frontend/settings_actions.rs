@@ -24,6 +24,9 @@ enum SaveSection { Actions, Playback, Notes }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Values {
+    note_save_on_close: bool,
+    note_confirm_discard: bool,
+    note_always_overwrite: bool,
     note_images_as_links: bool,
     note_rich_markdown: bool,
     note_split_view: bool,
@@ -110,6 +113,9 @@ struct OutlineDepthControl {
 }
 impl Values {
     fn copy_notes_from(&mut self, source: &Self) {
+        self.note_save_on_close = source.note_save_on_close;
+        self.note_confirm_discard = source.note_confirm_discard;
+        self.note_always_overwrite = source.note_always_overwrite;
         self.note_images_as_links = source.note_images_as_links;
         self.note_rich_markdown = source.note_rich_markdown;
         self.note_split_view = source.note_split_view;
@@ -133,6 +139,9 @@ impl Values {
     }
     fn from_settings(settings: &Settings) -> Self {
         Self {
+            note_save_on_close: settings.note_save_on_close,
+            note_confirm_discard: settings.note_confirm_discard_unsaved_changes,
+            note_always_overwrite: settings.note_always_overwrite,
             note_images_as_links: settings.note_images_as_links,
             note_rich_markdown: settings.note.rich_markdown_enabled,
             note_split_view: settings.note.split_view_enabled,
@@ -163,6 +172,9 @@ impl Values {
     }
     fn changes(&self, desired: &Self) -> Vec<Change> {
         let mut changes: Vec<_> = [
+            (Field::NoteSaveOnClose, Value::Bool(self.note_save_on_close), Value::Bool(desired.note_save_on_close)),
+            (Field::NoteConfirmDiscard, Value::Bool(self.note_confirm_discard), Value::Bool(desired.note_confirm_discard)),
+            (Field::NoteAlwaysOverwrite, Value::Bool(self.note_always_overwrite), Value::Bool(desired.note_always_overwrite)),
             (Field::NoteImagesAsLinks, Value::Bool(self.note_images_as_links), Value::Bool(desired.note_images_as_links)),
             (Field::NoteRichMarkdownEnabled, Value::Bool(self.note_rich_markdown), Value::Bool(desired.note_rich_markdown)),
             (Field::NoteSplitViewEnabled, Value::Bool(self.note_split_view), Value::Bool(desired.note_split_view)),
@@ -320,6 +332,9 @@ impl ActionsSettings {
             }
         });
         let checkbox_focus = [
+            Field::NoteSaveOnClose,
+            Field::NoteConfirmDiscard,
+            Field::NoteAlwaysOverwrite,
             Field::NoteImagesAsLinks,
             Field::NoteRichMarkdownEnabled,
             Field::NoteSplitViewEnabled,
@@ -606,6 +621,7 @@ impl ActionsSettings {
         };
         match target {
             PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections | NoteCallouts => true,
+            NoteSaveOnClose | NoteConfirmDiscard | NoteAlwaysOverwrite => true,
             NoteDefaultViewMode | NoteOutlineSidebar | NoteOutlineDefaultOpen | NoteMaxOutlineDepth => true,
             NoteExternalOpen => draft.note_external_open.is_some(),
             Duration => draft.toasts,
@@ -655,6 +671,9 @@ impl ActionsSettings {
             ),
             ErrorToasts => (7, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
             PasteSequences => (0, self.checkbox_focus.get(&Field::PasteSequencesEscapeCancelEnabled).cloned()),
+            NoteSaveOnClose => (0, self.checkbox_focus.get(&Field::NoteSaveOnClose).cloned()),
+            NoteConfirmDiscard => (0, self.checkbox_focus.get(&Field::NoteConfirmDiscard).cloned()),
+            NoteAlwaysOverwrite => (0, self.checkbox_focus.get(&Field::NoteAlwaysOverwrite).cloned()),
             NoteImagesAsLinks => (0, self.checkbox_focus.get(&Field::NoteImagesAsLinks).cloned()),
             NoteRichMarkdown => (0, self.checkbox_focus.get(&Field::NoteRichMarkdownEnabled).cloned()),
             NoteSplitView => (0, self.checkbox_focus.get(&Field::NoteSplitViewEnabled).cloned()),
@@ -1284,6 +1303,12 @@ impl ActionsSettings {
                         if let Some(enabled) = acknowledged_escape_preference(&changes, &ack) {
                             root.apply_paste_escape_preference(enabled, cx);
                         }
+                        if let Some(policy) = acknowledged_note_save_policy(&changes, &ack) {
+                            let catalog = &mut root.search_catalog;
+                            policy.apply(&mut catalog.note_save_on_close, &mut catalog.note_confirm_discard,
+                                &mut catalog.note_always_overwrite);
+                            root.note_editors.apply_save_policy(policy, cx);
+                        }
                         if let Some((_, Value::Bool(enabled))) = ack.values.iter().find(|(field, _)| *field == Field::NoteImagesAsLinks) {
                             root.search_catalog.note_images_as_links = *enabled;
                             root.note_editors.set_images_as_links(*enabled, cx);
@@ -1437,10 +1462,28 @@ pub(super) fn ack_matches(changes: &[Change], ack: &ScopedSettingsAcknowledgemen
 }
 
 fn is_note_field(field: Field) -> bool {
-    matches!(field, Field::NoteImagesAsLinks | Field::NoteRichMarkdownEnabled | Field::NoteSplitViewEnabled
+    matches!(field, Field::NoteSaveOnClose | Field::NoteConfirmDiscard | Field::NoteAlwaysOverwrite
+        | Field::NoteImagesAsLinks | Field::NoteRichMarkdownEnabled | Field::NoteSplitViewEnabled
         | Field::NoteTaskListsEnabled | Field::NoteInteractiveCheckboxesEnabled
         | Field::NoteCollapsibleSectionsEnabled | Field::NoteCollapsedSectionsPersist | Field::NoteCalloutsEnabled | Field::NoteDefaultViewMode
         | Field::NoteOutlineSidebarEnabled | Field::NoteOutlineSidebarDefaultOpen | Field::NoteMaxOutlineDepth | Field::NoteExternalOpen)
+}
+
+fn acknowledged_note_save_policy(
+    changes: &[Change],
+    ack: &ScopedSettingsAcknowledgement,
+) -> Option<note_editor::SavePolicyUpdate> {
+    if !ack_matches(changes, ack) { return None; }
+    let mut policy = note_editor::SavePolicyUpdate::default();
+    for (field, value) in &ack.values {
+        match (field, value) {
+            (Field::NoteSaveOnClose, Value::Bool(value)) => policy.save_on_close = Some(*value),
+            (Field::NoteConfirmDiscard, Value::Bool(value)) => policy.confirm_discard = Some(*value),
+            (Field::NoteAlwaysOverwrite, Value::Bool(value)) => policy.always_overwrite = Some(*value),
+            _ => {}
+        }
+    }
+    (policy != note_editor::SavePolicyUpdate::default()).then_some(policy)
 }
 
 fn acknowledged_note_default_view_mode(ack: &ScopedSettingsAcknowledgement) -> Option<NoteViewMode> {
@@ -1788,6 +1831,9 @@ fn section_checkbox(
                     match field {
                         Field::PasteSequencesEscapeCancelEnabled => draft.paste_escape = value,
                         Field::PasteSequencesKeepDialogVisible => draft.paste_keep_visible = value,
+                        Field::NoteSaveOnClose => draft.note_save_on_close = value,
+                        Field::NoteConfirmDiscard => draft.note_confirm_discard = value,
+                        Field::NoteAlwaysOverwrite => draft.note_always_overwrite = value,
                         Field::NoteImagesAsLinks => draft.note_images_as_links = value,
                         Field::NoteRichMarkdownEnabled => draft.note_rich_markdown = value,
                         Field::NoteSplitViewEnabled => draft.note_split_view = value,
@@ -1897,6 +1943,9 @@ impl RenderOnce for NotesSettings {
             let Some(draft) = view.draft.as_ref() else {
                 return div().p_2().child(view.status.clone().unwrap_or_else(|| "Reading Notes Settings…".into()));
             };
+            let save_on_close = draft.note_save_on_close;
+            let confirm_discard = draft.note_confirm_discard;
+            let always_overwrite = draft.note_always_overwrite;
             let enabled = draft.note_images_as_links;
             let rich_markdown = draft.note_rich_markdown;
             let split_view = draft.note_split_view;
@@ -1941,6 +1990,12 @@ impl RenderOnce for NotesSettings {
                     "Remember collapsed sections", remember_collapsed_sections, cx))
                 .child(view.render_outline_depth(&outline_depth, cx))
                 .child(div().child("Legacy note options"))
+                .child(section_checkbox(view, Field::NoteSaveOnClose, "notes.save_on_close",
+                    "Save note on close (Esc)", save_on_close, cx))
+                .child(section_checkbox(view, Field::NoteConfirmDiscard, "notes.confirm_discard",
+                    "Confirm before discarding unsaved note changes", confirm_discard, cx))
+                .child(section_checkbox(view, Field::NoteAlwaysOverwrite, "notes.always_overwrite",
+                    "Always overwrite existing notes", always_overwrite, cx))
                 .child(section_checkbox(view, Field::NoteImagesAsLinks, "notes-images-as-links",
                     "Display images as links", enabled, cx))
                 .when(external_open.is_none(), |panel| panel.child(Label::new(
@@ -2229,6 +2284,52 @@ mod notes_preference_tests {
         acknowledged_note_default_view_mode, acknowledged_note_outline_default_open, apply_acknowledged_note_preview,
         acknowledged_note_external_open, is_note_field, note_external_open_choices, note_view_mode_choices,
         outline_settings_focus, resolve_outline_depth, NoteExternalOpen};
+
+    #[test]
+    fn note_save_policy_ack_is_exact_sparse_and_isolated_from_other_sections() {
+        use super::{ScopedSettingsAcknowledgement, acknowledged_note_save_policy};
+        let settings = Settings {
+            note_save_on_close: true,
+            note_confirm_discard_unsaved_changes: false,
+            note_always_overwrite: false,
+            ..Settings::default()
+        };
+        let baseline = Values::from_settings(&settings);
+        let mut desired = baseline.clone();
+        desired.note_save_on_close = false;
+        desired.note_confirm_discard = true;
+        desired.note_always_overwrite = true;
+        desired.preserve = !baseline.preserve;
+        let changes: Vec<_> = baseline.changes(&desired).into_iter()
+            .filter(|change| is_note_field(change.field)).collect();
+        assert_eq!(changes.iter().map(|change| change.field).collect::<Vec<_>>(),
+            [Field::NoteSaveOnClose, Field::NoteConfirmDiscard, Field::NoteAlwaysOverwrite]);
+        let mut copy = baseline.clone();
+        copy.copy_notes_from(&desired);
+        assert_eq!(baseline.changes(&copy), changes);
+        assert_eq!(copy.preserve, baseline.preserve);
+
+        let mut ack = ScopedSettingsAcknowledgement {
+            values: changes.iter().map(|change| (change.field, change.desired.clone())).collect(),
+            persisted: true,
+        };
+        let mut save = true;
+        let mut confirm = false;
+        let mut overwrite = false;
+        acknowledged_note_save_policy(&changes, &ack).unwrap().apply(&mut save, &mut confirm, &mut overwrite);
+        assert_eq!((save, confirm, overwrite), (false, true, true));
+        ack.values[2].1 = Value::Bool(false);
+        assert!(acknowledged_note_save_policy(&changes, &ack).is_none());
+        ack.values.truncate(1);
+        assert!(acknowledged_note_save_policy(&changes, &ack).is_none());
+        // An exact already-on-disk acknowledgement is authoritative only for
+        // its requested key, even if the retained editor has different values.
+        ack.persisted = false;
+        let mut save = true;
+        let mut confirm = false;
+        acknowledged_note_save_policy(&changes[..1], &ack).unwrap().apply(&mut save, &mut confirm, &mut overwrite);
+        assert_eq!((save, confirm, overwrite), (false, false, true));
+    }
 
     #[test]
     fn note_external_open_options_write_only_the_singular_leaf_and_ack_typed_choice() {

@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - Branch: `feat/gpui-ui-parity`
-- Note Save Conflict source follows GitLab-verified checkpoint `4108724654620972d1121d5b758819a4a328d6cc` (`docs(git): account for a missing checkpoint push destination`). The Note Editor shortcut checkpoint is `fc1512de`.
+- Latest source checkpoint `f670b1099baca96467933bfe229a0dcef63cd5cf` (`fix(notes): preserve checked first-save conflict decisions`) was pushed and verified on GitLab. The Note Editor shortcut checkpoint is `fc1512de`.
 - At the latest evidence and Notes checkpoints, `origin` reported only its GitLab push URL. A separate read-only check of the GitHub alias required credentials. GitHub last confirmed `71a088b657b0ae7df821f1d94a3f688221bd9992`. Preserve the current remote configuration.
 - The stable native artifact built from Recovery source `aa5c681432a8cf8cacfcd7774ac6285cf1819eeb`. The native Reset receipt is committed at `36d9700e31e483b9bf5baefaa090b64da15bb928`.
 
@@ -15,7 +15,7 @@ G06/P0.14 Recovery passed [80 focused Windows tests and current-artifact GPUI Bo
 
 ## Immediate next actions
 
-1. Extend the checked GPUI Notes Settings draft, save and acknowledgment path for the three save policies. Update current and future Note Editors from the same acknowledged settings.
+1. Extend the checked GPUI Notes Settings draft, save and acknowledgment path for the three save policies. Update current and future Note Editors from the same acknowledged settings. Run scoped persistence and launcher checks before a coherent checkpoint.
 2. Batch paired verification for the conflict form, source menu shortcuts, existing image menu keyboard actions and Quick Notes Browse and timestamp menu focus and dismissal in attached and native modes.
 3. Resume paired Recovery using fresh disposable profiles when foreground capture is available. Reuse the exact stable artifact and scoped fixture from the [native receipt](evidence/visual/data-health/README.md#gpui-reset-after-publication-ordering-fix) while it applies. Verify Restore and the stock comparator, then update [PARITY_MATRIX.md](PARITY_MATRIX.md).
 

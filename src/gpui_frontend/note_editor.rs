@@ -279,6 +279,23 @@ impl Destination {
     }
 }
 
+/// Only acknowledged fields change. An admitted save already owns its choice
+/// and after-save action, including any dialog awaiting an explicit decision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SavePolicyUpdate {
+    pub(super) save_on_close: Option<bool>,
+    pub(super) confirm_discard: Option<bool>,
+    pub(super) always_overwrite: Option<bool>,
+}
+
+impl SavePolicyUpdate {
+    pub(super) fn apply(self, save: &mut bool, confirm: &mut bool, overwrite: &mut bool) {
+        if let Some(value) = self.save_on_close { *save = value; }
+        if let Some(value) = self.confirm_discard { *confirm = value; }
+        if let Some(value) = self.always_overwrite { *overwrite = value; }
+    }
+}
+
 #[derive(Clone)]
 enum Decision { Close }
 #[derive(Clone, Copy)]
@@ -1128,6 +1145,15 @@ impl Owner {
                 view.markdown_menu = None;
                 view.link_revision.fetch_add(1, Ordering::AcqRel);
                 view.update_projected_preview(cx);
+                cx.notify();
+            });
+        }
+    }
+
+    pub(super) fn apply_save_policy(&self, policy: SavePolicyUpdate, cx: &mut App) {
+        for editor in self.editors.values() {
+            editor.update(cx, |view, cx| {
+                policy.apply(&mut view.save_on_close, &mut view.confirm_discard, &mut view.always_overwrite);
                 cx.notify();
             });
         }
