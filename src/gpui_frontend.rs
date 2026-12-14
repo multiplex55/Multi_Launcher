@@ -6550,6 +6550,8 @@ impl RootWindow {
                     .is_some_and(|view| view.mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
                     self.note_image_viewer_session(id).is_some_and(|session| session.attached_mount() == Some(mount)),
+                floating_workspace::FloatingWindowKey::CalculationReference =>
+                    self.reference_mount(cx) == Some(mount),
                 floating_workspace::FloatingWindowKey::NotePrint(id) =>
                     self.print_host_by_id(id, cx).and_then(note_editor::note_print::PreviewHost::attached_mount) == Some(mount),
                 floating_workspace::FloatingWindowKey::NoteForm(id) =>
@@ -6919,6 +6921,7 @@ impl RootWindow {
                     }
                 }
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) => self.focus_note_image_viewer(id, window, cx),
+                floating_workspace::FloatingWindowKey::CalculationReference => self.focus_reference(false, window, cx),
                 floating_workspace::FloatingWindowKey::NotePrint(id) => self.focus_note_print(id, false, window, cx),
                 floating_workspace::FloatingWindowKey::NoteForm(id) => self.focus_note_form(id, false, window, cx),
                 floating_workspace::FloatingWindowKey::NoteEditor(_) => {
@@ -7493,6 +7496,8 @@ impl RootWindow {
         };
         if !began { return; }
         match key {
+            floating_workspace::FloatingWindowKey::CalculationReference =>
+                self.focus_reference(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             floating_workspace::FloatingWindowKey::NotePrint(id) =>
                 self.focus_note_print(id, payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             floating_workspace::FloatingWindowKey::NoteForm(id) =>
@@ -8282,6 +8287,11 @@ impl RootWindow {
                 note_editor::FLOATING_MAX_SIZE,
                 self.floating_workspace.preferred_size(key, note_editor::child_form::DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::CalculationReference => Some((
+                calculation_pad::reference::MIN_SIZE,
+                calculation_pad::reference::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, calculation_pad::reference::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::NotePrint(_) => Some((
                 note_editor::note_print::MIN_SIZE,
                 note_editor::FLOATING_MAX_SIZE,
@@ -8369,6 +8379,7 @@ impl RootWindow {
             todo_view::FLOATING_KEY => false,
             todo_quick_add::FLOATING_KEY => self.todo_quick_add.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focused(window)),
+            floating_workspace::FloatingWindowKey::CalculationReference => self.reference_resize_focused(window, cx),
             floating_workspace::FloatingWindowKey::NotePrint(id) => self.note_print_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::NoteForm(id) => self.note_form_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
@@ -8680,6 +8691,7 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::QuickNotes(_)
             | floating_workspace::FloatingWindowKey::NoteEditor(_)
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
+            | floating_workspace::FloatingWindowKey::CalculationReference
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)
             | floating_workspace::FloatingWindowKey::CalculationPad
@@ -8755,6 +8767,8 @@ impl RootWindow {
 
     fn focus_focused_floating_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.floating_workspace.focused_window() {
+            Some(floating_workspace::FloatingWindowKey::CalculationReference) =>
+                self.focus_reference(false, window, cx),
             Some(floating_workspace::FloatingWindowKey::NotePrint(id)) =>
                 self.focus_note_print(id, false, window, cx),
             Some(floating_workspace::FloatingWindowKey::NoteForm(id)) =>
@@ -10012,6 +10026,12 @@ impl RootWindow {
 
         let mut child_windows = Vec::new();
         let mut native_windows = self.native_window.into_iter().collect::<Vec<_>>();
+        if let Some(host) = self.reference_native(cx) {
+            let native = host.native_window.filter(|native| native_window_is_valid(*native))
+                .ok_or("The Calculation Pad reference window is no longer available.")?;
+            child_windows.push(host.window);
+            native_windows.push(native);
+        }
         if let Some((window, native)) = self.screen_draw_host.prepare_for_restart(cx)? {
             child_windows.push(window);
             native_windows.push(native);
@@ -17268,6 +17288,8 @@ impl RootWindow {
             || !self.note_editors.print_preview_windows(cx).is_empty()
             || !self.note_editors.note_form_windows(cx).is_empty()
             || self.studio_print_window(cx).is_some()
+            || self.reference_native(cx).is_some()
+            || !self.calculation_pad_retiring_windows.is_empty()
             || !self.duplicate_finder_retiring.is_empty()
             || self.zip_extractor_has_native_windows()
             || self.folder_size_popup.is_some()
@@ -17351,6 +17373,7 @@ impl RootWindow {
         self.search_catalog.providers.network.retire();
         self.search_catalog.providers.layout.retire();
         let mut retiring_calculation_pad = std::mem::take(&mut self.calculation_pad_retiring_windows);
+        retiring_calculation_pad.extend(self.reference_native(cx));
         if let Some(receipt) = self
             .calculation_pad_native_host
             .get()
@@ -19167,6 +19190,12 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
                 continue;
             }
+            if key == floating_workspace::FloatingWindowKey::CalculationReference
+                && let Some(frame) = self.render_reference(window, cx, metrics, palette)
+            {
+                workspace = workspace.child(frame);
+                continue;
+            }
             if let floating_workspace::FloatingWindowKey::NotePrint(id) = key
                 && let Some(frame) = self.render_note_print(id, window, cx, metrics, palette)
             {
@@ -20866,6 +20895,7 @@ impl RootWindow {
             utility_mount::UtilityKind::NoteImageViewer => self.note_image_dock_destination(receipt, window).is_some(),
             utility_mount::UtilityKind::MarkdownStudio => self.markdown_studio.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
             utility_mount::UtilityKind::DiagramStudio => self.diagram_studio.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
+            utility_mount::UtilityKind::CalculationReference => self.reference_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::NotePrint => self.note_print_dock_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::NoteForm => self.note_form_dock_current(receipt, window, cx),
             utility_mount::UtilityKind::UnusedNoteAssets => self.unused_note_assets.as_ref().is_some_and(|view| {
@@ -23891,6 +23921,7 @@ pub(crate) fn run_foundation_window(
                                 let studio_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MarkdownStudio).map(|(receipt, _)| receipt);
                                 let diagram_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DiagramStudio).map(|(receipt, _)| receipt);
                                 let note_form_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteForm).map(|(receipt, _)| receipt);
+                                let reference_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::CalculationReference).map(|(receipt, _)| receipt);
                                 let note_print_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NotePrint).map(|(receipt, _)| receipt);
                                 let note_image_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteImageViewer).map(|(receipt, _)| receipt);
                                 let todo_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TodoView).map(|(receipt, _)| receipt.clone());
@@ -23968,6 +23999,9 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(receipt) = note_form_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_note_form_dock(receipt, window, cx);
+                                } else if let Some(receipt) = reference_dock {
+                                    search_focus_selected = false;
+                                    utility_focus_delivered = root.focus_reference_destination(receipt, window, cx);
                                 } else if let Some(receipt) = note_print_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_note_print_dock_destination(receipt, window, cx);

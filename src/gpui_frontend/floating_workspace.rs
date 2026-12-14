@@ -32,6 +32,7 @@ pub(super) enum FloatingWindowKey {
     NoteEditor(NoteEditorWindowId),
     NoteImageViewer(super::gpui::EntityId),
     NotePrint(super::gpui::EntityId),
+    CalculationReference,
     NoteForm(super::gpui::EntityId),
     CalculationPad,
     ClipboardModify(ClipboardModifyWindowId),

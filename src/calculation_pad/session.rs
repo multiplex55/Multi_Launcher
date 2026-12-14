@@ -1802,7 +1802,7 @@ impl CalculationPadSession {
     }
 
     /// Commits a prepared top-level splice while preserving every retained row.
-    pub(crate) fn apply_reference_example(
+    pub fn apply_reference_example(
         &mut self,
         basis: super::EvaluationBasis,
         prepared: super::reference::insertion::PreparedExampleInsertion,

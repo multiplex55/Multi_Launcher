@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct PreparedExampleInsertion {
-    pub source: String,
+pub struct PreparedExampleInsertion {
+    pub(crate) source: String,
     pub conflicting_names: Vec<String>,
     pub shifted_row_references: bool,
     retained_prefix_rows: usize,
@@ -57,7 +57,7 @@ fn boundary(source: &str, analysis: &SourceAnalysis, position: usize) -> bool {
     true
 }
 
-pub(crate) fn prepare_example_insertion(
+pub fn prepare_example_insertion(
     source: &str,
     selection: Range<usize>,
     example: &str,

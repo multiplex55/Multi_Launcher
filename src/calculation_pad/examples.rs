@@ -1,17 +1,17 @@
 use crate::unit_conversion::Unit;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CalculationExample {
-    pub(crate) title: &'static str,
-    pub(crate) source: &'static str,
-    pub(crate) explanation: &'static str,
+pub struct CalculationExample {
+    pub title: &'static str,
+    pub source: &'static str,
+    pub explanation: &'static str,
     expected: ExampleExpectation,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CalculationExampleGroup {
-    pub(crate) title: &'static str,
-    pub(crate) examples: &'static [CalculationExample],
+pub struct CalculationExampleGroup {
+    pub title: &'static str,
+    pub examples: &'static [CalculationExample],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -50,7 +50,7 @@ impl CalculationExample {
         Self { title, source, explanation, expected }
     }
 
-    pub(crate) fn matches(&self, group: &str, query: &str) -> bool {
+    pub fn matches(&self, group: &str, query: &str) -> bool {
         let query = query.trim().to_lowercase();
         query.is_empty()
             || [group, self.title, self.source, self.explanation]
@@ -58,7 +58,7 @@ impl CalculationExample {
                 .any(|text| text.to_lowercase().contains(&query))
     }
 
-    pub(crate) fn result_text(&self) -> String {
+    pub fn result_text(&self) -> String {
         use crate::common::number_format::format_number;
         match self.expected {
             ExampleExpectation::Scalar(value) | ExampleExpectation::ScalarWithSkipped(value) => {
@@ -903,7 +903,7 @@ const EXAMPLES: &[CalculationExampleGroup] = &[
     },
 ];
 
-pub(crate) const EXAMPLE_GROUPS: &[CalculationExampleGroup] = EXAMPLES;
+pub const EXAMPLE_GROUPS: &[CalculationExampleGroup] = EXAMPLES;
 
 #[cfg(test)]
 pub(super) fn assert_example(example: &CalculationExample) {

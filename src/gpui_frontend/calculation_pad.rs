@@ -24,6 +24,8 @@ mod layout;
 mod rename;
 #[path = "calculation_pad_recovery.rs"]
 mod recovery;
+#[path = "calculation_pad_reference.rs"]
+pub(super) mod reference;
 #[path = "calculation_pad_watches.rs"]
 mod watches;
 use multi_launcher::calculation_pad::{
@@ -237,6 +239,7 @@ enum ConfigMenuAction {
     Fold(folds::FoldRequest),
     EditableInputs(bool),
     OutputWatches(bool),
+    Examples,
     CopyAll,
     ChangePresentation,
     RememberSource(bool),
@@ -990,6 +993,7 @@ pub(super) struct CalculationPadView {
     folds: folds::PadFolds,
     rename: rename::State,
     recovery: recovery::Owner,
+    reference: Option<Entity<reference::Companion>>,
     attached_collapsed: bool,
     attached_title_focus: FocusHandle,
     results_scroll: ScrollHandle,
@@ -1178,6 +1182,7 @@ impl CalculationPadView {
         .detach();
         Self {
             open: true,
+            reference: None,
             root,
             host: window.window_handle(),
             native,
@@ -2590,7 +2595,11 @@ impl CalculationPadView {
                 recovery,
                 recovery_warning,
             };
-            let Some(presentation) = view.update(cx, |view, _| view.restore_document_loan(loan)) else {
+            let Some(presentation) = view.update(cx, |view, cx| {
+                let presentation = view.restore_document_loan(loan)?;
+                view.reconcile_reference(cx);
+                Some(presentation)
+            }) else {
                 return;
             };
             let pad_was_focused = root
@@ -3474,6 +3483,7 @@ impl CalculationPadView {
         }
         match action {
             ConfigMenuAction::RememberSource(desired) => self.save_recovery_preference(receipt, desired, window, cx),
+            ConfigMenuAction::Examples => self.open_reference(window, cx),
             ConfigMenuAction::CopyAll => {
                 if let Some(basis) = receipt.basis {
                     self.copy(CopyTarget::CanonicalAll, basis, window, cx);
@@ -4125,6 +4135,13 @@ impl CalculationPadView {
                     }
                 }
                 menu
+            });
+            let examples_selected = selected_in_root.clone();
+            menu = menu.submenu("Tools", window, cx, move |menu, _, _| {
+                let selected = examples_selected.clone();
+                menu.item(PopupMenuItem::new("Examples & reference")
+                    .disabled(!enabled)
+                    .on_click(move |_, _, _| selected.set(Some(ConfigMenuAction::Examples))))
             });
             let copy_selected = selected_in_root.clone();
             let host_selected = selected_in_root.clone();

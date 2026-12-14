@@ -182,6 +182,17 @@ impl PadFolds {
         had_folds
     }
 
+    pub(super) fn hides_selection(&self, selection: &Range<usize>) -> bool {
+        self.rows.iter().any(|row| {
+            self.collapsed.contains(&row.id)
+                && if selection.is_empty() {
+                    row.hidden.contains(&selection.start)
+                } else {
+                    selection.start < row.hidden.end && row.hidden.start < selection.end
+                }
+        })
+    }
+
     pub(super) fn has_collapsed(&self) -> bool {
         !self.collapsed.is_empty()
     }
@@ -273,6 +284,9 @@ mod tests {
         assert!(!folds.apply(&session, request(inner), hidden..hidden));
         assert!(folds.apply(&session, request(inner), 0..0));
         assert!(folds.apply(&session, request(outer), 0..0));
+        assert!(folds.hides_selection(&(hidden..hidden)));
+        assert!(folds.hides_selection(&(0..hidden + 'α'.len_utf8())));
+        assert!(!folds.hides_selection(&(0..0)));
         assert_eq!(
             folds.projection(),
             (vec![FoldRange::new(0, 5), FoldRange::new(1, 4)], vec![0, 1])

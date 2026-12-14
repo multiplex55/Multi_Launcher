@@ -32,7 +32,7 @@ mod persistence;
 mod programmer;
 pub mod result_format;
 mod quantity;
-pub(crate) mod reference;
+pub mod reference;
 mod session;
 mod sensitivity;
 mod source_highlighting;
@@ -69,7 +69,7 @@ pub use document::{
     MAX_DEPENDENCIES_PER_LINE, MAX_DOCUMENT_BYTES, MAX_EXPRESSION_BYTES, MAX_EXPRESSION_NESTING,
     MAX_NAME_BYTES, MAX_SOURCE_LINES,
 };
-pub(crate) use examples::{CalculationExample, CalculationExampleGroup, EXAMPLE_GROUPS};
+pub use examples::{CalculationExample, CalculationExampleGroup, EXAMPLE_GROUPS};
 pub use inspector::{
     DocumentIncarnation, InspectorAnnotation, InspectorError, InspectorFormatOptions,
     InspectorInsertRequest, InspectorSourceOrigin, InspectorSourceSnapshot, ProgrammerInspector,

@@ -2,19 +2,19 @@ use super::examples::{CalculationExample, ExampleExpectation};
 use super::function_signature_help;
 use crate::unit_conversion::{self, Category, UnitDefinition};
 
-pub(crate) mod insertion;
+pub mod insertion;
 mod functions;
 mod topics;
 mod units;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ReferenceId {
+pub enum ReferenceId {
     Call(&'static str),
     Topic(&'static str),
 }
 
 impl ReferenceId {
-    pub(crate) const fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Call(name) | Self::Topic(name) => name,
         }
@@ -22,7 +22,7 @@ impl ReferenceId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReferenceCategory {
+pub enum ReferenceCategory {
     Mathematics,
     Statistics,
     Vectors,
@@ -34,7 +34,7 @@ pub(crate) enum ReferenceCategory {
 }
 
 impl ReferenceCategory {
-    pub(crate) const ALL: [Self; 8] = [
+    pub const ALL: [Self; 8] = [
         Self::Mathematics,
         Self::Statistics,
         Self::Vectors,
@@ -45,7 +45,7 @@ impl ReferenceCategory {
         Self::Charts,
     ];
 
-    pub(crate) const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Mathematics => "Mathematics",
             Self::Statistics => "Statistics",
@@ -60,31 +60,31 @@ impl ReferenceCategory {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ReferenceEntry {
-    pub(crate) id: ReferenceId,
-    pub(crate) category: ReferenceCategory,
+pub struct ReferenceEntry {
+    pub id: ReferenceId,
+    pub category: ReferenceCategory,
     spelling: Option<&'static str>,
-    pub(crate) aliases: &'static [&'static str],
+    pub aliases: &'static [&'static str],
     pub(crate) concepts: &'static [&'static str],
-    pub(crate) summary: &'static str,
-    pub(crate) parameters: &'static str,
-    pub(crate) returns: &'static str,
-    pub(crate) limits: &'static str,
-    pub(crate) example: CalculationExample,
-    pub(crate) variants: &'static [CalculationExample],
-    pub(crate) related: &'static [ReferenceId],
+    pub summary: &'static str,
+    pub parameters: &'static str,
+    pub returns: &'static str,
+    pub limits: &'static str,
+    pub example: CalculationExample,
+    pub variants: &'static [CalculationExample],
+    pub related: &'static [ReferenceId],
     unit_category: Option<Category>,
 }
 
 impl ReferenceEntry {
-    pub(crate) fn signature(&self) -> &'static str {
+    pub fn signature(&self) -> &'static str {
         match self.id {
             ReferenceId::Call(name) => function_signature_help(name).unwrap_or(name),
             ReferenceId::Topic(name) => self.spelling.unwrap_or(name),
         }
     }
 
-    pub(crate) fn unit_definitions(&self) -> impl Iterator<Item = &'static UnitDefinition> {
+    pub fn unit_definitions(&self) -> impl Iterator<Item = &'static UnitDefinition> {
         self.unit_category.into_iter().flat_map(|category| {
             unit_conversion::catalog()
                 .iter()
@@ -162,11 +162,11 @@ pub(crate) fn entries() -> impl Iterator<Item = &'static ReferenceEntry> {
         .chain(units::UNITS)
 }
 
-pub(crate) fn entry(id: ReferenceId) -> Option<&'static ReferenceEntry> {
+pub fn entry(id: ReferenceId) -> Option<&'static ReferenceEntry> {
     entries().find(|entry| entry.id == id)
 }
 
-pub(crate) fn search(
+pub fn search(
     query: &str,
     category: Option<ReferenceCategory>,
 ) -> Vec<&'static ReferenceEntry> {

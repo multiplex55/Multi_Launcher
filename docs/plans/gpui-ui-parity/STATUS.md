@@ -4,12 +4,15 @@
 
 - Branch: `feat/gpui-ui-parity`
 - Launcher key ownership `75514d761ecd3fce40cde2fb392e8b436965c0a4` and Notes Settings `b8a269b7a3e16b2aba965c656f36201154e9801f` were pushed and verified on GitLab. They follow Note Save Conflict `f670b109` and the Note Editor shortcut `fc1512de`.
+- Latest committed HEAD `eff2671e570b689fa9e859a8d84bd8e29833d576` repairs and verifies archived evidence links. GitLab returned the exact SHA.
 - At the latest evidence and Notes checkpoints, `origin` reported only its GitLab push URL. A separate read-only check of the GitHub alias required credentials. GitHub last confirmed `71a088b657b0ae7df821f1d94a3f688221bd9992`. Preserve the current remote configuration.
 - The stable native artifact built from Recovery source `aa5c681432a8cf8cacfcd7774ac6285cf1819eeb`. The native Reset receipt is committed at `36d9700e31e483b9bf5baefaa090b64da15bb928`.
 
 ## Active work
 
-G15/P0.11 [Calculation Pad Examples & Reference](gui/calculation-pad-reference.md) is the next source batch. Stock opens an independently hosted reference browser from Config Menu → Tools. GPUI needs the retained child with shared catalogs, search, Copy and checked Insert, including independent Dock and Pop Out.
+G15/P0.11 [Calculation Pad Examples & Reference](gui/calculation-pad-reference.md) is under implementation. Stock opens an independently hosted reference browser from Config Menu → Tools. The shared catalog and insertion API exports passed eight stock and domain tests. The GPUI child is under source review before launcher checks.
+
+G13/P0.07 Clipboard Modify Settings has a separate source package for the missing factory reset confirmation and exact timestamped backup. Its source ownership covers the Settings action module, canonical Clipboard Modify store, and the shared backup-name helper. It stays disjoint from Calculation Pad host integration.
 
 G12/P0.09 Notes Settings and G05/P0.12 Search key ownership passed grouped focused checks. Ordinary Left and Right in an empty Grid reach the input caret, while populated Grid boundaries and physical keypad navigation remain owned by Search.
 

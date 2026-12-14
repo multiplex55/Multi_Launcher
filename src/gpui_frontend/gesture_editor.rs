@@ -1634,6 +1634,7 @@ fn floating_owner_has_focus(
         return false;
     }
     match key {
+        floating_workspace::FloatingWindowKey::CalculationReference => root.reference_owns_focus(window, cx),
         floating_workspace::FloatingWindowKey::NotePrint(id) => root.note_print_owns_focus(id, window, cx),
         floating_workspace::FloatingWindowKey::NoteForm(id) => root.note_form_owns_focus(id, window, cx),
         floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>

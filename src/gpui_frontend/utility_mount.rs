@@ -32,6 +32,7 @@ pub(super) enum UtilityKind {
     UnusedNoteAssets,
     NoteImageViewer,
     NotePrint,
+    CalculationReference,
     NoteForm,
     MarkdownStudio,
     DiagramStudio,

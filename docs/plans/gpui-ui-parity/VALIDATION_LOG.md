@@ -3588,3 +3588,9 @@ Grouped locked Windows fast-dev launcher Nextest `5ef81941-a0c9-4544-92b2-a8c569
 ## P0.12 Launcher lateral key ownership
 
 The same grouped launcher run `5ef81941-a0c9-4544-92b2-a8c5692b17bb` passed the Search dispatch cases for ordinary List and empty Grid caret navigation, populated Grid boundaries, physical keypad recognition, and stale Enter retirement after selection changes. Source review confirmed the existing physical keypad accelerator path still consumes its mapped events. Hardware keypad, Num Lock and matched native replay remain open.
+
+## P0.11 Calculation Pad Examples & Reference
+
+Locked Windows fast-dev library Nextest `ddb98722-8c92-4436-9343-e0145df887a1` passed eight existing stock and shared reference cases in 1.822s after a 2m21s build. They cover canonical insertion geometry and collision detection, one edit in Manual mode, stale approval, retained host retirement, hidden-root ownership, and keyboard search and related history. This verifies the shared API exports and stock behavior. The GPUI companion checks are pending.
+
+Locked Windows fast-dev launcher Nextest `d09390dd-e16e-4be5-bc69-7f0bae69bdfc` passed all 12 selected Reference, Pad fold/rename and Clipboard Settings cases in 1.350s after a 4m51s build. Reference cases cover retained catalog navigation and history, exact UTF-8 review, stale selection and folds, Manual mode and one Undo. Independent source review confirmed the parent/document authority and ordered native root-close route. Paired native browse, Copy, Insert and independent hosting remain open.
