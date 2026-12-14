@@ -17,7 +17,7 @@ Use the configured named roles in `.codex/agents` and `.codex/config.toml`. Assi
 
 Group related lower-risk implementation before expensive linked builds. Prefer scoped Nextest filters and reuse valid linked artifacts. Verify destructive operations, persistence, recovery, unsafe code, native input authority, capture ownership and lifecycle changes immediately at their owning boundary. Batch paired Windows captures after integration and compare representative matched states using the established 1516 × 937 baseline, fixtures, theme and DPI where applicable. If Computer Use cannot perform an action, make one bounded diagnosis, record the limitation and continue independent work.
 
-After each coherent checkpoint, update the affected rows in [PARITY_MATRIX.md](PARITY_MATRIX.md), append concise actual verification results to [VALIDATION_LOG.md](VALIDATION_LOG.md), commit, attempt `git push origin HEAD`, and compare the remote branch SHA. Do not claim acceptance when required native, visual or functional evidence remains pending. Derive progress from the underlying parity rows rather than maintaining duplicate totals.
+After each coherent checkpoint, update the affected rows in [PARITY_MATRIX.md](PARITY_MATRIX.md), append concise actual verification results to [VALIDATION_LOG.md](VALIDATION_LOG.md), commit and attempt `git push origin HEAD`. Check the branch SHA separately against the GitLab and GitHub push URLs according to [AGENTS.md](../../../AGENTS.md#best-effort-push-after-commits) and record partial failures by provider. Do not claim acceptance when required native, visual or functional evidence remains pending. Derive progress from the underlying parity rows rather than maintaining duplicate totals.
 
 ## Tracking authority
 

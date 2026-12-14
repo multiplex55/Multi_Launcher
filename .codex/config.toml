@@ -29,12 +29,12 @@ coherent batches and earlier review where risk requires it.
 Keep no more than six concurrent subagents in addition to the primary agent.
 Spawn only when useful work and ownership justify it. Assign disjoint ownership, reuse
 discovery, minimize polling and repeated context, and retire completed agents.
-Centralize shared edits, Git, Cargo and native verification. GitLab origin is
-the only active Git remote for fetch, pull, push, and checkpoint verification.
-Check git remote -v and git branch -vv when starting or resuming. Keep github
-inactive until explicitly authorized, and preserve remote configuration. The
-orchestrator uses git push origin HEAD for checkpoints and verifies the GitLab
-branch SHA with git ls-remote against origin.
+Centralize shared edits, Git, Cargo and native verification. Use origin for GitLab
+fetches and pulls. Check git remote -v, git remote get-url --push --all origin,
+and git branch -vv on startup or resumption. Preserve remote configuration.
+The orchestrator uses git push origin HEAD for checkpoints, then checks the
+branch SHA with git ls-remote against each origin push URL. Record GitLab and
+GitHub push and verification outcomes independently.
 Keep one heavy
 Cargo process and one native desktop controller, and preserve the goal's
 verification cadence and acceptance evidence. Track allocation, acceptance,

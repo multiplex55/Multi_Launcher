@@ -20,13 +20,13 @@ Use the G00–G26 goal register for ownership, dependencies and original accepta
 ## 1. Establish source, authority, and the dedicated branch
 
 1. Read current `AGENTS.md` and applicable nested instructions, `.codex/config.toml`, and actual planner/implementer/reviewer definitions. Use the configured roles/settings; do not invent old model choices or change agent instructions.
-2. Inspect `git status -sb`, active branch, HEAD, index, unstaged and untracked work, and any existing migration continuation record. Run `git remote -v` and `git branch -vv`. GitLab `origin` is the only active remote. Leave `github` inactive until explicitly authorized and preserve the remote configuration. This is one existing checkout with no worktrees, auxiliary clones, or per-agent branches.
+2. Inspect `git status -sb`, active branch, HEAD, index, unstaged and untracked work, and any existing migration continuation record. Run `git remote -v`, `git remote get-url --push --all origin` and `git branch -vv`. Use `origin` for GitLab fetches and both GitLab and GitHub pushes. Preserve the remote configuration. Use the existing checkout for every role.
 3. At first program initialization, fetch `origin/master` and resolve its exact SHA. Keep `f7bc610a86bcad1c14b69dce65b1d804df1b7934` as the historical planning reference. Inspect subsequent changes that affect the program.
 4. At first program initialization, create the dedicated migration branch from the fetched master SHA. Preserve existing work and report any unsafe checkout transition precisely.
 5. If this is a resumed migration, reconcile the recorded branch/HEAD and unfinished changes, then continue that branch. Do not create a fresh branch from master or lose prior GUI acceptance.
 6. Materialize this package’s `docs/` files on the migration branch if they were attached instead of already present. Preserve existing repository files; do not overwrite unrelated plans. Inspect the package as task input, then update its execution fields from actual observations.
 7. At first program initialization, record the `G00-A` parent, branch, environment, tool versions, source deltas, and status. Commit the baseline record and retain its separate SHA.
-8. Attempt one `git push origin HEAD`. Verify the current branch SHA on GitLab with `git ls-remote --exit-code origin refs/heads/<current-branch>`. If push or verification fails, preserve the local commit, record the result and continue without a repair or rewrite loop.
+8. Attempt one `git push origin HEAD` and verify the current branch SHA separately against each configured push URL. Follow the [repository checkpoint push procedure](../AGENTS.md#best-effort-push-after-commits) for partial failures.
 
 Do not implement on master. All goals and agents stay on this same migration branch. A goal boundary does not authorize a branch change.
 
@@ -72,7 +72,7 @@ For each checkpoint:
 2. One implementer performs the coherent changes, extracting shared operations instead of duplicating them.
 3. Check the diff and verify the affected behavior at the stage required by the Execution Strategy.
 4. Review the completed scope when the architecture/risk or goal requires it; resolve concrete findings.
-5. Update the GUI/goal/evidence records, commit a coherent checkpoint, run `git push origin HEAD`, and verify its SHA on the corresponding GitLab branch.
+5. Update the GUI/goal/evidence records, commit a coherent checkpoint, run `git push origin HEAD`, and verify its SHA on the corresponding branches on GitLab and GitHub.
 6. Continue to the next eligible checkpoint without asking for routine permission.
 
 Include all ordinary, nested, complex and optional GUIs: launcher/Jump Mode, settings/authoring/recovery, file tools, Notes/Markdown/export/print, Clipboard Modify/snippets, JSON/XML/Regex, Calculation Pad and every companion, tables/converters, Diagram Studio, image tools, MkMacro/recording, radial interfaces, automation, native overlays, dashboard/organizers, and system/window tools. All other discovered baseline interfaces are also in scope.
