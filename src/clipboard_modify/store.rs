@@ -4,6 +4,9 @@ use once_cell::sync::Lazy;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+#[cfg(windows)]
+mod factory_reset;
+
 pub type SharedClipboardModifierCatalog = Arc<RwLock<Arc<ClipboardModifierCatalog>>>;
 static CONFIG_TRANSACTION: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
@@ -236,6 +239,42 @@ impl ClipboardModifierStore {
         let catalog = config::validate_model(&model)?;
         self.replace_valid(catalog.clone());
         Ok(catalog)
+    }
+
+    /// Authorization is checked again inside the configuration transaction.
+    /// Once admitted, finish the backup and reset together even if the caller
+    /// goes away. The returned Arc identifies this particular publication.
+    pub fn reset_to_factory_defaults_checked(
+        &self,
+        expected: &Arc<ClipboardModifierCatalog>,
+        current: &dyn Fn() -> bool,
+    ) -> anyhow::Result<CheckedCatalogRead> {
+        if !current() {
+            return Ok(CheckedCatalogRead::Superseded);
+        }
+        let _transaction = CONFIG_TRANSACTION
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !current() {
+            return Ok(CheckedCatalogRead::Superseded);
+        }
+        if !Arc::ptr_eq(expected, &self.catalog.read().unwrap()) {
+            return Ok(CheckedCatalogRead::Changed);
+        }
+        #[cfg(windows)]
+        {
+            let model = config::default_model();
+            let catalog = Arc::new(config::validate_model(&model)?);
+            let bytes = config::serialize_model(&model)?;
+            if !factory_reset::publish(&self.path, &bytes, current, || true)? {
+                return Ok(CheckedCatalogRead::Superseded);
+            }
+            *self.catalog.write().unwrap() = catalog.clone();
+            *self.diagnostic.write().unwrap() = None;
+            Ok(CheckedCatalogRead::Loaded(catalog))
+        }
+        #[cfg(not(windows))]
+        anyhow::bail!("Checked Clipboard Modify factory reset requires Windows")
     }
 
     pub fn save_templates(
@@ -557,6 +596,63 @@ mod tests {
         let after = store.catalog.read().unwrap().clone();
         assert!(Arc::ptr_eq(&before, &after));
         assert!(store.diagnostic.read().unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_factory_reset_requires_current_approval_and_returns_exact_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = isolated_store(&dir.path().join("clipboard_modifiers.json"));
+        let previous = store.catalog.read().unwrap().clone();
+        let bytes = b"invalid configuration to recover";
+        std::fs::write(&store.path, bytes).unwrap();
+        store.retain_with_error("repair needed".into());
+        let calls = std::cell::Cell::new(0);
+        let revoke = || {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        };
+        assert!(matches!(
+            store.reset_to_factory_defaults_checked(&previous, &revoke).unwrap(),
+            CheckedCatalogRead::Superseded
+        ));
+        assert_eq!(calls.get(), 2);
+        let unapproved = Arc::new((*previous).clone());
+        assert!(matches!(
+            store.reset_to_factory_defaults_checked(&unapproved, &|| true).unwrap(),
+            CheckedCatalogRead::Changed
+        ));
+        assert_eq!(std::fs::read(&store.path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(Arc::ptr_eq(&previous, &store.catalog.read().unwrap()));
+        assert_eq!(store.diagnostic.read().unwrap().as_deref(), Some("repair needed"));
+        let CheckedCatalogRead::Loaded(saved) =
+            store.reset_to_factory_defaults_checked(&previous, &|| true).unwrap()
+        else { panic!("expected checked reset") };
+        assert!(Arc::ptr_eq(&saved, &store.catalog.read().unwrap()));
+        assert!(!Arc::ptr_eq(&previous, &saved));
+        assert!(store.diagnostic.read().unwrap().is_none());
+        let backup = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap().to_string_lossy().contains("factory-reset")).unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), bytes);
+        assert!(matches!(
+            store.reset_to_factory_defaults_checked(&previous, &|| true).unwrap(),
+            CheckedCatalogRead::Changed
+        ));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn checked_factory_reset_backup_failure_keeps_live_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = isolated_store(&dir.path().join("clipboard_modifiers.json"));
+        store.path = dir.path().join("not-a-file");
+        std::fs::create_dir(&store.path).unwrap();
+        let previous = store.catalog.read().unwrap().clone();
+        store.retain_with_error("still invalid".into());
+        assert!(store.reset_to_factory_defaults_checked(&previous, &|| true).is_err());
+        assert!(Arc::ptr_eq(&previous, &store.catalog.read().unwrap()));
+        assert_eq!(store.diagnostic.read().unwrap().as_deref(), Some("still invalid"));
     }
 
     #[test]

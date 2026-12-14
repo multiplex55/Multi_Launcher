@@ -68,23 +68,23 @@ fn save_atomic_with_policy(
     res
 }
 
+pub(crate) fn backup_leaf(path: &Path, reason: &str, index: u32) -> String {
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let ts = timestamp();
+    let suffix = if index == 0 { String::new() } else { format!("-{index}") };
+    format!("{stem}.{reason}.{ts}{suffix}.bak")
+}
+
 pub fn backup_file(path: &Path, reason: &str) -> Result<Option<PathBuf>> {
     if !path.exists() {
         return Ok(None);
     }
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("config");
     for i in 0..1000u32 {
-        let ts = timestamp();
-        let suffix = if i == 0 {
-            String::new()
-        } else {
-            format!("-{i}")
-        };
-        let backup = dir.join(format!("{stem}.{reason}.{ts}{suffix}.bak"));
+        let backup = dir.join(backup_leaf(path, reason, i));
         match fs::hard_link(path, &backup) {
             Ok(()) => return Ok(Some(backup)),
             Err(_) => {

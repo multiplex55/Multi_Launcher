@@ -5,6 +5,10 @@ use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{NumberInput, NumberInputEvent, StepAction};
 use super::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use multi_launcher::{plugins::note::NoteExternalOpen, settings::NoteViewMode};
+use multi_launcher::clipboard_modify::{
+    model::ClipboardModifierCatalog,
+    store::{CheckedCatalogError, CheckedCatalogRead, ClipboardModifierStore},
+};
 use multi_launcher::settings::{
     ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
     PlaybackChordSnapshot, ScopedSettingsAcknowledgement, ScopedSettingsError, Settings, SettingsBooleanSaveToken,
@@ -290,6 +294,44 @@ impl RestartDraft {
     }
 }
 
+struct ClipboardResetReview {
+    operation: settings_editor::SettingsOperationReceipt,
+    attempt: u64,
+    disclosure: u64,
+    path: std::path::PathBuf,
+    catalog: Arc<ClipboardModifierCatalog>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResetDecision { Confirm, Cancel }
+
+impl ClipboardResetReview {
+    fn take(
+        pending: &mut Option<Arc<Self>>,
+        issued: &Arc<Self>,
+        decision: ResetDecision,
+    ) -> Option<Arc<Self>> {
+        if !pending.as_ref().is_some_and(|review| Arc::ptr_eq(review, issued)) { return None; }
+        pending.take().filter(|_| decision == ResetDecision::Confirm)
+    }
+}
+
+fn run_clipboard_configuration(
+    store: &ClipboardModifierStore,
+    reset: Option<&ClipboardResetReview>,
+    current: &dyn Fn() -> bool,
+) -> Result<CheckedCatalogRead, String> {
+    if let Some(reset) = reset {
+        if reset.path != store.path { return Ok(CheckedCatalogRead::Changed); }
+        return store.reset_to_factory_defaults_checked(&reset.catalog, current)
+            .map_err(|error| format!("Could not reset Clipboard Modify. Previous settings retained. Check the configuration and backup folder, then retry. {error:#}"));
+    }
+    store.refresh_checked(current).map_err(|error| match error {
+        CheckedCatalogError::InvalidCurrent => "Configuration is invalid; previous settings retained.",
+        _ => "Configuration unavailable; previous settings retained.",
+    }.to_owned())
+}
+
 pub(super) struct ActionsSettings {
     root: WeakEntity<RootWindow>,
     host: settings_editor::SettingsHostOwner,
@@ -315,6 +357,8 @@ pub(super) struct ActionsSettings {
     playback_enable_focus: [FocusHandle; 2],
     status: Option<String>,
     clipboard_status: Option<String>,
+    clipboard_reset: Option<Arc<ClipboardResetReview>>,
+    clipboard_focus: FocusHandle,
 }
 impl ActionsSettings {
     pub(super) fn new(
@@ -384,6 +428,8 @@ impl ActionsSettings {
             playback_enable_focus: [cx.focus_handle(), cx.focus_handle()],
             status: None,
             clipboard_status: None,
+            clipboard_reset: None,
+            clipboard_focus: cx.focus_handle(),
         }
     }
 
@@ -633,7 +679,8 @@ impl ActionsSettings {
         self.draft.as_ref().is_some_and(|draft| draft.note_external_open.is_none())
     }
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.checkbox_focus.values().any(|focus| focus.is_focused(window))
+        self.clipboard_focus.is_focused(window)
+            || self.checkbox_focus.values().any(|focus| focus.is_focused(window))
             || self.note_view_mode_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
                 && control.select.focus_handle(cx).contains_focused(window, cx))
             || self.outline_depth_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
@@ -759,6 +806,7 @@ impl ActionsSettings {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
     pub(super) fn retire(&mut self) {
+        self.clipboard_reset = None;
         self.owner.retire();
     }
     fn clear_wait(&self, cx: &mut Context<Self>) {
@@ -872,6 +920,7 @@ impl ActionsSettings {
         cx.notify();
     }
     fn open_clipboard_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clipboard_reset.is_some() { return; }
         if self.busy() || !self.mount.is_current() || !window.is_window_active() || window.has_active_dialog(cx) { return; }
         let Some(root) = self.root.upgrade() else { return; };
         let state = root.read(cx);
@@ -949,7 +998,67 @@ impl ActionsSettings {
         }).detach();
         cx.notify();
     }
-    fn reload_clipboard_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn stage_clipboard_reset(
+        &mut self,
+        issued: &settings_editor::SettingsOperationReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.clipboard_reset.is_some() || !self.control_current(&self.mount, window, cx) { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let state = root.read(cx);
+        let window_id = window.window_handle().window_id();
+        if !state.settings_operation_visible_current(issued, cx.entity_id(), &self.mount, self.aux_attempt, window_id, cx)
+            || !state.settings_editor.section_expanded(settings_editor::MainSection::ActionsFeedback)
+            || state.settings_editor.attached_collapsed()
+            || state.clipboard_modify_startup.pending || state.clipboard_modify_startup.refresh_pending
+            || state.external_launch.clipboard_effect_pending()
+            || state.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).configuration_reload_blocked())
+        { return; }
+        let Some(runtime) = state.clipboard_modify_startup.runtime.as_ref() else { return; };
+        let attempt = self.aux_attempt.wrapping_add(1).max(1);
+        let Some(operation) = state.capture_settings_operation(
+            cx.entity_id(), self.mount.clone(), attempt, window_id, cx,
+        ) else { return; };
+        self.aux_attempt = attempt;
+        self.clipboard_reset = Some(Arc::new(ClipboardResetReview {
+            operation, attempt, disclosure: state.settings_editor.disclosure_revision(),
+            path: runtime.store.path.clone(), catalog: runtime.catalog_snapshot(),
+        }));
+        self.clipboard_status = None;
+        cx.notify();
+    }
+
+    fn decide_clipboard_reset(
+        &mut self,
+        issued: &Arc<ClipboardResetReview>,
+        decision: ResetDecision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.control_current(&self.mount, window, cx) { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let state = root.read(cx);
+        if !state.settings_operation_visible_current(&issued.operation, cx.entity_id(), &self.mount,
+            self.aux_attempt, window.window_handle().window_id(), cx)
+            || issued.attempt != self.aux_attempt
+            || !state.settings_editor.section_expanded(settings_editor::MainSection::ActionsFeedback)
+            || state.settings_editor.attached_collapsed()
+            || state.settings_editor.disclosure_revision() != issued.disclosure
+        { return; }
+        let confirmed = ClipboardResetReview::take(&mut self.clipboard_reset, issued, decision);
+        cx.notify();
+        if let Some(review) = confirmed {
+            // The inline confirmation is unmounted on selection. Anchor the
+            // worker lease to the retained section instead of a disappearing button.
+            self.clipboard_focus.focus(window, cx);
+            self.clipboard_status = Some("Reset not started. Finish other Clipboard Modify operations and try again.".into());
+            self.update_clipboard_configuration(Some(review), window, cx);
+        }
+    }
+
+    fn update_clipboard_configuration(&mut self, reset: Option<Arc<ClipboardResetReview>>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clipboard_reset.is_some() { return; }
         if self.busy() || !self.mount.is_current() || !window.is_window_active() || window.has_active_dialog(cx) { return; }
         let Some(root) = self.root.upgrade() else { return; };
         let state = root.read(cx);
@@ -989,8 +1098,9 @@ impl ActionsSettings {
         self.clipboard_status = None;
         let worker_lease = lease.clone();
         let worker_operation = operation.clone();
+        let resetting = reset.is_some();
         let task = cx.background_executor().spawn(async move {
-            runtime.store.refresh_checked(&|| worker_mount.is_current()
+            run_clipboard_configuration(&runtime.store, reset.as_deref(), &|| worker_mount.is_current()
                 && worker_operation.session_current(entity_id, &worker_mount, attempt)
                 && host_owner.matches(worker_operation.shell_receipt())
                 && worker_lease.load(Ordering::Acquire)
@@ -1001,12 +1111,14 @@ impl ActionsSettings {
         let host = window.window_handle(); let weak_root = root.downgrade();
         cx.spawn(async move |weak, cx| {
             let result = task.await; let _permit = permit; let _guard = guard;
-            let status = match &result {
-                Ok(multi_launcher::clipboard_modify::store::CheckedCatalogRead::Loaded(_)) => "Configuration reloaded.",
-                Ok(multi_launcher::clipboard_modify::store::CheckedCatalogRead::Changed) => "Configuration changed during reload; try again.",
-                Ok(multi_launcher::clipboard_modify::store::CheckedCatalogRead::Superseded) => "Reload cancelled.",
-                Err(multi_launcher::clipboard_modify::store::CheckedCatalogError::InvalidCurrent) => "Configuration is invalid; previous settings retained.",
-                Err(_) => "Configuration unavailable; previous settings retained.",
+            let mut status = match &result {
+                Ok(CheckedCatalogRead::Loaded(_)) if resetting => "Clipboard Modify reset to factory defaults.".to_owned(),
+                Ok(CheckedCatalogRead::Changed) if resetting => "Configuration changed. Review it before confirming another reset.".to_owned(),
+                Ok(CheckedCatalogRead::Superseded) if resetting => "Reset cancelled.".to_owned(),
+                Ok(CheckedCatalogRead::Loaded(_)) => "Configuration reloaded.".to_owned(),
+                Ok(CheckedCatalogRead::Changed) => "Configuration changed during reload; try again.".to_owned(),
+                Ok(CheckedCatalogRead::Superseded) => "Reload cancelled.".to_owned(),
+                Err(error) => error.clone(),
             };
             let presentation_current = host.update(cx, |_, window, cx| {
                 let active = lease.load(Ordering::Acquire) && window.is_window_active() && !window.has_active_dialog(cx)
@@ -1024,20 +1136,22 @@ impl ActionsSettings {
             }).unwrap_or(false);
             let mut target = None;
             let _ = weak_root.update(cx, |root, cx| {
-                // A successful checked reload publishes a catalog independently of
+                // A successful checked reload or reset publishes a catalog independently of
                 // whether Settings stayed open. Its exact runtime/catalog receipt is
                 // the authority for the live adoption and Search refresh.
-                if let Ok(multi_launcher::clipboard_modify::store::CheckedCatalogRead::Loaded(catalog)) = &result {
+                if let Ok(CheckedCatalogRead::Loaded(catalog)) = &result {
                     if root.clipboard_modify_startup.runtime.as_ref().is_some_and(|runtime| clipboard_modify_startup::catalog_is_current(runtime, catalog)) {
                         root.clipboard_modify_startup.diagnostic = None;
                         let query = root.query.read(cx).value().to_string();
                         if clipboard_modify_startup::is_clipboard_modify_search(&query) { root.refresh_launcher_results_with_viewport(query, false, cx); }
                         target = root.clipboard_modify_view.clone();
+                    } else {
+                        status = "The configuration changed again. Reload to review the current version.".into();
                     }
                 }
                 cx.notify();
             });
-            if let (Some(view), Ok(multi_launcher::clipboard_modify::store::CheckedCatalogRead::Loaded(catalog))) = (target, result) {
+            if let (Some(view), Ok(CheckedCatalogRead::Loaded(catalog))) = (target, result) {
                 let _ = view.update(cx, |view, cx| view.adopt_configuration_reload(catalog, cx));
             }
             let _ = weak_root.update(cx, |root, cx| {
@@ -1050,7 +1164,7 @@ impl ActionsSettings {
             if presentation_current { let _ = host.update(cx, |_, _, cx| { let _ = weak.update(cx, |view, cx| {
                 if operation.session_current(entity_id, &mount, attempt)
                     && view.auxiliary_attempt_is_current(attempt)
-                { view.clipboard_status = Some(status.to_owned()); cx.notify(); }
+                { view.clipboard_status = Some(status); cx.notify(); }
             }); }); }
         }).detach();
         cx.notify();
@@ -1600,6 +1714,7 @@ impl Render for ActionsSettings {
         let line_height = px(appearance::current(cx).metrics.line_height);
         let mut panel = div()
             .id("settings-actions-feedback")
+            .track_focus(&self.clipboard_focus)
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -1709,15 +1824,54 @@ impl Render for ActionsSettings {
                     .disabled(busy)
                     .on_click(cx.listener(|view, _, window, cx| view.save(SaveSection::Actions, window, cx))),
             );
-                    let (loading, status) = self.root.upgrade().map(|root| {
-                        let root = root.read(cx);
-                        (root.clipboard_modify_startup.refresh_pending, self.clipboard_status.clone().or_else(|| root.clipboard_modify_startup.diagnostic.clone()))
-                    }).unwrap_or((false, None));
-                    panel = panel.child(Button::new("clipboard-modify-config-reload").label("Reload configuration").disabled(busy || loading)
-                        .on_click(cx.listener(|view, _, window, cx| view.reload_clipboard_configuration(window, cx))));
-                    panel = panel.child(Button::new("clipboard-modify-config-open").label("Open clipboard_modifiers.json").disabled(busy || loading)
-                        .on_click(cx.listener(|view, _, window, cx| view.open_clipboard_configuration(window, cx))));
-                    if let Some(status) = status { panel = panel.child(Label::new(status)); }
+            if let Some(root) = self.root.upgrade() {
+                let root = root.read(cx);
+                let startup = &root.clipboard_modify_startup;
+                let loading = busy || startup.pending || startup.refresh_pending || startup.runtime.is_none();
+                let blocked = loading || root.external_launch.clipboard_effect_pending()
+                    || root.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).configuration_reload_blocked());
+                let window_id = window.window_handle().window_id();
+                let visibility = root.root_visibility.request_revision.load(Ordering::Acquire);
+                if self.clipboard_reset.as_ref().is_some_and(|review| {
+                    !review.operation.host_current(&self.host, cx.entity_id(), &self.mount, self.aux_attempt, window_id)
+                        || review.disclosure != root.settings_editor.disclosure_revision()
+                        || (review.operation.shell_receipt().presentation == settings_editor::SettingsPresentation::Attached
+                            && review.operation.visibility_revision() != visibility)
+                        || startup.runtime.as_ref().is_none_or(|runtime| runtime.store.path != review.path
+                            || !clipboard_modify_startup::catalog_is_current(runtime, &review.catalog))
+                }) {
+                    self.clipboard_reset = None;
+                    self.clipboard_status = Some("Reset cancelled because the configuration or Settings host changed. Review it again.".into());
+                }
+                let reviewing = self.clipboard_reset.is_some();
+                panel = panel.child(Button::new("clipboard-modify-config-reload").label("Reload configuration").disabled(blocked || reviewing)
+                    .on_click(cx.listener(|view, _, window, cx| view.update_clipboard_configuration(None, window, cx))));
+                panel = panel.child(Button::new("clipboard-modify-config-open").label("Open clipboard_modifiers.json").disabled(loading || reviewing)
+                    .on_click(cx.listener(|view, _, window, cx| view.open_clipboard_configuration(window, cx))));
+                let issued = self.host.operation(cx.entity_id(), self.mount.clone(), self.aux_attempt, visibility, window_id);
+                panel = panel.child(Button::new("clipboard-modify-config-reset").label("Reset to factory defaults")
+                    .disabled(blocked || reviewing || issued.is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(issued) = &issued { view.stage_clipboard_reset(issued, window, cx); }
+                    })));
+                if let Some(review) = self.clipboard_reset.clone() {
+                    let cancel = review.clone();
+                    panel = panel.child(div().id("clipboard-modify-confirm-reset").flex().flex_col().gap_2()
+                        .child(Label::new("Replace the configuration with factory defaults? A timestamped backup will be created first.").whitespace_normal())
+                        .child(div().flex().gap_2()
+                            .child(Button::new("clipboard-modify-config-confirm").label("Confirm reset").disabled(blocked)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.decide_clipboard_reset(&review, ResetDecision::Confirm, window, cx);
+                                })))
+                            .child(Button::new("clipboard-modify-config-cancel").label("Cancel").disabled(busy)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.decide_clipboard_reset(&cancel, ResetDecision::Cancel, window, cx);
+                                })))));
+                }
+                if let Some(status) = self.clipboard_status.clone().or_else(|| startup.diagnostic.clone()) {
+                    panel = panel.child(Label::new(status).whitespace_normal());
+                }
+            }
         } else if self.reading {
             panel = panel.child(Label::new("Reading Actions and Feedback…"));
         }
@@ -2081,6 +2235,61 @@ mod tests {
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
         ScopedSettingsAcknowledgement, Settings,
     };
+
+    #[test]
+    fn clipboard_factory_reset_cancel_and_stale_buttons_never_authorize_a_write() {
+        use super::{ClipboardResetReview, ResetDecision, run_clipboard_configuration,
+            settings_editor::SettingsEditorState, utility_mount, ForegroundIdentity, NativeWindow, WindowId};
+        use multi_launcher::clipboard_modify::{
+            defaults::default_catalog, runtime::ClipboardModifyRuntime, store::CheckedCatalogRead,
+        };
+        use std::sync::{Arc, RwLock};
+        let directory = tempfile::tempdir().unwrap();
+        let shared = Arc::new(RwLock::new(Arc::new(default_catalog())));
+        let (runtime, _) = ClipboardModifyRuntime::new(&directory.path().join("settings.json"), shared);
+        let path = runtime.store.path.clone();
+        std::fs::write(&path, b"configuration to recover").unwrap();
+        let mut shell = SettingsEditorState::default();
+        let window = WindowId::from(7);
+        shell.attach(window, NativeWindow { identity: ForegroundIdentity {
+            hwnd: 11, process_id: 12, thread_id: 13,
+        }});
+        let section = gpui_kit::EntityId::from(99);
+        let mount = utility_mount::MountOwner::default().attach();
+        let review = |attempt| Arc::new(ClipboardResetReview {
+            operation: shell.host_owner().operation(section, mount.clone(), attempt, 21, window).unwrap(),
+            attempt,
+            disclosure: shell.disclosure_revision(),
+            path: path.clone(),
+            catalog: runtime.catalog_snapshot(),
+        });
+        let first = review(1);
+        let mut pending = Some(first.clone());
+        assert!(ClipboardResetReview::take(&mut pending, &first, ResetDecision::Cancel).is_none());
+        assert!(pending.is_none());
+        let second = review(2);
+        pending = Some(second.clone());
+        for decision in [ResetDecision::Cancel, ResetDecision::Confirm] {
+            assert!(ClipboardResetReview::take(&mut pending, &first, decision).is_none());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"configuration to recover");
+        assert!(!std::fs::read_dir(directory.path()).unwrap()
+            .any(|entry| entry.unwrap().file_name().to_string_lossy().contains("factory-reset")));
+        let accepted = ClipboardResetReview::take(&mut pending, &second, ResetDecision::Confirm).unwrap();
+        assert!(ClipboardResetReview::take(&mut pending, &second, ResetDecision::Confirm).is_none());
+        let current = || accepted.operation.host_current(&shell.host_owner(), section, &mount, 2, window);
+        let CheckedCatalogRead::Loaded(catalog) =
+            run_clipboard_configuration(&runtime.store, Some(&accepted), &current).unwrap()
+        else { panic!("expected admitted reset") };
+        assert!(super::clipboard_modify_startup::catalog_is_current(&runtime, &catalog));
+        assert!(!super::clipboard_modify_startup::catalog_is_current(&runtime, &first.catalog));
+        let expired = review(3);
+        shell.retire();
+        assert!(matches!(run_clipboard_configuration(&runtime.store, Some(&expired), &|| {
+            expired.operation.host_current(&shell.host_owner(), section, &mount, 3, window)
+        }).unwrap(), CheckedCatalogRead::Superseded));
+        assert!(super::clipboard_modify_startup::catalog_is_current(&runtime, &catalog));
+    }
 
     #[test]
     fn live_actions_change_only_after_exact_acknowledgement() {
