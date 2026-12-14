@@ -1,6 +1,6 @@
-# Parity matrix schema and initial state
+# GPUI parity matrix
 
-Status: no accepted migration criteria. G00 expands the source discovery candidates into actual GUI records and rows; G04 adds the first implemented real GUI.
+This is the authoritative GUI, feature and acceptance register. It reflects the current migration, where implementation and verification have progressed across many families. Use [STATUS.md](STATUS.md) for the current continuation point and derive aggregate progress from these criteria.
 
 Use one criterion per meaningful behavior/control group or supported window mode, with enough granularity to expose omissions. Do not require a separate test for each row when a scenario proves several rows.
 

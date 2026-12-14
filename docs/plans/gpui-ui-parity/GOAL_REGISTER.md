@@ -17,7 +17,7 @@ The initial program has 27 goals. All remain on **one migration branch** with a 
 | G06 | [Settings, plugin configuration, authoring, and recovery](goals/G06-settings-and-authoring.md) | G00–G05 | In implementation |
 | G07 | [File Search, previews, filters, and window modes](goals/G07-file-search.md) | G00–G05 | In implementation |
 | G08 | [Text, binary, and folder Diff with all child flows](goals/G08-diff.md) | G00–G05; G07 for search handoffs | In implementation. Attached Text and Binary have evidence. Folder, child flows, watchers and full windowing remain open. |
-| G09 | [Batch Rename and Search & Replace](goals/G09-rename-and-replace.md) | G00–G05; shared file contracts | Not started |
+| G09 | [Batch Rename and Search & Replace](goals/G09-rename-and-replace.md) | G00–G05; shared file contracts | In progress |
 | G10 | [ZIP, duplicate finding, folder size, and file locks](goals/G10-file-utilities.md) | G00–G05; G04 owns Hash Generator | In implementation for Folder Size, File Lock, Duplicate Finder and ZIP |
 | G11 | [File Operations Center, Downloads Triage, and Explorer Tabs](goals/G11-file-workflows.md) | G00–G05; relevant G07–G10 handoffs | In implementation for Downloads Triage |
 | G12 | [Notes, Markdown Studio, links, export, and printing](goals/G12-notes-and-markdown.md) | G00–G05 | In implementation for retained Quick Notes, the existing-note editor, and paired standalone Markdown Studio authoring |

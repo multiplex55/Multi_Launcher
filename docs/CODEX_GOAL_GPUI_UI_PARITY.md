@@ -4,7 +4,7 @@
 
 Use the [screenshot-guided visual parity directive](plans/gpui-ui-parity/VISUAL_PARITY.md) for structural comparisons and ordinary daily-driver acceptance.
 
-**Required startup and resumption.** Every Planner, Implementer, Reviewer and orchestrator follows the [Kickstart startup sequence](CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). [USER_PRIORITIES.md](plans/gpui-ui-parity/USER_PRIORITIES.md) governs user-defined scheduling. The [Execution Strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md) governs batching and verification. This Goal defines scope and final acceptance. [AGENTS.md](../AGENTS.md) governs repository-wide engineering and agent conventions.
+**Required startup and resumption.** Every Planner, Implementer, Reviewer and orchestrator follows the [Kickstart startup sequence](CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). [USER_PRIORITIES.md](plans/gpui-ui-parity/USER_PRIORITIES.md) governs user-defined scheduling. [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) governs batching and verification. This Goal defines scope and final acceptance. [AGENTS.md](../AGENTS.md) governs repository-wide engineering and agent conventions.
 
 ## Assignment
 
@@ -148,7 +148,7 @@ Complete coherent vertical slices: retained state, all controls, domain operatio
 
 Use natural checkpoint commits such as `feat(gpui): [G07-B] preserve file search filters and result actions`. Commit coherent increments before materially different work. A checkpoint may be committed with required native evidence still pending when accurately recorded; that does not make its GUI Accepted or its goal complete. Preserve a buildable, working egui path at accepted checkpoints.
 
-Follow the [Execution Strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md) for the two functional and verification passes, immediate high-risk checks, and scheduling independent work. Apply the GUI records, requirements and validation contract to every criterion.
+Follow [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) for scheduling, batching, role routing and verification. Apply the GUI records, requirements and validation contract to every criterion.
 
 ## 8. Branch and agent workflow
 
@@ -156,7 +156,7 @@ At first program initialization, create the dedicated branch from the latest saf
 
 All G00–G26 work stays on this one branch. Resume the existing checkout from its preserved state. Use the single branch throughout ordinary implementation. For an authorized upstream merge, integrate master into the feature branch at a clean checkpoint, record both parent revisions and the result, and reconcile evidence only for the affected scope. Retain the historical behavioral baseline.
 
-Follow the [usage-efficiency-first agent allocation](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation) and read the current configuration at resumption. The parent coordinates source ownership, records, commits, and best-effort pushes. Keep review snapshot-safe and use one shared heavy build/test process and one live desktop controller.
+Follow [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) and the current agent configuration for role allocation. The parent coordinates source ownership, records, commits, and best-effort pushes. Keep review snapshot-safe and use one shared heavy build/test process and one live desktop controller.
 
 GitLab `origin` is the active remote for all fetch, pull, push and checkpoint verification. Confirm the expected branch tracking and remote on resumption. Leave `github` inactive until explicitly authorized and preserve remote configuration. After each coherent commit, attempt one `git push origin HEAD` and verify the corresponding GitLab branch SHA via `git ls-remote --exit-code origin refs/heads/<current-branch>`. If either step fails, preserve the local commit, record the result and continue. Publishing the migration into master or publishing a release requires separate authorization.
 
@@ -183,7 +183,7 @@ Statuses are Not started, Specified, In implementation, Implemented, Validation 
 
 ## 10. Focused validation contract
 
-Follow the [Execution Strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md) for verification cadence and the [Validation Strategy](plans/gpui-ui-parity/VALIDATION_STRATEGY.md) for evidence requirements. Select the relevant Cargo target before Nextest filters and reuse meaningful existing tests and fixtures.
+Follow [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) for verification cadence and the [Validation Strategy](plans/gpui-ui-parity/VALIDATION_STRATEGY.md) for evidence requirements. Select the relevant Cargo target before Nextest filters and reuse meaningful existing tests and fixtures.
 
 For the inspected baseline, preserve the Windows Nextest wrapper and stack floor; apply the AGENTS fixture rule disabling Paste Sequence Next/Cancel shortcuts before app construction without changing production defaults. Confirm actual commands and runner configuration at kickoff.
 

@@ -1,6 +1,6 @@
 # Codex Kickstart: complete Multi Launcher GPUI UI parity
 
-**Required execution strategy.** Every Planner, Implementer, Reviewer, and orchestrator must read and follow [EXECUTION_STRATEGY.md](plans/gpui-ui-parity/EXECUTION_STRATEGY.md) before planning, implementing, reviewing, verifying, or continuing this migration. The [Master Goal](CODEX_GOAL_GPUI_UI_PARITY.md) defines the objectives, full scope, and final acceptance. This Kickstart defines initialization, resumption, and coordination. The Execution Strategy governs implementation methodology, infrastructure priorities, batching, verification scheduling, and build efficiency. [AGENTS.md](../AGENTS.md) governs repository-wide engineering and agent conventions.
+**Required execution contract.** Every role must read [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) before planning, implementing, reviewing, verifying, or continuing this migration. The [Master Goal](CODEX_GOAL_GPUI_UI_PARITY.md) defines the objectives, full scope, and final acceptance. This Kickstart defines initialization and resumption. [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) governs scheduling, batching, role routing and verification. [AGENTS.md](../AGENTS.md) governs repository-wide engineering and agent conventions.
 
 You are executing the complete GPUI UI parity program for `multiplex55/Multi_Launcher`. Read `docs/CODEX_GOAL_GPUI_UI_PARITY.md` and its linked goal package in full before broad implementation. These files define the approved scope: a complete native GPUI Kit frontend, GUI-by-GUI parity, one shared engine, and the complete egui fallback. Continue across all G00–G26 goals and any necessary discovered child work.
 
@@ -9,15 +9,11 @@ You are executing the complete GPUI UI parity program for `multiplex55/Multi_Lau
 Use these steps at startup, resumption, plan reconstruction, after compaction, agent restart or model change, before any new Planner, Implementer or Reviewer assignment, before choosing or reorganizing milestones, and when recovering an interrupted checkpoint.
 
 1. Read the [Execution Directive](plans/gpui-ui-parity/EXECUTION_DIRECTIVE.md), then read the [Master Goal](CODEX_GOAL_GPUI_UI_PARITY.md).
-2. Read this Kickstart, [AGENTS.md](../AGENTS.md), nested instructions and the current agent configuration.
-3. Read the authoritative [User Priorities](plans/gpui-ui-parity/USER_PRIORITIES.md).
-4. Read the [Daily-Driver Windowing contract](plans/gpui-ui-parity/DAILY_DRIVER_WINDOWING.md).
-5. Read the [Execution Strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md) and [Visual Parity directive](plans/gpui-ui-parity/VISUAL_PARITY.md).
-6. Read the [Plugin Maturity Register](plans/gpui-ui-parity/PLUGIN_MATURITY_REGISTER.md).
-7. Read the [Daily-Driver Readiness Register](plans/gpui-ui-parity/DAILY_DRIVER_READINESS.md).
-8. Read the Goal Register, Parity Matrix, Validation Log, Blockers, Known Issues and active goal packets. Reconcile [Progress](plans/gpui-ui-parity/PROGRESS.md) and [Checkpoints](plans/gpui-ui-parity/CHECKPOINTS.md) with the actual branch, source and working tree.
-9. Identify unfinished work in the highest applicable priority. Record any dependency-driven resequencing.
-10. Select the next meaningful batch. Include the governing links, including the Windowing contract, in every role handoff and continuation record.
+2. Read this Kickstart, [AGENTS.md](../AGENTS.md), nested instructions, `.codex/config.toml`, and configured role definitions.
+3. Read [USER_PRIORITIES.md](plans/gpui-ui-parity/USER_PRIORITIES.md), [DAILY_DRIVER_WINDOWING.md](plans/gpui-ui-parity/DAILY_DRIVER_WINDOWING.md), and [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md).
+4. Inspect `git status -sb`, branch, HEAD, index, working tree, `git remote -v`, and `git branch -vv`. Preserve existing changes and continue on the existing migration branch.
+5. Read [STATUS.md](plans/gpui-ui-parity/STATUS.md) and reconcile it with the actual source, [PARITY_MATRIX.md](plans/gpui-ui-parity/PARITY_MATRIX.md), relevant [VALIDATION_LOG.md](plans/gpui-ui-parity/VALIDATION_LOG.md) receipts, and any relevant feature specification or goal packet.
+6. Select the highest-priority eligible batch and record any dependency-driven resequencing in the current status. Include the Windowing contract in native-interface handoffs.
 
 Use the G00–G26 goal register for ownership, dependencies and original acceptance. User priorities govern the implementation order.
 
