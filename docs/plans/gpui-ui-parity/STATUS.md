@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - Branch: `feat/gpui-ui-parity`
-- Notes Settings checkpoint `b8a269b7a3e16b2aba965c656f36201154e9801f` was pushed and verified on GitLab. It follows Note Save Conflict `f670b109` and the Note Editor shortcut `fc1512de`.
+- Launcher key ownership `75514d761ecd3fce40cde2fb392e8b436965c0a4` and Notes Settings `b8a269b7a3e16b2aba965c656f36201154e9801f` were pushed and verified on GitLab. They follow Note Save Conflict `f670b109` and the Note Editor shortcut `fc1512de`.
 - At the latest evidence and Notes checkpoints, `origin` reported only its GitLab push URL. A separate read-only check of the GitHub alias required credentials. GitHub last confirmed `71a088b657b0ae7df821f1d94a3f688221bd9992`. Preserve the current remote configuration.
 - The stable native artifact built from Recovery source `aa5c681432a8cf8cacfcd7774ac6285cf1819eeb`. The native Reset receipt is committed at `36d9700e31e483b9bf5baefaa090b64da15bb928`.
 

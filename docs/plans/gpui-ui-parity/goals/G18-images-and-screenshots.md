@@ -1,6 +1,6 @@
 # G18 — Screenshots, image editing, comparison, color, and QR
 
-**Status: in implementation.** Screenshot capture and editor, standalone Image Crop, and Screen Color Picker have scoped implementation and verification. Protected capture and clipboard checks, remaining controls and integrations, and full acceptance remain open. [P1.13–P1.15 progress](../PROGRESS.md#resume-at-p114-image-crop)
+**Status: in implementation.** Screenshot capture and editor, standalone Image Crop, and Screen Color Picker have scoped implementation and verification. Protected capture and clipboard checks, remaining controls and integrations, and full acceptance remain open. [P1.13–P1.15 progress](../archive/PROGRESS-history.md#resume-at-p114-image-crop)
 
 ## Objective and dependencies
 

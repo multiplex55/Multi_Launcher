@@ -4,7 +4,7 @@ This is the active execution contract for the continuing GPUI migration. The ori
 
 ## Order and ownership
 
-1. Finish the active G06/P0.14 Recovery checkpoint recorded in [STATUS.md](STATUS.md), including the required disposable-profile native flows.
+1. Resume the highest-priority verified continuation point in [STATUS.md](STATUS.md). Keep environment-limited criteria open and continue unaffected work.
 2. Address independently actionable P0 and P1 daily-driver gaps. Prioritize Notes and Quick Notes context menus, Launcher/Search, keyboard and focus behavior, Calculation Pad, Settings, MultiManager, Dashboard and common workflows according to [USER_PRIORITIES.md](USER_PRIORITIES.md).
 3. Advance remaining P2 and P3 GUI families, then deferred Clipboard History and Radial interfaces.
 4. Reconcile all original requirements and complete G25/G26 final acceptance.
