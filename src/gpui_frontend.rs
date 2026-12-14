@@ -74,6 +74,7 @@ mod volume_host;
 mod cpu_list;
 mod data_health_host;
 mod data_health_view;
+mod data_backups_view;
 mod screen_recorder_controller;
 mod screen_recorder_run;
 mod screen_recorder_setup;

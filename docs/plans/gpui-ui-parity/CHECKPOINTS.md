@@ -4267,3 +4267,7 @@ Seven scoped shared cases passed. The exact initial Settings, Actions and Recove
 ## P0.14 read-only Data Diagnostics
 
 Seven shared and six launcher cases passed. Paired Windows verified the selected profile, safe startup metadata, retained Health round trip and Close without changing fixture stores. Continue read-only Backups listing and exact snapshot selection using the existing service and synthetic manifests. [Validation](VALIDATION_LOG.md#p014-read-only-data-diagnostics) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.14 read-only Backups listing
+
+Nine launcher cases passed. Both frontends listed the same owned manifests in order and GPUI retained exact older selection across Refresh. The prior stock capture covers selection and the same-artifact stock capture limitation remains open. Continue checked Recovery eligibility and explicit review/Cancel, keeping staging and next-launch processing separate. [Validation](VALIDATION_LOG.md#p014-read-only-backups-listing) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

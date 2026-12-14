@@ -1,13 +1,13 @@
-//! A single attached, read-only Data & Recovery host. Only explicit opens and
-//! Refresh submit work. The shared service owns catalog construction and I/O.
+//! A single attached, read-only Data & Recovery host. Opens, Backups selection
+//! and explicit refreshes share one service for catalog construction and I/O.
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::base::Selectable as _;
 use multi_launcher::{
     commands::DataCommand,
     persistence::{
-        DataRequestId, DataService, DataServiceFailure, DataServiceRequest, DataServiceResult,
-        SafeStartupDiagnostic, StoreHealthReport,
+        DataRequestId, DataService, DataServiceCompletion, DataServiceFailure, DataServiceRequest,
+        DataServiceResult, SafeStartupDiagnostic, SnapshotRecord, StoreHealthReport,
     },
     plugin::Plugin,
     plugins::data::DataPlugin,
@@ -177,7 +177,7 @@ impl Host {
     }
     pub(super) fn retire(&mut self) {
         self.owner.retire();
-        if let Some(id) = self.view.take().and_then(|view| view.report.scan.active)
+        if let Some(id) = self.view.take().and_then(|view| view.report.active())
             && let Some(service) = self.service.borrow().as_ref()
         {
             service.cancel(id);
@@ -199,13 +199,39 @@ impl Drop for Host {
 enum Section {
     #[default]
     Health,
+    Backups,
     Diagnostics,
 }
 
-#[derive(Clone, Copy)]
 enum ReportAction {
     Select(Section),
     Refresh,
+    RefreshSnapshots,
+    SelectSnapshot(DataRequestId, String),
+}
+
+#[derive(Default)]
+struct Snapshots {
+    list: Scan,
+    published: Option<DataRequestId>,
+    selected: Option<String>,
+    rows: Vec<SnapshotRecord>,
+    error: Option<String>,
+}
+
+impl Snapshots {
+    fn install(&mut self, request: DataRequestId, rows: Vec<SnapshotRecord>) {
+        if !self
+            .selected
+            .as_ref()
+            .is_some_and(|id| rows.iter().any(|row| row.manifest.snapshot_id == *id))
+        {
+            self.selected = rows.first().map(|row| row.manifest.snapshot_id.clone());
+        }
+        self.rows = rows;
+        self.published = Some(request);
+        self.error = None;
+    }
 }
 
 #[derive(Default)]
@@ -214,21 +240,118 @@ struct Report {
     scan: Scan,
     error: Option<String>,
     rows: Vec<StoreHealthReport>,
+    snapshots: Snapshots,
 }
 
 impl Report {
-    // Changing section only changes what is presented. An accepted Health
-    // request belongs to this mount, including while Diagnostics is visible.
+    fn open(&mut self) {
+        self.scan.queue();
+        self.snapshots.list.queue();
+    }
+
+    fn active(&self) -> Option<DataRequestId> {
+        self.scan.active.or(self.snapshots.list.active)
+    }
+
+    fn busy(&self) -> bool {
+        self.scan.busy() || self.snapshots.list.busy()
+    }
+
+    // Health and Diagnostics share a report. Opening Backups also requests a
+    // current listing, coalescing with any existing deferred or active list.
     fn apply(&mut self, action: ReportAction) -> bool {
         match action {
-            ReportAction::Select(section) => self.section = section,
-            ReportAction::Refresh if self.section == Section::Health && self.scan.queue() => {
-                self.error = None;
-                return true;
+            ReportAction::Select(section) => {
+                self.section = section;
+                if section == Section::Backups && self.snapshots.list.queue() {
+                    self.snapshots.error = None;
+                    return true;
+                }
             }
-            ReportAction::Refresh => {}
+            ReportAction::Refresh if self.section == Section::Health && !self.busy() => {
+                self.error = None;
+                return self.scan.queue();
+            }
+            ReportAction::RefreshSnapshots if self.section == Section::Backups && !self.busy() => {
+                self.snapshots.error = None;
+                return self.snapshots.list.queue();
+            }
+            ReportAction::SelectSnapshot(request, id)
+                if self.section == Section::Backups
+                    && self.snapshots.published == Some(request)
+                    && self
+                        .snapshots
+                        .rows
+                        .iter()
+                        .any(|row| row.manifest.snapshot_id == id) =>
+            {
+                self.snapshots.selected = Some(id);
+            }
+            _ => {}
         }
         false
+    }
+
+    // DataService has one replaceable pending slot. Never submit a second
+    // operation until the exact active completion has been consumed.
+    fn submit_next(
+        &mut self,
+        submit: impl FnOnce(DataServiceRequest) -> Result<DataRequestId, String>,
+    ) {
+        if self.active().is_some() {
+            return;
+        }
+        let (request, slot, error) = if self.scan.queued {
+            (
+                DataServiceRequest::ScanHealth,
+                &mut self.scan,
+                &mut self.error,
+            )
+        } else if self.snapshots.list.queued {
+            (
+                DataServiceRequest::ListSnapshots,
+                &mut self.snapshots.list,
+                &mut self.snapshots.error,
+            )
+        } else {
+            return;
+        };
+        slot.queued = false;
+        match submit(request) {
+            Ok(id) => slot.active = Some(id),
+            Err(message) => *error = Some(message),
+        }
+    }
+
+    fn accept(&mut self, mount: &MountReceipt, completion: DataServiceCompletion) -> bool {
+        let id = completion.request_id;
+        match completion.request {
+            DataServiceRequest::ScanHealth if self.scan.settle(mount, id) => {
+                match completion.result {
+                    Ok(DataServiceResult::Health(rows)) => {
+                        self.rows = rows;
+                        self.error = None;
+                    }
+                    Err(DataServiceFailure::Operation(error)) => self.error = Some(error),
+                    Err(DataServiceFailure::Panicked) => {
+                        self.error = Some("Storage Health worker failed.".into())
+                    }
+                    Ok(_) => self.error = Some("Unexpected Storage Health response.".into()),
+                }
+            }
+            DataServiceRequest::ListSnapshots if self.snapshots.list.settle(mount, id) => {
+                match completion.result {
+                    Ok(DataServiceResult::Snapshots(rows)) => self.snapshots.install(id, rows),
+                    Err(_) => {
+                        self.snapshots.error =
+                            Some("Could not list backup snapshots. Try Refresh list.".into())
+                    }
+                    Ok(_) => self.snapshots.error = Some("Unexpected backup list response.".into()),
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -333,63 +456,50 @@ impl RootWindow {
             return;
         }
         let mut slot = self.data_health.service.borrow_mut();
-        if std::mem::take(&mut view.report.scan.queued) {
-            let Some(_permit) = self.restart_admission.admit() else {
-                view.report.error = Some("Storage Health is unavailable during restart.".into());
-                cx.notify();
-                return;
-            };
-            if slot.is_none() {
-                let wake = self.data_health.lifetime.wake.clone();
-                match DataService::start_lazy(
-                    self.app_data_root.clone(),
-                    self.data_health.settings.as_ref().clone(),
-                    move || wake.notify(),
-                ) {
-                    Ok(service) => *slot = Some(service),
-                    Err(error) => {
-                        view.report.error =
-                            Some(format!("Could not start Storage Health: {error}"));
-                        cx.notify();
-                        return;
-                    }
+        if let Some(service) = slot.as_ref() {
+            for completion in service.drain_results() {
+                if view.report.accept(&view.mount, completion) {
+                    cx.notify();
                 }
-            }
-            if let Some(service) = slot.as_ref() {
-                match service.submit(DataServiceRequest::ScanHealth) {
-                    Ok(submission) => view.report.scan.active = Some(submission.request_id),
-                    Err(error) => {
-                        view.report.error =
-                            Some(format!("Could not request Storage Health: {error:?}"));
-                        self.data_health.retiring = true;
-                        self.data_health.lifetime.wake.notify();
-                    }
-                }
-                cx.notify();
             }
         }
-        let Some(service) = slot.as_ref() else {
+        if !view.report.busy() || view.report.active().is_some() {
             return;
-        };
-        for completion in service.drain_results() {
-            if completion.request != DataServiceRequest::ScanHealth
-                || !view.report.scan.settle(&view.mount, completion.request_id)
-            {
-                continue;
-            }
-            match completion.result {
-                Ok(DataServiceResult::Health(rows)) => {
-                    view.report.rows = rows;
-                    view.report.error = None;
-                }
-                Err(DataServiceFailure::Operation(error)) => view.report.error = Some(error),
-                Err(DataServiceFailure::Panicked) => {
-                    view.report.error = Some("Storage Health worker failed.".into())
-                }
-                Ok(_) => view.report.error = Some("Unexpected Storage Health response.".into()),
-            }
-            cx.notify();
         }
+        let wake = self.data_health.lifetime.wake.clone();
+        view.report.submit_next(|request| {
+            let _permit = self
+                .restart_admission
+                .admit()
+                .ok_or_else(|| "Data & Recovery is unavailable during restart.".to_owned())?;
+            if slot.is_none() {
+                let signal = wake.clone();
+                *slot = Some(
+                    DataService::start_lazy(
+                        self.app_data_root.clone(),
+                        self.data_health.settings.as_ref().clone(),
+                        move || signal.notify(),
+                    )
+                    .map_err(|error| format!("Could not start Data & Recovery: {error}"))?,
+                );
+            }
+            let service = slot
+                .as_ref()
+                .ok_or_else(|| "Data & Recovery is unavailable.".to_owned())?;
+            service
+                .submit(request)
+                .map(|submission| submission.request_id)
+                .map_err(|error| {
+                    self.data_health.retiring = true;
+                    wake.notify();
+                    format!("Could not request Data & Recovery: {error:?}")
+                })
+        });
+        if view.report.busy() && view.report.active().is_none() {
+            // A startup/submission failure must not strand another deferred read.
+            wake.notify();
+        }
+        cx.notify();
     }
     fn data_health_host_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.floating_workspace_host_is_current()
@@ -428,7 +538,8 @@ impl RootWindow {
         self.floating_workspace.raise(KEY);
         view.focus.focus(window, cx);
         view.report.section = Section::Health;
-        if opening && view.report.scan.queue() {
+        if opening {
+            view.report.open();
             self.ensure_data_health_driver(cx);
         }
         cx.notify();
@@ -647,6 +758,7 @@ pub(super) fn render_current_frame(
         .border_color(appearance::to_hsla(palette.control_border));
     for (id, section, label) in [
         ("data-section-health", Section::Health, "Storage Health"),
+        ("data-section-backups", Section::Backups, "Backups"),
         (
             "data-section-diagnostics",
             Section::Diagnostics,
@@ -673,13 +785,45 @@ pub(super) fn render_current_frame(
     let content = match state.report.section {
         Section::Health => data_health_view::render_storage_health(
             &state.report.rows,
-            state.report.scan.busy(),
+            state.report.busy(),
             state.report.error.as_deref(),
             cx,
             cx.listener(move |root, _, window, cx| {
                 root.apply_data_report_action(&refresh_receipt, ReportAction::Refresh, window, cx);
             }),
         ),
+        Section::Backups => {
+            let current = state.report.snapshots.published;
+            let target = state.mount.clone();
+            let owner = cx.weak_entity();
+            data_backups_view::render_backups(
+                &state.report.snapshots.rows,
+                state.report.snapshots.selected.as_deref(),
+                state.report.busy(),
+                state.report.snapshots.error.as_deref(),
+                cx,
+                cx.listener(move |root, _, window, cx| {
+                    root.apply_data_report_action(
+                        &refresh_receipt,
+                        ReportAction::RefreshSnapshots,
+                        window,
+                        cx,
+                    );
+                }),
+                move |id, window, cx| {
+                    if let Some(generation) = current {
+                        let _ = owner.update(cx, |root, cx| {
+                            root.apply_data_report_action(
+                                &target,
+                                ReportAction::SelectSnapshot(generation, id),
+                                window,
+                                cx,
+                            )
+                        });
+                    }
+                },
+            )
+        }
         Section::Diagnostics => data_health_view::render_diagnostics(
             &root.app_data_root,
             &root.data_health.startup_diagnostics,
@@ -747,8 +891,8 @@ pub(super) fn render_current_frame(
 #[cfg(test)]
 mod tests {
     use super::{
-        DataPlugin, DataRequestId, MountOwner, Plugin, Report, ReportAction, Scan, Section,
-        current_row,
+        DataPlugin, DataRequestId, DataServiceCompletion, DataServiceRequest, DataServiceResult,
+        MountOwner, Plugin, Report, ReportAction, Scan, Section, current_row,
     };
     use std::collections::{HashMap, HashSet};
     #[test]
@@ -806,6 +950,127 @@ mod tests {
         report.scan.active = Some(DataRequestId(5));
         owner.retire();
         assert!(!report.scan.settle(&mount, DataRequestId(5)));
+    }
+
+    #[test]
+    fn data_health_backups_serialize_open_reads_and_reject_mismatched_completions() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let mut report = Report::default();
+        report.open();
+        report.submit_next(|request| {
+            assert_eq!(request, DataServiceRequest::ScanHealth);
+            Ok(DataRequestId(1))
+        });
+        assert!(!report.apply(ReportAction::Select(Section::Backups)));
+        assert!(!report.apply(ReportAction::RefreshSnapshots));
+        report.submit_next(|_| panic!("Health must finish first"));
+        let listed = |id| DataServiceCompletion {
+            request_id: DataRequestId(id),
+            request: DataServiceRequest::ListSnapshots,
+            result: Ok(DataServiceResult::Snapshots(Vec::new())),
+        };
+        assert!(!report.accept(&mount, listed(1)));
+        assert_eq!(report.active(), Some(DataRequestId(1)));
+        assert!(report.accept(
+            &mount,
+            DataServiceCompletion {
+                request_id: DataRequestId(1),
+                request: DataServiceRequest::ScanHealth,
+                result: Ok(DataServiceResult::Health(Vec::new())),
+            }
+        ));
+        report.submit_next(|request| {
+            assert_eq!(request, DataServiceRequest::ListSnapshots);
+            Ok(DataRequestId(2))
+        });
+        assert!(!report.apply(ReportAction::Select(Section::Backups)));
+        assert!(!report.accept(&mount, listed(1)));
+        assert!(report.accept(&mount, listed(2)));
+        assert!(!report.accept(&mount, listed(2)));
+        assert!(!report.busy());
+        assert!(report.apply(ReportAction::Select(Section::Backups)));
+        report.submit_next(|_| Ok(DataRequestId(3)));
+        owner.retire();
+        assert!(!report.accept(&mount, listed(3)));
+        assert_eq!(report.snapshots.published, Some(DataRequestId(2)));
+    }
+
+    #[test]
+    fn data_health_backups_engine_order_refresh_and_exact_selection_fallback() {
+        use multi_launcher::persistence::{BackupEngine, PersistenceCatalog, SnapshotClock};
+        use multi_launcher::platform::app_data::AppDataRoot;
+        use multi_launcher::settings::Settings;
+        struct Clock(u128);
+        impl SnapshotClock for Clock {
+            fn created_unix_millis(&self) -> u128 {
+                self.0
+            }
+            fn base_id(&self) -> String {
+                format!("owned-backup-{}", self.0)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let settings_path = temp.path().join("settings.json");
+        std::fs::write(&settings_path, b"{}").unwrap();
+        let root = AppDataRoot::from_settings_path(&settings_path).unwrap();
+        let mut settings = Settings::default();
+        settings.dashboard.config_path =
+            Some(temp.path().join("dashboard.json").display().to_string());
+        let catalog = PersistenceCatalog::new(&root, &settings);
+        let engine = BackupEngine::new(&root, &catalog);
+        let older = engine.create_snapshot_with_clock(&Clock(1)).unwrap();
+        let newer = engine.create_snapshot_with_clock(&Clock(2)).unwrap();
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let mut report = Report::default();
+        let list = |report: &mut Report, id, rows| {
+            report.submit_next(|request| {
+                assert_eq!(request, DataServiceRequest::ListSnapshots);
+                Ok(DataRequestId(id))
+            });
+            assert!(report.accept(
+                &mount,
+                DataServiceCompletion {
+                    request_id: DataRequestId(id),
+                    request: DataServiceRequest::ListSnapshots,
+                    result: Ok(DataServiceResult::Snapshots(rows)),
+                }
+            ));
+        };
+        assert!(report.apply(ReportAction::Select(Section::Backups)));
+        list(&mut report, 1, engine.list_snapshots().unwrap());
+        assert_eq!(
+            report.snapshots.selected.as_ref(),
+            Some(&newer.manifest.snapshot_id)
+        );
+        report.apply(ReportAction::SelectSnapshot(
+            DataRequestId(1),
+            older.manifest.snapshot_id.clone(),
+        ));
+        engine.create_snapshot_with_clock(&Clock(3)).unwrap();
+        assert!(report.apply(ReportAction::RefreshSnapshots));
+        let refreshed = engine.list_snapshots().unwrap();
+        list(&mut report, 2, refreshed.clone());
+        report.apply(ReportAction::SelectSnapshot(
+            DataRequestId(1),
+            newer.manifest.snapshot_id.clone(),
+        ));
+        report.apply(ReportAction::SelectSnapshot(
+            DataRequestId(2),
+            "unknown".into(),
+        ));
+        assert_eq!(
+            report.snapshots.selected.as_ref(),
+            Some(&older.manifest.snapshot_id)
+        );
+        assert!(report.apply(ReportAction::RefreshSnapshots));
+        list(&mut report, 3, refreshed[..2].to_vec());
+        assert_eq!(report.snapshots.selected.as_deref(), Some("owned-backup-3"));
+        assert!(report.apply(ReportAction::RefreshSnapshots));
+        list(&mut report, 4, Vec::new());
+        assert_eq!(report.snapshots.selected, None);
+        assert_eq!(std::fs::read(&settings_path).unwrap().as_slice(), b"{}");
     }
 
     #[test]

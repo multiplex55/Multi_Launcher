@@ -21,3 +21,11 @@ The fixture Actions and Bookmarks bytes stayed unchanged, neither profile staged
 
 - [egui Diagnostics](diagnostics-paired-egui.jpg)
 - [GPUI Diagnostics](diagnostics-paired-gpui.jpg)
+
+## Stock Windows Backups reference
+
+The stock frontend on `27FEE3C46C297DDAB58B79EDF4545FF80F0B855DB51189FA26F497F2CC28DA14` listed two synthetic manifests in descending order. Both labels reported `Complete` and `1 stores`. Selecting `owned-backup-1` and clicking Refresh list retained that selection, visible in the [stock Backups capture](stock-backups-reference.jpg). The replay left Create backup and Recovery controls untouched and closed the owned launcher.
+
+## Paired read-only Backups behavior
+
+Stable build `6ED0DEFBAF2671A95BE7ED991F9C0E850EDA90391F31ABEFC50C4105D5074C74` showed both snapshot labels in the same newest-first order in both frontends. Both accepted selection of `owned-backup-1` and Refresh list. The [GPUI compact capture](backups-gpui-confirmed-compact.jpg) confirms the older snapshot stayed selected after Refresh, and Escape closed the pane. The same-artifact stock capture showed a white client area even as the accessibility tree reported the rows and controls. The earlier rendered stock reference confirms its selection behavior. Matched full-size appearance, keyboard navigation and title Close evidence remain open. Both profiles retained their two synthetic manifests and did not stage recovery. All owned launchers exited.
