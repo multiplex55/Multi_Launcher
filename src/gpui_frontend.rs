@@ -72,6 +72,8 @@ mod brightness;
 mod volume;
 mod volume_host;
 mod cpu_list;
+mod data_health_host;
+mod data_health_view;
 mod screen_recorder_controller;
 mod screen_recorder_run;
 mod screen_recorder_setup;
@@ -2074,6 +2076,8 @@ fn provider_action_is_publishable(
         brightness::current_row(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "volume" {
         volume_host::current_row(query, action, enabled_plugins, enabled_capabilities)
+    } else if provider == "data" {
+        data_health_host::current_row(query, action, enabled_plugins, enabled_capabilities)
     } else if matches!(provider, "text_case" | "emoji" | "asciiart" | "lorem") {
         text_emoji_search::is_current(
             provider,
@@ -2945,6 +2949,7 @@ struct RootWindow {
     brightness: brightness::Host,
     volume: volume_host::Host,
     cpu_list: cpu_list::Host,
+    data_health: data_health_host::Host,
     recording: screen_recorder_controller::Host,
     table_resources: multi_launcher::settings::TableUtilityResourcePreferences,
     screenshot_editors: HashMap<u64, Entity<screenshot_editor::ScreenshotEditor>>,
@@ -4176,6 +4181,7 @@ fn intercept_root_pane_escape(
     let brightness = context_stack_has_primary(&event.context_stack, "BrightnessPane");
     let volume = context_stack_has_primary(&event.context_stack, "VolumePane");
     let cpu_list = context_stack_has_primary(&event.context_stack, "CpuListPane");
+    let data_health = context_stack_has_primary(&event.context_stack, "DataHealthPane");
     let hotfolder = context_stack_has_primary(&event.context_stack, "HotFolderPane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
     let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane")
@@ -4189,7 +4195,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !password_generator && !screen_recorder && !image_compare && !brightness && !volume && !cpu_list && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !password_generator && !screen_recorder && !image_compare && !brightness && !volume && !cpu_list && !data_health && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4392,6 +4398,9 @@ fn intercept_root_pane_escape(
     }
     if cpu_list {
         return root.update(cx, |root, cx| root.handle_cpu_list_escape(window, cx, receipt.held));
+    }
+    if data_health {
+        return root.update(cx, |root, cx| root.handle_data_health_escape(window, cx, receipt.held));
     }
     if notification_inbox {
         let view = state.notification_inbox_view.clone();
@@ -6504,6 +6513,8 @@ impl RootWindow {
                     .is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 cpu_list::KEY => self.cpu_list.view.as_ref()
                     .is_some_and(|view| view.read(cx).mount() == Some(mount)),
+                data_health_host::KEY => self.data_health.view.as_ref()
+                    .is_some_and(|view| view.mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
                     self.note_image_viewer_session(id).is_some_and(|session| session.attached_mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NotePrint(id) =>
@@ -6868,6 +6879,7 @@ impl RootWindow {
                 brightness::KEY => self.focus_brightness(false, window, cx),
                 volume_host::KEY => self.focus_volume(false, window, cx),
                 cpu_list::KEY => self.focus_cpu_list(false, window, cx),
+                data_health_host::KEY => self.focus_data_health(false, window, cx),
                 qr_generator::FLOATING_KEY => {
                     if let Some(view) = &self.qr_generator_view {
                         view.update(cx, |view, cx| view.focus(mount, window, cx));
@@ -7115,6 +7127,7 @@ impl RootWindow {
                 | brightness::KEY
                 | volume_host::KEY
                 | cpu_list::KEY
+                | data_health_host::KEY
                 | floating_workspace::FloatingWindowKey::ClipboardModify(_)
                 | floating_workspace::FloatingWindowKey::Snippets(_)
                 | floating_workspace::FloatingWindowKey::QuickNotes(_)
@@ -7182,6 +7195,7 @@ impl RootWindow {
             brightness::KEY => self.focus_brightness(false, window, cx),
             volume_host::KEY => self.focus_volume(false, window, cx),
             cpu_list::KEY => self.focus_cpu_list(false, window, cx),
+            data_health_host::KEY => self.focus_data_health(false, window, cx),
             qr_generator::FLOATING_KEY => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| {
@@ -7853,6 +7867,7 @@ impl RootWindow {
             brightness::KEY => self.focus_brightness(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             volume_host::KEY => self.focus_volume(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             cpu_list::KEY => self.focus_cpu_list(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
+            data_health_host::KEY => self.focus_data_health(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             table_utility::FLOATING_KEY => {
                 if let Some(view) = &self.table_utility_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -8289,6 +8304,11 @@ impl RootWindow {
                 cpu_list::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, self.cpu_list.preferred_size(cx)),
             )),
+            data_health_host::KEY => Some((
+                data_health_host::MIN_SIZE,
+                data_health_host::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, data_health_host::DEFAULT_SIZE),
+            )),
             qr_generator::FLOATING_KEY => Some((
                 qr_generator::MIN_SIZE,
                 qr_generator::MAX_SIZE,
@@ -8460,6 +8480,8 @@ impl RootWindow {
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             cpu_list::KEY => self.cpu_list.view.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            data_health_host::KEY => self.data_health.view.as_ref()
+                .is_some_and(|view| view.resize_focus.is_focused(window)),
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
         if !resize_focused {
@@ -8681,6 +8703,7 @@ impl RootWindow {
             | brightness::KEY
             | volume_host::KEY
             | cpu_list::KEY
+            | data_health_host::KEY
             | image_crop::KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
@@ -8724,6 +8747,7 @@ impl RootWindow {
             Some(brightness::KEY) => self.focus_brightness(false, window, cx),
             Some(volume_host::KEY) => self.focus_volume(false, window, cx),
             Some(cpu_list::KEY) => self.focus_cpu_list(false, window, cx),
+            Some(data_health_host::KEY) => self.focus_data_health(false, window, cx),
             Some(qr_generator::FLOATING_KEY) => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| view.focus(view.mount, window, cx));
@@ -10667,6 +10691,7 @@ impl RootWindow {
         self.brightness.retire();
         self.volume.retire();
         self.cpu_list.retire();
+        self.data_health.retire();
         if let Some(view) = self.mkmacro.clone() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.folder_size_view.clone() { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = self.file_lock_view.clone() { view.update(cx, |view, _| view.shutdown()); }
@@ -13694,6 +13719,14 @@ impl RootWindow {
                 origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
             ) {
                 self.open_image_compare(window, cx);
+            }
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "data") {
+            if data_health_host::current_activation(
+                origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            ) {
+                self.open_data_health(window, cx);
             }
             return;
         }
@@ -17327,6 +17360,7 @@ impl RootWindow {
         self.brightness.retire();
         self.volume.retire();
         self.cpu_list.retire();
+        self.data_health.retire();
         if let Some(view) = &self.mkmacro { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = &self.regex_view { view.update(cx, |view, _| view.shutdown()); }
         self.window_search.retire();
@@ -19054,6 +19088,7 @@ impl Render for RootWindow {
         let mut floating_brightness = brightness::render_current_frame(self, cx, metrics, palette);
         let mut floating_volume = volume_host::render_current_frame(self, cx, metrics, palette);
         let mut floating_cpu_list = cpu_list::render_current_frame(self, cx, metrics, palette);
+        let mut floating_data_health = data_health_host::render_current_frame(self, cx, metrics, palette);
         let mut floating_hash_frame = floating_hash_frame;
         let mut floating_quick_notes_frame = floating_quick_notes_frame;
         let mut floating_multi_manager_frame = floating_multi_manager_frame;
@@ -19132,6 +19167,8 @@ impl Render for RootWindow {
             } else if key == volume_host::KEY && let Some(frame) = floating_volume.take() {
                 workspace = workspace.child(frame);
             } else if key == cpu_list::KEY && let Some(frame) = floating_cpu_list.take() {
+                workspace = workspace.child(frame);
+            } else if key == data_health_host::KEY && let Some(frame) = floating_data_health.take() {
                 workspace = workspace.child(frame);
             } else if key == qr_generator::FLOATING_KEY
                 && let Some(frame) = floating_qr_frame.take()
@@ -21755,6 +21792,8 @@ pub(crate) fn run_foundation_window(
     let volume_lifetime = volume_host::Lifetime::default();
     let volume_for_root = volume_lifetime.clone();
     let cpu_list_for_root = cpu_list::Lifetime::default();
+    let data_health_for_root = data_health_host::Lifetime::default();
+    let data_health_settings = Box::new(startup_settings.clone());
     let timer_wake_for_run = timer_wake.clone();
     let timer_busy_for_run = timer_busy.clone();
     let timer_restore_for_run = timer_restore_result.clone();
@@ -21793,10 +21832,12 @@ pub(crate) fn run_foundation_window(
         let brightness_for_quit = brightness_for_root.clone();
         let volume_for_quit = volume_for_root.clone();
         let cpu_list_for_quit = cpu_list_for_root.clone();
+        let data_health_for_quit = data_health_for_root.clone();
         let quit_subscription = cx.on_app_quit(move |app| {
             brightness_for_quit.request_shutdown();
             volume_for_quit.request_shutdown();
             let cpu_list_task = cpu_list_for_quit.shutdown();
+            let data_health_task = data_health_for_quit.shutdown();
             network_for_quit.close();
             let network_task = network_driver_for_quit.borrow_mut().take();
             layout_for_quit.close();
@@ -21822,6 +21863,7 @@ pub(crate) fn run_foundation_window(
                     root.brightness.retire();
                     root.volume.retire();
                     root.cpu_list.retire();
+                    root.data_health.retire();
                     recording_shutdown = root.recording.shutdown();
                     pin_shutdown = root.shutdown_pin_capture(cx);
                     if screen_draw_shutdown.is_none() && let Err(error) = root.screen_draw_host.close(cx) {
@@ -21911,6 +21953,7 @@ pub(crate) fn run_foundation_window(
                 if let Some(shutdown) = pin_shutdown { shutdown.await; }
                 if let Some(task) = sysinfo_task { task.await; }
                 if let Some(task) = cpu_list_task { task.await; }
+                if let Some(task) = data_health_task { task.await; }
                 if let Some(task) = network_task { task.await; }
                 if let Some(task) = layout_task { task.await; }
                 if let Some(task) = timer_task { let _ = task.await; }
@@ -22161,6 +22204,7 @@ pub(crate) fn run_foundation_window(
                 brightness: brightness::Host::new(brightness_for_root),
                 volume: volume_host::Host::new(volume_for_root),
                 cpu_list: cpu_list::Host::new(cpu_list_for_root),
+                data_health: data_health_host::Host::new(data_health_for_root, data_health_settings),
                 recording: screen_recorder_controller::Host::default(),
                 table_resources,
                 screenshot_editors: HashMap::new(),
@@ -26916,6 +26960,38 @@ mod tests {
         assert!(!activate(Origin::ResultWidget, ActivationSource::Click, &result));
         result.origin = LauncherResultOrigin::CachedCommand;
         assert!(!activate(Origin::ResultWidget, ActivationSource::Click, &result));
+    }
+
+    #[test]
+    fn data_health_installed_search_only_activates_current_permitted_health_rows() {
+        use super::{
+            ActivationSource, LauncherResultActivationOrigin as Origin, LauncherResultOrigin,
+            LauncherSearchResults, ResolvedQueryResultsLayout, data_health_host, search_providers,
+        };
+        let enabled = HashSet::from(["data".to_owned()]);
+        let denied = HashMap::from([("data".to_owned(), Vec::new())]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        let search = |query| search_providers::search_routed(catalog.providers.plugins(), query, Some(&enabled), None);
+        assert!(search("data backup").is_empty());
+        assert!(search("data folder").is_empty());
+        let rows = search("data");
+        assert_eq!(rows.iter().map(|(_, row)| row.action.as_str()).collect::<Vec<_>>(), ["data:dialog", "data:health"]);
+        let query = "data health";
+        let composed = catalog.compose(query, search(query), false);
+        assert_eq!(composed.len(), 1);
+        let mut results = LauncherSearchResults::default();
+        results.replace(query.to_owned(), composed, ResolvedQueryResultsLayout::default(), 0);
+        assert!(results.resolve_result(results.generation.wrapping_add(1), 0, query).is_none());
+        let mut result = results.resolve_result(results.generation, 0, query).unwrap();
+        let activate = |origin, source, result: &super::LauncherSearchResult, capabilities| {
+            data_health_host::current_activation(origin, source, query, result, Some(&enabled), capabilities)
+        };
+        assert!(activate(Origin::DeferredSearchEnter, ActivationSource::Enter, &result, None));
+        assert!(activate(Origin::ResultWidget, ActivationSource::Click, &result, None));
+        assert!(!activate(Origin::ResultWidget, ActivationSource::Click, &result, Some(&denied)));
+        assert!(!activate(Origin::DeferredGesture, ActivationSource::Gesture, &result, None));
+        result.origin = LauncherResultOrigin::CachedCommand;
+        assert!(!activate(Origin::ResultWidget, ActivationSource::Click, &result, None));
     }
 
     #[test]

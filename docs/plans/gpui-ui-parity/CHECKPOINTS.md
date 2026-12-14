@@ -4255,3 +4255,7 @@ Four checked Layout and two shared temporary-file cases passed. Stock passive Se
 ## P3.10 checked Layout Preview Search
 
 Six shared and five launcher cases passed. Both Windows frontends showed the exact owned rows and both group filters on the same artifact. Positive Windows viewer handoff remains open. Continue the G06/P0.14 read-only Storage Health route. [Validation](VALIDATION_LOG.md#p310-checked-layout-preview-search) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.14 read-only Storage Health
+
+Four scoped launcher cases passed. Paired Windows confirmed exact Search, controlled missing-to-healthy Refresh, title Close and bare reopen. The final build confirms compact rows after correcting the accessibility crash and horizontal-path wrapping. Continue read-only Diagnostics using the already prepared safe startup metadata and retained host. [Validation](VALIDATION_LOG.md#p014-read-only-storage-health) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

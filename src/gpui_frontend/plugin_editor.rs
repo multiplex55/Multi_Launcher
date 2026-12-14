@@ -771,6 +771,7 @@ impl PluginEditorView {
                 root.search_catalog.providers.layout.retire();
             }
             root.plugin_membership_pending = Some(plugin);
+            root.revoke_data_health(cx);
             root.renew_plugin_membership_projection(cx);
             Ok((
                 permit,
@@ -866,6 +867,7 @@ impl PluginEditorView {
                                 root.search_catalog.providers.layout.retire();
                             }
                             match disposition { Ok(enabled) => { root.enabled_plugins = enabled; root.configure_multi_manager_hotkeys(); root.plugin_membership_pending = None; }, Err(true) => root.plugin_membership_uncertain = true, Err(false) => root.plugin_membership_pending = None }
+                            root.revoke_data_health(cx);
                             root.renew_plugin_membership_projection(cx); cx.notify();
                             root.recover_plugin_editor_popup(cx);
                         }
@@ -1151,6 +1153,7 @@ impl PluginEditorView {
                         root.search_catalog.providers.layout.retire();
                     }
                     root.enabled_capabilities = map;
+                    root.revoke_data_health(cx);
                     root.sync_playback_shortcut_scope();
                     root.configure_multi_manager_hotkeys();
                     root.revalidate_note_remove_provider();
