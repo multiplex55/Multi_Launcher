@@ -4271,3 +4271,7 @@ Seven shared and six launcher cases passed. Paired Windows verified the selected
 ## P0.14 read-only Backups listing
 
 Nine launcher cases passed. Both frontends listed the same owned manifests in order and GPUI retained exact older selection across Refresh. The prior stock capture covers selection and the same-artifact stock capture limitation remains open. Continue checked Recovery eligibility and explicit review/Cancel, keeping staging and next-launch processing separate. [Validation](VALIDATION_LOG.md#p014-read-only-backups-listing) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.14 shared Recovery eligibility and review
+
+Eighteen shared and stock cases passed. Existing egui staging remains owned by its explicit Confirm path. Continue the GPUI review-only modal and paired Escape cancellation. Preserve separate original GPUI staging and recovery apply acceptance. [Validation](VALIDATION_LOG.md#p014-shared-recovery-eligibility-and-review) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

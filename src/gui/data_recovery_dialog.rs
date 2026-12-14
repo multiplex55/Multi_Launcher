@@ -2,9 +2,10 @@ use crate::commands::{DataDialogFocus, DataRecoveryCommand, DataRecoveryConfirma
 use crate::gui::theme::widgets::{self, StatusTone};
 use crate::gui::theme::{TextRole, text_style_for_role};
 use crate::gui::utility_dialog_size::UtilityDialogSizeWindowExt as _;
+pub(crate) use crate::persistence::PendingRecoveryIntent;
 use crate::persistence::{
     BackupPolicy, DataRequestId, DataService, DataServiceActivity, DataServiceFailure,
-    DataServiceRequest, DataServiceResult, PersistentStoreId, RecoveryGroupId, RecoveryTarget,
+    DataServiceRequest, DataServiceResult, PersistentStoreId, RecoveryReviewSource,
     SafeStartupDiagnostic, SnapshotRecord, SnapshotStatus, StagedRecoveryAction, StoreHealth,
     StoreHealthReport, StoreKind, StoreOwnership, diagnostics_header, startup_notice,
 };
@@ -22,19 +23,8 @@ pub(crate) enum DataDialogSection {
     Diagnostics,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PendingRecoveryIntent {
-    Restore {
-        target: RecoveryTarget,
-        snapshot_id: String,
-    },
-    Reset {
-        store_id: PersistentStoreId,
-    },
-}
-
 impl PendingRecoveryIntent {
-    pub(crate) fn confirmed_command(self) -> DataRecoveryCommand {
+    fn confirmed_command(self) -> DataRecoveryCommand {
         let confirmation = DataRecoveryConfirmation::from_explicit_user_confirmation();
         match self {
             Self::Restore {
@@ -50,19 +40,6 @@ impl PendingRecoveryIntent {
                 confirmation,
             },
         }
-    }
-
-    pub(crate) fn confirmation_copy(&self, label: &str) -> (String, String) {
-        let action = match self {
-            Self::Restore { snapshot_id, .. } => {
-                format!("Restore {label} from backup {snapshot_id}?")
-            }
-            Self::Reset { .. } => format!("Reset {label} to its default state?"),
-        };
-        (
-            action,
-            "Current data will be preserved first. The change is staged for the next launch and requires restarting Multi Launcher.".into(),
-        )
     }
 }
 
@@ -238,46 +215,20 @@ impl DataRecoveryDialog {
         actions
     }
 
-    fn confirmation_is_current(&self, intent: &PendingRecoveryIntent) -> bool {
-        if self.any_request_busy() || self.section != DataDialogSection::Recovery {
-            return false;
-        }
-        match intent {
-            PendingRecoveryIntent::Reset { store_id } => self.health.iter().any(|store| {
-                store.id == *store_id
-                    && store.ownership == StoreOwnership::ApplicationOwned
-                    && store.reset_eligible
-                    && recovery_target_for_row(store.id).is_some()
-            }),
-            PendingRecoveryIntent::Restore {
-                target,
-                snapshot_id,
-            } => {
-                if self.selected_snapshot.as_deref() != Some(snapshot_id.as_str()) {
-                    return false;
-                }
-                self.health
-                    .iter()
-                    .find(|store| recovery_target_for_row(store.id) == Some(*target))
-                    .is_some_and(|store| {
-                        let eligible = target.members().into_iter().all(|member| {
-                            self.health.iter().any(|report| {
-                                report.id == member
-                                    && report.ownership == StoreOwnership::ApplicationOwned
-                                    && report.restore_eligible
-                            })
-                        });
-                        restore_enabled(
-                            *target,
-                            store.ownership,
-                            eligible,
-                            Some(snapshot_id),
-                            &self.snapshots,
-                        )
-                    })
-            }
+    fn recovery_review(&self) -> RecoveryReviewSource<'_> {
+        RecoveryReviewSource {
+            health: &self.health,
+            snapshots: &self.snapshots,
+            selected: self.selected_snapshot.as_deref(),
         }
     }
+
+    fn confirmation_is_current(&self, intent: &PendingRecoveryIntent) -> bool {
+        !self.any_request_busy()
+            && self.section == DataDialogSection::Recovery
+            && self.recovery_review().confirmation_is_current(intent)
+    }
+
     pub(crate) fn new(
         root: AppDataRoot,
         settings: Settings,
@@ -856,7 +807,6 @@ impl DataRecoveryDialog {
         if let Some(summary) = &self.recovery_summary {
             widgets::semantic_status(ui, StatusTone::Warning, summary, None);
         }
-        let selected = self.selected_snapshot.clone();
         let recovery_busy = self.any_request_busy();
         if recovery_busy {
             widgets::secondary_help(ui, "Recovery validation is active…");
@@ -866,34 +816,17 @@ impl DataRecoveryDialog {
             .min_scrolled_height(0.0)
             .max_height(ui.available_height().max(0.0))
             .show(ui, |ui| {
-                for store in &self.health {
-                    let Some(target) = recovery_target_for_row(store.id) else {
-                        continue;
-                    };
-                    let target_eligible = target.members().into_iter().all(|member| {
-                        self.health.iter().any(|report| {
-                            report.id == member
-                                && report.ownership == StoreOwnership::ApplicationOwned
-                                && report.restore_eligible
-                        })
-                    });
-                    let restore = restore_enabled(
-                        target,
-                        store.ownership,
-                        target_eligible,
-                        selected.as_deref(),
-                        &self.snapshots,
-                    );
-                    let reset =
-                        store.ownership == StoreOwnership::ApplicationOwned && store.reset_eligible;
+                for row in self.recovery_review().rows() {
+                    let store = row.store;
+                    let target = row.target;
+                    let label = row.label;
                     ui.horizontal_wrapped(|ui| {
-                        let label = recovery_target_label(target, store.label);
                         ui.label(label)
                             .on_hover_text(store.path.display().to_string());
                         let restore_button = ui
                             .push_id((store.id, "restore"), |ui| {
                                 ui.add_enabled(
-                                    restore && !recovery_busy,
+                                    row.restore.is_some() && !recovery_busy,
                                     egui::Button::new("Restore selected backup"),
                                 )
                             })
@@ -906,19 +839,19 @@ impl DataRecoveryDialog {
                             &format!("Restore {label}"),
                             order,
                         );
-                        if restore_button.clicked() {
+                        if restore_button.clicked()
+                            && let Some(intent) = row.restore
+                        {
                             intents.push(DataRecoveryIntent::External(
-                                DataRecoveryUiAction::Confirm(PendingRecoveryIntent::Restore {
-                                    target,
-                                    snapshot_id: selected
-                                        .clone()
-                                        .expect("enabled restore has snapshot"),
-                                }),
+                                DataRecoveryUiAction::Confirm(intent),
                             ));
                         }
                         let reset_button = ui
                             .push_id((store.id, "reset"), |ui| {
-                                ui.add_enabled(reset && !recovery_busy, egui::Button::new("Reset"))
+                                ui.add_enabled(
+                                    row.reset.is_some() && !recovery_busy,
+                                    egui::Button::new("Reset"),
+                                )
                             })
                             .inner;
                         recovery_target(
@@ -929,11 +862,11 @@ impl DataRecoveryDialog {
                             &format!("Reset {label}"),
                             order,
                         );
-                        if reset_button.clicked() {
+                        if reset_button.clicked()
+                            && let Some(intent) = row.reset
+                        {
                             intents.push(DataRecoveryIntent::External(
-                                DataRecoveryUiAction::Confirm(PendingRecoveryIntent::Reset {
-                                    store_id: store.id,
-                                }),
+                                DataRecoveryUiAction::Confirm(intent),
                             ));
                         }
                         if store.ownership == StoreOwnership::External {
@@ -1118,65 +1051,6 @@ fn store_open_targets(report: &StoreHealthReport) -> Vec<StoreOpenTarget> {
     targets
 }
 
-fn restore_enabled(
-    target: RecoveryTarget,
-    ownership: StoreOwnership,
-    eligible: bool,
-    selected: Option<&str>,
-    snapshots: &[SnapshotRecord],
-) -> bool {
-    ownership == StoreOwnership::ApplicationOwned
-        && eligible
-        && selected.is_some_and(|selected| {
-            snapshots.iter().any(|snapshot| {
-                snapshot.manifest.snapshot_id == selected
-                    && snapshot.manifest.status != SnapshotStatus::Failed
-                    && target.members().into_iter().all(|id| {
-                        let name = format!("{id:?}");
-                        !snapshot
-                            .manifest
-                            .failed
-                            .iter()
-                            .any(|entry| entry.store_id == name)
-                            && !snapshot
-                                .manifest
-                                .skipped
-                                .iter()
-                                .any(|entry| entry.store_id == name)
-                            && (snapshot
-                                .manifest
-                                .included
-                                .iter()
-                                .any(|entry| entry.store_id == name)
-                                || (target == RecoveryTarget::Group(RecoveryGroupId::Radial)
-                                    && id == PersistentStoreId::RadialAssets
-                                    && snapshot
-                                        .manifest
-                                        .missing
-                                        .iter()
-                                        .any(|entry| entry.store_id == name)))
-                    })
-            })
-        })
-}
-
-fn recovery_target_for_row(id: PersistentStoreId) -> Option<RecoveryTarget> {
-    match id {
-        PersistentStoreId::MkMacroDocument => Some(RecoveryTarget::Group(RecoveryGroupId::MkMacro)),
-        PersistentStoreId::MkMacroAssets => None,
-        PersistentStoreId::RadialDocument => Some(RecoveryTarget::Group(RecoveryGroupId::Radial)),
-        PersistentStoreId::RadialAssets => None,
-        id => Some(RecoveryTarget::Store(id)),
-    }
-}
-
-fn recovery_target_label(target: RecoveryTarget, fallback: &'static str) -> &'static str {
-    match target {
-        RecoveryTarget::Group(group) => group.label(),
-        RecoveryTarget::Store(_) => fallback,
-    }
-}
-
 fn health_label(health: &StoreHealth) -> String {
     match health {
         StoreHealth::Healthy => "Healthy".into(),
@@ -1204,7 +1078,10 @@ fn failure_message(request: &DataServiceRequest, failure: DataServiceFailure) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::persistence::{SnapshotEntry, SnapshotManifest};
+    use crate::persistence::{
+        RecoveryGroupId, RecoveryTarget, SnapshotEntry, SnapshotManifest, recovery_target_for_row,
+        recovery_target_label, restore_enabled,
+    };
 
     fn record(id: &str, store: PersistentStoreId) -> SnapshotRecord {
         SnapshotRecord {

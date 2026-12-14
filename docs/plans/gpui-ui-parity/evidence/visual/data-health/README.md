@@ -29,3 +29,9 @@ The stock frontend on `27FEE3C46C297DDAB58B79EDF4545FF80F0B855DB51189FA26F497F2C
 ## Paired read-only Backups behavior
 
 Stable build `6ED0DEFBAF2671A95BE7ED991F9C0E850EDA90391F31ABEFC50C4105D5074C74` showed both snapshot labels in the same newest-first order in both frontends. Both accepted selection of `owned-backup-1` and Refresh list. The [GPUI compact capture](backups-gpui-confirmed-compact.jpg) confirms the older snapshot stayed selected after Refresh, and Escape closed the pane. The same-artifact stock capture showed a white client area even as the accessibility tree reported the rows and controls. The earlier rendered stock reference confirms its selection behavior. Matched full-size appearance, keyboard navigation and title Close evidence remain open. Both profiles retained their two synthetic manifests and did not stage recovery. All owned launchers exited.
+
+## Stock Windows Recovery review reference
+
+The stock frontend on `6ED0DEFBAF2671A95BE7ED991F9C0E850EDA90391F31ABEFC50C4105D5074C74` showed Restore selected backup enabled for the owned Bookmarks snapshot and disabled for Actions, which the snapshot did not include. The two exact review prompts were `Restore Bookmarks from backup owned-backup-1?` and `Reset Bookmarks to its default state?`.
+
+During an initial compact-window preflight, the attempted stock Cancel interaction instead staged Reset Bookmarks in the disposable profile. The launcher had exited, so the exact descriptor was quarantined before another launch. Live and backup fixture bytes remained unchanged. A clean follow-up dismissed both exact reviews with Escape and verified that no descriptor appeared. Use that dismissal route for the paired stock review while the stock visual surface is clipped. This reference does not establish a successful pointer Cancel on the clipped stock surface.
