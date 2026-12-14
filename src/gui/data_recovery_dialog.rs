@@ -5,8 +5,8 @@ use crate::gui::utility_dialog_size::UtilityDialogSizeWindowExt as _;
 use crate::persistence::{
     BackupPolicy, DataRequestId, DataService, DataServiceActivity, DataServiceFailure,
     DataServiceRequest, DataServiceResult, PersistentStoreId, RecoveryGroupId, RecoveryTarget,
-    SnapshotRecord, SnapshotStatus, StagedRecoveryAction, StoreHealth, StoreHealthReport,
-    StoreKind, StoreOwnership,
+    SafeStartupDiagnostic, SnapshotRecord, SnapshotStatus, StagedRecoveryAction, StoreHealth,
+    StoreHealthReport, StoreKind, StoreOwnership, diagnostics_header, startup_notice,
 };
 use crate::platform::app_data::AppDataRoot;
 use crate::settings::Settings;
@@ -123,13 +123,6 @@ fn recovery_target(
     {
         response.scroll_to_me(Some(egui::Align::Center));
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SafeStartupDiagnostic {
-    pub label: String,
-    pub path: Option<PathBuf>,
-    pub summary: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,15 +330,7 @@ impl DataRecoveryDialog {
             return None;
         }
         self.startup_notice_pending = false;
-        Some(format!(
-            "Multi Launcher started with {} persistence diagnostic{}. Open Data & Recovery for details.",
-            self.startup_diagnostics.len(),
-            if self.startup_diagnostics.len() == 1 {
-                ""
-            } else {
-                "s"
-            }
-        ))
+        startup_notice(&self.startup_diagnostics)
     }
 
     pub(crate) fn open(&mut self, focus: DataDialogFocus) -> Result<(), String> {
@@ -1004,8 +989,9 @@ impl DataRecoveryDialog {
             .min_scrolled_height(0.0)
             .max_height(ui.available_height().max(0.0))
             .show(ui, |ui| {
-                ui.label(format!("Multi Launcher {}", env!("CARGO_PKG_VERSION")));
-                ui.label(format!("Data root: {}", self.root.path().display()));
+                for heading in diagnostics_header(&self.root) {
+                    ui.label(heading);
+                }
                 for diagnostic in &self.startup_diagnostics {
                     widgets::compact_section_heading(ui, &diagnostic.label, None);
                     if let Some(path) = &diagnostic.path {
@@ -1041,10 +1027,7 @@ impl DataRecoveryDialog {
     }
 
     pub(crate) fn safe_diagnostics_text(&self) -> String {
-        let mut lines = vec![
-            format!("Multi Launcher {}", env!("CARGO_PKG_VERSION")),
-            format!("Data root: {}", self.root.path().display()),
-        ];
+        let mut lines = Vec::from(diagnostics_header(&self.root));
         for diagnostic in &self.startup_diagnostics {
             lines.push(format!("Startup: {}", diagnostic.label));
             if let Some(path) = &diagnostic.path {

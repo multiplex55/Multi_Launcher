@@ -196,8 +196,10 @@ pub use clipboard_modify_dialog::{ClipboardModifyDialogSection, ClipboardModifyD
 pub use convert_panel::ConvertPanel;
 pub(crate) use convert_panel::ConvertPanelEffect;
 pub use cpu_list_dialog::CpuListDialog;
+#[cfg(test)]
+use crate::persistence::SafeStartupDiagnostic;
 pub(crate) use data_recovery_dialog::{
-    DataRecoveryDialog, DataRecoveryUiAction, PendingRecoveryIntent, SafeStartupDiagnostic,
+    DataRecoveryDialog, DataRecoveryUiAction, PendingRecoveryIntent,
 };
 pub use diff_dialog::DiffDialogState;
 pub use duplicate_finder_dialog::DuplicateFinderDialogState;
@@ -1793,35 +1795,11 @@ impl LauncherApp {
         &mut self,
         recovery: crate::persistence::RecoveryStartupResult,
     ) {
-        let mut diagnostics = Vec::new();
-        if let Some(diagnostic) = self.startup_settings_diagnostic.as_ref() {
-            let error = diagnostic.error();
-            diagnostics.push(SafeStartupDiagnostic {
-                label: "Settings startup".into(),
-                path: Some(error.path().to_path_buf()),
-                summary: format!("{} failed: {error}", error.operation()),
-            });
-        }
-        if let Some(error) = self.actions_persistence_diagnostic.as_ref() {
-            diagnostics.push(SafeStartupDiagnostic {
-                label: "Actions startup".into(),
-                path: Some(error.path().to_path_buf()),
-                summary: format!("{} failed: {error}", error.operation()),
-            });
-        }
-        if let Some(diagnostic) = recovery.diagnostic.as_ref() {
-            diagnostics.push(SafeStartupDiagnostic {
-                label: "Startup recovery".into(),
-                path: None,
-                summary: diagnostic.to_string(),
-            });
-        } else if let Some(action) = recovery.applied.as_ref() {
-            diagnostics.push(SafeStartupDiagnostic {
-                label: "Startup recovery applied".into(),
-                path: None,
-                summary: format!("Applied {action:?} before persistent stores loaded"),
-            });
-        }
+        let diagnostics = crate::persistence::startup_diagnostics(
+            self.startup_settings_diagnostic.as_ref(),
+            self.actions_persistence_diagnostic.as_ref(),
+            &recovery,
+        );
         self.startup_recovery = recovery;
         self.data_recovery_dialog
             .set_startup_diagnostics(diagnostics);

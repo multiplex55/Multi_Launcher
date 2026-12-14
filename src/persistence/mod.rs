@@ -2,10 +2,12 @@
 
 mod backup;
 mod catalog;
+mod data_diagnostics;
 mod data_service;
 mod recovery;
 
 pub use backup::*;
 pub use catalog::*;
+pub use data_diagnostics::*;
 pub use data_service::*;
 pub use recovery::*;
