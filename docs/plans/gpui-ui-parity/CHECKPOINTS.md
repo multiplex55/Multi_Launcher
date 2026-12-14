@@ -4275,3 +4275,7 @@ Nine launcher cases passed. Both frontends listed the same owned manifests in or
 ## P0.14 shared Recovery eligibility and review
 
 Eighteen shared and stock cases passed. Existing egui staging remains owned by its explicit Confirm path. Continue the GPUI review-only modal and paired Escape cancellation. Preserve separate original GPUI staging and recovery apply acceptance. [Validation](VALIDATION_LOG.md#p014-shared-recovery-eligibility-and-review) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.14 read-only Recovery review
+
+Eighteen shared and eleven launcher cases passed. Paired Windows verified exact Bookmarks Restore/Reset reviews and cancellation with unchanged fixture bytes and no pending descriptor. Continue checked GPUI Confirm and canonical staging, then verify next-launch apply with a separate disposable fixture. [Validation](VALIDATION_LOG.md#p014-read-only-recovery-review) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

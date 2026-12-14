@@ -2,6 +2,8 @@
 
 G06 owns `data-recovery`. The typed `data` dialog and `data health` reach the retained Data & Recovery host. Backup and external folder commands remain separate.
 
+The Recovery section now shows the canonical eligible Restore and Reset rows. The same-artifact Windows replay verified both exact Bookmarks reviews and their cancellation. GPUI confirmation remains disabled pending checked staging. [Recovery review](../evidence/visual/data-health/README.md#paired-windows-recovery-review-and-cancellation)
+
 | Criterion | Source-backed behavior |
 | --- | --- |
 | RECOVERY-01 | Preserve Storage Health, Backups, Recovery and Diagnostics with exact selected snapshot and eligible owners. Coalesce one checked worker and apply accepted results. Copy and shell opens remain explicit. Staging uses the dedicated confirmation. |

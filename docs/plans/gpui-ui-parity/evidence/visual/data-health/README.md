@@ -35,3 +35,12 @@ Stable build `6ED0DEFBAF2671A95BE7ED991F9C0E850EDA90391F31ABEFC50C4105D5074C74` 
 The stock frontend on `6ED0DEFBAF2671A95BE7ED991F9C0E850EDA90391F31ABEFC50C4105D5074C74` showed Restore selected backup enabled for the owned Bookmarks snapshot and disabled for Actions, which the snapshot did not include. The two exact review prompts were `Restore Bookmarks from backup owned-backup-1?` and `Reset Bookmarks to its default state?`.
 
 During an initial compact-window preflight, the attempted stock Cancel interaction instead staged Reset Bookmarks in the disposable profile. The launcher had exited, so the exact descriptor was quarantined before another launch. Live and backup fixture bytes remained unchanged. A clean follow-up dismissed both exact reviews with Escape and verified that no descriptor appeared. Use that dismissal route for the paired stock review while the stock visual surface is clipped. This reference does not establish a successful pointer Cancel on the clipped stock surface.
+
+## Paired Windows Recovery review and cancellation
+
+Stable build `20FBF84E8DEDBDA7CCB6896DFF2511EF08093D320416CEEFE584F1F4C3890255` exposed the exact Bookmarks Restore and Reset reviews on both frontends. Stock used verified keyboard focus on the exact row before opening each review and Escape to dismiss it. The stock capture still showed a white client area. GPUI left Confirm disabled, escaped Restore, and used the visible Cancel button for Reset. Physical Space after GPUI Escape reopened the exact issuing Restore review, although UI Automation's top-level focus field still identified Search.
+
+Both live and backup fixture bytes remained unchanged, neither profile produced a pending descriptor in the paired runs, and all owned launchers exited. Matched stock appearance and exact UI Automation focus announcement remain open. The GPUI Confirm and next-launch effects have separate acceptance.
+
+- [GPUI Restore review](recovery-restore-gpui.jpg)
+- [GPUI Reset review](recovery-reset-gpui.jpg)

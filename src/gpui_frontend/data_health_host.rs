@@ -1,6 +1,7 @@
 //! A single attached, read-only Data & Recovery host. Opens, Backups selection
 //! and explicit refreshes share one service for catalog construction and I/O.
 use super::*;
+mod recovery;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::base::Selectable as _;
 use multi_launcher::{
@@ -200,6 +201,7 @@ enum Section {
     #[default]
     Health,
     Backups,
+    Recovery,
     Diagnostics,
 }
 
@@ -215,7 +217,7 @@ struct Snapshots {
     list: Scan,
     published: Option<DataRequestId>,
     selected: Option<String>,
-    rows: Vec<SnapshotRecord>,
+    rows: Rc<[SnapshotRecord]>,
     error: Option<String>,
 }
 
@@ -228,7 +230,7 @@ impl Snapshots {
         {
             self.selected = rows.first().map(|row| row.manifest.snapshot_id.clone());
         }
-        self.rows = rows;
+        self.rows = rows.into();
         self.published = Some(request);
         self.error = None;
     }
@@ -239,7 +241,8 @@ struct Report {
     section: Section,
     scan: Scan,
     error: Option<String>,
-    rows: Vec<StoreHealthReport>,
+    health_published: Option<DataRequestId>,
+    rows: Rc<[StoreHealthReport]>,
     snapshots: Snapshots,
 }
 
@@ -257,13 +260,15 @@ impl Report {
         self.scan.busy() || self.snapshots.list.busy()
     }
 
-    // Health and Diagnostics share a report. Opening Backups also requests a
+    // Health and Diagnostics share a report. Backups and Recovery request a
     // current listing, coalescing with any existing deferred or active list.
     fn apply(&mut self, action: ReportAction) -> bool {
         match action {
             ReportAction::Select(section) => {
                 self.section = section;
-                if section == Section::Backups && self.snapshots.list.queue() {
+                if matches!(section, Section::Backups | Section::Recovery)
+                    && self.snapshots.list.queue()
+                {
                     self.snapshots.error = None;
                     return true;
                 }
@@ -329,7 +334,8 @@ impl Report {
             DataServiceRequest::ScanHealth if self.scan.settle(mount, id) => {
                 match completion.result {
                     Ok(DataServiceResult::Health(rows)) => {
-                        self.rows = rows;
+                        self.rows = rows.into();
+                        self.health_published = Some(id);
                         self.error = None;
                     }
                     Err(DataServiceFailure::Operation(error)) => self.error = Some(error),
@@ -361,6 +367,7 @@ pub(super) struct PanelView {
     focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
     report: Report,
+    recovery: recovery::ReviewState,
 }
 impl PanelView {
     pub(super) fn mount(&self) -> Option<MountIdentity> {
@@ -526,6 +533,7 @@ impl RootWindow {
             focus: cx.focus_handle().tab_stop(true),
             resize_focus: cx.focus_handle(),
             report: Report::default(),
+            recovery: recovery::ReviewState::default(),
         });
         let Some(mount) = view.mount() else {
             return;
@@ -759,6 +767,7 @@ pub(super) fn render_current_frame(
     for (id, section, label) in [
         ("data-section-health", Section::Health, "Storage Health"),
         ("data-section-backups", Section::Backups, "Backups"),
+        ("data-section-recovery", Section::Recovery, "Recovery"),
         (
             "data-section-diagnostics",
             Section::Diagnostics,
@@ -824,6 +833,7 @@ pub(super) fn render_current_frame(
                 },
             )
         }
+        Section::Recovery => recovery::render(state, cx),
         Section::Diagnostics => data_health_view::render_diagnostics(
             &root.app_data_root,
             &root.data_health.startup_diagnostics,
