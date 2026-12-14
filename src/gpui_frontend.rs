@@ -10387,6 +10387,11 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(message) = self.data_health.cleanup_failure() {
+            self.restart_status = Some(message);
+            cx.notify();
+            return false;
+        }
         self.revoke_focus_bound_utility_operations(cx);
         self.external_launch.retire_focus_bound_effects();
         self.external_launch.retire_omni();
@@ -17205,6 +17210,7 @@ impl RootWindow {
             || self.image_compare.picker_pending()
             || self.brightness.active()
             || self.volume.active()
+            || self.data_health.staging()
             || self.dashboard_disclosure_exit_needed(cx)
             || self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).recovery_needs_exit_route())
             || self.gesture_owner.is_some()
@@ -17260,6 +17266,7 @@ impl RootWindow {
 
     fn quit_after_xml_drain(&mut self, cx: &mut Context<Self>) {
         if self.xml_terminal_quit
+            || self.defer_data_recovery_quit(cx)
             || self.begin_pad_recovery_exit_flush(cx)
             || self.begin_dashboard_disclosure_exit(cx)
             || self.defer_recording_quit(cx)

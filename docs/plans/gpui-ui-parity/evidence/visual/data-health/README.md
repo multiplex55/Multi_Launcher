@@ -44,3 +44,12 @@ Both live and backup fixture bytes remained unchanged, neither profile produced 
 
 - [GPUI Restore review](recovery-restore-gpui.jpg)
 - [GPUI Reset review](recovery-reset-gpui.jpg)
+
+## Recovered Windows Bookmarks staging and startup evidence
+
+The disposable-profile artifacts from December 13 show a staged Bookmarks Reset and a staged Restore from `owned-stage-restore` in GPUI. The egui profiles retained the two exact format-3 pending descriptors and unchanged live Bookmarks. The GPUI profiles had no pending descriptor after startup. Their adjacent pre-Reset and pre-Restore backups both match the original live Bookmarks bytes, with SHA-256 `EA99F10801B7F26BA0B070380575EEEA492C4489F73E63C5BBB40FDE645F237F`.
+
+The post-Reset GPUI store contains `[]`. The post-Restore GPUI store matches the snapshot bytes, with SHA-256 `8A73F4D37412808CDD88963597EE147D70041F507EF684DDAD65DC4835E4D821`. The unrelated Clipboard Modifiers file is byte-identical across all four profiles. The stable executable found alongside this run has SHA-256 `193B0F30A3D0B2E775780C61AF318E9A70644946E84D1E3EF36592ECAC4098AA`. The original controller application ID and build transcript were unavailable in the recovered records. These compact captures document the staged results. Matched appearance and broader Recovery criteria remain open.
+
+- [GPUI staged Reset](recovery-staged-reset-gpui.jpg)
+- [GPUI staged Restore](recovery-staged-restore-gpui.jpg)

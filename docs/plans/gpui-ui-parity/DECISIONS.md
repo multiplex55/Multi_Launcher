@@ -28,6 +28,10 @@ Architectural interpretation. Independent Windows capture/overlay/file-dialog/se
 
 Planning decision. Initial G00–G26 goals cover known source families. G00 source/runtime discovery assigns real stable GUI/child IDs. Additional baseline surfaces expand scope; they cannot be hidden to preserve a count.
 
+## D008 — Authorize Recovery before replacing the pending descriptor
+
+December 14, 2026. The canonical worker prepares an exact typed descriptor without modifying the pending file. It can publish after the current frontend authorizes that descriptor. Cancel or shutdown before authorization leaves an earlier confirmed descriptor intact. After authorization the worker owns the atomic write, and the GPUI host holds restart admission through completion. An explicit write failure preserves the earlier pending action. An unknown outcome keeps the restart fence. egui keeps its existing Confirm and terminal result behavior. The startup descriptor format and apply path stay the same. [Recovery criterion](gui/data-recovery-confirmation.md)
+
 ## Future decisions
 
 Record date, source/evidence, alternatives only when material, chosen owner/contract, compatibility impact, affected validation and reversal implications. Ordinary helper naming and equivalent Rust details do not require decision paperwork or user approval.

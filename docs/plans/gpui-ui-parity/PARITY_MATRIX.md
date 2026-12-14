@@ -12,7 +12,12 @@ Use one criterion per meaningful behavior/control group or supported window mode
 | Owner goal / checkpoint | Single accountable owner |
 | Controls / interaction / outcome | What the user does and what must happen |
 | Shared owner / frontend adapter | Domain operation and GPUI/egui obligations |
-| Stage | Not started, Specified, In implementation, Implemented, Validation pending, Accepted |
+| Implementation | Not started, Specified, In implementation, Implemented |
+| Priority | Original priority ID from the ordered user priorities or its goal packet |
+| Functional verification | Scoped automated evidence for the applicable behavior |
+| Native verification | Real Windows interaction and outcome evidence |
+| Visual equivalence | Matched egui and GPUI structure, appearance and interaction evidence |
+| Formal acceptance | Pending or Accepted for the full criterion, with any approved exception recorded separately |
 | Evidence IDs | Tests, native/visual observations and binary/commit |
 | Remaining gap / blocker | Precise missing behavior or evidence |
 | Evidence applicability | Current, needs targeted revalidation, or superseded |
@@ -245,8 +250,8 @@ A GUI cannot be accepted while a mandatory row is merely Implemented or Validati
 | [Temporary File Alias](gui/tempfile-alias-editor.md) | TEMPFILE-ALIAS-01 | G06 | In implementation | Native egui prefill and Cancel have evidence. GPUI exact list-to-form activation and checked rename have focused evidence. Paired Windows replay remains open. |
 | [Favorites Editor](gui/favorites-editor.md) | FAVORITES-EDITOR-01 | G06 | In implementation | Context prefill, typed Browse, named drafts, checked Add/Edit/Remove, installed provider picker, compact layout, saved pin and recovery verified. Folder Pick and Bookmark Save, source retry and Clear, and exact egui readback passed. First toolbar focus and checked unpin passed. Native acknowledgement during minimize, remaining providers and active UI Automation focus remain open. |
 | [Shell Commands Editor](gui/shell-command-editor.md) | SHELL-EDITOR-01 | G06 | Specified | Actual egui authoring draft and Cancel passed. Save and GPUI remain pending. |
-| [Data and Recovery](gui/data-recovery.md) | RECOVERY-01 | G06 | In implementation | Paired Health, Diagnostics and backup listing cover scoped Refresh, safe startup metadata and manifest order. GPUI kept exact selection across Refresh. Create backup, Restore, Reset, Copy diagnostics and folder actions remain open. |
-| [Data Recovery Confirmation](gui/data-recovery-confirmation.md) | RECOVERY-CONFIRM-01 | G06 | In implementation | Paired exact Bookmarks Restore/Reset review and cancellation. GPUI Confirm remains disabled, while shared next-launch Reset has prior stock-issued evidence. Checked GPUI staging, Restore apply and matched visuals remain open. |
+| [Data and Recovery](gui/data-recovery.md) | RECOVERY-01 | G06 / P0.14 | In implementation | Paired Windows covers Health Refresh, safe startup metadata and manifest order. GPUI kept exact selection across Refresh. Create backup, Copy diagnostics, folder actions and broader visual parity remain open. Formal acceptance pending. |
+| [Data Recovery Confirmation](gui/data-recovery-confirmation.md) | RECOVERY-CONFIRM-01 | G06 / P0.14 | Implemented | Focused automated checks passed exact authorization, replacement, cancellation and shutdown fencing. Earlier Windows evidence covers first Bookmarks Reset and Restore staging and next-launch apply. Current-artifact native replay, visual equivalence and formal acceptance remain open. [Scoped tests](VALIDATION_LOG.md#p014-recovery-publication-after-authorization) · [Recovered replay](evidence/visual/data-health/README.md#recovered-windows-bookmarks-staging-and-startup-evidence) |
 | [Dynamic Library Settings](gui/plugin-settings-dynamic-library.md) | DYNAMIC-SETTINGS-01 | G06 | Specified | Source exact current route and ownership mapped. Native and GPUI remain pending. |
 | [File Search Preview](gui/file-preview.md) | FILE-PREVIEW-01 | G07 | In implementation | Native egui popout keyboard and close evidence. GPUI has focused evidence for bounded navigation, checked effects, retained transfer and explicit promotion. Matched Windows replay remains open. |
 | [Launcher Result Context Menu](gui/launcher-result-context-menu.md) | CONTEXT-MENU-01 | G05 | In implementation | GPUI List and Grid Add to Favorites verified with retained selection, stale-query retirement and an offscreen Grid origin. Direct Folder and Bookmark Set Alias and Remove have focused evidence. Paired native replay and remaining action groups stay open. |

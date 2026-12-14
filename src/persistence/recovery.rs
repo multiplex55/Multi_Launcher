@@ -165,137 +165,6 @@ pub struct RecoveryStartupResult {
     pub diagnostic: Option<RecoveryStartupDiagnostic>,
 }
 
-/// The held file prevents identity reuse across worker shutdown and a retry.
-pub(super) struct PendingRecoveryCommit {
-    root: AppDataRoot,
-    file: fs::File,
-    bytes: Vec<u8>,
-}
-
-/// An opaque, single-owner cleanup capability for one cancelled publication.
-/// It cannot be used to stage, apply, or choose another recovery.
-pub struct RecoveryCleanupRetry(Box<PendingRecoveryCommit>);
-
-pub enum RecoveryCleanupError {
-    WorkerStopped,
-    WakeFailed,
-    Unverified(RecoveryCleanupRetry),
-    Changed(RecoveryCleanupRetry),
-}
-
-impl RecoveryCleanupError {
-    pub fn can_retry(&self) -> bool {
-        matches!(self, Self::Unverified(_) | Self::Changed(_))
-    }
-
-    /// Perform one explicit attempt on a background executor. On failure the
-    /// returned error retains the original file, never a replacement.
-    pub fn retry(self) -> Result<(), Self> {
-        match self {
-            Self::Unverified(retry) | Self::Changed(retry) => retry.attempt(),
-            other => Err(other),
-        }
-    }
-}
-
-impl std::fmt::Display for RecoveryCleanupError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::WorkerStopped => "Persistence worker stopped unexpectedly.",
-            Self::WakeFailed => "Persistence worker could not deliver its result.",
-            Self::Unverified(_) => "Could not verify removal of cancelled pending recovery.",
-            Self::Changed(_) => "Pending recovery changed in place and was left untouched.",
-        })
-    }
-}
-
-impl std::fmt::Debug for RecoveryCleanupError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
-
-impl std::error::Error for RecoveryCleanupError {}
-
-enum Retirement {
-    Settled,
-    Changed,
-}
-
-impl RecoveryCleanupRetry {
-    fn attempt(self) -> Result<(), RecoveryCleanupError> {
-        match self.0.retire() {
-            Ok(Retirement::Settled) => Ok(()),
-            Ok(Retirement::Changed) => Err(RecoveryCleanupError::Changed(self)),
-            Err(_) => Err(RecoveryCleanupError::Unverified(self)),
-        }
-    }
-}
-
-// Unix unlink is path-based. Serialize it with canonical atomic publications.
-#[cfg(unix)]
-static PENDING_PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-impl PendingRecoveryCommit {
-    pub(super) fn retire_checked(self) -> Result<(), RecoveryCleanupError> {
-        RecoveryCleanupRetry(Box::new(self)).attempt()
-    }
-
-    fn retire(&self) -> Result<Retirement> {
-        #[cfg(unix)]
-        let _publication = PENDING_PUBLICATION
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let pending = self.root.path().join(RECOVERY_DIRECTORY).join(PENDING_FILE);
-        if fs::symlink_metadata(&pending)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
-            return Ok(Retirement::Settled);
-        }
-        let path = validated_pending_path(&self.root, false)?;
-        #[cfg(windows)]
-        let opened = crate::file_operations::open_tempfile_mutation_file(&path);
-        #[cfg(not(windows))]
-        let opened = fs::File::open(&path);
-        let current = match opened {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Retirement::Settled);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        #[cfg(windows)]
-        {
-            use crate::file_operations::native_file_identity;
-            if native_file_identity(&current)? != native_file_identity(&self.file)? {
-                return Ok(Retirement::Settled);
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let (a, b) = (self.file.metadata()?, current.metadata()?);
-            if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
-                return Ok(Retirement::Settled);
-            }
-        }
-        let mut bytes = Vec::new();
-        (&current)
-            .take(self.bytes.len() as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes != self.bytes {
-            return Ok(Retirement::Changed);
-        }
-        #[cfg(windows)]
-        crate::file_operations::delete_open_file(&current)?;
-        #[cfg(unix)]
-        fs::remove_file(&path)?;
-        #[cfg(not(any(windows, unix)))]
-        bail!("exact recovery retirement is unavailable on this platform");
-        Ok(Retirement::Settled)
-    }
-}
-
 pub struct RecoveryManager<'a> {
     root: &'a AppDataRoot,
     catalog: &'a PersistenceCatalog,
@@ -350,20 +219,18 @@ impl<'a> RecoveryManager<'a> {
         action: StagedRecoveryAction,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<PendingRecoveryDescriptor> {
-        let (pending, commit) = self.stage_for_review(action, cancelled)?;
-        if cancelled() {
-            commit.retire_checked()?;
-            bail!("operation cancelled");
-        }
+        let pending = self.prepare_recovery(action, cancelled)?;
+        self.publish_recovery(&pending, cancelled)?;
         Ok(pending)
     }
 
-    /// The service owns the commit until delivery is acknowledged or revoked.
-    pub(super) fn stage_for_review(
+    /// Validation reads the candidate only. An earlier confirmed action stays
+    /// authoritative until the caller authorizes the atomic replacement.
+    pub(super) fn prepare_recovery(
         &self,
         action: StagedRecoveryAction,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(PendingRecoveryDescriptor, PendingRecoveryCommit)> {
+    ) -> Result<PendingRecoveryDescriptor> {
         check_cancelled(cancelled)?;
         let candidate_fingerprint = match &action {
             StagedRecoveryAction::Restore {
@@ -379,31 +246,24 @@ impl<'a> RecoveryManager<'a> {
                 canonical_reset(*store_id, descriptor.kind)?.fingerprint()?
             }
         };
-        let pending = PendingRecoveryDescriptor {
+        Ok(PendingRecoveryDescriptor {
             format_version: RECOVERY_FORMAT_VERSION,
             action,
             candidate_fingerprint,
-        };
-        let commit = self.write_pending(&pending)?;
-        #[cfg(test)]
-        run_pending_commit_hook(self.root.path(), cancelled);
-        Ok((pending, commit))
+        })
     }
 
-    fn write_pending(&self, pending: &PendingRecoveryDescriptor) -> Result<PendingRecoveryCommit> {
+    pub(super) fn publish_recovery(
+        &self,
+        pending: &PendingRecoveryDescriptor,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(pending).context("serialize pending recovery")?;
-        #[cfg(unix)]
-        let _publication = PENDING_PUBLICATION
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let path = validated_pending_path(self.root, true)?;
-        let file = crate::common::atomic_file::save_atomic_tracked(&path, &bytes)
-            .context("atomically stage pending recovery")?;
-        Ok(PendingRecoveryCommit {
-            root: self.root.clone(),
-            file,
-            bytes,
-        })
+        // Check the direct caller's cancellation at each rename attempt. A
+        // successful rename is final and must never be undone by path deletion.
+        crate::common::atomic_file::save_atomic_if(&path, &bytes, || !cancelled())
+            .context("atomically stage pending recovery")
     }
 
     fn eligible_store(&self, id: PersistentStoreId, restore: bool) -> Result<&StoreDescriptor> {
@@ -1700,27 +1560,6 @@ fn run_traversal_hook(root: &Path, cancelled: &dyn Fn() -> bool) {
     }
 }
 
-#[cfg(test)]
-fn pending_commit_hook() -> &'static Mutex<Option<(PathBuf, TraversalHook)>> {
-    static HOOK: OnceLock<Mutex<Option<(PathBuf, TraversalHook)>>> = OnceLock::new();
-    HOOK.get_or_init(|| Mutex::new(None))
-}
-
-#[cfg(test)]
-pub(crate) fn set_pending_commit_hook(root: &Path, hook: Option<TraversalHook>) {
-    *pending_commit_hook().lock().unwrap() = hook.map(|hook| (root.to_path_buf(), hook));
-}
-
-#[cfg(test)]
-fn run_pending_commit_hook(root: &Path, cancelled: &dyn Fn() -> bool) {
-    let hook = pending_commit_hook().lock().unwrap().clone();
-    if let Some((hook_root, hook)) = hook
-        && paths_equal(&hook_root, root)
-    {
-        hook(cancelled);
-    }
-}
-
 fn copy_tree(source: &Path, destination: &Path, cancelled: &dyn Fn() -> bool) -> Result<()> {
     fn visit(source: &Path, destination: &Path, cancelled: &dyn Fn() -> bool) -> Result<()> {
         check_cancelled(cancelled)?;
@@ -1930,20 +1769,20 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_after_pending_commit_removes_exact_written_descriptor() {
+    fn cancellation_before_pending_replacement_preserves_the_previous_action() {
         let (_dir, root, catalog) = fixture();
+        let manager = RecoveryManager::new(&root, &catalog);
+        manager.stage_reset(PersistentStoreId::Layouts).unwrap();
+        let original = fs::read(manager.pending_path()).unwrap();
         let checks = std::cell::Cell::new(0);
-        let result = RecoveryManager::new(&root, &catalog).stage_reset_cancellable(
-            PersistentStoreId::Settings,
-            &|| {
-                let current = checks.get();
-                checks.set(current + 1);
-                current >= 1
-            },
-        );
+        let result = manager.stage_reset_cancellable(PersistentStoreId::Settings, &|| {
+            let current = checks.get();
+            checks.set(current + 1);
+            current >= 1
+        });
 
         assert!(result.is_err());
-        assert!(!root.path().join("recovery/pending.json").exists());
+        assert_eq!(fs::read(manager.pending_path()).unwrap(), original);
     }
 
     #[test]
@@ -2198,7 +2037,7 @@ mod tests {
         let manager = RecoveryManager::new(&root, &catalog);
         let mut pending = manager.stage_reset(PersistentStoreId::Settings).unwrap();
         pending.format_version = LEGACY_RECOVERY_FORMAT_VERSION;
-        manager.write_pending(&pending).unwrap();
+        manager.publish_recovery(&pending, &|| false).unwrap();
         assert!(apply_pending_recovery(&root).diagnostic.is_none());
 
         let unsafe_group = serde_json::json!({
@@ -2644,7 +2483,7 @@ mod tests {
             },
             candidate_fingerprint: fingerprint.clone(),
         };
-        manager.write_pending(&pending).unwrap();
+        manager.publish_recovery(&pending, &|| false).unwrap();
         let document = catalog.get(PersistentStoreId::MkMacroDocument).path.clone();
         let assets = catalog.get(PersistentStoreId::MkMacroAssets).path.clone();
         let old_document = fs::read(&document).unwrap();
@@ -2789,7 +2628,7 @@ mod tests {
             },
             candidate_fingerprint: staged.clone(),
         };
-        manager.write_pending(&pending).unwrap();
+        manager.publish_recovery(&pending, &|| false).unwrap();
         let document = catalog.get(PersistentStoreId::MkMacroDocument).path.clone();
         let assets = catalog.get(PersistentStoreId::MkMacroAssets).path.clone();
         let old_document = fs::read(&document).unwrap();

@@ -1,5 +1,5 @@
-//! A single attached, read-only Data & Recovery host. Opens, Backups selection
-//! and explicit refreshes share one service for catalog construction and I/O.
+//! Attached Data & Recovery. One service owns catalog construction, health,
+//! snapshot listing and acknowledged next-launch staging.
 use super::*;
 mod recovery;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
@@ -8,7 +8,8 @@ use multi_launcher::{
     commands::DataCommand,
     persistence::{
         DataRequestId, DataService, DataServiceCompletion, DataServiceFailure, DataServiceRequest,
-        DataServiceResult, SafeStartupDiagnostic, SnapshotRecord, StoreHealthReport,
+        DataServiceResult, RecoveryCleanupError, SafeStartupDiagnostic, SnapshotRecord,
+        StoreHealthReport,
     },
     plugin::Plugin,
     plugins::data::DataPlugin,
@@ -125,6 +126,8 @@ impl Lifetime {
     }
 }
 
+type CleanupJob = Box<dyn FnOnce() -> Result<(), RecoveryCleanupError> + Send>;
+
 #[derive(Default)]
 struct Scan {
     queued: bool,
@@ -150,6 +153,41 @@ impl Scan {
     }
 }
 
+#[derive(Default)]
+struct StageRetirement {
+    stage: Option<recovery::Stage>,
+    failure: Option<String>,
+}
+
+impl StageRetirement {
+    fn finish(&mut self, result: Result<(), RecoveryCleanupError>) -> Result<(), String> {
+        if let Some(message) = &self.failure {
+            return Err(message.clone());
+        }
+        match result {
+            Ok(()) => {
+                self.stage.take();
+                Ok(())
+            }
+            Err(RecoveryCleanupError::PublicationFailed) => {
+                // The atomic move failed, so the previous pending action is still
+                // authoritative. Stop automatic Quit but allow a fresh attempt.
+                self.stage.take();
+                Err(RecoveryCleanupError::PublicationFailed.to_string())
+            }
+            Err(error) => {
+                let message = format!(
+                    "Recovery completion could not be verified. Restart and new recovery requests are blocked. Check the pending recovery in the application data folder. {error}"
+                );
+                if self.stage.is_some() {
+                    self.failure = Some(message.clone());
+                }
+                Err(message)
+            }
+        }
+    }
+}
+
 pub(super) struct Host {
     owner: MountOwner,
     lifetime: Lifetime,
@@ -158,6 +196,8 @@ pub(super) struct Host {
     // The driver holds the other reference and always drains it off the UI thread.
     service: Rc<RefCell<Option<DataService>>>,
     retiring: bool,
+    retiring_stage: Rc<RefCell<StageRetirement>>,
+    exit_requested: bool,
     pub(super) view: Option<PanelView>,
 }
 impl Host {
@@ -173,11 +213,53 @@ impl Host {
             startup_diagnostics,
             service: Rc::default(),
             retiring: false,
+            retiring_stage: Rc::default(),
+            exit_requested: false,
             view: None,
         }
     }
+    pub(super) fn staging(&self) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|view| view.recovery.stage.is_some())
+            || self.retiring_stage.borrow().stage.is_some()
+    }
+
+    pub(super) fn cleanup_failure(&self) -> Option<String> {
+        self.retiring_stage.borrow().failure.clone()
+    }
+
+    fn defer_quit(&mut self) -> Result<bool, String> {
+        if let Some(message) = self.cleanup_failure() {
+            return Err(message);
+        }
+        if !self.staging() {
+            return Ok(false);
+        }
+        self.exit_requested = true;
+        self.retire();
+        Ok(true)
+    }
+
+    fn cancel_stage(&mut self) {
+        let Some(view) = self.view.as_mut() else {
+            return;
+        };
+        let Some(stage) = view.recovery.revoke(|id| {
+            if let Some(service) = self.service.borrow().as_ref() {
+                service.cancel(id);
+            }
+        }) else {
+            return;
+        };
+        self.retiring_stage.borrow_mut().stage = Some(stage);
+        self.retiring = true;
+        self.lifetime.wake.notify();
+    }
+
     pub(super) fn retire(&mut self) {
         self.owner.retire();
+        self.cancel_stage();
         if let Some(id) = self.view.take().and_then(|view| view.report.active())
             && let Some(service) = self.service.borrow().as_ref()
         {
@@ -383,12 +465,22 @@ impl PanelView {
     }
 }
 
-async fn drain_service(service: DataService, cx: &mut AsyncApp) {
-    cx.background_executor()
-        .spawn(async move { drop(service) })
-        .await;
+fn drain_service(mut service: DataService) -> CleanupJob {
+    Box::new(move || service.shutdown_checked())
 }
 impl RootWindow {
+    pub(super) fn defer_data_recovery_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.data_health.defer_quit() {
+            Ok(false) => return false,
+            Ok(true) => {
+                self.floating_workspace.unmount(KEY);
+            }
+            Err(message) => self.restart_status = Some(message),
+        }
+        cx.notify();
+        true
+    }
+
     fn data_health_allowed(&self) -> bool {
         self.enabled_plugins
             .as_ref()
@@ -412,12 +504,14 @@ impl RootWindow {
         let wake = self.data_health.lifetime.wake.clone();
         if self.data_health.lifetime.driver.borrow().is_none() {
             let service = self.data_health.service.clone();
+            let retiring_stage = self.data_health.retiring_stage.clone();
+            let restart_failure = self.restart_failure.clone();
             let signal = wake.clone();
             let driver = cx.spawn(async move |root, cx| {
                 while signal.wait().await {
                     let Ok(retired) = root.update(cx, |root, cx| {
                         if std::mem::take(&mut root.data_health.retiring) {
-                            return service.borrow_mut().take();
+                            return service.borrow_mut().take().map(drain_service);
                         }
                         root.poll_data_health(cx);
                         None
@@ -425,13 +519,33 @@ impl RootWindow {
                         break;
                     };
                     if let Some(retired) = retired {
-                        drain_service(retired, cx).await;
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { retired() })
+                            .await;
+                        let result = retiring_stage.borrow_mut().finish(result);
+                        let _ = root.update(cx, |root, cx| {
+                            cx.notify();
+                            let exiting = std::mem::take(&mut root.data_health.exit_requested);
+                            if let Err(message) = result {
+                                root.restart_status = Some(message);
+                            } else if exiting {
+                                root.request_quit(cx);
+                            }
+                        });
                         signal.notify();
                     }
                 }
                 let last = service.borrow_mut().take();
                 if let Some(last) = last {
-                    drain_service(last, cx).await;
+                    let drain = drain_service(last);
+                    let result = cx.background_executor().spawn(async move { drain() }).await;
+                    if let Err(error) = retiring_stage.borrow_mut().finish(result) {
+                        *restart_failure.borrow_mut() = Some(error);
+                    }
+                }
+                if let Some(error) = &retiring_stage.borrow().failure {
+                    *restart_failure.borrow_mut() = Some(error.clone());
                 }
             });
             self.data_health
@@ -444,7 +558,21 @@ impl RootWindow {
     }
 
     fn poll_data_health(&mut self, cx: &mut Context<Self>) {
+        if self.data_health.cleanup_failure().is_some() {
+            return;
+        }
         if !self.data_health_allowed() || self.restart_admission.is_fenced() {
+            self.data_health.retire();
+            self.floating_workspace.unmount(KEY);
+            cx.notify();
+            return;
+        }
+        if self.data_health.view.as_ref().is_some_and(|view| {
+            view.recovery
+                .stage
+                .as_ref()
+                .is_some_and(|stage| !stage.owner_current(self, view))
+        }) {
             self.data_health.retire();
             self.floating_workspace.unmount(KEY);
             cx.notify();
@@ -464,10 +592,30 @@ impl RootWindow {
         }
         let mut slot = self.data_health.service.borrow_mut();
         if let Some(service) = slot.as_ref() {
-            for completion in service.drain_results() {
-                if view.report.accept(&view.mount, completion) {
+            let mut revoke = false;
+            if let Some(prepared) = service.take_recovery_for_review() {
+                revoke =
+                    !view
+                        .recovery
+                        .authorize(&view.mount, &view.report, prepared, |prepared| {
+                            self.restart_admission
+                                .claim_if_unfenced(|| service.acknowledge_recovery(prepared))
+                                .unwrap_or(false)
+                        });
+                cx.notify();
+            }
+            for completion in service.drain_results_for_review() {
+                if matches!(completion.request, DataServiceRequest::StageRecovery(_)) {
+                    revoke |= !view.recovery.settle(&view.mount, &view.report, completion);
+                    cx.notify();
+                } else if view.report.accept(&view.mount, completion) {
                     cx.notify();
                 }
+            }
+            if revoke {
+                drop(slot);
+                self.data_health.cancel_stage();
+                return;
             }
         }
         if !view.report.busy() || view.report.active().is_some() {
@@ -519,7 +667,15 @@ impl RootWindow {
             && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
     }
     pub(super) fn open_data_health(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.data_health_allowed() || !self.data_health_host_current(window, cx) {
+        if let Some(message) = self.data_health.cleanup_failure() {
+            self.restart_status = Some(message);
+            cx.notify();
+            return;
+        }
+        if self.data_health.staging()
+            || !self.data_health_allowed()
+            || !self.data_health_host_current(window, cx)
+        {
             return;
         }
         let Some(_permit) = self.restart_admission.admit() else {
@@ -559,7 +715,8 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.data_health_allowed()
+        if self.data_health.staging()
+            || !self.data_health_allowed()
             || !self.data_health_host_current(window, cx)
             || self.restart_admission.is_fenced()
             || self.floating_workspace.focused_window() != Some(KEY)
@@ -781,6 +938,7 @@ pub(super) fn render_current_frame(
                 .small()
                 .ghost()
                 .selected(state.report.section == section)
+                .disabled(root.data_health.staging())
                 .on_click(cx.listener(move |root, _, window, cx| {
                     root.apply_data_report_action(
                         &target,
@@ -855,6 +1013,11 @@ pub(super) fn render_current_frame(
         .aria_label("Data & Recovery")
         .track_focus(&state.focus)
         .child(tabs)
+        .children(
+            root.data_health
+                .cleanup_failure()
+                .map(|message| Label::new(message).id("data-recovery-cleanup-failure")),
+        )
         .child(div().flex_1().min_h_0().min_w_0().child(content))
         .child(floating_workspace::pointer_region(
             resize_grip,

@@ -3,24 +3,23 @@
 ## Current checkpoint
 
 - Branch: `feat/gpui-ui-parity`
-- Committed HEAD: `28f2a258bd365078953434d029a4aa06dfaacf20` (`fix(data): retire unacknowledged Recovery staging safely`)
-- Working tree: Recovery integration changes are present in `src/gpui_frontend.rs`, `src/gpui_frontend/data_health_host.rs`, and `src/gpui_frontend/data_health_host/recovery.rs`. The Recovery validation receipt is also present in `VALIDATION_LOG.md`.
-- Remote: GitLab `origin` is authoritative. GitHub `github` remains configured but inactive. Confirm remote SHA after the checkpoint push.
+- Recovery source checkpoint follows `4525be746333dabbbb393eb24c1016418548a65a` (`docs(git): restore dual-provider checkpoint pushes`).
+- GitLab accepted and verified `4525be74`. GitHub rejected HTTPS authentication and separately verified at `71a088b657b0ae7df821f1d94a3f688221bd9992`. The branch tracks `origin/feat/gpui-ui-parity`.
+- Recovery source and the scoped Windows automated receipt are ready. Native acceptance uses the stable production build of this source.
 
 ## Active work
 
-G06/P0.14 Recovery. The shared checked staging receipt passed 22 scoped Windows library cases. The GPUI integration receipt passed 15 scoped launcher cases and independent review confirmed the cleanup bypass is closed. Recovery integration is present in the working tree. Additional paired disposable-profile screenshots and next-launch store outcomes have been recovered and await reconciliation into the validation and matrix records. Keep confirmation, cancellation, shutdown fencing and next-launch Restore/Reset criteria open until that evidence is reviewed and recorded. See [Recovery criteria](gui/data-recovery-confirmation.md).
+G06/P0.14 Recovery now prepares and authorizes the exact request before atomically replacing the pending descriptor, with the restart permit held through the terminal result. Independent review confirmed cancellation preserves a previous pending action and uncertain completion retains the restart fence. [Eighty focused Windows tests passed](VALIDATION_LOG.md#p014-recovery-publication-after-authorization). [Recovered Windows evidence](evidence/visual/data-health/README.md#recovered-windows-bookmarks-staging-and-startup-evidence) records first staging and apply for disposable Bookmarks Reset and Restore on the previous implementation.
 
 ## Immediate next actions
 
-1. Reconcile the existing GPUI Recovery changes with the committed shared staging API. Preserve exact descriptor/file identity and restart-permit ownership.
-2. Reconcile the recovered paired disposable-profile screenshots and store outcomes, then close only the Recovery criteria they substantiate. Run any remaining confirmation, exact acknowledgment, cancellation or shutdown scenario that lacks evidence.
-3. Update the affected [parity rows](PARITY_MATRIX.md), append concise receipts to [VALIDATION_LOG.md](VALIDATION_LOG.md), commit the coherent Recovery checkpoint, push once to `origin`, and verify its branch SHA.
-4. Continue the highest-priority independently actionable GUI-family work under [user priorities](USER_PRIORITIES.md), with Notes menus and daily-driver gaps early in the schedule.
+1. Build the stable launcher and verify next-launch Reset and Restore on matched disposable profiles. Record the executable hash and the checked file outcomes.
+2. Reconcile the affected [parity rows](PARITY_MATRIX.md), append the native receipt, then commit and synchronize through `origin` with per-provider verification.
+3. Begin the G12 menu batch with the missing stock Ctrl+. source-menu shortcut in Note Editor Edit and Split. Reuse the current menu and owner checks. Verify the existing image menu keyboard path and Quick Notes Browse and timestamp menu focus and dismissal in paired attached and native runs.
 
 ## Active blockers and evidence gaps
 
-- Recovered paired Recovery screenshots and disposable next-launch store outcomes still need criterion-by-criterion review and recording before related rows can advance.
+- Native replay of the revised publication path and matched Recovery visuals remain open.
 - The broader migration retains GUI-specific native and visual evidence gaps listed in [PARITY_MATRIX.md](PARITY_MATRIX.md) and feature records.
 - Do not claim formal acceptance from implemented code or automated tests alone.
 
