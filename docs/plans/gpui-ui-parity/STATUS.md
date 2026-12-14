@@ -3,19 +3,21 @@
 ## Current checkpoint
 
 - Branch: `feat/gpui-ui-parity`
-- Latest source checkpoint `f670b1099baca96467933bfe229a0dcef63cd5cf` (`fix(notes): preserve checked first-save conflict decisions`) was pushed and verified on GitLab. The Note Editor shortcut checkpoint is `fc1512de`.
+- Notes Settings checkpoint `b8a269b7a3e16b2aba965c656f36201154e9801f` was pushed and verified on GitLab. It follows Note Save Conflict `f670b109` and the Note Editor shortcut `fc1512de`.
 - At the latest evidence and Notes checkpoints, `origin` reported only its GitLab push URL. A separate read-only check of the GitHub alias required credentials. GitHub last confirmed `71a088b657b0ae7df821f1d94a3f688221bd9992`. Preserve the current remote configuration.
 - The stable native artifact built from Recovery source `aa5c681432a8cf8cacfcd7774ac6285cf1819eeb`. The native Reset receipt is committed at `36d9700e31e483b9bf5baefaa090b64da15bb928`.
 
 ## Active work
 
-G12/P0.09 [Note Save Conflict](gui/note-save-conflict.md) now offers the stock three choices in GPUI for a pathless first save encountering an unindexed case-variant target. Twenty library and twelve launcher tests passed. Next, expose the stock save-on-close, confirm-discard and always-overwrite settings and propagate acknowledged changes to current and future GPUI Note Editors.
+G15/P0.11 [Calculation Pad Examples & Reference](gui/calculation-pad-reference.md) is the next source batch. Stock opens an independently hosted reference browser from Config Menu → Tools. GPUI needs the retained child with shared catalogs, search, Copy and checked Insert, including independent Dock and Pop Out.
+
+G12/P0.09 Notes Settings and G05/P0.12 Search key ownership passed grouped focused checks. Ordinary Left and Right in an empty Grid reach the input caret, while populated Grid boundaries and physical keypad navigation remain owned by Search.
 
 G06/P0.14 Recovery passed [80 focused Windows tests and current-artifact GPUI Bookmarks Reset](VALIDATION_LOG.md#p014-recovery-publication-after-authorization). The disposable next launch consumed the exact descriptor, preserved the original bytes and left Actions byte-identical.
 
 ## Immediate next actions
 
-1. Extend the checked GPUI Notes Settings draft, save and acknowledgment path for the three save policies. Update current and future Note Editors from the same acknowledged settings. Run scoped persistence and launcher checks before a coherent checkpoint.
+1. Implement the Calculation Pad Examples & Reference companion with the canonical catalog and insertion planner. Reuse retained child hosting patterns and keep the Pad as the sole editor and session owner.
 2. Batch paired verification for the conflict form, source menu shortcuts, existing image menu keyboard actions and Quick Notes Browse and timestamp menu focus and dismissal in attached and native modes.
 3. Resume paired Recovery using fresh disposable profiles when foreground capture is available. Reuse the exact stable artifact and scoped fixture from the [native receipt](evidence/visual/data-health/README.md#gpui-reset-after-publication-ordering-fix) while it applies. Verify Restore and the stock comparator, then update [PARITY_MATRIX.md](PARITY_MATRIX.md).
 

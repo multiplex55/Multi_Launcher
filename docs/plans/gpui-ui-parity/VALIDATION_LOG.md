@@ -3584,3 +3584,7 @@ Locked Windows fast-dev launcher Nextest `9390707a-1446-4162-8547-e18561b8e878` 
 Locked Windows fast-dev library Nextest `ca4338f2-cdf6-4c10-89d2-1f0efdfaacfc` passed the sparse top-level settings write and acknowledgment regression in 0.289s after a 3m18s build. Independent review identified the stock label and navigation order, exact acknowledgment fencing, and the scoped propagation into retained and future editors. Grouped launcher checks are pending.
 
 Grouped locked Windows fast-dev launcher Nextest `5ef81941-a0c9-4544-92b2-a8c5692b17bb` passed 24 selected Notes Settings and Launcher routing cases in 1.978s after a 5m37s build. Notes coverage includes exact sparse acknowledgment, Settings navigation, close policy, pending conflict decisions, and untouched preferences. Paired native settings verification remains open.
+
+## P0.12 Launcher lateral key ownership
+
+The same grouped launcher run `5ef81941-a0c9-4544-92b2-a8c5692b17bb` passed the Search dispatch cases for ordinary List and empty Grid caret navigation, populated Grid boundaries, physical keypad recognition, and stale Enter retirement after selection changes. Source review confirmed the existing physical keypad accelerator path still consumes its mapped events. Hardware keypad, Num Lock and matched native replay remain open.

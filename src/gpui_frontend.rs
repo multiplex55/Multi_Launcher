@@ -3189,6 +3189,13 @@ impl ContextFavoriteReceipt {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchNavigationDispatch {
+    Editor,
+    Consumed,
+    SelectionChanged,
+}
+
 #[derive(Default)]
 struct LauncherSearchResults {
     generation: u64,
@@ -3270,10 +3277,32 @@ impl LauncherSearchResults {
         changed
     }
 
-    fn can_capture_lateral_move(&self) -> bool {
-        // The current Search layout owns plain lateral moves in Grid mode even
-        // when there are no results to select. In List mode the input owns them.
-        self.layout.grid
+    fn dispatch_navigation(
+        &mut self,
+        movement: QuerySelectionMove,
+        physical_keypad: bool,
+        fresh_enter: &mut Option<FreshSearchEnter>,
+    ) -> SearchNavigationDispatch {
+        // As in egui's query editor, only a populated Grid takes plain lateral keys.
+        let changed = if physical_keypad {
+            self.move_keypad_selection(movement)
+        } else if matches!(movement, QuerySelectionMove::Left | QuerySelectionMove::Right)
+            && (!self.layout.grid || self.actions.is_empty())
+        {
+            return SearchNavigationDispatch::Editor;
+        } else {
+            self.move_selection(movement)
+        };
+        // Intercepted keypad events and consumed Kit actions can bypass the
+        // editor's key-down listener. Never carry Enter to a different row.
+        if physical_keypad || changed {
+            *fresh_enter = None;
+        }
+        if changed {
+            SearchNavigationDispatch::SelectionChanged
+        } else {
+            SearchNavigationDispatch::Consumed
+        }
     }
 
     fn selected_scroll_child(&self) -> Option<usize> {
@@ -12639,23 +12668,24 @@ impl RootWindow {
         if self.launcher_results.query != self.query.read(cx).value().to_string() {
             return false;
         }
-        if matches!(
+        match self.launcher_results.dispatch_navigation(
             movement,
-            QuerySelectionMove::Left | QuerySelectionMove::Right
-        ) && !self.launcher_results.can_capture_lateral_move()
-            && !physical_keypad
-        {
-            return false;
+            physical_keypad,
+            &mut self.fresh_search_enter,
+        ) {
+            SearchNavigationDispatch::Editor => return false,
+            SearchNavigationDispatch::Consumed => {
+                cx.notify();
+                return true;
+            }
+            SearchNavigationDispatch::SelectionChanged => {}
         }
 
-        let changed = if physical_keypad {
-            self.launcher_results.move_keypad_selection(movement)
-        } else {
-            self.launcher_results.move_selection(movement)
-        };
-        if changed { self.reconcile_ocr_source(cx); }
-        if changed { self.folder_authoring.revoke(); self.bookmark_authoring.revoke(); self.external_drop.revoke(); }
-        if changed && let Some(row) = self.launcher_results.selected_scroll_child() {
+        self.reconcile_ocr_source(cx);
+        self.folder_authoring.revoke();
+        self.bookmark_authoring.revoke();
+        self.external_drop.revoke();
+        if let Some(row) = self.launcher_results.selected_scroll_child() {
             self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
             self.launcher_results_scroll.scroll_to_item(row);
         }
@@ -22549,7 +22579,8 @@ pub(crate) fn run_foundation_window(
                                 return;
                             };
                             if root.move_search_keypad_selection(movement, window, cx) {
-                                root.fresh_search_enter = None;
+                                // Both Windows pumps skip TranslateMessage for a handled
+                                // keydown, including a keypad move clamped at the boundary.
                                 cx.stop_propagation();
                             }
                         });
@@ -29094,7 +29125,10 @@ mod tests {
     }
 
     #[test]
-    fn grid_claims_empty_lateral_moves_while_list_leaves_them_to_search() {
+    fn launcher_search_empty_grid_and_list_leave_plain_lateral_keys_to_the_editor() {
+        use super::SearchNavigationDispatch::{Consumed, Editor};
+        use multi_launcher::launcher::query_results_layout::QuerySelectionMove::{Left, Right};
+
         let mut results = LauncherSearchResults::default();
         results.replace_test_actions(
             "app Empty".into(),
@@ -29102,8 +29136,10 @@ mod tests {
             ResolvedQueryResultsLayout::new(true, 3),
             2,
         );
-        assert!(results.can_capture_lateral_move());
-        assert!(!results.move_selection(QuerySelectionMove::Right));
+        for movement in [Left, Right] {
+            assert_eq!(results.dispatch_navigation(movement, false, &mut None), Editor);
+            assert_eq!(results.dispatch_navigation(movement, true, &mut None), Consumed);
+        }
 
         results.replace_test_actions(
             "hash".into(),
@@ -29111,8 +29147,45 @@ mod tests {
             ResolvedQueryResultsLayout::new(false, 3),
             2,
         );
-        assert!(!results.can_capture_lateral_move());
+        for movement in [Left, Right] {
+            assert_eq!(results.dispatch_navigation(movement, false, &mut None), Editor);
+        }
         assert_eq!(results.selected, None);
+    }
+
+    #[test]
+    fn launcher_search_navigation_consumes_grid_boundaries_and_retires_stale_enter() {
+        use super::SearchNavigationDispatch::{Consumed, SelectionChanged};
+        use multi_launcher::launcher::query_results_layout::QuerySelectionMove::{
+            Down, PageDown, Right,
+        };
+
+        let mut results = LauncherSearchResults::default();
+        results.replace_test_actions(
+            "hash".into(),
+            vec![hash_action(), hash_action()],
+            ResolvedQueryResultsLayout::new(true, 2),
+            2,
+        );
+        let generation = results.generation;
+        let enter = || {
+            fresh_search_enter_marker(true, "enter", Modifiers::default(), false, generation, "hash".into(), 1)
+        };
+        let mut marker = None;
+        assert_eq!(results.dispatch_navigation(Down, true, &mut marker), SelectionChanged);
+        assert_eq!(results.enter_target("hash"), Some((generation, 0)));
+        marker = enter();
+        assert!(marker.is_some());
+        assert_eq!(results.dispatch_navigation(Right, false, &mut marker), SelectionChanged);
+        assert!(marker.is_none());
+        for movement in [Right, Down, PageDown] {
+            assert_eq!(results.dispatch_navigation(movement, false, &mut marker), Consumed);
+            assert_eq!(results.enter_target("hash"), Some((generation, 1)));
+        }
+        marker = enter();
+        assert_eq!(results.dispatch_navigation(Right, true, &mut marker), Consumed);
+        assert!(marker.is_none());
+        assert_eq!(results.enter_target("hash"), Some((generation, 1)));
     }
 
     #[test]
