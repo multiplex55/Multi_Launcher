@@ -8,6 +8,18 @@ pub fn save_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     save_atomic_with_replace(path, bytes, replace_existing)
 }
 
+/// Retain the exact file published by this write, even if its path is reused.
+/// Open before replacement so a failed open cannot leave an untracked commit.
+pub(crate) fn save_atomic_tracked(path: &Path, bytes: &[u8]) -> Result<fs::File> {
+    let mut held = None;
+    save_atomic_with_replace(path, bytes, |source, destination| {
+        // File::open shares delete access on Windows, allowing the rename.
+        held = Some(fs::File::open(source)?);
+        replace_existing(source, destination)
+    })?;
+    held.context("missing atomic publication handle")
+}
+
 /// Atomically replace a destination only while its owner's admission remains current.
 pub fn save_atomic_if(path: &Path, bytes: &[u8], is_current: impl Fn() -> bool) -> Result<()> {
     save_atomic_with_replace(path, bytes, |source, destination| {

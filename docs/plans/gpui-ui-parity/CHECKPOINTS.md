@@ -4279,3 +4279,7 @@ Eighteen shared and stock cases passed. Existing egui staging remains owned by i
 ## P0.14 read-only Recovery review
 
 Eighteen shared and eleven launcher cases passed. Paired Windows verified exact Bookmarks Restore/Reset reviews and cancellation with unchanged fixture bytes and no pending descriptor. Continue checked GPUI Confirm and canonical staging, then verify next-launch apply with a separate disposable fixture. [Validation](VALIDATION_LOG.md#p014-read-only-recovery-review) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.14 shared checked Recovery staging receipt
+
+Twenty-two locked Windows cases passed. Confirm remains revocable until the exact checked consumer acknowledges it. An unverified retirement retains a typed error and exact retry token. Continue GPUI one-shot confirmation, cancellation/quit fencing, and paired disposable staging and manual next-launch apply. [Validation](VALIDATION_LOG.md#p014-shared-checked-recovery-staging-receipt) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

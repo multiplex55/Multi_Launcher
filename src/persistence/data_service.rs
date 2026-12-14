@@ -1,7 +1,8 @@
+use super::recovery::PendingRecoveryCommit;
 use super::{
     BackupEngine, BackupPolicy, PendingRecoveryDescriptor, PersistenceCatalog, PersistentStoreId,
-    RecoveryManager, SnapshotRecord, SnapshotResult, StagedRecoveryAction, StoreCriticality,
-    StoreHealth, StoreKind, StoreOwnership, StorePrivacy,
+    RecoveryCleanupError, RecoveryManager, SnapshotRecord, SnapshotResult, StagedRecoveryAction,
+    StoreCriticality, StoreHealth, StoreKind, StoreOwnership, StorePrivacy,
 };
 use crate::platform::app_data::AppDataRoot;
 use crate::settings::Settings;
@@ -116,12 +117,22 @@ struct ActiveRequest {
     cancel: Arc<AtomicBool>,
 }
 
+// Only the worker owns the file. Dropping this sender without acknowledgment
+// revokes publication and lets that same worker retire its exact commit.
+struct RecoveryReceipt {
+    request_id: DataRequestId,
+    descriptor: PendingRecoveryDescriptor,
+    delivered: bool,
+    accept: SyncSender<()>,
+}
+
 struct ServiceState {
     next_request_id: u64,
     latest_by_kind: [DataRequestId; 4],
     pending: Option<PendingRequest>,
     active: Option<ActiveRequest>,
     results: VecDeque<DataServiceCompletion>,
+    recovery: Option<RecoveryReceipt>,
     shutting_down: bool,
     worker_stopped: bool,
 }
@@ -134,6 +145,7 @@ impl Default for ServiceState {
             pending: None,
             active: None,
             results: VecDeque::with_capacity(RESULT_CAPACITY),
+            recovery: None,
             shutting_down: false,
             worker_stopped: false,
         }
@@ -145,6 +157,7 @@ trait DataServiceBackend: Send + 'static {
         &mut self,
         request: DataServiceRequest,
         cancel: &AtomicBool,
+        commit: &mut Option<PendingRecoveryCommit>,
     ) -> Result<DataServiceResult, String>;
 }
 
@@ -186,6 +199,7 @@ impl DataServiceBackend for ProductionBackend {
         &mut self,
         request: DataServiceRequest,
         cancel: &AtomicBool,
+        commit: &mut Option<PendingRecoveryCommit>,
     ) -> Result<DataServiceResult, String> {
         if cancel.load(Ordering::Acquire) {
             return Err("operation cancelled".into());
@@ -227,18 +241,11 @@ impl DataServiceBackend for ProductionBackend {
                 .map_err(|error| error.to_string()),
             DataServiceRequest::StageRecovery(action) => {
                 let manager = RecoveryManager::new(&root, catalog);
-                match action {
-                    StagedRecoveryAction::Restore {
-                        target,
-                        snapshot_id,
-                    } => manager.stage_restore_cancellable(target, &snapshot_id, &|| {
-                        cancel.load(Ordering::Acquire)
-                    }),
-                    StagedRecoveryAction::Reset { store_id } => manager
-                        .stage_reset_cancellable(store_id, &|| cancel.load(Ordering::Acquire)),
-                }
-                .map(DataServiceResult::RecoveryStaged)
-                .map_err(|error| error.to_string())
+                let (descriptor, published) = manager
+                    .stage_for_review(action, &|| cancel.load(Ordering::Acquire))
+                    .map_err(|error| error.to_string())?;
+                *commit = Some(published);
+                Ok(DataServiceResult::RecoveryStaged(descriptor))
             }
         }
     }
@@ -249,7 +256,7 @@ impl DataServiceBackend for ProductionBackend {
 pub struct DataService {
     state: Arc<Mutex<ServiceState>>,
     wake: Option<SyncSender<()>>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<Result<(), RecoveryCleanupError>>>,
 }
 
 impl DataService {
@@ -321,6 +328,9 @@ impl DataService {
             if state.worker_stopped {
                 return Err(DataServiceSubmitError::WorkerStopped);
             }
+            if state.recovery.is_some() {
+                return Err(DataServiceSubmitError::RecoveryBusy);
+            }
             if state.active.as_ref().is_some_and(|active| {
                 matches!(active.request, DataServiceRequest::StageRecovery(_))
                     && active.request != request
@@ -375,11 +385,56 @@ impl DataService {
         }
     }
 
+    /// Stock consumers accept staged recovery as part of draining the result.
     pub fn drain_results(&self) -> Vec<DataServiceCompletion> {
-        self.state
-            .lock()
-            .map(|mut state| state.results.drain(..).collect())
-            .unwrap_or_default()
+        self.drain(true)
+    }
+
+    /// Checked consumers must acknowledge the exact accepted descriptor or
+    /// cancel its request. Shutdown revokes all unacknowledged staging.
+    pub fn drain_results_for_review(&self) -> Vec<DataServiceCompletion> {
+        self.drain(false)
+    }
+
+    fn drain(&self, accept: bool) -> Vec<DataServiceCompletion> {
+        let Ok(mut state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let results: Vec<_> = state.results.drain(..).collect();
+        if let Some(receipt) = &mut state.recovery
+            && results
+                .iter()
+                .any(|result| result.request_id == receipt.request_id)
+        {
+            receipt.delivered = true;
+            if accept {
+                let _ = receipt.accept.try_send(());
+                state.recovery = None;
+            }
+        }
+        results
+    }
+
+    pub fn acknowledge_recovery(
+        &self,
+        request_id: DataRequestId,
+        descriptor: &PendingRecoveryDescriptor,
+    ) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let Some(receipt) = &state.recovery else {
+            return false;
+        };
+        if !receipt.delivered
+            || receipt.request_id != request_id
+            || &receipt.descriptor != descriptor
+        {
+            return false;
+        }
+        let accepted = receipt.accept.try_send(()).is_ok();
+        state.recovery = None;
+        accepted
     }
 
     pub fn activity(&self) -> DataServiceActivity {
@@ -410,6 +465,17 @@ impl DataService {
             return false;
         };
         if state
+            .recovery
+            .as_ref()
+            .is_some_and(|receipt| receipt.request_id == request_id)
+        {
+            state
+                .results
+                .retain(|result| result.request_id != request_id);
+            state.recovery = None;
+            return true;
+        }
+        if state
             .pending
             .as_ref()
             .is_some_and(|pending| pending.request_id == request_id)
@@ -428,12 +494,25 @@ impl DataService {
     }
 
     pub fn shutdown(&mut self) {
-        if self.worker.is_none() {
-            return;
+        if let Err(error) = self.shutdown_checked() {
+            tracing::warn!("{error}");
         }
-        if let Ok(mut state) = self.state.lock() {
+    }
+
+    /// Joins the worker, including conditional cleanup of any revoked commit.
+    pub fn shutdown_checked(&mut self) -> Result<(), RecoveryCleanupError> {
+        if self.worker.is_none() {
+            return Ok(());
+        }
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.shutting_down = true;
             state.pending = None;
+            if let Some(receipt) = state.recovery.take() {
+                state
+                    .results
+                    .retain(|result| result.request_id != receipt.request_id);
+            }
             if let Some(active) = &state.active {
                 active.cancel.store(true, Ordering::Release);
             }
@@ -443,8 +522,11 @@ impl DataService {
             drop(wake);
         }
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            return worker
+                .join()
+                .map_err(|_| RecoveryCleanupError::WorkerStopped)?;
         }
+        Ok(())
     }
 }
 
@@ -459,7 +541,8 @@ fn run_worker(
     state: Arc<Mutex<ServiceState>>,
     mut backend: impl DataServiceBackend,
     repaint: Arc<dyn Fn() + Send + Sync>,
-) {
+) -> Result<(), RecoveryCleanupError> {
+    let mut retirement = Ok(());
     while receiver.recv().is_ok() {
         let (pending, cancel) = {
             let Ok(mut state) = state.lock() else { break };
@@ -477,8 +560,9 @@ fn run_worker(
             (pending, cancel)
         };
 
+        let mut commit = None;
         let executed = catch_unwind(AssertUnwindSafe(|| {
-            backend.execute(pending.request.clone(), &cancel)
+            backend.execute(pending.request.clone(), &cancel, &mut commit)
         }));
         let result = match executed {
             Ok(Ok(result)) => Ok(result),
@@ -486,8 +570,9 @@ fn run_worker(
             Err(_) => Err(DataServiceFailure::Panicked),
         };
 
+        let mut acceptance = None;
         let published = {
-            let Ok(mut state) = state.lock() else { break };
+            let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
             state.active = None;
             if state.shutting_down || cancel.load(Ordering::Acquire) {
                 false
@@ -496,6 +581,16 @@ fn run_worker(
                 // under the newest ID makes every older generation stale by
                 // construction, without repeating an expensive snapshot.
                 let request_id = state.latest_by_kind[pending.request.index()];
+                if let Ok(DataServiceResult::RecoveryStaged(descriptor)) = &result {
+                    let (accept, accepted) = sync_channel(1);
+                    state.recovery = Some(RecoveryReceipt {
+                        request_id,
+                        descriptor: descriptor.clone(),
+                        delivered: false,
+                        accept,
+                    });
+                    acceptance = Some(accepted);
+                }
                 if state.results.len() == RESULT_CAPACITY {
                     state.results.pop_front();
                 }
@@ -507,8 +602,26 @@ fn run_worker(
                 true
             }
         };
-        if published {
-            repaint();
+        if published && catch_unwind(AssertUnwindSafe(|| repaint())).is_err() {
+            // A broken wake callback cannot orphan an undisplayed commit.
+            let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(receipt) = state.recovery.take() {
+                state
+                    .results
+                    .retain(|result| result.request_id != receipt.request_id);
+            }
+            retirement = Err(RecoveryCleanupError::WakeFailed);
+        }
+        // Never hold the service lock while waiting, opening, or deleting.
+        // Acknowledgment sends one token. Cancel and shutdown drop the sender.
+        if let Some(commit) = commit
+            && !acceptance.is_some_and(|accepted| accepted.recv().is_ok())
+            && let Err(error) = commit.retire_checked()
+        {
+            retirement = Err(error);
+        }
+        if retirement.is_err() {
+            break;
         }
     }
     if let Ok(mut state) = state.lock() {
@@ -516,6 +629,7 @@ fn run_worker(
         state.pending = None;
         state.worker_stopped = true;
     }
+    retirement
 }
 
 #[cfg(test)]
@@ -545,6 +659,7 @@ mod tests {
             &mut self,
             request: DataServiceRequest,
             cancel: &AtomicBool,
+            _commit: &mut Option<PendingRecoveryCommit>,
         ) -> Result<DataServiceResult, String> {
             self.calls.lock().unwrap().push(request);
             match &self.behavior {
@@ -668,6 +783,234 @@ mod tests {
         assert_eq!(calls.lock().unwrap().len(), 1);
         assert_eq!(repaints.load(Ordering::SeqCst), 1);
         service.shutdown();
+    }
+
+    fn published_recovery(root: &AppDataRoot) -> (DataService, DataRequestId) {
+        let (tx, rx) = channel();
+        let catalog = PersistenceCatalog::new(root, &Settings::default());
+        let service = DataService::start(root.clone(), catalog, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        let id = service
+            .submit(DataServiceRequest::StageRecovery(
+                StagedRecoveryAction::Reset {
+                    store_id: PersistentStoreId::Settings,
+                },
+            ))
+            .unwrap()
+            .request_id;
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            root.path().join("recovery/pending.json").is_file(),
+            "temporary profile did not stage recovery: {:?}",
+            service.drain_results_for_review()
+        );
+        (service, id)
+    }
+
+    #[test]
+    fn published_recovery_cancel_during_held_wake_only_retires_on_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_path(directory.path());
+        let catalog = PersistenceCatalog::new(&root, &Settings::default());
+        let (published_tx, published_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let release = Mutex::new(release_rx);
+        let mut service = DataService::start(root.clone(), catalog, move || {
+            published_tx.send(()).unwrap();
+            release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        })
+        .unwrap();
+        let id = service
+            .submit(DataServiceRequest::StageRecovery(
+                StagedRecoveryAction::Reset {
+                    store_id: PersistentStoreId::Settings,
+                },
+            ))
+            .unwrap()
+            .request_id;
+        published_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(service.cancel(id));
+        assert!(service.drain_results_for_review().is_empty());
+        assert!(root.path().join("recovery/pending.json").exists());
+        release_tx.send(()).unwrap();
+        service.shutdown_checked().unwrap();
+        assert!(!root.path().join("recovery/pending.json").exists());
+    }
+
+    #[test]
+    fn published_recovery_retires_on_unread_shutdown_or_cancel_before_or_after_review() {
+        for (drain, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = AppDataRoot::from_path(directory.path());
+            let (mut service, id) = published_recovery(&root);
+            assert!(!service.cancel(DataRequestId(id.0 + 1)));
+            if drain {
+                assert_eq!(service.drain_results_for_review().len(), 1);
+            }
+            if cancel {
+                assert!(service.cancel(id));
+                assert!(!service.cancel(id));
+            }
+            service.shutdown_checked().unwrap();
+            assert!(service.drain_results().is_empty());
+            assert!(!root.path().join("recovery/pending.json").exists());
+        }
+    }
+
+    #[test]
+    fn published_recovery_requires_exact_delivered_acknowledgment_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_path(directory.path());
+        let (mut service, id) = published_recovery(&root);
+        let path = root.path().join("recovery/pending.json");
+        let bytes = std::fs::read(&path).unwrap();
+        let expected = serde_json::from_slice::<PendingRecoveryDescriptor>(&bytes).unwrap();
+        assert!(!service.acknowledge_recovery(id, &expected));
+        let completion = service.drain_results_for_review().pop().unwrap();
+        let Ok(DataServiceResult::RecoveryStaged(descriptor)) = completion.result else {
+            panic!("expected staged recovery");
+        };
+        assert_eq!(descriptor, expected);
+        let mut wrong = descriptor.clone();
+        wrong.candidate_fingerprint.push('x');
+        assert!(!service.acknowledge_recovery(id, &wrong));
+        assert!(!service.acknowledge_recovery(DataRequestId(id.0 + 1), &descriptor));
+        assert_eq!(
+            service.submit(completion.request),
+            Err(DataServiceSubmitError::RecoveryBusy)
+        );
+        assert!(service.acknowledge_recovery(id, &descriptor));
+        assert!(!service.acknowledge_recovery(id, &descriptor));
+        assert!(!service.cancel(id));
+        service.shutdown_checked().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    // The original is held open for identity. Windows allows moving it aside
+    // but denies replacing it in place, even with delete sharing enabled.
+    fn move_pending_aside(path: &std::path::Path) -> std::path::PathBuf {
+        let sibling = path.with_file_name("previous-pending.json");
+        assert!(!sibling.exists());
+        std::fs::rename(path, &sibling).unwrap();
+        sibling
+    }
+
+    fn assert_distinct_publications(old: &std::path::Path, new: &std::path::Path) {
+        #[cfg(windows)]
+        {
+            let identity = |path: &std::path::Path| {
+                crate::file_operations::native_file_identity(&std::fs::File::open(path).unwrap())
+                    .unwrap()
+            };
+            assert_ne!(identity(old), identity(new));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |path: &std::path::Path| {
+                let metadata = std::fs::metadata(path).unwrap();
+                (metadata.dev(), metadata.ino())
+            };
+            assert_ne!(identity(old), identity(new));
+        }
+    }
+
+    #[test]
+    fn published_recovery_retry_distinguishes_changed_removed_and_replaced_commits() {
+        for outcome in ["changed", "removed", "replaced"] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = AppDataRoot::from_path(directory.path());
+            let (mut service, _) = published_recovery(&root);
+            let path = root.path().join("recovery/pending.json");
+            let original = std::fs::read(&path).unwrap();
+            let modified = b"private modified descriptor";
+            std::fs::write(&path, modified).unwrap();
+            let error = service.shutdown_checked().unwrap_err();
+            assert!(matches!(error, RecoveryCleanupError::Changed(_)));
+            assert!(error.can_retry());
+            assert!(!format!("{error:?}").contains("private"));
+            let error = error.retry().unwrap_err();
+            assert!(matches!(error, RecoveryCleanupError::Changed(_)));
+            assert_eq!(std::fs::read(&path).unwrap(), modified);
+            let previous = if outcome == "removed" {
+                std::fs::remove_file(&path).unwrap();
+                None
+            } else {
+                std::fs::write(&path, &original).unwrap();
+                (outcome == "replaced").then(|| {
+                    let previous = move_pending_aside(&path);
+                    crate::common::atomic_file::save_atomic(&path, &original).unwrap();
+                    previous
+                })
+            };
+            thread::spawn(move || error.retry())
+                .join()
+                .unwrap()
+                .unwrap();
+            if let Some(previous) = previous {
+                assert_distinct_publications(&previous, &path);
+                assert_eq!(std::fs::read(&previous).unwrap(), original);
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+            } else {
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn published_recovery_retry_after_windows_delete_sharing_is_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_path(directory.path());
+        let (mut service, _) = published_recovery(&root);
+        let path = root.path().join("recovery/pending.json");
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&path)
+            .unwrap();
+        let error = service.shutdown_checked().unwrap_err();
+        assert!(matches!(error, RecoveryCleanupError::Unverified(_)));
+        assert!(path.exists());
+        drop(hold);
+        error.retry().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn published_recovery_retirement_preserves_even_byte_identical_atomic_replacements() {
+        for identical in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = AppDataRoot::from_path(directory.path());
+            let (mut service, id) = published_recovery(&root);
+            let path = root.path().join("recovery/pending.json");
+            let original = std::fs::read(&path).unwrap();
+            let previous = move_pending_aside(&path);
+            let catalog = PersistenceCatalog::new(&root, &Settings::default());
+            let replacement = RecoveryManager::new(&root, &catalog)
+                .stage_reset(if identical {
+                    PersistentStoreId::Settings
+                } else {
+                    PersistentStoreId::Layouts
+                })
+                .unwrap();
+            let bytes = serde_json::to_vec_pretty(&replacement).unwrap();
+            assert_eq!(original == bytes, identical);
+            assert!(service.cancel(id));
+            service.shutdown_checked().unwrap();
+            assert_distinct_publications(&previous, &path);
+            assert_eq!(std::fs::read(previous).unwrap(), original);
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
     }
 
     #[test]
@@ -1060,8 +1403,9 @@ mod tests {
             ))
         ));
         assert!(root.path().join("recovery/pending.json").exists());
-        assert_eq!(repaints.load(Ordering::SeqCst), 1);
         service.shutdown();
+        assert_eq!(repaints.load(Ordering::SeqCst), 1);
+        assert!(root.path().join("recovery/pending.json").exists());
     }
 
     #[test]
