@@ -4251,3 +4251,7 @@ Six shared and four launcher cases passed. The shared checkpoint `ae6e11ce216e0b
 ## P3.10 shared Layout Preview Search
 
 Four checked Layout and two shared temporary-file cases passed. Stock passive Search displayed distinct rows and exact group filtering. Continue launcher checks and pair the native Search rows. Positive viewer remains open, with exact publication and handoff under a fake viewer. [Validation](VALIDATION_LOG.md#p310-shared-layout-preview-search) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P3.10 checked Layout Preview Search
+
+Six shared and five launcher cases passed. Both Windows frontends showed the exact owned rows and both group filters on the same artifact. Positive Windows viewer handoff remains open. Continue the G06/P0.14 read-only Storage Health route. [Validation](VALIDATION_LOG.md#p310-checked-layout-preview-search) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

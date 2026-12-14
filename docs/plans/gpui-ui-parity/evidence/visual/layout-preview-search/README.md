@@ -7,3 +7,10 @@ Search for `layout show LayoutOwnedFixture` displayed a single Window 1 row with
 A follow-up added `LayoutOwnedMulti` with two different saved window titles and rectangles in groups `Witness` and `Spare`. Stock Search displayed both rows in order. `layout show LayoutOwnedMulti --only Witness` retained just the first row. Both disposable stores have SHA-256 `5A719CDC4C062F64347D9F4C22EFF111EA2899599196A3B26266E02E0FA7642F`.
 
 The positive viewer preflight found that the desktop test identity associates `.txt` with Notepad++. The replay stopped before launching a viewer. Exact output bytes and association behavior can be tested through the injected viewer. A native effect replay remains open for an isolated viewer profile.
+
+## Paired Windows passive replay
+
+Both frontends ran stable build `EF9F3196EA58B71FCA7107BA6630EB2E089608EA9388DDB987250942E2433B5D` with the matching fixture stores. Both showed the exact single saved row and showed both multi-layout rows in order. Each of `--only Witness` and `--only=Witness` returned only the first multi-layout row. The store hashes stayed unchanged, both owned launchers exited, and no viewer opened.
+
+- [egui two saved rows](layout-preview-paired-egui.jpg)
+- [GPUI two saved rows](layout-preview-paired-gpui.jpg)

@@ -767,6 +767,9 @@ impl PluginEditorView {
             if plugin.id() == "network" {
                 root.search_catalog.providers.network.retire();
             }
+            if plugin.id() == "layout" {
+                root.search_catalog.providers.layout.retire();
+            }
             root.plugin_membership_pending = Some(plugin);
             root.renew_plugin_membership_projection(cx);
             Ok((
@@ -858,6 +861,9 @@ impl PluginEditorView {
                             }
                             if let Ok(Some(enabled)) = &disposition && !enabled.contains("network") {
                                 root.search_catalog.providers.network.retire();
+                            }
+                            if let Ok(Some(enabled)) = &disposition && !enabled.contains("layout") {
+                                root.search_catalog.providers.layout.retire();
                             }
                             match disposition { Ok(enabled) => { root.enabled_plugins = enabled; root.configure_multi_manager_hotkeys(); root.plugin_membership_pending = None; }, Err(true) => root.plugin_membership_uncertain = true, Err(false) => root.plugin_membership_pending = None }
                             root.renew_plugin_membership_projection(cx); cx.notify();
@@ -1140,6 +1146,9 @@ impl PluginEditorView {
                     }
                     if !multi_launcher::settings::provider_search_capability_enabled(map.as_ref(), "network") {
                         root.search_catalog.providers.network.retire();
+                    }
+                    if !multi_launcher::settings::provider_search_capability_enabled(map.as_ref(), "layout") {
+                        root.search_catalog.providers.layout.retire();
                     }
                     root.enabled_capabilities = map;
                     root.sync_playback_shortcut_scope();
