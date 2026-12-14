@@ -3,23 +3,25 @@
 ## Current checkpoint
 
 - Branch: `feat/gpui-ui-parity`
-- Recovery source checkpoint follows `4525be746333dabbbb393eb24c1016418548a65a` (`docs(git): restore dual-provider checkpoint pushes`).
-- GitLab accepted and verified `4525be74`. GitHub rejected HTTPS authentication and separately verified at `71a088b657b0ae7df821f1d94a3f688221bd9992`. The branch tracks `origin/feat/gpui-ui-parity`.
-- Recovery source and the scoped Windows automated receipt are ready. Native acceptance uses the stable production build of this source.
+- Latest source checkpoint: `aa5c681432a8cf8cacfcd7774ac6285cf1819eeb` (`fix(recovery): authorize pending replacements before publication`).
+- GitLab accepted and verified `aa5c6814`. The GitHub push requested browser authentication and was interrupted. A separate noninteractive GitHub verification required credentials. GitHub last returned `71a088b657b0ae7df821f1d94a3f688221bd9992` during the preceding push attempt. The branch tracks `origin/feat/gpui-ui-parity`.
+- The stable launcher built successfully from the Recovery source checkpoint. The next source batch is G12/P0.09 Note Editor menus.
 
 ## Active work
 
-G06/P0.14 Recovery now prepares and authorizes the exact request before atomically replacing the pending descriptor, with the restart permit held through the terminal result. Independent review confirmed cancellation preserves a previous pending action and uncertain completion retains the restart fence. [Eighty focused Windows tests passed](VALIDATION_LOG.md#p014-recovery-publication-after-authorization). [Recovered Windows evidence](evidence/visual/data-health/README.md#recovered-windows-bookmarks-staging-and-startup-evidence) records first staging and apply for disposable Bookmarks Reset and Restore on the previous implementation.
+G12/P0.09 Note Editor menus. Add the missing stock Ctrl+. source-menu shortcut in Edit and Split, reusing the current owner, menu and selection checks.
+
+G06/P0.14 Recovery passed [80 focused Windows tests and current-artifact GPUI Bookmarks Reset](VALIDATION_LOG.md#p014-recovery-publication-after-authorization). The disposable next launch consumed the exact descriptor, preserved the original bytes and left Actions byte-identical.
 
 ## Immediate next actions
 
-1. Build the stable launcher and verify next-launch Reset and Restore on matched disposable profiles. Record the executable hash and the checked file outcomes.
-2. Reconcile the affected [parity rows](PARITY_MATRIX.md), append the native receipt, then commit and synchronize through `origin` with per-provider verification.
-3. Begin the G12 menu batch with the missing stock Ctrl+. source-menu shortcut in Note Editor Edit and Split. Reuse the current menu and owner checks. Verify the existing image menu keyboard path and Quick Notes Browse and timestamp menu focus and dismissal in paired attached and native runs.
+1. Implement and run focused checks for Note Editor Ctrl+. on the existing menu path. Preserve the right-click and Shift+F10 routes.
+2. Batch paired verification for source menu shortcuts, existing image menu keyboard actions and Quick Notes Browse and timestamp menu focus and dismissal in attached and native modes.
+3. Resume paired Recovery using fresh disposable profiles when foreground capture is available. Reuse the exact stable artifact and scoped fixture from the [native receipt](evidence/visual/data-health/README.md#gpui-reset-after-publication-ordering-fix) while it applies. Verify Restore and the stock comparator, then update [PARITY_MATRIX.md](PARITY_MATRIX.md).
 
 ## Active blockers and evidence gaps
 
-- Native replay of the revised publication path and matched Recovery visuals remain open.
+- Windows Computer Use reported `foreground window did not report a process id` after GPUI Reset had applied. A refreshed handle and explicit activation in a separate Restore profile encountered the same error. Remaining Recovery Restore, paired stock behavior and matched visuals are open.
 - The broader migration retains GUI-specific native and visual evidence gaps listed in [PARITY_MATRIX.md](PARITY_MATRIX.md) and feature records.
 - Do not claim formal acceptance from implemented code or automated tests alone.
 

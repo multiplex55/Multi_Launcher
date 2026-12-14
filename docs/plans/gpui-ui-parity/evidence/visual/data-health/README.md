@@ -53,3 +53,11 @@ The post-Reset GPUI store contains `[]`. The post-Restore GPUI store matches the
 
 - [GPUI staged Reset](recovery-staged-reset-gpui.jpg)
 - [GPUI staged Restore](recovery-staged-restore-gpui.jpg)
+
+## GPUI Reset after publication ordering fix
+
+Stable `target/fast-dev/multi_launcher.exe` built from `aa5c6814` had SHA-256 `BD8989D9C1F725705050C719E87B4387B855AC9188382919C7AFA52128E70CE6`. Windows Computer Use targeted `process:G:\Repos\rust\Multi_Launcher\target\fast-dev\multi_launcher.exe`. In an isolated profile with both Paste Sequence shortcuts unset, Search opened Data & Recovery. Recovery showed the exact Bookmarks Reset prompt and acknowledged the staged action after Confirm. The descriptor named Bookmarks and live Bookmarks bytes stayed unchanged until restart.
+
+File → Close Application exited the staging process. On the next explicit GPUI launch, the pending descriptor was consumed, the store held `[]`, the pre-Reset backup matched the original Bookmarks SHA-256 `EA99F10801B7F26BA0B070380575EEEA492C4489F73E63C5BBB40FDE645F237F`, and Actions remained byte-identical. The [compact staged Reset capture](recovery-reset-gpui-aa5c6814.jpg) measured 992 × 707. It establishes the staged state for this run.
+
+After the restart, Computer Use returned `foreground window did not report a process id` after window discovery and a refreshed handle. A separate disposable Restore launcher returned the same error after discovery and explicit activation. Both remaining owned processes were closed and the unused Restore profile had no pending descriptor. Current-artifact Restore, paired egui replay and matched 1516 × 937 visual comparison remain open.
