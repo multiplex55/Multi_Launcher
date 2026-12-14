@@ -3572,3 +3572,9 @@ Locked stable build completed in 10m01s. GPUI Bookmarks Reset passed native stag
 ## P0.09 Note Editor source menu Ctrl+.
 
 Locked Windows fast-dev launcher Nextest `90b4f959-e1c3-429b-ada9-b10c1fa75d07` passed `source_menu_shortcut_matches_stock_control_period` and `inline_selection_adapter_preserves_unicode_crlf_and_exact_source` in 0.264s after a 36.76s build. The exact Ctrl+. chord routes through the existing source menu with the current body focus, bounds and selection. Shift+F10 remains covered by the shortcut test. Paired physical input and visual verification remain pending.
+
+## P0.09 checked Note Save Conflict
+
+Locked Windows fast-dev library Nextest `82aca4f5-32b3-4d26-9083-0e7b0f811fa8` passed all 20 selected cases in 2.301 seconds after a 12m08s build. The cases cover stock dirty Close, lowercase indexed suffixes and existing-save checks, Windows case-variant collisions, explicit and configured overwrite, stale or byte-identical replaced targets, and preservation of a concurrent occupant and the exact incumbent backup. Independent review verified identity-bound displacement, no-clobber publication and rollback, and that stale confirmations require a new Save.
+
+Locked Windows fast-dev launcher Nextest `9390707a-1446-4162-8547-e18561b8e878` passed all 12 selected cases in 1.613 seconds after a 2m00s build. The checks cover one exact conflict decision, close-policy and save-lease independence, canonical first-save reservations and acknowledgment, existing save identity, and adjacent Notes behavior. A deterministic `<original>.note-backup` preserves the exact leaf for manual recovery if interrupted during publication. Paired native dialog behavior and automatic crash recovery remain open.

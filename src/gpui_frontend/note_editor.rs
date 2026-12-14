@@ -19,6 +19,8 @@ mod insert_link;
 mod image_upload;
 #[path = "note_editor_plain_links.rs"]
 mod plain_links;
+#[path = "note_editor_save_conflict.rs"]
+mod save_conflict;
 #[path = "note_editor_export.rs"]
 mod note_export;
 #[path = "note_editor_print.rs"]
@@ -1049,6 +1051,7 @@ pub(super) struct NoteEditor {
     images_as_links: bool,
     native_initial_size: (f32, f32),
     save_on_close: bool,
+    always_overwrite: bool,
     confirm_discard: bool,
     pending: bool,
     committed_quick_notes_wrap: Option<CommittedQuickNotesWrap>,
@@ -2290,6 +2293,7 @@ impl NoteEditor {
         show_details: bool,
         more_limit: usize,
         save_on_close: bool,
+        always_overwrite: bool,
         confirm_discard: bool,
         root: WeakEntity<RootWindow>,
         font_size: Entity<NoteFontSize>,
@@ -2423,6 +2427,7 @@ impl NoteEditor {
             images_as_links,
             native_initial_size,
             save_on_close,
+            always_overwrite,
             confirm_discard,
             pending: false,
             committed_quick_notes_wrap: None,
@@ -3441,6 +3446,22 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.save_with_choice(after, quick_notes_origin, alias_edit, None, window, cx);
+    }
+
+    fn save_with_choice(
+        &mut self,
+        after: AfterSave,
+        quick_notes_origin: Option<(
+            super::quick_notes::BrowseNoteActionSource,
+            QuickNotesWrapDestination,
+            String,
+        )>,
+        alias_edit: Option<aliases::AliasEdit>,
+        retry: Option<(note::EditorSaveChoice, Option<aliases::AliasInputReset>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if alias_edit.as_ref().is_some_and(|edit| {
             !self.aliases_visible() || !edit.matches_source(&self.body.read(cx).value())
                 || self.committed_quick_notes_wrap.is_some()
@@ -3550,7 +3571,19 @@ impl NoteEditor {
             |(_, _, content)| content.clone(),
         );
         let saved_input = content.clone();
-        let alias_input_reset = alias_edit.and_then(|edit| edit.input_reset);
+        let input_revision = self.link_revision.load(Ordering::Acquire);
+        let (choice, alias_input_reset) = retry.unwrap_or_else(|| {
+            let policy = if self.always_overwrite {
+                note::EditorSaveChoice::AlwaysOverwrite
+            } else {
+                note::EditorSaveChoice::Ask
+            };
+            (policy, alias_edit.and_then(|edit| edit.input_reset))
+        });
+        let retry_review = match &choice {
+            note::EditorSaveChoice::Overwrite(review) | note::EditorSaveChoice::SaveAsNew(review) => Some(review.clone()),
+            _ => None,
+        };
         let quick_notes_source = quick_notes_origin
             .as_ref()
             .map(|(source, _, _)| source.clone());
@@ -3589,25 +3622,25 @@ impl NoteEditor {
                         source_authority,
                     )
             };
-            let result = if is_new {
-                note::write_plain_new_note_if_with_reservation(
-                    &original,
-                    &content,
-                    current,
-                    |slug, path| {
-                        reserve_save_destination(
-                            &worker_reservation_registry,
-                            reservation_key,
-                            SaveReservation {
-                                attempt: save_attempt,
-                                slug: slug.to_owned(),
-                                path: path.to_owned(),
-                            },
-                        )
+            let reserve = |slug: &str, path: &std::path::Path| {
+                reserve_save_destination(
+                    &worker_reservation_registry,
+                    reservation_key,
+                    SaveReservation {
+                        attempt: save_attempt,
+                        slug: slug.to_owned(),
+                        path: path.to_owned(),
                     },
                 )
+            };
+            let result = if is_new && quick_notes_source.is_none() {
+                note::write_editor_first_note_if(&original, &content, choice, current, reserve)
+            } else if is_new {
+                note::write_plain_new_note_if_with_reservation(&original, &content, current, reserve)
+                    .map(note::EditorFirstSave::Written)
             } else {
                 note::write_quick_note_if(QuickNoteDraft::Editor { original: &original, content: &content }, current)
+                    .map(note::EditorFirstSave::Written)
             };
             (permit, result)
         });
@@ -3615,14 +3648,19 @@ impl NoteEditor {
         let root = self.root.clone();
         cx.spawn(async move |weak, cx| {
             let (permit, result) = task.await;
-            let saved = match result {
-                Ok(QuickNoteWrite::Published(note)) => Some((note, None)),
-                Ok(QuickNoteWrite::Committed { note, cache_error }) => Some((
-                    note,
-                    Some(format!("Saved, but the notes list could not refresh: {cache_error:#}")),
-                )),
+            let outcome = match result {
+                Ok(note::EditorFirstSave::Written(saved)) => Ok((saved, None)),
+                Ok(note::EditorFirstSave::BackupWarning { saved, warning }) => Ok((saved, Some(warning))),
+                Ok(note::EditorFirstSave::Conflict(review)) => Err((Some(review), None)),
                 Err(error) => {
-                    let _ = root.update(cx, |root, cx| {
+                    let retry = retry_review.filter(|_| !error.is::<note::RefreshNoteConflict>());
+                    Err((retry, Some(format!("Could not save note: {error:#}"))))
+                }
+            };
+            let (saved, backup_warning) = match outcome {
+                Ok(saved) => saved,
+                Err((review, message)) => {
+                    let settled = root.update(cx, |root, cx| {
                         let Some(editor) = root.note_editors.editor_by_entity_id(editor_id) else {
                             return false;
                         };
@@ -3650,17 +3688,48 @@ impl NoteEditor {
                             view.focus_guard = None;
                             view.activation_guard = None;
                             view.body.update(cx, |body, cx| body.set_readonly(false, cx));
-                            view.message = Some(format!("Could not save note: {error:#}"));
+                            view.message = message.clone().or_else(|| Some("Note exists. Save again to review the conflict.".into()));
                             cx.notify();
                         });
                         cx.notify();
                         true
                     });
                     clear_save_reservation(&reservation_registry, reservation_key, save_attempt);
-                    None
+                    if settled.unwrap_or(false) && let Some(review) = review {
+                        let _ = host.update(cx, |_, window, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                if !receipt.is_current() || !receipt.matches(&view.mount)
+                                    || !completion_lease.load(Ordering::Acquire)
+                                    || (presentation == note_editor_host::Presentation::Docked
+                                        && revision != view.visibility.request_revision.load(Ordering::Acquire))
+                                    || !issuing_focus.as_ref().is_some_and(|focus| focus.is_focused(window))
+                                    || !view.current(window, cx)
+                                    || view.save_attempt_receipt(editor_id).as_ref() != Some(&issued_receipt)
+                                    || view.link_revision.load(Ordering::Acquire) != input_revision
+                                    || view.body.read(cx).value().as_str() != saved_input
+                                {
+                                    return;
+                                }
+                                view.show_save_conflict(
+                                    issued_receipt, review, after, alias_input_reset, message, window, cx,
+                                );
+                            });
+                        });
+                    }
+                    return;
                 }
             };
-            let acknowledgement = if let Some((saved_note, save_message)) = saved {
+            let (saved_note, mut save_message) = match saved {
+                QuickNoteWrite::Published(note) => (note, None),
+                QuickNoteWrite::Committed { note, cache_error } => (
+                    note, Some(format!("Saved, but the notes list could not refresh: {cache_error:#}")),
+                ),
+            };
+            let keep_open = backup_warning.is_some();
+            if let Some(warning) = backup_warning {
+                save_message = Some(format!("{}. {warning:#}", save_message.as_deref().unwrap_or("Saved")));
+            }
+            let acknowledgement = {
                 root.update(cx, |root, cx| {
                     let Some(editor) = root.note_editors.editor_by_entity_id(editor_id) else {
                         return SaveCommitAck::Rejected;
@@ -3705,7 +3774,8 @@ impl NoteEditor {
                     } else {
                         Some("The note was saved, but its editor identity could not be promoted. Its destination remains reserved while this draft is retained.")
                     };
-                    let external = SavedExternalOpen::from_publication(after, save_message.is_none(), promoted, &issued_receipt, &saved_note);
+                    let published = save_message.is_none();
+                    let external = SavedExternalOpen::from_publication(after, published, promoted, &issued_receipt, &saved_note);
                     let quick_notes_wrap = quick_notes_origin.is_some();
                     let wrap_settled = editor.update(cx, |view, cx| {
                         view.focus_guard = None;
@@ -3763,8 +3833,6 @@ impl NoteEditor {
                         SaveCommitAck::Settled
                     }
                 }).unwrap_or(SaveCommitAck::Rejected)
-            } else {
-                SaveCommitAck::Rejected
             };
             if let SaveCommitAck::Promoted(external) = acknowledgement {
                 let _ = host.update(cx, |_, window, cx| {
@@ -3810,8 +3878,8 @@ impl NoteEditor {
                             return;
                         }
                         match after {
-                            AfterSave::Stay => view.focus_content(window, cx),
-                            AfterSave::Close => view.retire(window, cx),
+                            AfterSave::Close if !keep_open => view.retire(window, cx),
+                            AfterSave::Stay | AfterSave::Close => view.focus_content(window, cx),
                             AfterSave::OpenExternal(_) => {}
                         }
                         cx.notify();
@@ -6428,6 +6496,7 @@ impl RootWindow {
         let show_details = self.search_catalog.note_show_details;
         let more_limit = self.search_catalog.note_more_limit;
         let save = self.search_catalog.note_save_on_close;
+        let always_overwrite = self.search_catalog.note_always_overwrite;
         let confirm = self.search_catalog.note_confirm_discard;
         let visibility = self.root_visibility.clone();
         let admission = self.restart_admission.clone();
@@ -6445,6 +6514,7 @@ impl RootWindow {
             show_details,
             more_limit,
             save,
+            always_overwrite,
             confirm,
             owner,
             font_size,
