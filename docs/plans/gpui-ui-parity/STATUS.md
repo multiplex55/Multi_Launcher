@@ -4,18 +4,18 @@
 
 - Branch: `feat/gpui-ui-parity`
 - Latest source checkpoint: `aa5c681432a8cf8cacfcd7774ac6285cf1819eeb` (`fix(recovery): authorize pending replacements before publication`).
-- GitLab accepted and verified `aa5c6814`. The GitHub push requested browser authentication and was interrupted. A separate noninteractive GitHub verification required credentials. GitHub last returned `71a088b657b0ae7df821f1d94a3f688221bd9992` during the preceding push attempt. The branch tracks `origin/feat/gpui-ui-parity`.
+- GitLab verified the latest evidence checkpoint `36d9700e31e483b9bf5baefaa090b64da15bb928`. The Recovery source push reached GitLab and asked for browser authentication on GitHub. At the evidence checkpoint, `origin` reported only its GitLab push URL. An independent read-only check of the GitHub alias required credentials. Its last confirmed SHA was `71a088b657b0ae7df821f1d94a3f688221bd9992`. Preserve the current remote configuration.
 - The stable launcher built successfully from the Recovery source checkpoint. The next source batch is G12/P0.09 Note Editor menus.
 
 ## Active work
 
-G12/P0.09 Note Editor menus. Add the missing stock Ctrl+. source-menu shortcut in Edit and Split, reusing the current owner, menu and selection checks.
+G12/P0.09 Note Editor menus. The stock Ctrl+. source-menu shortcut in Edit and Split now uses the existing owner, menu and selection checks. [Both focused launcher tests passed](VALIDATION_LOG.md#p009-note-editor-source-menu-ctrl).
 
 G06/P0.14 Recovery passed [80 focused Windows tests and current-artifact GPUI Bookmarks Reset](VALIDATION_LOG.md#p014-recovery-publication-after-authorization). The disposable next launch consumed the exact descriptor, preserved the original bytes and left Actions byte-identical.
 
 ## Immediate next actions
 
-1. Implement and run focused checks for Note Editor Ctrl+. on the existing menu path. Preserve the right-click and Shift+F10 routes.
+1. Reconcile the Note Editor Insert Link, Link New Note, Save Conflict and Convert Plain Links rows against current source and choose the next actionable child package.
 2. Batch paired verification for source menu shortcuts, existing image menu keyboard actions and Quick Notes Browse and timestamp menu focus and dismissal in attached and native modes.
 3. Resume paired Recovery using fresh disposable profiles when foreground capture is available. Reuse the exact stable artifact and scoped fixture from the [native receipt](evidence/visual/data-health/README.md#gpui-reset-after-publication-ordering-fix) while it applies. Verify Restore and the stock comparator, then update [PARITY_MATRIX.md](PARITY_MATRIX.md).
 

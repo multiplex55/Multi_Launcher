@@ -951,6 +951,24 @@ enum MarkdownMenuOrigin {
     Toolbar,
 }
 
+fn markdown_source_menu_shortcut(key: &str, modifiers: Modifiers, held: bool) -> bool {
+    if held {
+        return false;
+    }
+    if key == "f10" {
+        return modifiers.shift
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform;
+    }
+    key == "."
+        && modifiers.control
+        && !modifiers.shift
+        && !modifiers.alt
+        && !modifiers.platform
+        && !modifiers.function
+}
+
 struct MarkdownMenu {
     position: Point<Pixels>,
     menu: Entity<PopupMenu>,
@@ -2964,8 +2982,7 @@ impl NoteEditor {
             }))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
-                if !event.is_held && event.keystroke.key == "f10" && modifiers.shift
-                    && !modifiers.control && !modifiers.alt && !modifiers.platform
+                if markdown_source_menu_shortcut(event.keystroke.key.as_str(), modifiers, event.is_held)
                     && view.body.focus_handle(cx).is_focused(window)
                 {
                     let position = view.body.read(cx).input_bounds().origin;
@@ -7075,6 +7092,31 @@ mod tests {
         fresh_note_child_uses_popout,
         rekey_window_identity,
     };
+
+    #[test]
+    fn source_menu_shortcut_matches_stock_control_period() {
+        use super::{Modifiers, markdown_source_menu_shortcut};
+
+        let control = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        let control_shift = Modifiers {
+            shift: true,
+            ..control
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+
+        assert!(markdown_source_menu_shortcut(".", control, false));
+        assert!(!markdown_source_menu_shortcut(".", control_shift, false));
+        assert!(!markdown_source_menu_shortcut(".", Modifiers::default(), false));
+        assert!(!markdown_source_menu_shortcut(".", control, true));
+        assert!(markdown_source_menu_shortcut("f10", shift, false));
+        assert!(!markdown_source_menu_shortcut("f10", shift, true));
+    }
 
     #[test]
     fn todo_note_open_warns_only_for_an_explicit_missing_anchor() {
