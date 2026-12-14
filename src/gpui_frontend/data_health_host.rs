@@ -2,11 +2,12 @@
 //! Refresh submit work. The shared service owns catalog construction and I/O.
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use gpui_kit::base::Selectable as _;
 use multi_launcher::{
     commands::DataCommand,
     persistence::{
         DataRequestId, DataService, DataServiceFailure, DataServiceRequest, DataServiceResult,
-        StoreHealthReport,
+        SafeStartupDiagnostic, StoreHealthReport,
     },
     plugin::Plugin,
     plugins::data::DataPlugin,
@@ -152,17 +153,23 @@ pub(super) struct Host {
     owner: MountOwner,
     lifetime: Lifetime,
     settings: Box<Settings>,
+    startup_diagnostics: Vec<SafeStartupDiagnostic>,
     // The driver holds the other reference and always drains it off the UI thread.
     service: Rc<RefCell<Option<DataService>>>,
     retiring: bool,
     pub(super) view: Option<PanelView>,
 }
 impl Host {
-    pub(super) fn new(lifetime: Lifetime, settings: Box<Settings>) -> Self {
+    pub(super) fn new(
+        lifetime: Lifetime,
+        settings: Box<Settings>,
+        startup_diagnostics: Vec<SafeStartupDiagnostic>,
+    ) -> Self {
         Self {
             owner: MountOwner::default(),
             lifetime,
             settings,
+            startup_diagnostics,
             service: Rc::default(),
             retiring: false,
             view: None,
@@ -170,7 +177,7 @@ impl Host {
     }
     pub(super) fn retire(&mut self) {
         self.owner.retire();
-        if let Some(id) = self.view.take().and_then(|view| view.scan.active)
+        if let Some(id) = self.view.take().and_then(|view| view.report.scan.active)
             && let Some(service) = self.service.borrow().as_ref()
         {
             service.cancel(id);
@@ -188,14 +195,49 @@ impl Drop for Host {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Section {
+    #[default]
+    Health,
+    Diagnostics,
+}
+
+#[derive(Clone, Copy)]
+enum ReportAction {
+    Select(Section),
+    Refresh,
+}
+
+#[derive(Default)]
+struct Report {
+    section: Section,
+    scan: Scan,
+    error: Option<String>,
+    rows: Vec<StoreHealthReport>,
+}
+
+impl Report {
+    // Changing section only changes what is presented. An accepted Health
+    // request belongs to this mount, including while Diagnostics is visible.
+    fn apply(&mut self, action: ReportAction) -> bool {
+        match action {
+            ReportAction::Select(section) => self.section = section,
+            ReportAction::Refresh if self.section == Section::Health && self.scan.queue() => {
+                self.error = None;
+                return true;
+            }
+            ReportAction::Refresh => {}
+        }
+        false
+    }
+}
+
 pub(super) struct PanelView {
     mount: MountReceipt,
     host: WindowId,
     focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
-    scan: Scan,
-    error: Option<String>,
-    rows: Vec<StoreHealthReport>,
+    report: Report,
 }
 impl PanelView {
     pub(super) fn mount(&self) -> Option<MountIdentity> {
@@ -291,9 +333,9 @@ impl RootWindow {
             return;
         }
         let mut slot = self.data_health.service.borrow_mut();
-        if std::mem::take(&mut view.scan.queued) {
+        if std::mem::take(&mut view.report.scan.queued) {
             let Some(_permit) = self.restart_admission.admit() else {
-                view.error = Some("Storage Health is unavailable during restart.".into());
+                view.report.error = Some("Storage Health is unavailable during restart.".into());
                 cx.notify();
                 return;
             };
@@ -306,7 +348,8 @@ impl RootWindow {
                 ) {
                     Ok(service) => *slot = Some(service),
                     Err(error) => {
-                        view.error = Some(format!("Could not start Storage Health: {error}"));
+                        view.report.error =
+                            Some(format!("Could not start Storage Health: {error}"));
                         cx.notify();
                         return;
                     }
@@ -314,9 +357,10 @@ impl RootWindow {
             }
             if let Some(service) = slot.as_ref() {
                 match service.submit(DataServiceRequest::ScanHealth) {
-                    Ok(submission) => view.scan.active = Some(submission.request_id),
+                    Ok(submission) => view.report.scan.active = Some(submission.request_id),
                     Err(error) => {
-                        view.error = Some(format!("Could not request Storage Health: {error:?}"));
+                        view.report.error =
+                            Some(format!("Could not request Storage Health: {error:?}"));
                         self.data_health.retiring = true;
                         self.data_health.lifetime.wake.notify();
                     }
@@ -329,20 +373,20 @@ impl RootWindow {
         };
         for completion in service.drain_results() {
             if completion.request != DataServiceRequest::ScanHealth
-                || !view.scan.settle(&view.mount, completion.request_id)
+                || !view.report.scan.settle(&view.mount, completion.request_id)
             {
                 continue;
             }
             match completion.result {
                 Ok(DataServiceResult::Health(rows)) => {
-                    view.rows = rows;
-                    view.error = None;
+                    view.report.rows = rows;
+                    view.report.error = None;
                 }
-                Err(DataServiceFailure::Operation(error)) => view.error = Some(error),
+                Err(DataServiceFailure::Operation(error)) => view.report.error = Some(error),
                 Err(DataServiceFailure::Panicked) => {
-                    view.error = Some("Storage Health worker failed.".into())
+                    view.report.error = Some("Storage Health worker failed.".into())
                 }
-                Ok(_) => view.error = Some("Unexpected Storage Health response.".into()),
+                Ok(_) => view.report.error = Some("Unexpected Storage Health response.".into()),
             }
             cx.notify();
         }
@@ -371,9 +415,7 @@ impl RootWindow {
             host: window.window_handle().window_id(),
             focus: cx.focus_handle().tab_stop(true),
             resize_focus: cx.focus_handle(),
-            scan: Scan::default(),
-            error: None,
-            rows: Vec::new(),
+            report: Report::default(),
         });
         let Some(mount) = view.mount() else {
             return;
@@ -385,14 +427,16 @@ impl RootWindow {
             .mount_at_initial_position(KEY, mount, Some((16., 16.)));
         self.floating_workspace.raise(KEY);
         view.focus.focus(window, cx);
-        if opening && view.scan.queue() {
+        view.report.section = Section::Health;
+        if opening && view.report.scan.queue() {
             self.ensure_data_health_driver(cx);
         }
         cx.notify();
     }
-    fn refresh_data_health(
+    fn apply_data_report_action(
         &mut self,
         receipt: &MountReceipt,
+        action: ReportAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -411,12 +455,12 @@ impl RootWindow {
                 .mount()
                 .is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
             || !view.owns_focus(window, cx)
-            || !view.scan.queue()
         {
             return;
         }
-        view.error = None;
-        self.ensure_data_health_driver(cx);
+        if view.report.apply(action) {
+            self.ensure_data_health_driver(cx);
+        }
         cx.notify();
     }
     pub(super) fn focus_data_health(
@@ -591,8 +635,63 @@ pub(super) fn render_current_frame(
                 cx.stop_propagation();
             }
         }));
+    let mut tabs = div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .pt_2()
+        .pb_1()
+        .border_b_1()
+        .border_color(appearance::to_hsla(palette.control_border));
+    for (id, section, label) in [
+        ("data-section-health", Section::Health, "Storage Health"),
+        (
+            "data-section-diagnostics",
+            Section::Diagnostics,
+            "Diagnostics",
+        ),
+    ] {
+        let target = state.mount.clone();
+        tabs = tabs.child(
+            Button::new(id)
+                .label(label)
+                .small()
+                .ghost()
+                .selected(state.report.section == section)
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    root.apply_data_report_action(
+                        &target,
+                        ReportAction::Select(section),
+                        window,
+                        cx,
+                    );
+                })),
+        );
+    }
+    let content = match state.report.section {
+        Section::Health => data_health_view::render_storage_health(
+            &state.report.rows,
+            state.report.scan.busy(),
+            state.report.error.as_deref(),
+            cx,
+            cx.listener(move |root, _, window, cx| {
+                root.apply_data_report_action(&refresh_receipt, ReportAction::Refresh, window, cx);
+            }),
+        ),
+        Section::Diagnostics => data_health_view::render_diagnostics(
+            &root.app_data_root,
+            &root.data_health.startup_diagnostics,
+            &state.report.rows,
+            state.report.scan.busy(),
+            state.report.error.is_some(),
+            cx,
+        ),
+    };
     let body = div()
         .relative()
+        .flex_col()
         .flex()
         .flex_1()
         .min_h(px(0.0))
@@ -601,15 +700,8 @@ pub(super) fn render_current_frame(
         .role(Role::Group)
         .aria_label("Data & Recovery")
         .track_focus(&state.focus)
-        .child(data_health_view::render_storage_health(
-            &state.rows,
-            state.scan.busy(),
-            state.error.as_deref(),
-            cx,
-            cx.listener(move |root, _, window, cx| {
-                root.refresh_data_health(&refresh_receipt, window, cx);
-            }),
-        ))
+        .child(tabs)
+        .child(div().flex_1().min_h_0().min_w_0().child(content))
         .child(floating_workspace::pointer_region(
             resize_grip,
             resize,
@@ -654,7 +746,10 @@ pub(super) fn render_current_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{DataPlugin, DataRequestId, MountOwner, Plugin, Scan, current_row};
+    use super::{
+        DataPlugin, DataRequestId, MountOwner, Plugin, Report, ReportAction, Scan, Section,
+        current_row,
+    };
     use std::collections::{HashMap, HashSet};
     #[test]
     fn data_health_exact_stock_rows_exclude_backup_folder_and_stale_authority() {
@@ -690,6 +785,27 @@ mod tests {
         let mut forged = health.clone();
         forged.label = "data backup".into();
         assert!(!current_row("data health", &forged, None, None));
+    }
+
+    #[test]
+    fn data_health_diagnostics_round_trip_reuses_the_current_scan_and_rejects_stale_mounts() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let mut report = Report::default();
+        assert!(report.apply(ReportAction::Refresh));
+        report.scan.queued = false;
+        report.scan.active = Some(DataRequestId(4));
+        assert!(!report.apply(ReportAction::Select(Section::Diagnostics)));
+        assert_eq!(report.section, Section::Diagnostics);
+        assert_eq!(report.scan.active, Some(DataRequestId(4)));
+        assert!(report.scan.settle(&mount, DataRequestId(4)));
+        assert!(!report.apply(ReportAction::Refresh));
+        assert!(!report.apply(ReportAction::Select(Section::Health)));
+        assert_eq!(report.section, Section::Health);
+        assert!(!report.scan.busy());
+        report.scan.active = Some(DataRequestId(5));
+        owner.retire();
+        assert!(!report.scan.settle(&mount, DataRequestId(5)));
     }
 
     #[test]

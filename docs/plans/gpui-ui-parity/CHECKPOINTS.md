@@ -4263,3 +4263,7 @@ Four scoped launcher cases passed. Paired Windows confirmed exact Search, contro
 ## P0.14 shared safe startup Diagnostics
 
 Seven scoped shared cases passed. The exact initial Settings, Actions and Recovery labels and safe metadata now serve the stock dialog. Continue GPUI retained Health-to-Diagnostics navigation and paired malformed-source verification. [Validation](VALIDATION_LOG.md#p014-shared-safe-startup-diagnostics) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.14 read-only Data Diagnostics
+
+Seven shared and six launcher cases passed. Paired Windows verified the selected profile, safe startup metadata, retained Health round trip and Close without changing fixture stores. Continue read-only Backups listing and exact snapshot selection using the existing service and synthetic manifests. [Validation](VALIDATION_LOG.md#p014-read-only-data-diagnostics) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)

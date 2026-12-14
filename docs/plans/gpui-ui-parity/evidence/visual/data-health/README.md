@@ -12,3 +12,12 @@ Final production build `C5DE026FB18BE898D5A27E2B95C6450DD1D47EB7D42B6A79797FB1BC
 
 - [egui compact report](health-final-paired-egui.jpg)
 - [GPUI compact report](health-final-paired-gpui.jpg)
+
+## Paired Windows read-only Diagnostics
+
+Both frontends ran stable build `27FEE3C46C297DDAB58B79EDF4545FF80F0B855DB51189FA26F497F2CC28DA14`. Both disposable profiles contained a synthetic malformed Actions store and healthy Bookmarks. In each frontend, `data health` opened Storage Health. Selecting Diagnostics showed the active data root, Actions startup, and the safe JSON failure location at line 1, column 34. The raw synthetic value that was visible in the prior stock build was absent from both Diagnostics reports. Selecting Storage Health returned to the same report, and title Close dismissed it.
+
+The fixture Actions and Bookmarks bytes stayed unchanged, neither profile staged recovery, and both owned launchers exited. Clipboard and folder actions were outside this replay. Diagnostic tab styling, full keyboard and scroll interaction, and remaining Data & Recovery sections are open.
+
+- [egui Diagnostics](diagnostics-paired-egui.jpg)
+- [GPUI Diagnostics](diagnostics-paired-gpui.jpg)

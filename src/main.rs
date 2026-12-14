@@ -4914,6 +4914,11 @@ fn main() -> anyhow::Result<()> {
         };
         let restart_plan = match gpui_frontend::run_foundation_window(
             &settings,
+            multi_launcher::persistence::startup_diagnostics(
+                startup_settings_diagnostic.as_ref(),
+                startup_actions_diagnostic.as_ref(),
+                &startup_recovery,
+            ),
             #[cfg(windows)]
             inert_invocation_config(&settings, &RadialDocument::starter(), 0),
             launcher_hotkey,

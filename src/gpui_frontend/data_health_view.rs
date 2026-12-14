@@ -1,4 +1,4 @@
-//! Read-only Storage Health presentation for the retained Data & Recovery host.
+//! Read-only Health and Diagnostics presentation for the retained Data & Recovery host.
 //!
 //! The host owns report acquisition, refresh admission, request generations,
 //! and the attached window lifecycle. This module only presents the accepted
@@ -7,11 +7,13 @@
 use super::*;
 use multi_launcher::gui::theme::SemanticPalette;
 use multi_launcher::persistence::{
-    PersistentStoreId, StoreHealth, StoreHealthReport, StoreOwnership,
+    PersistentStoreId, SafeStartupDiagnostic, StoreHealth, StoreHealthReport, StoreOwnership,
+    diagnostics_header,
 };
 
+use multi_launcher::platform::app_data::AppDataRoot;
+
 const BODY_ID: &str = "data-health-body";
-const HEADING_ID: &str = "data-health-heading";
 const REFRESH_ID: &str = "data-health-refresh";
 const PENDING_ID: &str = "data-health-pending";
 const ERROR_ID: &str = "data-health-error";
@@ -198,11 +200,6 @@ where
         .flex_col()
         .gap_2()
         .p_2()
-        .child(
-            Label::new("Storage Health")
-                .id(HEADING_ID)
-                .font_weight(FontWeight::SEMIBOLD),
-        )
         .child(toolbar);
 
     if let Some(error) = error {
@@ -217,6 +214,104 @@ where
     }
 
     body.child(table).into_any_element()
+}
+
+// Diagnostics never formats a parser or OS error, or a free-form schema value.
+fn diagnostic_health(health: &StoreHealth) -> String {
+    match health {
+        StoreHealth::Healthy => "Healthy".into(),
+        StoreHealth::Missing => "Missing (valid until created)".into(),
+        StoreHealth::Empty => "Empty".into(),
+        StoreHealth::Malformed { .. } => {
+            "Malformed: stored data does not match the expected format".into()
+        }
+        StoreHealth::Unreadable { .. } => "Unreadable".into(),
+        StoreHealth::UnsupportedSchema { version } => version.parse::<u64>().map_or_else(
+            |_| "Unsupported schema".into(),
+            |version| format!("Unsupported schema: {version}"),
+        ),
+    }
+}
+
+pub(super) fn render_diagnostics(
+    root: &AppDataRoot,
+    startup: &[SafeStartupDiagnostic],
+    rows: &[StoreHealthReport],
+    busy: bool,
+    failed: bool,
+    cx: &App,
+) -> AnyElement {
+    let palette = appearance::current(cx).palette;
+    let [version, path] = diagnostics_header(root);
+    let mut lines = div()
+        .id("data-diagnostics-lines")
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap_1()
+        .p_2()
+        .child(
+            Label::new(version)
+                .id("data-diagnostics-version")
+                .whitespace_nowrap(),
+        )
+        .child(
+            Label::new(path)
+                .id("data-diagnostics-root")
+                .whitespace_nowrap(),
+        );
+    for (index, notice) in startup.iter().enumerate() {
+        lines = lines.child(
+            Label::new(notice.label.clone())
+                .id(("data-diagnostics-heading", index))
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap(),
+        );
+        if let Some(path) = &notice.path {
+            lines = lines.child(
+                Label::new(path.display().to_string())
+                    .id(("data-diagnostics-path", index))
+                    .whitespace_nowrap(),
+            );
+        }
+        lines = lines.child(
+            Label::new(notice.summary.clone())
+                .id(("data-diagnostics-summary", index))
+                .text_color(appearance::to_hsla(palette.warning))
+                .whitespace_nowrap(),
+        );
+    }
+    if busy {
+        lines = lines.child(Label::new("Checking storage…").id("data-diagnostics-busy"));
+    } else if failed {
+        lines = lines.child(
+            Label::new("Storage Health scan failed. Refresh in Storage Health.")
+                .id("data-diagnostics-error")
+                .text_color(appearance::to_hsla(palette.error)),
+        );
+    }
+    for report in rows {
+        lines = lines.child(
+            Label::new(format!(
+                "{} | {} | {}",
+                report.label,
+                report.path.display(),
+                diagnostic_health(&report.health)
+            ))
+            .id(("data-diagnostics-store", report.id as usize))
+            .whitespace_nowrap(),
+        );
+    }
+    div()
+        .id("data-diagnostics-scroll")
+        .role(Role::Group)
+        .aria_label("Diagnostics report")
+        .size_full()
+        .min_h_0()
+        .min_w_0()
+        .overflow_scroll()
+        .child(lines)
+        .into_any_element()
 }
 
 fn header_cell(id: CellId, width: f32, label: &'static str) -> Div {
@@ -303,9 +398,37 @@ fn actions_summary(report: &StoreHealthReport) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{PersistentStoreId, cell_ids};
+    use super::{PersistentStoreId, StoreHealth, cell_ids, diagnostic_health};
     use gpui_kit::ElementId;
     use std::collections::HashSet;
+
+    #[test]
+    fn data_health_diagnostics_never_display_free_form_health_errors() {
+        let marker = "untrusted source value";
+        for health in [
+            StoreHealth::Unreadable {
+                message: marker.into(),
+            },
+            StoreHealth::Malformed {
+                message: marker.into(),
+            },
+            StoreHealth::UnsupportedSchema {
+                version: marker.into(),
+            },
+        ] {
+            assert!(!diagnostic_health(&health).contains(marker));
+        }
+        assert_eq!(
+            diagnostic_health(&StoreHealth::UnsupportedSchema {
+                version: "17".into()
+            }),
+            "Unsupported schema: 17"
+        );
+        assert_eq!(
+            diagnostic_health(&StoreHealth::Missing),
+            "Missing (valid until created)"
+        );
+    }
 
     #[test]
     fn data_health_header_and_all_store_labels_have_distinct_element_ids() {

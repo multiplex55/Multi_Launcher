@@ -21522,6 +21522,7 @@ impl gpui_kit::AssetSource for LauncherAssets {
 
 pub(crate) fn run_foundation_window(
     startup_settings: &multi_launcher::settings::Settings,
+    data_startup_diagnostics: Vec<multi_launcher::persistence::SafeStartupDiagnostic>,
     #[cfg(windows)] passive_invocation: multi_launcher::hotkey::launcher_invocation::InvocationConfig,
     hotkey: Hotkey,
     launcher_hotkey_display: String,
@@ -22204,7 +22205,7 @@ pub(crate) fn run_foundation_window(
                 brightness: brightness::Host::new(brightness_for_root),
                 volume: volume_host::Host::new(volume_for_root),
                 cpu_list: cpu_list::Host::new(cpu_list_for_root),
-                data_health: data_health_host::Host::new(data_health_for_root, data_health_settings),
+                data_health: data_health_host::Host::new(data_health_for_root, data_health_settings, data_startup_diagnostics),
                 recording: screen_recorder_controller::Host::default(),
                 table_resources,
                 screenshot_editors: HashMap::new(),
