@@ -9,6 +9,10 @@ use multi_launcher::calculation_pad::{
 
 const KEY: FloatingWindowKey = FloatingWindowKey::CalculationDependencies;
 const TITLE: &str = "Dependency Explorer";
+const COMPACT_TITLE: PreferredWindowSize = PreferredWindowSize {
+    width: 258.,
+    height: ATTACHED_TITLE_HEIGHT,
+};
 const STALE: &str = "The Pad or its results changed. Choose a current source line.";
 pub(in crate::gpui_frontend) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 560.,
@@ -316,6 +320,7 @@ pub(in crate::gpui_frontend) struct Explorer {
     identity: Option<NativeWindow>,
     open: bool,
     native: bool,
+    attached_collapsed: bool,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     pending: Option<Pending>,
@@ -364,6 +369,7 @@ impl Explorer {
             identity: Some(native),
             open: true,
             native: false,
+            attached_collapsed: false,
             mount: owner.attach(),
             owner,
             pending: None,
@@ -405,6 +411,7 @@ impl Explorer {
             return false;
         };
         self.open
+            && (self.native || !self.attached_collapsed)
             && self.pending.is_none()
             && !root.restart_admission.is_fenced()
             && self.mount.matches(&ticket.mount)
@@ -472,7 +479,7 @@ impl Explorer {
                     .is_some_and(|view| view.entity_id() == id)
                 {
                     root.dependency_explorer = None;
-                    root.floating_workspace.retire(KEY);
+                    root.floating_workspace.unmount(KEY);
                     cx.notify();
                 }
             });
@@ -1003,6 +1010,19 @@ fn describe_row(row: &DependencyRow) -> String {
     }
 }
 
+fn branch(cx: &App) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .flex_shrink_0()
+        .min_w_0()
+        .ml(px(9.))
+        .pl(px(8.))
+        .border_l_1()
+        .border_color(cx.theme().border)
+}
+
 fn rows(
     group: &'static str,
     indices: Vec<usize>,
@@ -1028,6 +1048,11 @@ fn rows(
                         div().h(px(30.)).flex().items_center().min_w_0().child(
                             Button::new((group, line.get()))
                                 .small()
+                                .compact()
+                                .when(
+                                    intent == LineIntent::Select && selected != Some(line),
+                                    |button| button.ghost(),
+                                )
                                 .label(row_label(row))
                                 .tooltip(row.source.clone())
                                 .selected(selected == Some(line))
@@ -1058,11 +1083,13 @@ impl Render for Explorer {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .p_2()
+            .text_size(px(14.))
+            .line_height(px(16.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .track_focus(&self.focus)
+            .when(self.native, |body| body.track_focus(&self.focus))
             .key_context("CalculationDependencies")
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
@@ -1087,20 +1114,29 @@ impl Render for Explorer {
                 }
             }
         }));
-        let button = |id: &'static str, label: &'static str, action: Action| {
+        let button = |id: &'static str, label: &str, action: Action| {
             let ticket = ticket.clone();
             Button::new(id)
                 .small()
-                .label(label)
+                .compact()
+                .label(label.to_owned())
                 .disabled(self.pending.is_some())
                 .on_click(
                     cx.listener(move |view, _, window, cx| view.act(action, &ticket, window, cx)),
                 )
         };
+        let disclosure = |id, title: &'static str, expanded: bool, action| {
+            let arrow = if expanded { "▼" } else { "▶" };
+            button(id, &format!("{arrow} {title}"), action)
+                .accessibility_label(title)
+                .ghost()
+                .px(px(4.))
+        };
         let line = |id: &'static str, value: &str| {
             Label::new(value.to_owned())
                 .id(id)
                 .whitespace_normal()
+                .line_height(px(16.))
                 .flex_shrink_0()
         };
         let strip = || {
@@ -1122,7 +1158,11 @@ impl Render for Explorer {
             body = body.child(line("dependency-error", message).text_color(cx.theme().danger));
         }
         let Some(graph) = &self.runtime.graph else {
-            return body.child(line("dependency-status", self.runtime.message()));
+            let status = line("dependency-status", self.runtime.message());
+            return body.child(status.when(
+                matches!(&self.runtime.status, EvaluationStatus::Failed(_)),
+                |status| status.text_color(cx.theme().danger),
+            ));
         };
         if let Some(diagnostic) = &graph.diagnostic {
             body = body.child(
@@ -1139,18 +1179,14 @@ impl Render for Explorer {
                 "Choose a source line to inspect its relationships.",
             ));
         }
-        body = body.child(
-            strip().child(
-                button(
-                    "dependencies-chooser",
-                    "Choose source line",
-                    Action::Chooser,
-                )
-                .selected(self.chooser),
-            ),
-        );
+        body = body.child(strip().child(disclosure(
+            "dependencies-chooser",
+            "Choose source line",
+            self.chooser,
+            Action::Chooser,
+        )));
         if self.chooser {
-            body = body.child(rows(
+            body = body.child(branch(cx).child(rows(
                 "dependency-chooser-rows",
                 (0..graph.rows.len()).collect(),
                 graph.clone(),
@@ -1158,28 +1194,31 @@ impl Render for Explorer {
                 LineIntent::Select,
                 ticket.clone(),
                 cx,
-            ));
+            )));
         }
         let Some(row) = selected else {
             return body;
         };
-        body = body.child(line("dependency-selected", &row_label(row)));
+        body = body
+            .child(line("dependency-selected", &row_label(row)).font_weight(FontWeight::SEMIBOLD));
         if let Some(path) = &row.loop_iteration {
             let iteration = path
                 .iter()
                 .map(usize::to_string)
                 .collect::<Vec<_>>()
                 .join(".");
-            body = body.child(line("dependency-iteration", &format!("Source-line projection of the last execution, iteration {iteration}. An input may refer to an earlier iteration.")));
+            body = body.child(line("dependency-iteration", &format!("Source-line projection of the last execution, iteration {iteration}. An input may refer to an earlier iteration.")).text_color(cx.theme().muted_foreground));
         }
         let outcome = line("dependency-outcome", &describe_row(row));
         body = body
             .child(
                 div()
                     .font_family("Consolas")
+                    .flex_shrink_0()
                     .child(
                         Label::new(row.source.clone())
                             .id("dependency-source")
+                            .line_height(px(16.))
                             .truncate(),
                     )
                     .id("dependency-source-tip")
@@ -1191,10 +1230,10 @@ impl Render for Explorer {
                         }
                     }),
             )
-            .child(if matches!(&row.outcome, LineOutcome::Error(_)) {
-                outcome.text_color(cx.theme().danger)
-            } else {
-                outcome
+            .child(match &row.outcome {
+                LineOutcome::Error(_) => outcome.text_color(cx.theme().danger),
+                LineOutcome::Value(_) => outcome,
+                _ => outcome.text_color(cx.theme().muted_foreground),
             })
             .child(strip().child(button(
                 "dependency-go",
@@ -1225,22 +1264,28 @@ impl Render for Explorer {
                 "downstream-transitive",
             ),
         ] {
-            body =
-                body.child(strip().child(
-                    button(header, name, Action::Group(index)).selected(self.expanded[index]),
-                ));
+            body = body.child(strip().child(disclosure(
+                header,
+                name,
+                self.expanded[index],
+                Action::Group(index),
+            )));
             if !self.expanded[index] {
                 continue;
             }
-            body = body.child(Label::new("Direct").id(("dependencies-direct-label", index)));
+            let mut relations = branch(cx).child(
+                Label::new("Direct")
+                    .id(("dependencies-direct-label", index))
+                    .line_height(px(16.)),
+            );
             for transitive in [false, true] {
                 if transitive {
-                    body = body.child(
-                        strip().child(
-                            button(transitive_group, "Transitive", Action::Group(index + 1))
-                                .selected(self.expanded[index + 1]),
-                        ),
-                    );
+                    relations = relations.child(strip().child(disclosure(
+                        transitive_group,
+                        "Transitive",
+                        self.expanded[index + 1],
+                        Action::Group(index + 1),
+                    )));
                     if !self.expanded[index + 1] {
                         continue;
                     }
@@ -1261,13 +1306,15 @@ impl Render for Explorer {
                 } else {
                     direct_group
                 };
-                if ids.is_empty() {
-                    body = body.child(
-                        Label::new("None").id(("dependency-none", index + usize::from(transitive))),
-                    );
+                let contents = if ids.is_empty() {
+                    Label::new("None")
+                        .id(("dependency-none", index + usize::from(transitive)))
+                        .line_height(px(16.))
+                        .text_color(cx.theme().muted_foreground)
+                        .into_any_element()
                 } else {
                     let indices = ids.iter().filter_map(|id| by_id.get(id).copied()).collect();
-                    body = body.child(rows(
+                    rows(
                         group,
                         indices,
                         graph.clone(),
@@ -1275,9 +1322,16 @@ impl Render for Explorer {
                         LineIntent::Navigate,
                         ticket.clone(),
                         cx,
-                    ));
-                }
+                    )
+                    .into_any_element()
+                };
+                relations = if transitive {
+                    relations.child(branch(cx).child(contents))
+                } else {
+                    relations.child(contents)
+                };
             }
+            body = body.child(relations);
         }
         body
     }
@@ -1311,7 +1365,9 @@ impl RootWindow {
     ) -> bool {
         self.dependency_explorer.clone().is_some_and(|view| {
             let state = view.read(cx);
-            state.attached().is_some() && state.resize_focus.is_focused(window)
+            state.attached().is_some()
+                && !state.attached_collapsed
+                && state.resize_focus.is_focused(window)
         })
     }
     pub(in crate::gpui_frontend) fn focus_dependencies(
@@ -1322,7 +1378,7 @@ impl RootWindow {
     ) {
         if let Some(view) = self.dependency_explorer.clone() {
             let state = view.read(cx);
-            let focus = if resize {
+            let focus = if resize && !state.attached_collapsed {
                 state.resize_focus.clone()
             } else {
                 state.focus.clone()
@@ -1410,6 +1466,46 @@ impl RootWindow {
     }
 }
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn dependencies_can_resize(&self, cx: &App) -> bool {
+        self.dependency_explorer.clone().is_some_and(|view| {
+            let state = view.read(cx);
+            state.attached().is_some() && !state.attached_collapsed
+        })
+    }
+
+    fn toggle_dependencies_title(
+        &mut self,
+        mount: MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.floating_workspace_mount_is_current(KEY, mount, cx)
+            || !self.floating_workspace_host_is_current()
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let Some(view) = self.dependency_explorer.clone() else {
+            return;
+        };
+        let state = view.read(cx);
+        if state.host != window.window_handle()
+            || state.pending.is_some()
+            || !self
+                .floating_workspace
+                .prepare_title_toggle(KEY, mount, !state.attached_collapsed)
+        {
+            return;
+        }
+        view.update(cx, |state, cx| {
+            state.attached_collapsed = !state.attached_collapsed;
+            state.focus.focus(window, cx);
+            state.revision = state.revision.wrapping_add(1);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub(in crate::gpui_frontend) fn render_dependencies(
         &mut self,
         window: &Window,
@@ -1422,88 +1518,142 @@ impl RootWindow {
         let mount = state.attached()?;
         let key = KEY;
         let id = view.entity_id();
+        let collapsed = state.attached_collapsed;
+        let focus = state.focus.clone();
         let resize_focus = state.resize_focus.clone();
         let focused = state.focus.contains_focused(window, cx) || resize_focus.is_focused(window);
-        let viewport = self
-            .root_body_viewport
-            .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
-        let preferred = self.floating_workspace.preferred_size(key, DEFAULT_SIZE);
+        let collapse_disabled = state.pending.is_some();
         let fitted = self
             .floating_workspace
-            .fitted_rect(key, preferred, viewport)?;
+            .fit_client_window_with_compact_title(
+                key,
+                DEFAULT_SIZE,
+                collapsed.then_some(COMPACT_TITLE),
+            )?;
         let movement = self
             .floating_workspace
             .reserve_capture(key, mount, PointerKind::Move)?;
-        let resizing = self
-            .floating_workspace
-            .reserve_capture(key, mount, PointerKind::Resize)?;
         let title = div()
             .id(("calculation-dependencies-title", id))
             .flex()
             .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .h_full()
             .items_center()
             .justify_center()
             .child(
-                Label::new("Dependency Explorer")
+                Label::new(TITLE)
                     .id("calculation-dependencies-title-label")
                     .text_size(px(metrics.heading_text_size)),
             );
         let title = div()
             .flex()
             .flex_shrink_0()
-            .h(px(36.))
+            .h(px(ATTACHED_TITLE_HEIGHT))
             .items_center()
-            .px_2()
+            .w_full()
+            .px(px(metrics.panel_padding))
+            .bg(appearance::to_hsla(if focused {
+                palette.control_active_fill
+            } else {
+                palette.panel_surface
+            }))
+            .text_color(appearance::to_hsla(palette.primary_text))
+            .child(
+                Button::new(("calculation-dependencies-collapse", id))
+                    .label(if collapsed { "▶" } else { "▼" })
+                    .accessibility_label(if collapsed {
+                        "Expand Dependency Explorer"
+                    } else {
+                        "Collapse Dependency Explorer"
+                    })
+                    .small()
+                    .ghost()
+                    .w(px(28.))
+                    .px_0()
+                    .disabled(collapse_disabled)
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        root.toggle_dependencies_title(mount, window, cx);
+                    })),
+            )
             .child(floating_workspace::pointer_region(
-                title, movement, fitted, cx,
+                title,
+                movement,
+                if collapsed {
+                    fitted.drag_visible_size()
+                } else {
+                    fitted
+                },
+                cx,
             ))
             .child(
                 Button::new(("calculation-dependencies-close-title", id))
                     .label("×")
                     .accessibility_label("Close Dependency Explorer")
+                    .small()
+                    .ghost()
+                    .w(px(28.))
+                    .px_0()
                     .tab_stop(false)
                     .on_click(cx.listener(move |root, _, _, cx| {
                         if root.dependencies_mount(cx) == Some(mount)
                             && let Some(view) = root.dependency_explorer.clone()
                         {
                             view.update(cx, |view, cx| view.close(cx));
-                            root.floating_workspace.retire(key);
+                            root.floating_workspace.unmount(key);
                             cx.notify();
                         }
                     })),
             );
-        let grip = div()
-            .id(("calculation-dependencies-resize", id))
-            .absolute()
-            .bottom_0()
-            .right_0()
-            .size(px(20.))
-            .cursor(CursorStyle::ResizeUpLeftDownRight)
-            .track_focus(&resize_focus)
-            .tab_index(0)
-            .role(Role::Button)
-            .aria_label("Resize Dependency Explorer")
-            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.modifiers == Modifiers::default()
-                    && root.resize_floating_workspace_by_key(
-                        key,
-                        mount,
-                        event.keystroke.key.as_str(),
-                        window,
-                        cx,
-                    )
-                {
-                    cx.stop_propagation();
-                }
-            }))
-            .child(Label::new("↘").id("calculation-dependencies-resize-label"));
+        let mut content = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden();
+        if !collapsed {
+            let resizing =
+                self.floating_workspace
+                    .reserve_capture(key, mount, PointerKind::Resize)?;
+            let grip = div()
+                .id(("calculation-dependencies-resize", id))
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .size(px(20.))
+                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                .track_focus(&resize_focus)
+                .tab_index(0)
+                .role(Role::Button)
+                .aria_label("Resize Dependency Explorer")
+                .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.modifiers == Modifiers::default()
+                        && root.resize_floating_workspace_by_key(
+                            key,
+                            mount,
+                            event.keystroke.key.as_str(),
+                            window,
+                            cx,
+                        )
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(Label::new("↘").id("calculation-dependencies-resize-label"));
+            content = content
+                .child(view)
+                .child(floating_workspace::pointer_region(
+                    grip, resizing, fitted, cx,
+                ));
+        }
         Some(
             floating_workspace::floating_frame(
                 SharedString::from(format!("calculation-dependencies-viewer-{id}")),
-                "Dependency Explorer",
-                fitted,
-                appearance::to_hsla(palette.panel_surface),
+                TITLE,
+                fitted.relative_to(self.root_scroll.bounds().origin),
+                appearance::to_hsla(palette.window_surface),
                 appearance::to_hsla(if focused {
                     palette.focus
                 } else {
@@ -1511,17 +1661,23 @@ impl RootWindow {
                 }),
                 metrics.corner_radius,
                 title,
-                div()
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .min_w(px(0.))
-                    .child(view)
-                    .child(floating_workspace::pointer_region(
-                        grip, resizing, fitted, cx,
-                    )),
+                content,
             )
+            .track_focus(&focus)
+            .when(collapsed, |frame| {
+                frame.on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape"
+                        && event.keystroke.modifiers == Modifiers::default()
+                        && !event.is_held
+                        && root.dependencies_mount(cx) == Some(mount)
+                        && root.dependencies_own_focus(window, cx)
+                        && let Some(view) = root.dependency_explorer.clone()
+                    {
+                        view.update(cx, |view, cx| view.close(cx));
+                        cx.stop_propagation();
+                    }
+                }))
+            })
             .capture_any_mouse_down(
                 cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)),
             )

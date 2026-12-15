@@ -8293,11 +8293,12 @@ impl RootWindow {
                 note_editor::FLOATING_MAX_SIZE,
                 self.floating_workspace.preferred_size(key, note_editor::child_form::DEFAULT_SIZE),
             )),
-            floating_workspace::FloatingWindowKey::CalculationDependencies => Some((
+            floating_workspace::FloatingWindowKey::CalculationDependencies if self.dependencies_can_resize(cx) => Some((
                 calculation_pad::dependencies::MIN_SIZE,
                 calculation_pad::dependencies::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, calculation_pad::dependencies::DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::CalculationDependencies => None,
             floating_workspace::FloatingWindowKey::CalculationReference if self.reference_can_resize(cx) => Some((
                 calculation_pad::reference::MIN_SIZE,
                 calculation_pad::reference::MAX_SIZE,

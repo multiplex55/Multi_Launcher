@@ -1626,12 +1626,12 @@ impl RootWindow {
         {
             return;
         }
-        if let Some(capture) = self.floating_workspace.active_capture()
-            && capture.payload.window == KEY
+        if !self
+            .floating_workspace
+            .prepare_title_toggle(KEY, mount, !state.attached_collapsed)
         {
-            self.floating_workspace.finish_capture(capture.payload);
+            return;
         }
-        self.floating_workspace.raise(KEY);
         view.update(cx, |state, cx| {
             state.attached_collapsed = !state.attached_collapsed;
             state.focus.focus(window, cx);
