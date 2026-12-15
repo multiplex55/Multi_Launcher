@@ -51,8 +51,8 @@ impl ScopedJump {
     pub fn wrap_button_above(
         &self,
         button: impl IntoElement,
-        name: &'static str,
-        label: &'static str,
+        name: &str,
+        label: &str,
         order: u64,
         draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
         app: &App,
