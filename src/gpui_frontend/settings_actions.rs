@@ -1026,6 +1026,8 @@ impl ActionsSettings {
             path: runtime.store.path.clone(), catalog: runtime.catalog_snapshot(),
         }));
         self.clipboard_status = None;
+        // The review is appended below Reset in the section's own scroll area.
+        self.scroll.scroll_to_bottom();
         cx.notify();
     }
 
