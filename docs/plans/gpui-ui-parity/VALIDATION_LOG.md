@@ -4063,3 +4063,20 @@ The [GPUI captures](evidence/visual/screen-color/README.md#p014-color-picker-pop
 Stock used the same binary and outer sizes. Both stock popups showed Copy immediately after U8 and before Red. Escape dismissed the popup and stock exited 0. Stock kept the compact row horizontal while GPUI wrapped it. Stock keyboard focus order remains unverified.
 
 Neither native replay activated Copy or accessed the clipboard. Both profiles retained Screen `[255, 72, 0, 255]`, Trail `[252, 72, 24, 128]` and unset Paste Sequences shortcuts. Live publication requires an isolated clipboard.
+
+### P014 Color Picker Normal popup alpha
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(gpui_frontend::settings_color_picker::) | test(gpui_frontend::gesture_settings::) | test(gpui_frontend::color_pick::settings_color_change_updates_the_installed_provider_for_bare_color_queries) | test(settings_keep_existing_rgba_shape_and_color32_channel_behavior) | test(default_and_typed_color_queries_preserve_existing_three_results) | test(color_picker_save_)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest `f93ae5c1-7362-4305-8ca2-bc63a5755581` passed 29/29 after 14m11s of compilation. Coverage includes the installed provider, per-edit alpha projection, historical arrays and no-op inputs, cache hits, projected Copy values, signed Trail controls, sibling preservation, concurrent changes and stale or conflicting acknowledgements.
+
+The stable build took 4m46s. The SHA-256 of `target/fast-dev/multi_launcher.exe` was `1A09E992E633080830A73361CE5D80635E803DE201E629697C105321DEC0ECE9`. Separate disposable directories used matching settings SHA-256 `74B48130380F2BAC291EB5CF781C9D23C2C436673D13DDFAACE5B76F10365FB7`, dark 1516 × 937 clients, Screen `[252, 72, 24, 255]` and both Paste Sequences shortcuts unset.
+
+GPUI replaced just the first digit of U8 Alpha, changing 255 to 155. The popup and outer fields showed `[153, 44, 15, 155]`. Pop Out retained the draft. A bare `color` query showed `#992c0f` before scoped Save. The file contained `[153, 44, 15, 155]` and refreshed Search showed `#5d1b09`. GPUI exited 0.
+
+Stock used the same launcher and single-digit Alpha edit. Its popup showed `[153, 44, 15, 155]`. Live Search showed `#992c0f` before native main Settings Save and `#5d1b09` after an explicit refresh. Stock exited 0. Both files retained Screen `[153, 44, 15, 155]`, Trail `[252, 72, 24, 128]` and unset Paste Sequences shortcuts. Neither replay activated the clipboard.
+
+The [captures](evidence/visual/screen-color/README.md#p014-color-picker-normal-popup-alpha) cover a single numeric edit. Entering several digits applies intermediate colors, each reconstructed from the prior output. Exact pointer scrubbing, cross-editor cache behavior and Screen Additive blending remain open.

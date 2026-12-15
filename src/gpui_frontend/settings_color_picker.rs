@@ -1,13 +1,14 @@
 //! Retained Screen Color Picker defaults inside the common Settings host.
 use super::*;
 pub(super) mod popup;
-use popup::ColorPopupHost as _;
+use eframe::egui::Color32;
 use multi_launcher::plugin::Plugin as _;
 use multi_launcher::plugins::color_picker::ColorPickerPlugin;
 use multi_launcher::settings::{
     ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement,
     ScopedSettingsError, SettingsBooleanSaveToken,
 };
+use popup::ColorPopupHost as _;
 
 pub(super) const WAIT: &str = "Wait for Color Picker Settings to finish.";
 const RECONCILE: &str = "Color Picker Settings were written but could not be verified. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.";
@@ -34,6 +35,21 @@ pub(super) fn apply_provider_color(plugin: &mut ColorPickerPlugin, color: [u8; 4
     plugin.apply_settings(&serde_json::json!({ "color": color }));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorPreview {
+    Stored([u8; 4]),
+    Popup(Color32),
+}
+
+impl ColorPreview {
+    fn apply(self, plugin: &mut ColorPickerPlugin) {
+        match self {
+            Self::Stored(bytes) => apply_provider_color(plugin, bytes),
+            Self::Popup(color) => plugin.preview_selection(color),
+        }
+    }
+}
+
 pub(super) struct ColorPickerSettings {
     root: WeakEntity<RootWindow>,
     host: settings_editor::SettingsHostOwner,
@@ -44,6 +60,7 @@ pub(super) struct ColorPickerSettings {
     draft: Option<[u8; 4]>,
     channels: [Entity<InputState>; 4],
     picker: popup::Picker,
+    colors: popup::projection::PopupColors,
     popup_channels: Option<popup::channels::NumericChannels>,
     channel_subscriptions: Vec<Subscription>,
     pending_channels: Option<[Entity<InputState>; 4]>,
@@ -80,6 +97,7 @@ impl ColorPickerSettings {
             draft: None,
             channels,
             picker,
+            colors: Default::default(),
             popup_channels: None,
             channel_subscriptions,
             pending_channels: None,
@@ -295,7 +313,7 @@ impl ColorPickerSettings {
                 input.set_value(color[index].to_string(), window, cx)
             });
         });
-        self.picker.sync(color);
+        self.picker.hsv = self.colors.project(color).into();
     }
 
     fn channel_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -315,27 +333,23 @@ impl ColorPickerSettings {
         }
         self.retire_popup_copy();
         self.draft = Some(color);
-        self.picker.sync(color);
-        self.apply_live_color(color, window, cx);
+        self.picker.hsv = self.colors.project(color).into();
+        self.apply_live_color(ColorPreview::Stored(color), window, cx);
         cx.notify();
     }
 
-    fn picker_changed(&mut self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>) {
-        if !self.input_enabled() || self.draft == Some(color) {
-            return;
-        }
+    fn picker_changed(&mut self, color: Color32, window: &mut Window, cx: &mut Context<Self>) {
+        let bytes = color.to_array();
+        // Stock writes the actual selection's channels, then reconstructs the
+        // next popup frame from those bytes. The provider sees the selection.
         self.status = None;
-        self.draft = Some(color);
-        self.channels.iter().enumerate().for_each(|(index, input)| {
-            input.update(cx, |input, cx| {
-                input.set_value(color[index].to_string(), window, cx)
-            });
-        });
-        self.apply_live_color(color, window, cx);
+        self.draft = Some(bytes);
+        self.set_color(bytes, window, cx);
+        self.apply_live_color(ColorPreview::Popup(color), window, cx);
         cx.notify();
     }
 
-    fn apply_live_color(&self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_live_color(&self, color: ColorPreview, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.upgrade() else {
             return;
         };
@@ -610,7 +624,14 @@ impl ColorPickerSettings {
                     return;
                 }
                 match result {
-                    Ok(ack) if acknowledgement_matches(desired, &ack) => {
+                    Ok(ack) if acknowledgement_matches(desired, view.draft, &ack) => {
+                        // Main Settings reloads the provider from the acknowledged
+                        // bytes. This conversion is deliberately distinct from preview.
+                        if let Some(root) = root.upgrade() {
+                            root.update(cx, |root, cx| {
+                                root.apply_color_picker_preview(ColorPreview::Stored(desired), cx);
+                            });
+                        }
                         view.baseline = Some(desired);
                         view.draft = Some(desired);
                         view.status = Some("Color Picker Settings saved.".into());
@@ -647,10 +668,74 @@ fn parse_channel(text: &str) -> Option<u8> {
     u8::try_from(value).ok()
 }
 
-fn acknowledgement_matches(expected: [u8; 4], actual: &ScopedSettingsAcknowledgement) -> bool {
-    actual.values.iter().any(|(field, value)| {
-        *field == ScopedSetting::ColorPickerColor && *value == ScopedSettingValue::Color(expected)
-    })
+fn acknowledgement_matches(
+    expected: [u8; 4],
+    draft: Option<[u8; 4]>,
+    actual: &ScopedSettingsAcknowledgement,
+) -> bool {
+    draft == Some(expected)
+        && actual.values.as_slice()
+            == [(
+                ScopedSetting::ColorPickerColor,
+                ScopedSettingValue::Color(expected),
+            )]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ColorPickerPlugin, ColorPreview, ScopedSetting, ScopedSettingValue,
+        ScopedSettingsAcknowledgement, acknowledgement_matches,
+        popup::{channels::channel_edit, projection::PopupColors},
+    };
+    use eframe::egui::{ecolor::HsvaGamma, style::NumericColorSpace::GammaByte};
+    use multi_launcher::plugin::Plugin as _;
+
+    #[test]
+    fn popup_previews_the_actual_selection_and_reload_converts_stored_bytes_once() {
+        let mut colors = PopupColors::default();
+        let mut plugin = ColorPickerPlugin::default();
+        let seed = colors.project([252, 72, 24, 255]);
+        let hsva = channel_edit(GammaByte, seed, 3, "155").unwrap();
+        let selected = colors.select(HsvaGamma::from(hsva).into());
+        let bytes = selected.to_array();
+        assert_eq!(bytes, [153, 44, 15, 155]);
+        ColorPreview::Popup(selected).apply(&mut plugin);
+        assert_eq!(
+            plugin.default_settings().unwrap()["color"],
+            serde_json::json!(bytes)
+        );
+        assert_eq!(plugin.search("color"), plugin.search("color #992c0f"));
+        assert_eq!(colors.project(bytes).to_srgba_unmultiplied(), bytes);
+
+        ColorPreview::Stored(bytes).apply(&mut plugin);
+        assert_eq!(
+            plugin.default_settings().unwrap()["color"],
+            serde_json::json!([93, 27, 9, 155])
+        );
+        assert_eq!(plugin.search("color"), plugin.search("color #5d1b09"));
+    }
+
+    #[test]
+    fn reload_requires_exact_color_acknowledgement_for_the_current_draft() {
+        let expected = [64, 18, 6, 129];
+        let stale = [32, 9, 3, 129];
+        let mut ack = ScopedSettingsAcknowledgement {
+            values: vec![(
+                ScopedSetting::ColorPickerColor,
+                ScopedSettingValue::Color(expected),
+            )],
+            persisted: true,
+        };
+        assert!(acknowledgement_matches(expected, Some(expected), &ack));
+        assert!(!acknowledgement_matches(expected, Some(stale), &ack));
+        assert!(!acknowledgement_matches(stale, Some(stale), &ack));
+        ack.values.push((
+            ScopedSetting::ColorPickerColor,
+            ScopedSettingValue::Color(stale),
+        ));
+        assert!(!acknowledgement_matches(expected, Some(expected), &ack));
+    }
 }
 
 impl Render for ColorPickerSettings {
@@ -740,8 +825,8 @@ impl RootWindow {
         });
     }
 
-    pub(super) fn apply_color_picker_preview(&mut self, color: [u8; 4], cx: &mut Context<Self>) {
-        apply_provider_color(&mut self.search_catalog.providers.color_picker, color);
+    fn apply_color_picker_preview(&mut self, color: ColorPreview, cx: &mut Context<Self>) {
+        color.apply(&mut self.search_catalog.providers.color_picker);
         let query = self.query.read(cx).value().to_string();
         if query.trim().eq_ignore_ascii_case("color") {
             let effective = plugin_editor::effective_membership(

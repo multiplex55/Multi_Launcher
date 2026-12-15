@@ -16,8 +16,14 @@ The default color swatch now exposes saturation/value, hue and opacity in the no
 
 ### Editable popup channels
 
-The [paired Windows replay](../VALIDATION_LOG.md#p014-color-picker-popup-channels) and [captures](../evidence/visual/screen-color/README.md#p014-color-picker-popup-channels) cover U8 and Linear edits, Escape from a focused channel, matching opaque Save and format sharing with attached and native Trail popups. GPUI also verified that Discard restored the saved outer channel. Screen keeps its straight sRGBA storage and separate outer fields. Trail retains its signed-alpha and Copy behavior. Screen Additive blending, stock translucent channel handling, shared color cache and full visual and accessibility acceptance remain open.
+The [paired Windows replay](../VALIDATION_LOG.md#p014-color-picker-popup-channels) and [captures](../evidence/visual/screen-color/README.md#p014-color-picker-popup-channels) cover U8 and Linear edits, Escape from a focused channel, matching opaque Save and format sharing with attached and native Trail popups. GPUI also verified that Discard restored the saved outer channel. The separate outer fields still edit the raw stored bytes. Trail retains its signed-alpha and Copy behavior.
 
 ### Copy color values
 
 The [paired Windows checks](../VALIDATION_LOG.md#p014-color-picker-popup-copy) and [captures](../evidence/visual/screen-color/README.md#p014-color-picker-popup-copy) show Copy after U8 and before Red in compact attached and native Settings. GPUI verified Shift+Tab focus. The compact GPUI row wraps where stock stays horizontal. The shared Copy action checks the current popup, draft and Settings host and rechecks authority after clipboard acquisition. A fake backend verified exact four-channel output, including zero alpha. Live publication and stock keyboard focus order remain open.
+
+### Normal alpha and live preview
+
+A real popup edit supplies its premultiplied `Color32` directly to the live provider and writes that color’s four bytes to the draft. The next popup view reconstructs a color by interpreting those bytes as unmultiplied RGBA. Copy follows the displayed projection. Opening the popup or changing format leaves the draft untouched. An exact Save acknowledgement for the current draft reapplies the stored bytes through the ordinary provider settings path. Historical arrays keep the same interpretation and schema.
+
+The [focused receipt](../VALIDATION_LOG.md#p014-color-picker-normal-popup-alpha) and [captures](../evidence/visual/screen-color/README.md#p014-color-picker-normal-popup-alpha) show both frontends reporting `#992c0f` live and `#5d1b09` after Save and refresh for stored `[153, 44, 15, 155]`. The two popup editors retain separate caches of 32 recent selections each. Shared cache behavior, exact pointer scrubbing, Screen Additive blending and full visual and accessibility acceptance remain open.

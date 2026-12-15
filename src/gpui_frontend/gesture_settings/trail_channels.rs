@@ -1,11 +1,9 @@
 //! Trail-specific blending, signed-alpha projection and checked Copy.
 use super::*;
+pub(super) use crate::gpui_frontend::settings_color_picker::popup::channels::channel_edit;
 #[cfg(test)]
 pub(super) use crate::gpui_frontend::settings_color_picker::popup::channels::channel_text;
-use crate::gpui_frontend::settings_color_picker::popup::channels::{
-    ChannelHost, NumericChannels, parsed_change,
-};
-use NumericColorSpace::{GammaByte, Linear};
+use crate::gpui_frontend::settings_color_picker::popup::channels::{ChannelHost, NumericChannels};
 use eframe::egui::{ecolor::Hsva, style::NumericColorSpace};
 use gpui_kit::component::{
     Sizable as _,
@@ -13,43 +11,6 @@ use gpui_kit::component::{
 };
 
 mod copy;
-
-pub(super) fn channel_edit(
-    space: NumericColorSpace,
-    hsv: Hsva,
-    index: usize,
-    text: &str,
-) -> Option<Hsva> {
-    let value = parsed_change(space, hsv, index, text)?;
-    match space {
-        GammaByte => {
-            let mut channels = hsv.to_srgba_unmultiplied();
-            channels[index] = value as u8;
-            if hsv.a < 0. {
-                let [r, g, b, _] = channels;
-                Some(Hsva {
-                    a: hsv.a,
-                    ..Hsva::from_additive_srgb([r, g, b])
-                })
-            } else {
-                Some(Hsva::from_srgba_unmultiplied(channels))
-            }
-        }
-        Linear => {
-            let mut channels = hsv.to_rgba_unmultiplied();
-            channels[index] = value;
-            let [r, g, b, a] = channels;
-            if hsv.a < 0. {
-                Some(Hsva {
-                    a: hsv.a,
-                    ..Hsva::from_rgb([r, g, b])
-                })
-            } else {
-                Some(Hsva::from_rgba_unmultiplied(r, g, b, a))
-            }
-        }
-    }
-}
 
 pub(super) struct Channels {
     numeric: NumericChannels,

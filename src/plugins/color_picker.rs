@@ -8,6 +8,14 @@ pub struct ColorPickerPlugin {
     color: Color32,
 }
 
+impl ColorPickerPlugin {
+    /// A popup selection is already a premultiplied Color32. Only reading
+    /// the persisted settings interprets the stored channels as straight RGBA.
+    pub fn preview_selection(&mut self, color: Color32) {
+        self.color = color;
+    }
+}
+
 impl Default for ColorPickerPlugin {
     fn default() -> Self {
         Self {
@@ -130,7 +138,7 @@ impl Plugin for ColorPickerPlugin {
         );
         if response.changed() {
             cfg.color = [col.r(), col.g(), col.b(), col.a()];
-            self.color = col;
+            self.preview_selection(col);
         }
         if let Ok(v) = serde_json::to_value(&cfg) {
             *value = v;

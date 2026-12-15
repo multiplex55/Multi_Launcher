@@ -1,32 +1,8 @@
 //! Gesture-specific authority and stock Color32 round trip for the shared popup.
 use super::*;
 use crate::gpui_frontend::settings_color_picker::popup::channels::{ChannelHost, numeric_space};
-use eframe::egui::{Color32, ecolor::Hsva};
-
-// Stock reconstructs a Color32 from stored, premultiplied channels as if
-// they were straight on each frame. Hue and saturation survive only when
-// that reconstructed key matches a previous popup output. egui's FixedCache
-// is private, so keep a small, editor-local history of recent selections.
-#[derive(Default)]
-pub(super) struct TrailColors(VecDeque<(Color32, Hsva)>);
-
-impl TrailColors {
-    pub(super) fn project(&self, [r, g, b, a]: [u8; 4]) -> Hsva {
-        let key = Color32::from_rgba_unmultiplied(r, g, b, a);
-        self.0
-            .iter()
-            .find(|(color, _)| *color == key)
-            .map_or_else(|| Hsva::from(key), |(_, hsv)| *hsv)
-    }
-
-    pub(super) fn picked(&mut self, hsva: Hsva) -> [u8; 4] {
-        let key = Color32::from(hsva);
-        self.0.retain(|(color, _)| *color != key);
-        self.0.push_front((key, hsva));
-        self.0.truncate(32);
-        key.to_array()
-    }
-}
+pub(super) use crate::gpui_frontend::settings_color_picker::popup::projection::PopupColors as TrailColors;
+use eframe::egui::ecolor::Hsva;
 
 pub(super) fn change_blending(mut hsv: Hsva, additive: bool) -> Option<Hsva> {
     // Zero is transparent in both directions. Only a strictly negative
@@ -185,7 +161,7 @@ impl ColorPopupHost for GestureSettingsEditor {
         self.trail_picker.hsv.a >= 0.
     }
 
-    fn apply_pick(&mut self, _: [u8; 4], window: &mut Window, cx: &mut Context<Self>) {
-        self.apply_trail_value(self.trail_picker.hsv.into(), window, cx);
+    fn apply_pick(&mut self, value: Hsva, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_trail_value(value, window, cx);
     }
 }

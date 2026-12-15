@@ -3,10 +3,11 @@
 use super::*;
 pub(in crate::gpui_frontend) mod channels;
 pub(in crate::gpui_frontend) mod copy;
+pub(in crate::gpui_frontend) mod projection;
 
-use channels::{ChannelHost, NumericChannels, numeric_space, parsed_change};
-use eframe::egui::style::NumericColorSpace;
+use channels::{ChannelHost, NumericChannels, channel_edit, numeric_space};
 use eframe::egui::ecolor::{Hsva, HsvaGamma};
+use eframe::egui::style::NumericColorSpace;
 use gpui::{AnchoredPositionMode, fill, linear_color_stop, linear_gradient, quad};
 use gpui_kit::component::ActiveTheme as _;
 
@@ -69,24 +70,6 @@ impl Picker {
             && self.host == window.window_handle().window_id()
             && self.focus.contains_focused(window, cx)
     }
-
-    pub(in crate::gpui_frontend) fn sync(&mut self, color: [u8; 4]) {
-        self.hsv = from_channels(self.hsv, color);
-    }
-}
-
-fn from_channels(previous: HsvaGamma, [r, g, b, a]: [u8; 4]) -> HsvaGamma {
-    // Screen Settings stores straight bytes, including RGB at zero alpha.
-    let mut next = HsvaGamma::from(Hsva::from_srgb([r, g, b]));
-    next.a = f32::from(a) / 255.;
-    // Neither gray nor black carries hue, and black loses saturation as well.
-    if next.s == 0.0 {
-        next.h = previous.h;
-    }
-    if next.v == 0.0 {
-        next.s = previous.s;
-    }
-    next
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,7 +79,7 @@ pub(in crate::gpui_frontend) enum Control {
     Alpha,
 }
 
-fn edit(hsv: &mut HsvaGamma, mut color: [u8; 4], control: Control, x: f32, y: f32) -> [u8; 4] {
+fn edit(hsv: &mut HsvaGamma, control: Control, x: f32, y: f32) {
     let x = x.clamp(0.0, 1.0);
     match control {
         Control::Plane => {
@@ -104,36 +87,8 @@ fn edit(hsv: &mut HsvaGamma, mut color: [u8; 4], control: Control, x: f32, y: f3
             hsv.v = 1.0 - y.clamp(0.0, 1.0);
         }
         Control::Hue => hsv.h = x,
-        Control::Alpha => {
-            // Preserve unmultiplied bytes, including when alpha passes through zero.
-            hsv.a = x;
-            color[3] = (255.0 * x).round() as u8;
-            return color;
-        }
+        Control::Alpha => hsv.a = x,
     }
-    color[..3].copy_from_slice(&Hsva::from(*hsv).to_srgb());
-    color
-}
-
-fn screen_channel_edit(
-    mut color: [u8; 4],
-    hsv: Hsva,
-    space: NumericColorSpace,
-    index: usize,
-    text: &str,
-) -> Option<[u8; 4]> {
-    use eframe::egui::ecolor::{gamma_u8_from_linear_f32, linear_u8_from_linear_f32};
-    let value = parsed_change(space, hsv, index, text)?;
-    let byte = match space {
-        NumericColorSpace::GammaByte => value as u8,
-        NumericColorSpace::Linear if index == 3 => linear_u8_from_linear_f32(value),
-        NumericColorSpace::Linear => gamma_u8_from_linear_f32(value),
-    };
-    if color[index] == byte {
-        return None;
-    }
-    color[index] = byte;
-    Some(color)
 }
 
 impl ChannelHost for ColorPickerSettings {
@@ -144,17 +99,34 @@ impl ChannelHost for ColorPickerSettings {
         self.popup_channels.as_ref()
     }
 
-    fn open_channels(&mut self, space: NumericColorSpace, window: &mut Window, cx: &mut Context<Self>) {
-        self.popup_channels = Some(NumericChannels::new(space, self.picker.hsv.into(), window, cx));
+    fn open_channels(
+        &mut self,
+        space: NumericColorSpace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.popup_channels = Some(NumericChannels::new(
+            space,
+            self.picker.hsv.into(),
+            window,
+            cx,
+        ));
         cx.notify();
     }
 
-    fn edit_channel(&mut self, index: usize, space: NumericColorSpace, text: &str,
-        window: &mut Window, cx: &mut Context<Self>) {
-        let Some(draft) = self.draft else { return; };
-        if let Some(color) = screen_channel_edit(draft, self.picker.hsv.into(), space, index, text) {
-            self.picker.sync(color);
-            self.apply_pick(color, window, cx);
+    fn edit_channel(
+        &mut self,
+        index: usize,
+        space: NumericColorSpace,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(value) = channel_edit(space, self.picker.hsv.into(), index, text) {
+            let next = HsvaGamma::from(value);
+            if next != self.picker.hsv {
+                self.apply_pick(next.into(), window, cx);
+            }
         }
     }
 }
@@ -162,7 +134,10 @@ impl ChannelHost for ColorPickerSettings {
 impl ColorPickerSettings {
     pub(in crate::gpui_frontend) fn popup_composing(&self, window: &Window, cx: &App) -> bool {
         self.picker.focused_popup(window, cx)
-            && self.popup_channels.as_ref().is_some_and(|row| row.composing(cx))
+            && self
+                .popup_channels
+                .as_ref()
+                .is_some_and(|row| row.composing(cx))
     }
 
     pub(in crate::gpui_frontend) fn dismiss_popup(
@@ -197,12 +172,13 @@ impl ColorPopupHost for ColorPickerSettings {
     }
     fn picker_color(&self, _: &App) -> Option<[u8; 4]> {
         self.draft
+            .map(|bytes| self.colors.project(bytes).to_srgba_unmultiplied())
     }
     fn picker_enabled(&self, _: &App) -> bool {
         self.input_enabled()
     }
-    fn apply_pick(&mut self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>) {
-        self.retire_popup_copy();
+    fn apply_pick(&mut self, value: Hsva, window: &mut Window, cx: &mut Context<Self>) {
+        let color = self.colors.select(value);
         self.picker_changed(color, window, cx);
         if let Some(row) = &self.popup_channels {
             row.refresh(self.picker.hsv.into(), window, cx);
@@ -233,7 +209,9 @@ impl ColorPopupHost for ColorPickerSettings {
             && self.root.upgrade().is_some_and(|root| {
                 let root = root.read(cx);
                 root.settings_editor.open
-                    && root.settings_editor.section_expanded(settings_editor::MainSection::ColorPicker)
+                    && root
+                        .settings_editor
+                        .section_expanded(settings_editor::MainSection::ColorPicker)
                     && !root.settings_editor.attached_collapsed()
                     && !root.settings_host.transition_pending()
                     && !root.settings_host.recovery_pending()
@@ -261,7 +239,7 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
     fn picker_color(&self, cx: &App) -> Option<[u8; 4]>;
     fn picker_enabled(&self, cx: &App) -> bool;
     fn color_popup_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool;
-    fn apply_pick(&mut self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>);
+    fn apply_pick(&mut self, value: Hsva, window: &mut Window, cx: &mut Context<Self>);
 
     fn popup_opened(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn close_color_popup(&mut self, cx: &mut Context<Self>);
@@ -289,19 +267,15 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
         {
             return;
         }
-        let Some(color) = self.picker_color(cx) else {
-            return;
-        };
-        let previous_hsv = self.color_picker().hsv;
-        let next = edit(
-            &mut self.color_picker_mut().hsv,
-            color,
+        let mut next = self.color_picker().hsv;
+        edit(
+            &mut next,
             control,
             (at.x - bounds.left()) / bounds.size.width,
             (at.y - bounds.top()) / bounds.size.height,
         );
-        if next != color || previous_hsv != self.color_picker().hsv {
-            self.apply_pick(next, window, cx);
+        if next != self.color_picker().hsv {
+            self.apply_pick(next.into(), window, cx);
         }
         // Hue on gray and saturation on black also move the indicator.
         cx.notify();
@@ -670,77 +644,98 @@ fn paint_control(
 
 #[cfg(test)]
 mod tests {
-    use super::{Control, Hsva, HsvaGamma, edit, from_channels, screen_channel_edit};
-    use super::channels::channel_text;
+    use super::channels::{channel_edit, channel_text};
+    use super::{Control, Hsva, HsvaGamma, edit, projection::PopupColors};
     use eframe::egui::style::NumericColorSpace::{GammaByte, Linear};
 
     #[test]
     fn screen_popup_projects_stock_opaque_formats_without_mutating_displayed_precision() {
         let seed = [252, 72, 24, 255];
-        let hsv = Hsva::from(from_channels(HsvaGamma::default(), seed));
+        let hsv = PopupColors::default().project(seed);
         assert_eq!(channel_text(GammaByte, hsv), ["252", "72", "24", "255"]);
         let text = channel_text(Linear, hsv);
         assert_eq!(text, ["0.973", "0.065", "0.009", "1.000"]);
         for (index, value) in text.iter().enumerate() {
-            assert_eq!(screen_channel_edit(seed, hsv, Linear, index, value), None);
+            assert_eq!(channel_edit(Linear, hsv, index, value), None);
         }
         for value in ["", "NaN", "-inf", "12x"] {
-            assert_eq!(screen_channel_edit(seed, hsv, GammaByte, 0, value), None);
+            assert_eq!(channel_edit(GammaByte, hsv, 0, value), None);
         }
-        assert_eq!(screen_channel_edit(seed, hsv, GammaByte, 4, "4"), None);
+        assert_eq!(channel_edit(GammaByte, hsv, 4, "4"), None);
     }
 
     #[test]
-    fn screen_popup_edits_only_the_selected_straight_channel_even_at_zero_alpha() {
-        let seed = [252, 72, 24, 128];
-        let hsv = Hsva::from(from_channels(HsvaGamma::default(), seed));
-        assert_eq!(channel_text(GammaByte, hsv), ["252", "72", "24", "128"]);
-        assert_eq!(screen_channel_edit(seed, hsv, GammaByte, 1, "300"), Some([252, 255, 24, 128]));
-        assert_eq!(screen_channel_edit(seed, hsv, Linear, 2, "0.5"), Some([252, 72, 188, 128]));
-        let clear = screen_channel_edit(seed, hsv, Linear, 3, "-1").unwrap();
-        assert_eq!(clear, [252, 72, 24, 0]);
-        let transparent = Hsva::from(from_channels(hsv.into(), clear));
-        assert_eq!(channel_text(GammaByte, transparent), ["252", "72", "24", "0"]);
-        assert_eq!(screen_channel_edit(clear, transparent, Linear, 3, "0.5"), Some(seed));
+    fn screen_reopens_historical_arrays_without_feeding_projection_back_as_a_write() {
+        let colors = PopupColors::default();
+        for (bytes, visible) in [
+            ([252, 72, 24, 128], [251, 72, 24, 128]),
+            ([64, 18, 6, 129], [63, 18, 6, 129]),
+            ([252, 72, 24, 0], [0; 4]),
+        ] {
+            let projected = colors.project(bytes);
+            assert_eq!(projected.to_srgba_unmultiplied(), visible);
+            for space in [GammaByte, Linear] {
+                for (index, text) in channel_text(space, projected).iter().enumerate() {
+                    assert!(channel_edit(space, projected, index, text).is_none());
+                }
+            }
+            assert_eq!(colors.project(bytes), projected);
+        }
     }
 
     #[test]
-    fn translucent_srgba_round_trips_without_channel_premultiplication() {
-        let color = [40, 80, 120, 128];
-        let mut hsv = from_channels(HsvaGamma::default(), color);
-        assert_eq!(Hsva::from(hsv).to_srgb(), [40, 80, 120]);
+    fn screen_each_real_alpha_edit_reconstructs_from_the_previous_output() {
+        let mut colors = PopupColors::default();
+        let seed = [252, 72, 24, 255];
+        let one_edit = channel_edit(GammaByte, colors.project(seed), 3, "128").unwrap();
+        assert_eq!(colors.select(one_edit).to_array(), [126, 36, 12, 128]);
+
+        // Stock applies each valid intermediate keystroke. The faint first
+        // selection projects to black when its bytes are read back.
+        let mut bytes = seed;
+        for text in ["1", "12", "128"] {
+            let next = channel_edit(GammaByte, colors.project(bytes), 3, text).unwrap();
+            bytes = colors.select(next).to_array();
+        }
+        assert_eq!(bytes, [0, 0, 0, 128]);
+        assert_eq!(colors.project(bytes).to_srgba_unmultiplied(), bytes);
+    }
+
+    #[test]
+    fn alpha_slider_preserves_cached_rgb_at_zero_and_clamps() {
+        let mut colors = PopupColors::default();
+        let mut hsv = HsvaGamma::from(colors.project([40, 80, 120, 255]));
         assert!((hsv.v - 120. / 255.).abs() < 0.001);
         assert!((hsv.s - 0.887).abs() < 0.002);
-        let clear = edit(&mut hsv, color, Control::Alpha, -0.1, 0.);
-        assert_eq!(clear, [40, 80, 120, 0]);
-        assert_eq!(edit(&mut hsv, clear, Control::Alpha, 0.5, 0.), color);
-        assert_eq!(
-            edit(&mut hsv, color, Control::Alpha, 1.1, 0.),
-            [40, 80, 120, 255]
-        );
+        edit(&mut hsv, Control::Alpha, -0.1, 0.);
+        let clear = colors.select(hsv.into()).to_array();
+        assert_eq!(clear, [0; 4]);
+        hsv = colors.project(clear).into();
+        assert_eq!(Hsva::from(hsv).to_srgba_unmultiplied(), [40, 80, 120, 0]);
+        edit(&mut hsv, Control::Alpha, 0.5, 0.);
+        assert_eq!(colors.select(hsv.into()).to_array(), [20, 40, 60, 128]);
+        edit(&mut hsv, Control::Alpha, 1.1, 0.);
+        assert_eq!(colors.select(hsv.into()).to_array(), [40, 80, 120, 255]);
     }
 
     #[test]
-    fn hue_survives_gray_black_and_channel_sync() {
-        let gray = [100, 100, 100, 87];
-        let mut hsv = from_channels(HsvaGamma::default(), gray);
-        assert_eq!(edit(&mut hsv, gray, Control::Hue, 2. / 3., 0.), gray);
-        hsv = from_channels(hsv, gray);
-        let black = edit(&mut hsv, gray, Control::Plane, 1.5, 1.5);
-        assert_eq!(black, [0, 0, 0, 87]);
-        hsv = from_channels(hsv, black);
+    fn hue_survives_gray_and_black_only_for_matching_cache_keys() {
+        let mut colors = PopupColors::default();
+        let gray = [100, 100, 100, 255];
+        let mut hsv = HsvaGamma::from(colors.project(gray));
+        edit(&mut hsv, Control::Hue, 2. / 3., 0.);
+        assert_eq!(colors.select(hsv.into()).to_array(), gray);
+        hsv = colors.project(gray).into();
+        edit(&mut hsv, Control::Plane, 1.5, 1.5);
+        let black = colors.select(hsv.into()).to_array();
+        assert_eq!(black, [0, 0, 0, 255]);
+        hsv = colors.project(black).into();
         assert_eq!(hsv.s, 1.);
-        assert_eq!(
-            edit(&mut hsv, black, Control::Plane, 1., -0.5),
-            [0, 0, 255, 87]
-        );
-        assert_eq!(
-            edit(&mut hsv, black, Control::Hue, 1.5, 0.),
-            [255, 0, 0, 87]
-        );
-        assert_eq!(
-            edit(&mut hsv, black, Control::Plane, -0.5, 0.),
-            [255, 255, 255, 87]
-        );
+        edit(&mut hsv, Control::Plane, 1., -0.5);
+        assert_eq!(Hsva::from(hsv).to_srgb(), [0, 0, 255]);
+        edit(&mut hsv, Control::Hue, 1.5, 0.);
+        assert_eq!(Hsva::from(hsv).to_srgb(), [255, 0, 0]);
+        edit(&mut hsv, Control::Plane, -0.5, 0.);
+        assert_eq!(Hsva::from(hsv).to_srgb(), [255, 255, 255]);
     }
 }

@@ -25,12 +25,44 @@ pub(in crate::gpui_frontend) fn channel_text(space: NumericColorSpace, hsv: Hsva
     }
 }
 
-pub(in crate::gpui_frontend) fn parsed_change(
+pub(in crate::gpui_frontend) fn channel_edit(
     space: NumericColorSpace,
     hsv: Hsva,
     index: usize,
     text: &str,
-) -> Option<f32> {
+) -> Option<Hsva> {
+    let value = parsed_change(space, hsv, index, text)?;
+    match space {
+        GammaByte => {
+            let mut channels = hsv.to_srgba_unmultiplied();
+            channels[index] = value as u8;
+            if hsv.a < 0. {
+                let [r, g, b, _] = channels;
+                Some(Hsva {
+                    a: hsv.a,
+                    ..Hsva::from_additive_srgb([r, g, b])
+                })
+            } else {
+                Some(Hsva::from_srgba_unmultiplied(channels))
+            }
+        }
+        Linear => {
+            let mut channels = hsv.to_rgba_unmultiplied();
+            channels[index] = value;
+            let [r, g, b, a] = channels;
+            if hsv.a < 0. {
+                Some(Hsva {
+                    a: hsv.a,
+                    ..Hsva::from_rgb([r, g, b])
+                })
+            } else {
+                Some(Hsva::from_rgba_unmultiplied(r, g, b, a))
+            }
+        }
+    }
+}
+
+fn parsed_change(space: NumericColorSpace, hsv: Hsva, index: usize, text: &str) -> Option<f32> {
     if index >= 4 || (index == 3 && hsv.a < 0.) {
         return None;
     }

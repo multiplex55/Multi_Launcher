@@ -235,7 +235,9 @@ impl CopyHost for ColorPickerSettings {
         let hsv = Hsva::from(self.picker.hsv);
         if hsv.a < 0.
             || self.current_channels(cx) != self.draft
-            || self.draft != Some(hsv.to_srgba_unmultiplied())
+            || self
+                .draft
+                .is_none_or(|bytes| self.picker.hsv != HsvaGamma::from(self.colors.project(bytes)))
             || checked_native_window(window).ok().flatten() != Some(native)
             || current_foreground_identity() != Some(native.identity)
             || !state.settings_operation_visible_current(&receipt, section, &mount, attempt, id, cx)
@@ -263,8 +265,8 @@ impl CopyHost for ColorPickerSettings {
 
 #[cfg(test)]
 pub(in crate::gpui_frontend) mod tests {
-    use super::super::from_channels;
-    use super::{Hsva, HsvaGamma, copy_values};
+    use super::super::projection::PopupColors;
+    use super::{Hsva, copy_values};
     use eframe::egui::style::NumericColorSpace::{GammaByte, Linear};
     use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
     use std::sync::Mutex;
@@ -310,10 +312,15 @@ pub(in crate::gpui_frontend) mod tests {
     }
 
     #[test]
-    fn screen_copy_formats_all_four_straight_channels_even_when_transparent() {
+    fn screen_copy_formats_projected_channels_including_cached_transparent_rgb() {
         let clipboard = ColorClipboard::default();
-        for color in [[255, 72, 0, 255], [252, 72, 24, 128], [252, 72, 24, 0]] {
-            let hsv = Hsva::from(from_channels(HsvaGamma::default(), color));
+        let mut colors = PopupColors::default();
+        let clear = colors.select(Hsva {
+            a: 0.,
+            ..Hsva::from_srgb([252, 72, 24])
+        });
+        for color in [[255, 72, 0, 255], [252, 72, 24, 128], clear.to_array()] {
+            let hsv = colors.project(color);
             for space in [GammaByte, Linear] {
                 copy_values(&clipboard, space, hsv, &|| true).unwrap();
             }
@@ -323,8 +330,8 @@ pub(in crate::gpui_frontend) mod tests {
             [
                 "255, 72, 0, 255",
                 "1.000, 0.065, 0.000, 1.000",
-                "252, 72, 24, 128",
-                "0.973, 0.065, 0.009, 0.502",
+                "251, 72, 24, 128",
+                "0.965, 0.064, 0.009, 0.502",
                 "252, 72, 24, 0",
                 "0.973, 0.065, 0.009, 0.000",
             ]
@@ -334,7 +341,7 @@ pub(in crate::gpui_frontend) mod tests {
     #[test]
     fn screen_copy_refuses_retired_authority_before_and_after_acquisition() {
         let clipboard = ColorClipboard::default();
-        let hsv = Hsva::from(from_channels(HsvaGamma::default(), [252, 72, 24, 0]));
+        let hsv = PopupColors::default().project([252, 72, 24, 0]);
         use crate::gpui_frontend::{
             EntityId, ForegroundIdentity, NativeWindow, WindowId, settings_editor, utility_mount,
         };

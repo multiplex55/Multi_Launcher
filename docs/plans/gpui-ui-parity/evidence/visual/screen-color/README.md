@@ -16,7 +16,7 @@ The Kit popup uses Palette and HSLA tabs with a hex field. Stock uses a saturati
 
 ## Paired normal Settings popup
 
-Artifact SHA-256 `39110FAC5049B807C79892373E7CB58AE3E7484890670B53162BAD3F7C1B55B6` was used for both explicit frontends. Starting from [40, 80, 120, 255], matched hue and saturation/value positions produced exactly [133, 164, 94, 255]. GPUI midpoint alpha left RGB intact and saved [133, 164, 94, 127]. Stock uses premultiplied channel reporting and produced different translucent RGB. Both Settings hosts retained the current color, and Cancel preserved the prior saved configuration while Search kept the latest live preview. The additional stock modes, Copy and translucent byte behavior remain open.
+Artifact SHA-256 `39110FAC5049B807C79892373E7CB58AE3E7484890670B53162BAD3F7C1B55B6` was used for both explicit frontends. Starting from [40, 80, 120, 255], matched hue and saturation/value positions produced exactly [133, 164, 94, 255]. GPUI midpoint alpha left RGB intact and saved [133, 164, 94, 127]. Stock uses premultiplied channel reporting and produced different translucent RGB. Both Settings hosts retained the current color, and Cancel preserved the prior saved configuration while Search kept the latest live preview. Later checks cover [Copy](#p014-color-picker-popup-copy) and [a single translucent Alpha edit](#p014-color-picker-normal-popup-alpha). Exact pointer scrubbing remains open.
 
 - Stock [Initial popup](egui/p115-pop-egui-initial.jpg) · [Matched opaque edit](egui/p115-pop-egui-opaque-edit.jpg) · [Native Settings](egui/p115-pop-egui-native.jpg) · [Opacity](egui/p115-pop-egui-alpha.jpg) · [Live Search after Cancel](egui/p115-pop-egui-live-after-cancel.jpg)
 - GPUI [Initial popup](gpui/p115-pop-gpui-initial.jpg) · [Matched opaque edit](gpui/p115-pop-gpui-opaque-edit.jpg) · [Native Settings](gpui/p115-pop-gpui-native.jpg) · [Opacity](gpui/p115-pop-gpui-alpha.jpg) · [Live Search after Cancel](gpui/p115-pop-gpui-live-after-cancel.jpg)
@@ -31,7 +31,7 @@ The [paired receipt](../../../VALIDATION_LOG.md#p014-color-picker-popup-channels
 | Attached Trail color | [Stock](egui/p014-settings-channels-shared-attached.jpg) | [GPUI](gpui/p014-settings-channels-shared-attached.jpg) |
 | Native Trail color after Pop Out | [Stock](egui/p014-settings-channels-shared-native.jpg) | [GPUI](gpui/p014-settings-channels-shared-native.jpg) |
 
-Both frontends carried Linear format from Screen to the attached and native Trail popups. The opaque Screen edits persisted `[255, 72, 0, 255]` in both profiles. GPUI also verified Discard after a subsequent edit. Screen Additive blending and translucent color differences remain open.
+Both frontends carried Linear format from Screen to the attached and native Trail popups. The opaque Screen edits persisted `[255, 72, 0, 255]` in both profiles. GPUI also verified Discard after a subsequent edit.
 
 ## P014 Color Picker popup Copy
 
@@ -43,3 +43,15 @@ Both frontends displayed Copy between U8 and Red. In GPUI, Shift+Tab from Red fo
 | Native, 642 × 392 | [Copy glyph](egui/p014-settings-channels-copy-native.jpg) | [Copy focus](gpui/p014-settings-channels-copy-native.jpg) |
 
 The live clipboard was untouched. Compact layout, stock focus order and live publication remain open.
+
+## P014 Color Picker Normal popup alpha
+
+The [validation receipt](../../../VALIDATION_LOG.md#p014-color-picker-normal-popup-alpha) records the matched profiles, launcher and focused tests. Replacing just the first digit of U8 Alpha changed 255 to 155. GPUI retained the four draft bytes across Pop Out.
+
+| Stage | Stock egui | GPUI |
+| --- | --- | --- |
+| Alpha edit | [Popup](egui/p014-settings-alpha-popup.jpg) | [Popup and outer fields](gpui/p014-settings-alpha-popup.jpg) |
+| Live Search before Save | [#992c0f](egui/p014-settings-alpha-live.jpg) | [#992c0f](gpui/p014-settings-alpha-live.jpg) |
+| Refreshed Search after Save | [#5d1b09](egui/p014-settings-alpha-reloaded.jpg) | [#5d1b09](gpui/p014-settings-alpha-reloaded.jpg) |
+
+Stock used native main Settings Save and GPUI used scoped Save. Both files retained `[153, 44, 15, 155]`. Reapplying those bytes as unmultiplied RGBA produced RGB `[93, 27, 9]` in the provider. Exact pointer scrubbing and shared cache behavior remain open.
