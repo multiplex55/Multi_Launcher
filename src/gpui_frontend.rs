@@ -18184,19 +18184,7 @@ impl Render for RootWindow {
         let search_width = launcher_search_width(
             window.viewport_size().width.as_f32(), metrics.window_padding, scale,
         );
-        let completion_preview = self
-            .search_completion
-            .suggestions
-            .iter()
-            .enumerate()
-            .map(|(index, suggestion)| {
-                if index == self.search_completion.next_index {
-                    format!("› {suggestion}")
-                } else {
-                    suggestion.clone()
-                }
-            })
-            .collect::<Vec<_>>();
+        let completion_preview = self.search_completion.suggestions.clone();
         let result_layout = self.launcher_results.layout;
         let result_generation = self.launcher_results.generation;
         let (dashboard_body, dashboard_jump) = self.render_dashboard(search_width, metrics.item_spacing_x, window, cx);
@@ -18593,11 +18581,22 @@ impl Render for RootWindow {
             palette,
             metrics,
         );
+        let search_focused = self.query.focus_handle(cx).is_focused(window);
         let search_field = div()
                 .id("launcher-search-input")
                 .relative()
                 .w_full()
+                .h(px(metrics.row_min_height))
                 .min_w(px(0.0))
+                .rounded(px(metrics.corner_radius))
+                .border(px(metrics.stroke_width))
+                .border_color(appearance::to_hsla(launcher_header::search_frame_border(palette, search_focused, false)))
+                .when(!search_focused && !self.restart_admission.is_fenced(), |field| {
+                    field.hover(move |style| style.border_color(appearance::to_hsla(
+                        launcher_header::search_frame_border(palette, false, true),
+                    )))
+                })
+                .bg(appearance::to_hsla(palette.window_surface))
                 .key_context("LauncherSearch")
                 .capture_action(cx.listener(|root, _: &OpenActionSheet, window, cx| {
                     root.open_action_sheet(window, cx);
@@ -18659,8 +18658,14 @@ impl Render for RootWindow {
                 }))
                 .child(
                     Input::new(&self.query)
-                        .w_full()
+                        .appearance(false)
+                        .focus_bordered(false)
+                        .size_full()
                         .min_w(px(0.0))
+                        .px(px((metrics.button_padding_x - metrics.stroke_width).max(0.0)))
+                        .py(px(0.0))
+                        .text_size(px(metrics.body_text_size))
+                        .line_height(px(metrics.line_height))
                         .aria_label("Search")
                         .readonly(self.restart_admission.is_fenced()),
                 )
@@ -18848,11 +18853,12 @@ impl Render for RootWindow {
             .child(root_menu_bar)
             .child(div().flex().flex_col().items_start().self_center()
                 .gap_y(px(metrics.item_spacing_y))
-                .w(px(search_width)).max_w_full().px(px(metrics.panel_padding))
-                .pt(px(metrics.window_padding))
+                .w(px(search_width)).max_w_full()
+                .pt(px(metrics.window_padding + metrics.item_spacing_y))
                 .children(launcher_header::identity(self.search_catalog.branding, metrics))
-                .child(div().flex().items_center().gap_2().w_full()
-                    .child(gpui_kit::component::Icon::new(gpui_kit::component::IconName::Search))
+                .child(div().flex().items_center().gap_x(px(metrics.item_spacing_x + 2.0 * metrics.stroke_width)).w_full()
+                    .child(gpui_kit::component::Icon::new(gpui_kit::component::IconName::Search)
+                        .size(px(metrics.line_height.min(metrics.row_min_height))))
                     .child(div().flex_1().min_w(px(0.0)).child(search_field)))
                 .children(self.structured_pins.error.clone().map(|status| Label::new(status)))
                 .children(self.gesture_status.clone().map(|status| Label::new(status).id("mouse-gesture-status")))
@@ -18927,15 +18933,18 @@ impl Render for RootWindow {
                         .flex_col()
                         .gap_y(px(metrics.item_spacing_y))
                         .w_full()
+                        .when(!dashboard_body_active, |strip| {
+                            strip.w(px(search_width)).ml(px(-metrics.panel_padding))
+                        })
                         .min_w(px(0.0))
                         .overflow_hidden()
-                        .opacity(0.7)
                         .children(completion_preview.into_iter().enumerate().map(|(index, preview)| {
                             Label::new(preview)
                                 .id(format!("launcher-search-completion-{index}"))
                                 .w_full()
                                 .min_w(px(0.0))
                                 .overflow_hidden()
+                                .text_color(appearance::to_hsla(launcher_header::metadata_text(palette)))
                                 .text_size(px(metrics.small_text_size))
                                 .line_height(px(metrics.small_text_size * 1.2))
                         }))
@@ -22358,7 +22367,7 @@ pub(crate) fn run_foundation_window(
                     .borrow_mut()
                     .push(appearance_subscription);
             }
-            let query = cx.new(|cx| InputState::new(window, cx).placeholder("Type a query"));
+            let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
             query.focus_handle(cx).focus(window, cx);
             let pinboard_for_root =
                 cx.new(|_| multi_launcher::pinboard::Pinboard::default());
@@ -22989,14 +22998,13 @@ pub(crate) fn run_foundation_window(
                                 })
                                 .detach();
                             }
+                            InputEvent::Focus => cx.notify(),
                             InputEvent::Blur => {
                                 root.fresh_search_enter = None;
-                                if root.retire_search_jump_mode() {
-                                    cx.notify();
-                                }
+                                root.retire_search_jump_mode();
                                 root.revoke_search_completion_focus();
+                                cx.notify();
                             }
-                            _ => {}
                         }
                     },
                 )
