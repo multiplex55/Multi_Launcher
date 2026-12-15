@@ -109,6 +109,23 @@ struct Target {
     transition: u64,
     document_revision: u64,
 }
+// Dependency jumps select the entire physical line, unlike result-row jumps
+// which only place a caret. Keep the session's UTF-8 bounds and exclude EOL.
+fn dependency_selection(
+    session: &CalculationPadSession,
+    basis: EvaluationBasis,
+    line: LineId,
+) -> Option<std::ops::Range<usize>> {
+    if session.evaluation_basis() != Some(basis) {
+        return None;
+    }
+    Some(
+        session
+            .resolve_dependency_line(basis.document, basis.incarnation, line)?
+            .source_range,
+    )
+}
+
 impl Target {
     fn current(&self, pad: &CalculationPadView, line: LineId, cx: &App) -> bool {
         let editor = pad.editor.read(cx);
@@ -137,11 +154,10 @@ impl Target {
                 editor.value().as_str(),
                 editor.has_active_composition(),
             )
-            && pad.session.as_ref().is_some_and(|session| {
-                session
-                    .resolve_dependency_line(self.basis.document, self.basis.incarnation, line)
-                    .is_some()
-            })
+            && pad
+                .session
+                .as_ref()
+                .is_some_and(|session| dependency_selection(session, self.basis, line).is_some())
     }
 }
 
@@ -250,18 +266,18 @@ impl CalculationPadView {
             return false;
         }
         let basis = jump.target.basis;
-        let Some(location) = self.session.as_ref().and_then(|session| {
-            session.resolve_dependency_line(basis.document, basis.incarnation, jump.line)
-        }) else {
+        let Some(selection) = self
+            .session
+            .as_ref()
+            .and_then(|session| dependency_selection(session, basis, jump.line))
+        else {
             return false;
         };
-        let offset = location.source_range.start;
         self.attached_collapsed = false;
-        self.set_source_selection(offset..offset, cx);
+        self.set_source_selection(selection.clone(), cx);
         self.editor.focus_handle(cx).focus(window, cx);
-        self.editor.update(cx, |editor, cx| {
-            editor.reveal_range_centered(location.source_range, cx)
-        });
+        self.editor
+            .update(cx, |editor, cx| editor.reveal_range_centered(selection, cx));
         self.reveal_floating_source();
         cx.notify();
         true
@@ -1534,7 +1550,8 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        CalculationPadSession, EvaluationStatus, Runtime, Selection, describe_row, row_label,
+        CalculationPadSession, EvaluationStatus, Runtime, Selection, dependency_selection,
+        describe_row, row_label,
     };
     use multi_launcher::calculation_pad::{CalculationPolicy, DocumentOptions};
     use multi_launcher::platform::app_data::AppDataRoot;
@@ -1557,14 +1574,11 @@ mod tests {
         assert_eq!(row_label(row), "r3 · β");
         assert_eq!(describe_row(row), "Scalar: 3");
         assert!(runtime.current(graph.basis, selected.line));
-        assert_eq!(
-            session
-                .resolve_dependency_line(graph.document_id, graph.incarnation, selected.line)
-                .unwrap()
-                .source_range
-                .start,
-            position
-        );
+        let selection = dependency_selection(&session, graph.basis, selected.line).unwrap();
+        assert_eq!(selection.start, position);
+        assert_eq!(&source[selection], "β = α + 1");
+        let last = dependency_selection(&session, graph.basis, graph.rows[3].id).unwrap();
+        assert_eq!(&source[last], "β * 3");
         assert_eq!(
             graph.upstream(selected.line).unwrap(),
             vec![graph.rows[1].id]
@@ -1583,6 +1597,7 @@ mod tests {
         );
         session.evaluation().unwrap();
         let updated = Runtime::read(&mut session);
+        assert!(dependency_selection(&session, graph.basis, graph.rows[1].id).is_none());
         assert!(!updated.current(graph.basis, graph.rows[1].id));
         assert_eq!(selected.retain(&updated), None);
     }
