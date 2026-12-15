@@ -48,6 +48,43 @@ impl ScopedJump {
         self.wrap_inner(element, name, label, kind, order, draft, false, app)
     }
 
+    pub fn wrap_button_above(
+        &self,
+        button: impl IntoElement,
+        name: &'static str,
+        label: &'static str,
+        order: u64,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        app: &App,
+    ) -> AnyElement {
+        let Some(draft) = draft else { return button.into_any_element() };
+        let theme = appearance::current(app);
+        let badge_space = jump_mode::jump_badge_height(theme.metrics) + 2.;
+        let target = self.id(name);
+        let badge = jump_hint_badge(
+            self.controller.hint_for(&target), &target, self.generation, self.frame.clone(),
+            theme.palette, theme.metrics,
+        );
+        // Measure a strip above the button for its hint. The matching
+        // negative margin keeps the real button and its hitbox in place.
+        let row = div()
+            .id(format!("{}-jump-{name}", self.kind))
+            .relative().mt(px(-badge_space)).pt(px(badge_space))
+            .child(button).children(badge);
+        JumpGeometryElement::observe(
+            row,
+            TargetMetadata::new(target, label, TargetKind::Button, order),
+            move |target, _, _| {
+                // The hint strip alone must never expose a clipped action.
+                if let Some(target) = target
+                    && jump_mode::bounds_are_contained_by(&target.bounds, &target.visible_bounds)
+                {
+                    draft.borrow_mut().targets.push(target);
+                }
+            },
+        ).into_any_element()
+    }
+
     pub fn wrap_filling<E: IntoElement>(
         &self,
         element: E,
@@ -160,11 +197,12 @@ pub(super) fn dispatch(
         || context_stack_has_primary(contexts, "AlertDialog");
     let popup = context_stack_has_primary(contexts, "PopupMenu");
     let note_close = context_stack_has_primary(contexts, "NoteCloseDecision");
+    let note_pane = context_stack_has_primary(contexts, "NoteEditorPane");
     let json = context_stack_has_primary(contexts, "JsonUtilityWindow");
     let xml = context_stack_has_primary(contexts, "XmlUtilityWindow");
     let regex = context_stack_has_primary(contexts, "RegexUtilityWindow");
     let image = context_stack_has_primary(contexts, "NoteImageViewer");
-    if !dialog && !popup && !note_close && !json && !xml && !regex && !image {
+    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !image {
         return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
             .unwrap_or(false);
     }
@@ -192,7 +230,7 @@ pub(super) fn dispatch(
             note = root.note_editors.focused_image_menu(window, cx);
             return false;
         }
-        if note_close {
+        if note_close || note_pane {
             note = root.note_editors.focused_editor(window, cx);
             return false;
         }
@@ -249,8 +287,10 @@ pub(super) fn dispatch(
         editor.update(app, |view, cx| {
             if popup {
                 view.handle_image_menu_jump(receipt, window, cx)
-            } else {
+            } else if note_close {
                 view.handle_close_decision_jump(receipt, window, cx)
+            } else {
+                view.handle_backlink_jump(receipt, window, cx)
             }
         })
     })

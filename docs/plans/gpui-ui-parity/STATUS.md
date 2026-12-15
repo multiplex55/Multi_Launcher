@@ -25,7 +25,7 @@ The Note checkpoint changes [stock save ownership](../../../src/gui/note_panel.r
 
 MUX resumed from GitLab SHA `47b94ab5d064744727787aa8765f07b74336a4f0` on the existing `feat/gpui-ui-parity-gitlab` checkout, which tracks `origin/feat/gpui-ui-parity`. The link-form checkpoint matched first-open attached placement and field dimensions, and corrected native GPUI Escape dismissal. Paired replay confirmed Unicode prefill, empty and synthetic URL insertion, and one Undo. Link New kept a byte-identical target after Undo in both frontends. [Paired evidence](evidence/visual/note-editor/README.md#mux-paired-attached-link-forms)
 
-Checkpoints `7df84c357`, `a8a28656c` and `bc1c5d9bc` remain local. For each checkpoint, the GitLab HTTPS push and readback required credentials. GitLab SSH readback still showed the handoff SHA. GitHub is absent from the configured push destinations and its independent readback required authentication.
+Checkpoints `7df84c357`, `a8a28656c`, `bc1c5d9bc` and `5a9288816` remain local. For each checkpoint, the GitLab HTTPS push and readback required credentials. GitLab SSH readback still showed the handoff SHA. GitHub is absent from the configured push destinations and its independent readback required authentication.
 
 The image-width checkpoint restored Width and Reset Jump targets, repaired the guarded Reset action, and verified native Reset, one Undo and Dock on MUX. Quick Notes GPUI keyboard dismissal and focus through Pop Out and Dock also passed. [Image and Quick Notes replay](VALIDATION_LOG.md#mux-g12-image-menu-and-quick-notes-baseline)
 
@@ -33,7 +33,11 @@ The compact native Note-parent link forms and Quick Notes draft menu dismissal n
 
 Dirty-close Jump now matches the stock A/B/C focus-only order and two-stage Escape. The attached prompt centers in the launcher and the native prompt centers in its Note. [Paired Jump replay](VALIDATION_LOG.md#mux-g12-dirty-close-jump-reference)
 
-Continue G12/P0.09 with **Details, Links, Aliases and Backlinks**. Compare live Show/Hide Details sizing on an already-open two-alias Note. Check compact alias field usability, checked alias edits and cold readback, exact valid and missing link behavior, and Backlinks tab/scroll retention across Dock. Use two synthetic Notes with reciprocal links, a mention and a linked Todo. Consolidate the family evidence and carry forward unverified recovery, paired native Discard and fine visual criteria. [Note Editor criteria](gui/note-editor.md)
+The grouped Details replay verified live Show Details, valid/ambiguous/missing links, matching Related Notes/Mentions/Todo projections, compact alias input via Details scroll, byte-identical Unicode rename and add, cold GPUI alias lookup, and Mentions selection through Dock. Stock and GPUI retain their larger frame after content grows. The measured Mentions height variance remains open. [MUX Details replay](VALIDATION_LOG.md#mux-g12-details-links-aliases-and-backlinks)
+
+Backlinks now has scoped focus-only hints for visible tabs and enabled pager controls. The 13-row replay verified attached Next, compact native Prev and page retention through Pop Out. [Details and Backlinks replay](VALIDATION_LOG.md#mux-g12-details-links-aliases-and-backlinks)
+
+Continue G12/P0.09 with **Backlinks row Jump targets**, then the remaining visible Details links and alias controls. Match the stock row title and Open controls for each visible checked Note or Todo occurrence. Use the existing Backlinks scope and row receipts, and require current page, projection, mount and host on activation. Replay Related Notes and Linked Todos with synthetic destinations. Keep measured Details height, remaining recovery and native cancellation criteria open until the consolidated family replay. [Note Editor criteria](gui/note-editor.md)
 
 ## Local setup on MUX
 

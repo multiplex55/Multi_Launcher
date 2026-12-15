@@ -1751,7 +1751,8 @@ impl NoteEditor {
         else if let Some(index) = self.outline.focused_input(window, cx) { Some(EditorFocus::OutlineInput(index)) }
         else if self.outline.owns_focus(window, cx) { Some(EditorFocus::OutlinePane) }
         else if let Some(index) = self.aliases.focused_input(window, cx) { Some(EditorFocus::AliasInput(index)) }
-        else if self.details_focus.is_focused(window) && self.details_pane_is_visible() { Some(EditorFocus::DetailsPane) }
+        else if (self.details_focus.is_focused(window) || self.backlinks.control_focused(window))
+            && self.details_pane_is_visible() { Some(EditorFocus::DetailsPane) }
         else if self.preview.read(cx).focus_handle().is_focused(window) { Some(EditorFocus::Preview) }
         else if self.resize_focus.is_focused(window) { Some(EditorFocus::Resize) }
         else if self.focus.is_focused(window) || self.attached_title_has_focus(window, cx)
@@ -4666,8 +4667,6 @@ impl NoteEditor {
             });
         };
         let mut buttons = div().flex().flex_wrap().gap(px(6.));
-        let theme = appearance::current(cx);
-        let badge_space = jump_mode::jump_badge_height(theme.metrics) + 2.;
         for choice in CloseChoice::ALL {
             let index = choice as usize;
             let (name, label, id) = choice.metadata();
@@ -4684,32 +4683,8 @@ impl NoteEditor {
                     .on_click(move |_, window, app| choose(choice, window, app)),
                 color,
             );
-            let Some(draft) = draft.clone() else {
-                buttons = buttons.child(button);
-                continue;
-            };
-            let target = jump.id(name);
-            let badge = jump_hint_badge(
-                jump.controller.hint_for(&target), &target, generation, jump.frame.clone(),
-                theme.palette, theme.metrics,
-            );
-            // Measure a strip above the button for its hint. The matching
-            // negative margin keeps the real button and its hitbox in place.
-            let row = div()
-                .id(format!("{CLOSE_JUMP_SURFACE}-jump-{name}"))
-                .relative().mt(px(-badge_space)).pt(px(badge_space))
-                .child(button).children(badge);
-            buttons = buttons.child(JumpGeometryElement::observe(
-                row,
-                TargetMetadata::new(target, label, TargetKind::Button, index as u64),
-                move |target, _, _| {
-                    // The hint strip alone must never expose a clipped action.
-                    if let Some(target) = target
-                        && jump_mode::bounds_are_contained_by(&target.bounds, &target.visible_bounds)
-                    {
-                        draft.borrow_mut().targets.push(target);
-                    }
-                },
+            buttons = buttons.child(jump.wrap_button_above(
+                button, name, label, index as u64, draft.clone(), cx,
             ));
         }
         let body = div()
@@ -4896,6 +4871,7 @@ impl Render for NoteEditor {
                 }),
             );
         panel = self.render_header(panel, floating_suffix, window, cx);
+        self.sync_backlink_jump(window, cx);
         panel = panel.children(self.render_details(window, cx));
         let mut content = div()
             .flex()

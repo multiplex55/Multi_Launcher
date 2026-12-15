@@ -10,6 +10,7 @@ use multi_launcher::{
 use std::time::Instant;
 
 const PAGE_SIZE: usize = 12;
+const JUMP_SURFACE: &str = "note-backlinks";
 const EDIT_DEBOUNCE: Duration = Duration::from_millis(250);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -77,6 +78,72 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Control {
+    Tab(Tab),
+    Prev,
+    Next,
+}
+
+impl Control {
+    const ALL: [Self; 5] = [
+        Self::Tab(Tab::LinkedTodos),
+        Self::Tab(Tab::RelatedNotes),
+        Self::Tab(Tab::Mentions),
+        Self::Prev,
+        Self::Next,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Tab(tab) => tab as usize,
+            Self::Prev => 3,
+            Self::Next => 4,
+        }
+    }
+
+    fn metadata(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Tab(tab) => {
+                let (_, id, label) = Tab::ALL[tab as usize];
+                (id, label)
+            }
+            Self::Prev => ("prev", "Previous backlinks page"),
+            Self::Next => ("next", "Next backlinks page"),
+        }
+    }
+
+    fn destination(self, page: usize, last: usize) -> Option<usize> {
+        match self {
+            Self::Tab(_) => None,
+            Self::Prev => page.checked_sub(1),
+            Self::Next => (page < last).then(|| page + 1),
+        }
+    }
+
+    fn from_target(id: &TargetId, generation: u64) -> Option<Self> {
+        Self::ALL.into_iter().find(|control| {
+            *id == scoped_jump::target_id(JUMP_SURFACE, generation, control.metadata().0)
+        })
+    }
+}
+
+struct BacklinkJump {
+    scope: scoped_jump::ScopedJump,
+    details: details::DetailsReceipt,
+    mount: utility_mount::MountReceipt,
+    view_revision: u64,
+}
+
+impl BacklinkJump {
+    fn matches(&self, view: &NoteEditor) -> bool {
+        self.details == view.details_receipt()
+            && self.view_revision == view.backlinks.view_revision
+            && self.mount.matches(&view.mount)
+            && self.mount.is_current()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Basis {
     source_revision: u64,
@@ -138,6 +205,8 @@ pub(super) struct Backlinks {
     request: Option<Request>,
     task: Option<Task<()>>,
     projection: Option<Projection>,
+    controls: Option<[FocusHandle; 5]>,
+    jump: Option<BacklinkJump>,
 }
 
 fn maximum_page(row_count: usize) -> usize {
@@ -145,6 +214,10 @@ fn maximum_page(row_count: usize) -> usize {
 }
 
 impl Backlinks {
+    pub(super) fn control_focused(&self, window: &Window) -> bool {
+        self.controls.as_ref().is_some_and(|controls| controls.iter().any(|handle| handle.is_focused(window)))
+    }
+
     fn rows(&self) -> &[BacklinkRow] {
         self.projection
             .as_ref()
@@ -167,12 +240,14 @@ impl Backlinks {
     }
 
     fn select(&mut self, tab: Tab) {
+        self.jump = None;
         self.tab = tab;
         self.page = 0;
         self.view_revision = self.view_revision.wrapping_add(1);
     }
 
     fn set_page(&mut self, page: usize) {
+        self.jump = None;
         self.page = page.min(maximum_page(self.rows().len()));
         self.view_revision = self.view_revision.wrapping_add(1);
     }
@@ -183,6 +258,7 @@ impl Backlinks {
     }
 
     pub(super) fn clear(&mut self) {
+        self.controls = None;
         self.request = None;
         self.task = None;
         self.projection = None;
@@ -540,6 +616,80 @@ impl NoteEditor {
         self.details.is_visible() && self.settings.backlinks_enabled
     }
 
+    fn backlink_jump_available(&self, window: &Window, cx: &App) -> bool {
+        self.open && self.backlinks_visible() && !self.attached_collapsed
+            && !self.pending && !self.transition_pending && !self.admission.is_fenced()
+            && self.decision.is_none() && self.markdown_menu.is_none()
+            && self.host.window_id() == window.window_handle().window_id()
+            && window.is_window_active() && !window.has_active_prompt()
+            && self.focus.contains_focused(window, cx)
+    }
+
+    pub(super) fn sync_backlink_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.backlinks_visible() {
+            self.backlinks.jump = None;
+            self.backlinks.controls = None;
+            return;
+        }
+        // A projection or page change replaces the hint map, but the same
+        // focused tab must stay keyboard-operable across that replacement.
+        self.backlinks.controls.get_or_insert_with(|| {
+            std::array::from_fn(|_| cx.focus_handle().tab_stop(true))
+        });
+        if !self.backlink_jump_available(window, cx) || window.has_active_dialog(cx) {
+            self.backlinks.jump = None;
+            return;
+        }
+        if self.backlinks.jump.as_ref().is_some_and(|jump| jump.matches(self)) {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else { return };
+        self.backlinks.jump = Some(BacklinkJump {
+            scope: scoped_jump::ScopedJump::new(JUMP_SURFACE, root.read(cx).search_jump_mode.fresh()),
+            details: self.details_receipt(),
+            mount: self.mount.clone(),
+            view_revision: self.backlinks.view_revision,
+        });
+    }
+
+    pub(in crate::gpui_frontend) fn handle_backlink_jump(
+        &mut self, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(issued) = &self.backlinks.jump else { return false };
+        if !issued.scope.controller.should_process_key_down(receipt)
+            || !issued.matches(self) || !self.backlink_jump_available(window, cx)
+            || !self.details_link_source_current(issued.details, &issued.mount, window, cx)
+            || !scoped_jump::host_matches(
+                self.native, self.host.window_id() == window.window_handle().window_id(),
+                self.presentation == note_editor_host::Presentation::Popout
+                    || (self.visibility.active.load(Ordering::Acquire) && self.visibility.visible.load(Ordering::Acquire)),
+                window.is_window_active(), receipt,
+            )
+        {
+            return false;
+        }
+        let Some(jump) = &mut self.backlinks.jump else { return false };
+        let scope = &mut jump.scope;
+        let frame = scope.frame.borrow();
+        let retired = scope.controller.reconcile_frame(frame.as_ref());
+        if !scope.controller.owns_key(receipt.virtual_key)
+            && frame.as_ref().is_none_or(|frame| frame.targets.is_empty())
+        {
+            if retired { cx.notify(); }
+            return false;
+        }
+        let outcome = scope.controller.process_key_down(receipt, frame.as_ref(), scope.generation);
+        if let Some(id) = outcome.selected_target
+            && frame.as_ref().is_some_and(|frame| frame.has_target(&id))
+            && let Some(control) = Control::from_target(&id, scope.generation)
+            && let Some(handles) = &self.backlinks.controls
+        {
+            handles[control.index()].focus(window, cx);
+        }
+        if retired || outcome.repaint { cx.notify(); }
+        outcome.consumed
+    }
+
     fn available_backlink_targets(&self, cx: &App) -> AvailableTargets {
         let Some(projection) = &self.backlinks.projection else {
             return AvailableTargets::default();
@@ -621,6 +771,36 @@ impl NoteEditor {
         let details = self.details_receipt();
         let mount = self.mount.clone();
         let view_revision = self.backlinks.view_revision;
+        let jump = self.backlinks.jump.as_ref();
+        let draft = jump.and_then(|jump| jump.scope.begin());
+        let publisher = jump.zip(draft.clone()).map(|(jump, draft)| {
+            let generation = jump.scope.generation;
+            jump.scope.publish(draft, cx, move |view, frame, window, cx, changed| {
+                let current = view.backlink_jump_available(window, cx)
+                    && view.backlinks.jump.as_ref().is_some_and(|issued| issued.matches(view));
+                let Some(jump) = &mut view.backlinks.jump else { return };
+                if jump.scope.generation != generation { return; }
+                let controller = &mut jump.scope.controller;
+                let repaint = if !current {
+                    controller.retire()
+                } else {
+                    controller.reconcile_frame(Some(frame))
+                        || (changed && controller.is_active() && frame.matches_active_session)
+                };
+                if repaint { cx.notify(); }
+            })
+        });
+        let wrap = |mut button: Button, control: Control, enabled: bool| {
+            if let Some(handles) = &self.backlinks.controls {
+                button = button.track_focus(&handles[control.index()]);
+            }
+            if enabled && let Some(jump) = jump {
+                let (name, label) = control.metadata();
+                jump.scope.wrap_button_above(button, name, label, control.index() as u64, draft.clone(), cx)
+            } else {
+                button.into_any_element()
+            }
+        };
         let palette = appearance::current(cx).palette;
         let border = appearance::to_hsla(palette.control_border);
         let tab_style = ButtonCustomVariant::new(cx)
@@ -630,7 +810,7 @@ impl NoteEditor {
         let mut tabs = div().flex().flex_wrap().gap_1();
         for (tab, id, label) in Tab::ALL {
             let mount = mount.clone();
-            tabs = tabs.child(
+            tabs = tabs.child(wrap(
                 Button::new(id)
                     .label(label)
                     .custom(tab_style)
@@ -643,7 +823,8 @@ impl NoteEditor {
                             cx.notify();
                         }
                     })),
-            );
+                Control::Tab(tab), true,
+            ));
         }
         let mut section = div()
             .id("note-backlinks")
@@ -661,6 +842,7 @@ impl NoteEditor {
             return Some(
                 section
                     .child(div().text_xs().child("No backlinks in this category."))
+                    .children(publisher)
                     .into_any_element(),
             );
         }
@@ -722,16 +904,13 @@ impl NoteEditor {
         let last = maximum_page(self.backlinks.rows().len());
         if last > 0 {
             let mut controls = div().flex().items_center().gap_1();
-            for (id, label, target) in [
-                ("note-backlinks-prev", "Prev", page.checked_sub(1)),
-                (
-                    "note-backlinks-next",
-                    "Next",
-                    (page < last).then_some(page + 1),
-                ),
+            for (id, label, control) in [
+                ("note-backlinks-prev", "Prev", Control::Prev),
+                ("note-backlinks-next", "Next", Control::Next),
             ] {
+                let target = control.destination(page, last);
                 let mount = mount.clone();
-                controls = controls.child(
+                controls = controls.child(wrap(
                     Button::new(id)
                         .label(label)
                         .small()
@@ -746,8 +925,9 @@ impl NoteEditor {
                                 cx.notify();
                             }
                         })),
-                );
-                if label == "Prev" {
+                    control, target.is_some(),
+                ));
+                if control == Control::Prev {
                     controls = controls.child(div().text_xs().child(format!(
                         "Page {}/{}",
                         page + 1,
@@ -757,7 +937,7 @@ impl NoteEditor {
             }
             section = section.child(controls);
         }
-        Some(section.into_any_element())
+        Some(section.children(publisher).into_any_element())
     }
 }
 
@@ -884,6 +1064,41 @@ mod tests {
         assert!(!unavailable.allows(&todo_target));
         assert!(AvailableTargets::current(true, true).allows(&todo_target));
         assert!(!AvailableTargets::current(false, true).allows(&todo_target));
+    }
+
+    #[test]
+    fn note_backlinks_jump_orders_visible_controls_and_excludes_disabled_paging() {
+        use super::{Control, JUMP_SURFACE, TargetKind, TargetMetadata, scoped_jump};
+        use multi_launcher::launcher::jump_mode::HintMap;
+
+        let generation = 41;
+        for (page, last, paging) in [
+            (0, 0, vec![]),
+            (0, 2, vec![Control::Next]),
+            (1, 2, vec![Control::Prev, Control::Next]),
+            (2, 2, vec![Control::Prev]),
+        ] {
+            let map = HintMap::assign(Control::ALL.into_iter().rev().filter_map(|control| {
+                if !matches!(control, Control::Tab(_)) && control.destination(page, last).is_none() {
+                    return None;
+                }
+                let (name, label) = control.metadata();
+                let id = scoped_jump::target_id(JUMP_SURFACE, generation, name);
+                Some(TargetMetadata::new(id, label, TargetKind::Button, control.index() as u64))
+            })).unwrap();
+            let actual = map.assignments().iter().map(|assignment| {
+                let id = assignment.target().id();
+                assert_eq!(Control::from_target(id, generation + 1), None);
+                Control::from_target(id, generation).unwrap()
+            }).collect::<Vec<_>>();
+            let mut expected = vec![
+                Control::Tab(Tab::LinkedTodos),
+                Control::Tab(Tab::RelatedNotes),
+                Control::Tab(Tab::Mentions),
+            ];
+            expected.extend(paging);
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
