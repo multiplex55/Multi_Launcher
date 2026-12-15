@@ -4116,3 +4116,26 @@ GPUI opened bare `alarm` attached after the native Timer. Explicit Pop Out opene
 Stock reproduced the attached and native Timer A–J order, Name and Duration edits, Start focus without scheduling and Pop Out only after fresh Space. The native form had explicit field focus. In the open Sound chooser, Shift+Space showed only item hints. Bare `alarm` remembered the native presentation. Blank and malformed Time produced the same A–I and A–G sequences as GPUI. Both frontends kept the malformed draft open after G until fresh Space activated Cancel. Stock exited 0. Neither profile created Timer or Alarm storage files. Both retained null Paste Sequences shortcuts.
 
 The [twelve captures](evidence/visual/timer/README.md#p019-timer-and-alarm-parent-jump-mode) show the missing GPUI instruction strip, label overlap and chooser differences. Individual Sound hints, remembered presentation, automatic native focus and physical held-key verification remain open.
+
+### P019 Timer Sound chooser Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(timer_view|timer_host|scoped_jump)::/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+The initial 24/24 pass preceded a Windows failure on the first Shift+Space inside the chooser with UI Automation active. The process exited with `0xC0000409`. Diagnostic stderr identified a duplicate accessibility node ID. Giving each sibling hint its own parent ID fixed the crash. A second replay exposed an invisible A hint after scrolling. Pressing A still focused Alarm08.wav. The fractional gutter boundary rejected the painted badge after layout rounded its bounds. Aligning clipped badge slots to device pixels fixed both edges.
+
+Final Nextest `5b4f7ac7-9fcc-489d-9312-f64013a8f570` passed 25/25 with 1,574 skipped. Compilation took 30.41s and tests took 1.812s. Coverage includes stale opening rejection, exact keyboard focus, arrow wrapping, clipped row membership, Escape, held hints and both edge badges after layout rounding at 100%, 125% and 150%.
+
+The 50.65s build produced `target/fast-dev/multi_launcher.exe` with SHA-256 `D7141718926FB65459F84D535CF64D51309BF8E3CEC684F2B99D934A97A20252`. The `--ui=gpui` and `--ui=egui` runs used separate disposable profiles with matching settings SHA-256 `1C223380ED9F9106AF686D1406D164A92B7FC96F91118D16B25818C500A7AB5C`, dark 1516 × 937 clients, Shift+Space Jump Mode and both Paste Sequences shortcuts unset.
+
+GPUI attached Timer showed only child hints in Sound. B focused Alarm.wav while None stayed checked. Fresh Enter checked Alarm.wav and kept the chooser open. Clicking Alarm02.wav checked it and closed the chooser. The corrected lower and upper edge badges were visible before and after scrolling. Fully hidden rows had no hint. Escape cleared the hints and the next Escape closed the chooser with Alarm02.wav retained.
+
+The native Timer kept Alarm02.wav. B and fresh Space changed the checked sound to Alarm.wav with the menu still open. After parent G and Space opened a fresh chooser, Escape returned focus to the trigger and Space reopened the chooser. Clicking outside closed it with the focus ring visible. GPUI exited 0 without playing a sound or starting a timer.
+
+Stock attached Timer showed A–F on opening. GPUI showed A–G with an additional partially visible row. Stock B focused Alarm.wav with None still selected. Fresh Enter checked Alarm.wav and kept the chooser open. Clicking Alarm02.wav closed the chooser. With a wheel input of 510 the frontends reached different offsets. Both showed A–G only on intersecting rows. Stock required a second Shift+Space before hints appeared after scrolling. GPUI showed them on the first chord. Both cleared the hints with Escape and closed the chooser with a second Escape, retaining Alarm02.wav.
+
+Stock also retained Alarm02.wav in the native host. B then fresh Space checked Alarm.wav and kept the chooser open. Clicking outside closed the chooser in both frontends. Stock keyboard focus restoration on reopening remains unverified. Both processes exited 0, neither used Play or created Timer or Alarm storage files, and both Paste Sequences shortcuts remained null.
+
+The [ten captures](evidence/visual/timer/README.md#p019-timer-sound-chooser-jump-mode) show differences in native placement, focus borders and badge positioning. Exact wheel response, physical held-key replay and native mixed-DPI behavior remain open.

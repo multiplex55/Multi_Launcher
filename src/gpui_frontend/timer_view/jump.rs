@@ -104,10 +104,13 @@ pub(super) struct TimerJump {
     scope: Option<Scope>,
     pub(super) host: FocusHandle,
     pub(super) sound: FocusHandle,
+    pub(super) popup_focus: FocusHandle,
+    pub(super) chooser: Option<sound_chooser::SoundChooser>,
     pub(super) play: FocusHandle,
     pub(super) start: FocusHandle,
     pub(super) cancel: FocusHandle,
     _blur: Subscription,
+    _popup_blur: Subscription,
     _activation: Subscription,
 }
 
@@ -120,6 +123,12 @@ impl TimerJump {
     ) -> Self {
         let core = scoped_jump::ScopedJump::new("timer-authoring", controller);
         let generation = core.generation;
+        let popup_focus = cx.focus_handle();
+        let popup_blur = cx.on_focus_out(&popup_focus, window, move |view, _, _, cx| {
+            if view.jump.core.generation == generation && view.jump.chooser.take().is_some() {
+                cx.notify();
+            }
+        });
         let blur = cx.on_focus_out(focus, window, move |view, _, _, cx| {
             if view.jump.core.generation == generation {
                 view.retire_jump(cx);
@@ -135,10 +144,13 @@ impl TimerJump {
             scope: None,
             host: cx.focus_handle(),
             sound: cx.focus_handle(),
+            popup_focus,
+            chooser: None,
             play: cx.focus_handle(),
             start: cx.focus_handle(),
             cancel: cx.focus_handle(),
             _blur: blur,
+            _popup_blur: popup_blur,
             _activation: activation,
         }
     }
@@ -151,6 +163,9 @@ impl TimerJump {
     }
 
     pub(super) fn begin(&mut self, scope: Scope) -> Option<Draft> {
+        if scope.blocked {
+            self.chooser = None;
+        }
         if self.scope != Some(scope) {
             self.invalidate();
             self.scope = Some(scope);
@@ -225,7 +240,8 @@ impl TimerView {
     }
 
     fn retire_jump(&mut self, cx: &mut Context<Self>) {
-        if self.jump.core.controller.retire() {
+        let dismissed = self.jump.chooser.take().is_some();
+        if self.jump.core.controller.retire() || dismissed {
             cx.notify();
         }
     }
@@ -251,6 +267,9 @@ impl TimerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.jump.chooser.is_some() {
+            return false;
+        }
         if !window.is_window_active()
             || !self.owns_floating_focus(window, cx)
             || window.has_active_dialog(cx)

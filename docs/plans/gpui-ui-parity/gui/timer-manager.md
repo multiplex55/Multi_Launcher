@@ -17,4 +17,8 @@ The exact stock bare `timer` and `alarm` rows open the retained form. Start, sou
 
 The [G05 overlay](jump-mode-overlay.md) follows the parent registrations in `src/gui/timer_dialog.rs`. Pop Out or Dock comes first. Timer then offers Duration, Hours, Minutes and Seconds. Alarm offers Time, Hour and Minute. Blank Time permits the numeric picker. A malformed nonempty Time removes both numeric targets while Start remains available for validation. Both modes end with Name, Sound, Play, Start and Cancel. Selecting a hint focuses the control. A separate activation invokes its existing action.
 
-[GPUI verification](../VALIDATION_LOG.md#p019-timer-and-alarm-parent-jump-mode) covers the retained draft, scoped field focus and cancellation. The Sound chooser owns its keys while open. Its individual item hints, initial native focus after transfer and remembered presentation remain open.
+[GPUI verification](../VALIDATION_LOG.md#p019-timer-and-alarm-parent-jump-mode) covers the retained draft, scoped field focus and cancellation. Initial native focus after transfer and remembered presentation remain open.
+
+### Sound chooser
+
+The [Sound chooser replay](../VALIDATION_LOG.md#p019-timer-sound-chooser-jump-mode) exercises the shared authoring control in Timer. Its own Jump scope follows the visible rows in `SOUND_NAMES` order. Hint selection moves focus while preserving the checked sound. A separate Enter or Space checks the focused sound and keeps the chooser open. Pointer selection updates the sound and closes the chooser. Escape first cancels active hints, then closes the chooser without discarding the last checked choice. Preview and Start remain separate form actions.

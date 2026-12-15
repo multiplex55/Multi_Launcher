@@ -1,75 +1,10 @@
 use super::jump::Role;
 use super::*;
-use gpui_kit::component::Side;
 
 fn preview_sound_name(index: usize) -> Result<&'static str, &'static str> {
     match multi_launcher::sound::SOUND_NAMES.get(index).copied() {
         Some(name) if name != "None" => Ok(name),
         _ => Err("'None' is not a valid sound."),
-    }
-}
-
-#[derive(Clone)]
-struct SoundChoice {
-    editor: WeakEntity<TimerView>,
-    mount: utility_mount::MountReceipt,
-    trigger: FocusHandle,
-    epoch: u64,
-    index: usize,
-}
-
-impl SoundChoice {
-    fn deliver(
-        self,
-        popup_focus: Option<FocusHandle>,
-        retries: u8,
-        window: &mut Window,
-        app: &mut App,
-    ) {
-        let waiting = self
-            .editor
-            .update(app, |view, cx| {
-                if view.sound_menu_epoch.get() != self.epoch
-                    || !self.mount.is_current()
-                    || !self.mount.matches(&view.mount)
-                    || view.rehosting
-                    || view.busy.load(Ordering::Acquire)
-                    || !window.is_window_active()
-                    || window.has_active_dialog(cx)
-                    || !view.host_current(window, cx, true)
-                {
-                    return false;
-                }
-                let stack = window.context_stack();
-                let focus = window.focused(cx);
-                if context_stack_has_primary(&stack, "PopupMenu") {
-                    return popup_focus.is_some() && popup_focus == focus;
-                }
-                if context_stack_has_primary(&stack, "Dialog")
-                    || context_stack_has_primary(&stack, "AlertDialog")
-                    || !view.focus.contains(&self.trigger, window)
-                    || (focus.is_some()
-                        && !view.focus.is_focused(window)
-                        && !view.focus.contains_focused(window, cx))
-                    || !view.current(window, cx)
-                {
-                    return false;
-                }
-                // The popover owns focus restoration. Its previous focus can
-                // be Duration or another live control in this Timer form.
-                if view.sound != self.index {
-                    view.sound = self.index;
-                    view.feedback = None;
-                }
-                cx.notify();
-                false
-            })
-            .unwrap_or(false);
-        if waiting && retries > 0 {
-            window.on_next_frame(move |window, app| {
-                self.deliver(popup_focus, retries - 1, window, app)
-            });
-        }
     }
 }
 
@@ -85,13 +20,10 @@ impl TimerView {
     #[inline(never)]
     fn render_sound_picker(&self, disabled: bool, cx: &mut Context<Self>) -> AnyElement {
         let focus = self.jump.sound.clone();
-        let receipt = self.mount.clone();
-        let epoch = self.sound_menu_epoch.clone();
-        let editor = cx.weak_entity();
         let current = self.sound;
         let palette = appearance::current(cx).palette;
         let triangle_fill = appearance::to_hsla(palette.primary_text);
-        Button::new("timer-sound")
+        let trigger = Button::new("timer-sound")
             .small()
             .w(px(160.0))
             .h(px(28.0))
@@ -130,39 +62,8 @@ impl TimerView {
                         .mr(px(2.0))
                         .flex_shrink_0(),
                     ),
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                let opening = epoch.get().wrapping_add(1);
-                epoch.set(opening);
-                menu = menu
-                    .min_w(px(160.0))
-                    .max_w(px(160.0))
-                    .max_h(px(214.0))
-                    .check_side(Side::Right)
-                    .scrollable(true);
-                for (index, label) in multi_launcher::sound::SOUND_NAMES.iter().enumerate() {
-                    let choice = SoundChoice {
-                        editor: editor.clone(),
-                        mount: receipt.clone(),
-                        trigger: focus.clone(),
-                        epoch: opening,
-                        index,
-                    };
-                    menu = menu.item(
-                        PopupMenuItem::new(*label)
-                            .checked(index == current)
-                            .on_click(move |_, window, app| {
-                                let choice = choice.clone();
-                                let popup_focus = window.focused(app);
-                                window.on_next_frame(move |window, app| {
-                                    choice.deliver(popup_focus, 2, window, app)
-                                });
-                            }),
-                    );
-                }
-                menu
-            })
-            .into_any_element()
+            );
+        self.sound_popover(trigger, disabled, cx)
     }
 
     #[inline(never)]

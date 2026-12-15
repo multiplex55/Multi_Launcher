@@ -196,6 +196,7 @@ pub(super) fn dispatch(
     let dialog = context_stack_has_primary(contexts, "Dialog")
         || context_stack_has_primary(contexts, "AlertDialog");
     let popup = context_stack_has_primary(contexts, "PopupMenu");
+    let timer_sound = popup && context_stack_has_primary(contexts, "TimerSoundChooser");
     let note_close = context_stack_has_primary(contexts, "NoteCloseDecision");
     let note_pane = context_stack_has_primary(contexts, "NoteEditorPane");
     let json = context_stack_has_primary(contexts, "JsonUtilityWindow");
@@ -228,7 +229,7 @@ pub(super) fn dispatch(
             }
             return view.update(cx, |view, cx| view.handle_review_jump(receipt, window, cx));
         }
-        if popup {
+        if popup && !timer_sound {
             note = root.note_editors.focused_image_menu(window, cx);
             return false;
         }
@@ -239,7 +240,7 @@ pub(super) fn dispatch(
         if image {
             return root.handle_note_image_jump(receipt, window, cx);
         }
-        if timer {
+        if timer || timer_sound {
             if let Some(view) = &root.timer_view
                 && exact_host(root, root.timer_popup.as_ref(), view.read(cx).host_popout, receipt, window)
             {
@@ -294,7 +295,13 @@ pub(super) fn dispatch(
     .unwrap_or(false);
     // Both editors revalidate the root owner outside its update.
     if let Some(view) = timer_view {
-        return view.update(app, |view, cx| view.handle_timer_jump(receipt, window, cx));
+        return view.update(app, |view, cx| {
+            if timer_sound {
+                view.handle_sound_jump(receipt, window, cx)
+            } else {
+                view.handle_timer_jump(receipt, window, cx)
+            }
+        });
     }
     handled || note.is_some_and(|editor| {
         editor.update(app, |view, cx| {

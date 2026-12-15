@@ -6,6 +6,7 @@ mod authoring;
 mod jump;
 mod picker;
 mod scrub;
+mod sound_chooser;
 mod floating;
 pub(super) const WAIT: &str = "Wait for the Timer or Alarm operation to finish.";
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
@@ -104,7 +105,6 @@ pub(super) struct TimerView {
     title_focus: FocusHandle,
     resize_focus: FocusHandle,
     jump: jump::TimerJump,
-    sound_menu_epoch: std::rc::Rc<std::cell::Cell<u64>>,
     body_scroll: ScrollHandle,
     collapsed: bool,
     duration: Entity<InputState>,
@@ -175,7 +175,6 @@ impl TimerView {
             title_focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             jump,
-            sound_menu_epoch: Default::default(),
             body_scroll: ScrollHandle::default(),
             collapsed: false,
             duration: inputs.duration,
@@ -1201,6 +1200,7 @@ impl TimerView {
 
     pub(super) fn toggle_collapsed(&mut self, mount: floating_workspace::MountIdentity) {
         if self.floating_mount_is_current(mount) {
+            self.jump.chooser = None;
             self.jump.invalidate();
             self.collapsed = !self.collapsed;
         }

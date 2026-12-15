@@ -52,3 +52,15 @@ The [paired Windows receipt](../../../VALIDATION_LOG.md#p019-timer-and-alarm-par
 | Sound chooser | [Stock](egui/p019-jump-sound-owner.jpg) | [GPUI](gpui/p019-jump-sound-owner.jpg) |
 | Blank native Alarm | [Stock](egui/p019-jump-alarm-native.jpg) | [GPUI](gpui/p019-jump-alarm-native.jpg) |
 | Malformed Time | [Stock](egui/p019-jump-alarm-invalid.jpg) | [GPUI](gpui/p019-jump-alarm-invalid.jpg) |
+
+### P019 Timer Sound chooser Jump Mode
+
+The [final Windows replay](../../../VALIDATION_LOG.md#p019-timer-sound-chooser-jump-mode) supersedes the earlier GPUI capture without Sound item hints. On both attached forms, the blue None selection and the separate Alarm.wav focus outline are visible together. GPUI adds a checkmark and uses a thinner focus border. Its clipped edge hint moves inward to keep the badge inside the list. In the native window stock places the chooser beside the trigger, while GPUI overlaps it. Stock also shows the Jump instruction strip.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Attached chooser hints | [Stock](egui/p019-jump-chooser-attached.jpg) | [GPUI](gpui/p019-jump-chooser-attached.jpg) |
+| Alarm.wav focused | [Stock](egui/p019-jump-chooser-focus.jpg) | [GPUI](gpui/p019-jump-chooser-focus.jpg) |
+| Alarm.wav checked | [Stock](egui/p019-jump-chooser-commit.jpg) | [GPUI](gpui/p019-jump-chooser-commit.jpg) |
+| Scrolled chooser hints | [Stock](egui/p019-jump-chooser-scroll.jpg) | [GPUI](gpui/p019-jump-chooser-scroll.jpg) |
+| Native chooser hints | [Stock](egui/p019-jump-chooser-native.jpg) | [GPUI](gpui/p019-jump-chooser-native.jpg) |

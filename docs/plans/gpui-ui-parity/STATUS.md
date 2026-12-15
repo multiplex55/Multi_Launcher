@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The preceding Color Picker Additive blending checkpoint `67cef6470` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- The preceding Timer and Alarm parent Jump checkpoint `0ef167031` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -34,7 +34,7 @@ P0.18/G06 [Mouse Gesture Settings Search](VALIDATION_LOG.md#p018-mouse-gesture-s
 
 P0.18/G21 [Mouse Gestures Plugin Settings](VALIDATION_LOG.md#p018-mouse-gestures-plugin-settings-opener) passed 46/46 focused GPUI tests and 2/2 stock tests. Both Windows frontends opened the attached editor and reused an existing native editor from the Settings button while preserving the unsaved hotkey draft. Stock nests the section under Plugin Settings. GPUI shows it beside the other plugin sections.
 
-P0.19/G05/G23 [Timer and Alarm parent Jump Mode](VALIDATION_LOG.md#p019-timer-and-alarm-parent-jump-mode) passed 21/21 focused tests. Both Windows frontends verified Timer field hints, focus-only Start, separate Pop Out activation and Alarm picker eligibility. GPUI suppresses parent hints in Sound. Stock also hints the chooser items. Those item hints, initial native focus, remembered Alarm presentation and overlay appearance remain open.
+P0.19/G05/G23 [Timer and Alarm parent Jump Mode](VALIDATION_LOG.md#p019-timer-and-alarm-parent-jump-mode) passed 21/21 focused tests. Both Windows frontends verified Timer field hints, focus-only Start, separate Pop Out activation and Alarm picker eligibility. [Sound chooser Jump Mode](VALIDATION_LOG.md#p019-timer-sound-chooser-jump-mode) passed 25/25 focused tests. GPUI now scopes hints to the open chooser, including clipped rows. Windows replay verified keyboard and pointer selection after fixes for duplicate accessibility IDs and hidden edge badges. Initial native focus, remembered Alarm presentation, physical held keys and overlay appearance remain open.
 
 Continue independently actionable work in user-priority order. Cross-widget color cache sharing, exact scrub deltas, compact layout, IME, visual dimensions, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
 
