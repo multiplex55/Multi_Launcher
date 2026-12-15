@@ -439,3 +439,13 @@ The 900 × 650 Windows pair used the same stable build, dark settings, display a
 - Find with keyboard focus [egui](egui/dec10-pad-find-focus-final-egui-find.jpg) [GPUI](gpui/dec10-pad-find-focus-final-gpui-find.jpg)
 - Replace [egui](egui/dec10-pad-find-focus-final-egui-replace.jpg) [GPUI](gpui/dec10-pad-find-focus-final-gpui-replace.jpg)
 - GPUI Match case [after Space](gpui/dec10-pad-find-focus-final-gpui-toggled.jpg)
+## Examples & Reference recheck
+
+Both frontends ran the stable `9da1f8fa` executable with SHA-256 `4A43C05B7A7CC0632B417B0C926C3B769E039293EAF6CA75191B3E36E61DED2B` and matched 1516 × 937 dark disposable profiles. Computer Use targeted the stable `multi_launcher.exe` identity. GPUI opened the Reference view without the prior first-paint fault. Both frontends searched `pop` and opened the first result with Enter, showed the same example and expected result, and inserted `pop([10, 20, 30])` into the Pad. GPUI Pop Out and Dock retained the open API entry and draft. Closing Reference left the Pad open, and one Ctrl+Z removed the example. Both synthetic drafts were discarded and the owned launchers closed.
+
+The paired comparison exposed two remaining differences. Stock requires a real source caret before Insert and disables it again after insertion until source interaction. GPUI accepted the initial default range in this run. Stock also opens against the right workspace edge with a collapse control, a separate Examples Pop Out row, and intrinsic-width cards. GPUI overlaps the Pad toward the left and uses a different title and card layout. Those discrepancies, protected Copy, and broader native cases remain open.
+
+- [GPUI Grouped Examples](g15-reference-first-paint-9da1f8fa.jpg)
+- [egui Grouped Examples](g15-reference-first-paint-egui-9da1f8fa.jpg)
+- [GPUI pop details](g15-reference-pop-api-9da1f8fa.jpg)
+- [egui pop details](g15-reference-pop-api-egui-9da1f8fa.jpg)

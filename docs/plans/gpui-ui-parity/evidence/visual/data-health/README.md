@@ -61,3 +61,13 @@ Stable `target/fast-dev/multi_launcher.exe` built from `aa5c6814` had SHA-256 `B
 File → Close Application exited the staging process. On the next explicit GPUI launch, the pending descriptor was consumed, the store held `[]`, the pre-Reset backup matched the original Bookmarks SHA-256 `EA99F10801B7F26BA0B070380575EEEA492C4489F73E63C5BBB40FDE645F237F`, and Actions remained byte-identical. The [compact staged Reset capture](recovery-reset-gpui-aa5c6814.jpg) measured 992 × 707. It establishes the staged state for this run.
 
 After the restart, Computer Use returned `foreground window did not report a process id` after window discovery and a refreshed handle. A separate disposable Restore launcher returned the same error after discovery and explicit activation. Both remaining owned processes were closed and the unused Restore profile had no pending descriptor. Current-artifact Restore, paired egui replay and matched 1516 × 937 visual comparison remain open.
+
+## Paired Bookmarks Restore and stock Reset
+
+On stable source `9da1f8fa` with SHA-256 `4A43C05B7A7CC0632B417B0C926C3B769E039293EAF6CA75191B3E36E61DED2B`, both native frontends selected `owned-stage-restore`, confirmed the exact Bookmarks Restore, and staged the pending descriptor with unchanged live bytes. Each profile used the same synthetic snapshot contents and both Paste Sequence shortcuts were unset. On the next explicit launch of each frontend, the descriptor was consumed, the store matched snapshot SHA-256 `8A73F4D37412808CDD88963597EE147D70041F507EF684DDAD65DC4835E4D821`, and the adjacent pre-Restore copy matched original SHA-256 `EA99F10801B7F26BA0B070380575EEEA492C4489F73E63C5BBB40FDE645F237F`. The unrelated Actions bytes stayed unchanged.
+
+On the same binary, stock Reset staged exact Bookmarks against the identical original fixture. Its next egui launch installed `[]`, preserved the original bytes, consumed the pending descriptor and left Actions unchanged. Those outcomes match the earlier GPUI Reset on the same Recovery source. The compact 992 × 707 captures still show differences in workspace placement, density and staged status wording. All owned replay processes exited. Broader Data & Recovery controls and visual equivalence remain open.
+
+- [GPUI staged Restore](g06-restore-staged-gpui-9da1f8fa.jpg)
+- [egui staged Restore](g06-restore-staged-egui-9da1f8fa.jpg)
+- [egui staged Reset](g06-reset-staged-egui-9da1f8fa.jpg)
