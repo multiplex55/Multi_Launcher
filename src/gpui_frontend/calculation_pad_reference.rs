@@ -1073,16 +1073,26 @@ fn row() -> gpui::Div {
 fn column() -> gpui::Div {
     div().flex().flex_col().gap_1().flex_shrink_0().min_w_0()
 }
-fn text(value: impl Into<SharedString>) -> impl IntoElement {
-    Label::new(value).whitespace_normal().min_w_0()
+// Kit's default Label ID is the call site. Helpers and repeated rows must
+// supply identities explicitly, including when several results have equal text.
+fn text(id: impl Into<ElementId>, value: impl Into<SharedString>) -> impl IntoElement {
+    Label::new(value).id(id).whitespace_normal().min_w_0()
 }
-fn code(value: &'static str) -> impl IntoElement {
-    div().font_family("Consolas").child(text(value))
+fn code(id: impl Into<ElementId>, value: &'static str) -> impl IntoElement {
+    div().font_family("Consolas").child(text(id, value))
+}
+
+fn example_label_ids(group: usize, item: usize) -> [SharedString; 4] {
+    ["title", "source", "expected", "explanation"]
+        .map(|field| SharedString::from(format!("reference-example-{group}-{item}-{field}")))
 }
 
 impl Render for Companion {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut body = div()
+            .id("calculation-reference-body")
+            .role(Role::Group)
+            .aria_label(TITLE)
             .size_full()
             .min_h_0()
             .min_w_0()
@@ -1098,7 +1108,7 @@ impl Render for Companion {
             return body;
         }
         let Some(ticket) = self.ticket(cx) else {
-            return body.child(text("Waiting for Calculation Pad…"));
+            return body.child(text("reference-wait", "Waiting for Calculation Pad…"));
         };
         let keyboard = ticket.clone();
         body = body.capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
@@ -1151,29 +1161,33 @@ impl Render for Companion {
                 .gap_2()
         };
         if let Some(message) = &self.feedback {
-            body = body.child(text(message.clone()));
+            body = body.child(text("reference-feedback", message.clone()));
         }
         if let Some(review) = &self.review {
             let valid = ticket.anchor.as_ref() == Some(&review.anchor);
             let mut panel = column()
-                .child(text("Review insertion"))
-                .child(text(review.example.title))
+                .child(text("review-heading", "Review insertion"))
+                .child(text("review-title", review.example.title))
                 .child(button("source".into(), "Example source", Command::Source));
             if review.expanded {
-                panel = panel.child(code(review.example.source));
+                panel = panel.child(code("review-example", review.example.source));
             }
             if !review.prepared.conflicting_names.is_empty() {
                 panel = panel
-                    .child(text("Names already used in the draft"))
-                    .child(text(review.prepared.conflicting_names.join(", ")));
+                    .child(text("review-conflicts", "Names already used in the draft"))
+                    .child(text(
+                        "review-names",
+                        review.prepared.conflicting_names.join(", "),
+                    ));
             }
             if review.prepared.shifted_row_references {
                 panel = panel.child(text(
+                    "review-shifted",
                     "Existing physical row references may point at different results.",
                 ));
             }
             if !valid {
-                panel = panel.child(text(CHANGED));
+                panel = panel.child(text("review-stale", CHANGED));
             }
             return body
                 .child(
@@ -1209,7 +1223,7 @@ impl Render for Companion {
             let query = self.examples.read(cx).value();
             body = body.child(
                 row()
-                    .child(text("Search"))
+                    .child(text("examples-search-heading", "Search"))
                     .child(
                         div()
                             .flex_1()
@@ -1244,24 +1258,26 @@ impl Render for Companion {
                         continue;
                     }
                 } else {
-                    list = list.child(text(group.title));
+                    list = list.child(text(("examples-group", index), group.title));
                 }
                 for (item, example) in examples {
+                    let [title, source, expected, explanation] = example_label_ids(index, item);
                     list = list.child(
                         column()
                             .p_2()
                             .border_1()
                             .border_color(cx.theme().border)
                             .rounded_md()
-                            .child(row().child(text(example.title)).child(button(
+                            .child(row().child(text(title, example.title)).child(button(
                                 format!("copy-{index}-{item}"),
                                 "Copy example",
                                 Command::Copy(example.source),
                             )))
-                            .child(code(example.source))
-                            .child(text(format!("→ {}", example.result_text())))
+                            .child(code(source, example.source))
+                            .child(text(expected, format!("→ {}", example.result_text())))
                             .child(
                                 Label::new(example.explanation)
+                                    .id(explanation)
                                     .whitespace_normal()
                                     .text_color(cx.theme().muted_foreground),
                             ),
@@ -1269,11 +1285,9 @@ impl Render for Companion {
                 }
             }
             if !found {
-                list = list.child(text("No matching examples.")).child(button(
-                    "clear-empty".into(),
-                    "Clear search",
-                    Command::Clear,
-                ));
+                list = list
+                    .child(text("examples-empty", "No matching examples."))
+                    .child(button("clear-empty".into(), "Clear search", Command::Clear));
             }
             return body.child(list);
         }
@@ -1293,21 +1307,28 @@ impl Render for Companion {
                 ));
             }
             let mut detail = scroll(handle)
-                .child(text(id.name()))
-                .child(text(entry.category.label()))
-                .child(code(entry.signature()))
-                .child(text(entry.summary));
-            for (title, description) in [
+                .child(text("api-name", id.name()))
+                .child(text("api-category", entry.category.label()))
+                .child(code("api-signature", entry.signature()))
+                .child(text("api-summary", entry.summary));
+            for (index, (title, description)) in [
                 ("Parameters", entry.parameters),
                 ("Returns", entry.returns),
                 ("Limits and errors", entry.limits),
-            ] {
-                detail = detail.child(column().child(text(title)).child(text(description)));
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                detail = detail.child(
+                    column()
+                        .child(text(("api-section", index), title))
+                        .child(text(("api-description", index), description)),
+                );
             }
             if !entry.aliases.is_empty() {
                 detail = detail
-                    .child(text("Other spellings"))
-                    .child(text(entry.aliases.join(", ")));
+                    .child(text("api-spellings", "Other spellings"))
+                    .child(text("api-aliases", entry.aliases.join(", ")));
             }
             if entry.unit_definitions().next().is_some() {
                 detail = detail.child(
@@ -1315,14 +1336,17 @@ impl Render for Companion {
                         .selected(*expanded),
                 );
                 if *expanded {
-                    for unit in entry.unit_definitions() {
+                    for (index, unit) in entry.unit_definitions().enumerate() {
                         detail = detail
-                            .child(text(unit.symbol))
-                            .child(text(unit.aliases.join(", ")));
+                            .child(text(("api-unit", index), unit.symbol))
+                            .child(text(("api-unit-aliases", index), unit.aliases.join(", ")));
                         if !unit.case_sensitive_aliases.is_empty() {
                             detail = detail
-                                .child(text("Case-sensitive aliases"))
-                                .child(text(unit.case_sensitive_aliases.join(", ")));
+                                .child(text(("api-unit-case", index), "Case-sensitive aliases"))
+                                .child(text(
+                                    ("api-unit-case-aliases", index),
+                                    unit.case_sensitive_aliases.join(", "),
+                                ));
                         }
                     }
                 }
@@ -1333,9 +1357,15 @@ impl Render for Companion {
             {
                 detail = detail.child(
                     column()
-                        .child(text(if index == 0 { "Example" } else { example.title }))
-                        .child(code(example.source))
-                        .child(text(format!("Expected result  {}", example.result_text())))
+                        .child(text(
+                            ("api-example-title", index),
+                            if index == 0 { "Example" } else { example.title },
+                        ))
+                        .child(code(("api-example-source", index), example.source))
+                        .child(text(
+                            ("api-example-result", index),
+                            format!("Expected result  {}", example.result_text()),
+                        ))
                         .child(
                             row()
                                 .child(button(
@@ -1356,6 +1386,7 @@ impl Render for Companion {
             }
             if ticket.anchor.is_none() {
                 detail = detail.child(text(
+                    "api-caret-hint",
                     "Place the caret in the Pad source to enable insertion.",
                 ));
             }
@@ -1368,7 +1399,9 @@ impl Render for Companion {
                         Command::Open(*id),
                     ));
                 }
-                detail = detail.child(text("Related entries")).child(related);
+                detail = detail
+                    .child(text("api-related", "Related entries"))
+                    .child(related);
             }
             return body.child(back).child(detail);
         }
@@ -1437,7 +1470,7 @@ impl Render for Companion {
             );
         }
         if !found {
-            list = list.child(text("No matching API entries."));
+            list = list.child(text("api-empty", "No matching API entries."));
         }
         body.child(list)
     }
@@ -1572,6 +1605,7 @@ impl RootWindow {
             .justify_center()
             .child(
                 Label::new("Calculation Pad Examples & Reference")
+                    .id("calculation-reference-title-label")
                     .text_size(px(metrics.heading_text_size)),
             );
         let title = div()
@@ -1622,7 +1656,7 @@ impl RootWindow {
                     cx.stop_propagation();
                 }
             }))
-            .child(Label::new("↘"));
+            .child(Label::new("↘").id("calculation-reference-resize-label"));
         Some(
             floating_workspace::floating_frame(
                 SharedString::from(format!("calculation-reference-viewer-{id}")),
@@ -1675,10 +1709,29 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        Anchor, Browser, CalculationPadSession, CalculationPolicy, DocumentOptions, Filter,
-        ReferenceId, Review, catalog,
+        Anchor, Browser, CalculationPadSession, CalculationPolicy, DocumentOptions, EXAMPLE_GROUPS,
+        Filter, ReferenceId, Review, catalog, example_label_ids,
     };
     use multi_launcher::platform::app_data::AppDataRoot;
+
+    #[test]
+    fn pad_reference_first_paint_has_distinct_accessible_labels_for_the_full_catalog() {
+        let mut ids = std::collections::HashSet::new();
+        for (group, entries) in EXAMPLE_GROUPS.iter().enumerate() {
+            for (item, _) in entries.examples.iter().enumerate() {
+                for id in example_label_ids(group, item) {
+                    assert!(ids.insert(id.clone()), "Repeated reference label {id}");
+                }
+            }
+        }
+        assert_eq!(
+            ids.len(),
+            4 * EXAMPLE_GROUPS
+                .iter()
+                .map(|group| group.examples.len())
+                .sum::<usize>()
+        );
+    }
 
     #[test]
     fn pad_reference_catalog_filters_and_history_keep_the_original_result() {

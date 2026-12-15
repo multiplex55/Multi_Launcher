@@ -3595,6 +3595,10 @@ Locked Windows fast-dev library Nextest `ddb98722-8c92-4436-9343-e0145df887a1` p
 
 Locked Windows fast-dev launcher Nextest `d09390dd-e16e-4be5-bc69-7f0bae69bdfc` passed all 12 selected Reference, Pad fold/rename and Clipboard Settings cases in 1.350s after a 4m51s build. Reference cases cover retained catalog navigation and history, exact UTF-8 review, stale selection and folds, Manual mode and one Undo. Independent source review confirmed the parent/document authority and ordered native root-close route. Paired native browse, Copy, Insert and independent hosting remain open.
 
+### Reference first-paint fault and accessibility IDs
+
+Stable build `d11fece1` SHA-256 `61EEB5A8C035973A4EA6F21EED158EB7C7622062A59D944F0E960A1FBB64218B` reached the native GPUI Tools opener in a disposable Calculator profile. Opening Examples & reference exited the owned launcher. Windows Application Error recorded `ucrtbase.dll`, exception `0xc0000409`, for that PID. A redirected relaunch was alive but foreground capture failed before activation, so the fault has no retained Rust stack. Review found duplicate implicit label IDs at first paint with accessibility enabled. The isolated correction gives the labels explicit stable IDs. Nextest `60abd56c-1ee4-4c2d-8bc6-489453a3ef51` passed all three focused launcher cases, including catalog-wide label identity. Native recheck on a rebuilt artifact remains required.
+
 ## P0.07 checked Clipboard Modify factory reset
 
 Locked Windows fast-dev library Nextest `4c307749-fa72-4f55-b2a1-12c43081f237` passed all six selected store cases in 0.536s after a 2m52s build. Cases cover backup preservation, revoked authorization, the exact published catalog, failed backup, rollback and concurrent creation at an absent or displaced path. Grouped launcher Nextest `d09390dd-e16e-4be5-bc69-7f0bae69bdfc` passed the Cancel, stale host and one-shot confirmation regression, plus exact runtime adoption and Settings receipt coverage. The checked path preserves a timestamped backup for manual recovery if interrupted between displacement and publication. Paired native Settings interaction remains open.
