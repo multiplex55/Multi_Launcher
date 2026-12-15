@@ -1,10 +1,12 @@
 use super::*;
 use std::cell::Cell;
 use std::rc::Rc;
+mod hints;
+pub(super) use hints::ResetJump;
 
 impl Editor {
     pub(super) fn open_widget_reset_confirmation(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         accept: impl Fn(&mut Window, &mut App) -> bool + 'static,
@@ -20,6 +22,20 @@ impl Editor {
         let settled = Rc::new(Cell::new(false));
         let accept = Rc::new(accept);
         let root = self.root.clone();
+        let editor = cx.weak_entity();
+        let generation = self.begin_reset_jump(
+            &dialog_focus,
+            [confirm_focus.clone(), cancel_focus.clone()],
+            settled.clone(),
+            window,
+            cx,
+        );
+        let finish = {
+            let editor = editor.clone();
+            move |cx: &mut App| {
+                let _ = editor.update(cx, |view, _| view.finish_reset_jump(generation));
+            }
+        };
         window.open_dialog(cx, move |dialog, window, cx| {
             if initial.replace(false) {
                 dialog_focus.focus(window, cx);
@@ -40,12 +56,14 @@ impl Editor {
             let root = root.clone();
             let dismiss = {
                 let focus = dialog_focus.clone();
+                let finish = finish.clone();
                 let settled = settled.clone();
                 move |window: &mut Window, cx: &mut App| {
                     if window.is_window_active()
                         && focus.contains_focused(window, cx)
                         && !settled.replace(true)
                     {
+                        finish(cx);
                         window.close_dialog(cx);
                     }
                 }
@@ -54,6 +72,58 @@ impl Editor {
             let confirm_owner = dialog_focus.clone();
             let confirm_settled = settled.clone();
             let accept = accept.clone();
+            let confirm_finish = finish.clone();
+            let confirm = div()
+                .relative()
+                .child(
+                    Button::new("dashboard-widget-reset-confirm")
+                        .label("Confirm")
+                        .small()
+                        .h(px(28.0))
+                        .track_focus(&confirm_focus)
+                        .tab_stop(true)
+                        .on_click(move |_, window, cx| {
+                            if window.is_window_active()
+                                && confirm_owner.contains_focused(window, cx)
+                                && !confirm_settled.get()
+                                && accept(window, cx)
+                            {
+                                confirm_settled.set(true);
+                                confirm_finish(cx);
+                                window.close_dialog(cx);
+                            }
+                        }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(2.0))
+                        .top(px(5.0))
+                        .bottom(px(5.0))
+                        .w(px(2.0))
+                        .rounded_full()
+                        .bg(appearance::to_hsla(palette.error)),
+                );
+            let cancel = Button::new("dashboard-widget-reset-cancel")
+                .label("Cancel")
+                .small()
+                .h(px(28.0))
+                .track_focus(&cancel_focus)
+                .tab_stop(true)
+                .on_click(move |_, window, cx| dismiss(window, cx));
+            let footer = editor
+                .update(cx, |view, cx| {
+                    view.reset_footer(
+                        generation,
+                        confirm.into_any_element(),
+                        cancel.into_any_element(),
+                        metrics.item_spacing_x,
+                        cx,
+                    )
+                })
+                .unwrap_or_else(|_| Empty.into_any_element());
+            let key_finish = finish.clone();
+            let closed = finish.clone();
             dialog
                 .centered()
                 .width(px(340.0))
@@ -62,6 +132,7 @@ impl Editor {
                 .entrance(gpui_kit::component::dialog::DialogEntrance::Fade)
                 .close_button(false)
                 .keyboard(false)
+                .on_close(move |_, _, cx| closed(cx))
                 .min_h(px(0.0))
                 .p_0()
                 .rounded(px(metrics.corner_radius))
@@ -70,12 +141,15 @@ impl Editor {
                 .child(
                     div()
                         .id("dashboard-widget-reset")
+                        .key_context("DashboardWidgetReset")
                         .track_focus(&dialog_focus)
                         .flex()
                         .flex_col()
                         .bg(appearance::to_hsla(palette.window_surface))
                         .capture_key_down(move |event: &KeyDownEvent, window, cx| {
-                            if key_settled.get()
+                            // GPUI can still enter capture after Jump consumed Escape.
+                            if window.default_prevented()
+                                || key_settled.get()
                                 || !window.is_window_active()
                                 || !(keys.is_focused(window) || keys.contains_focused(window, cx))
                             {
@@ -88,6 +162,7 @@ impl Editor {
                                 cx.stop_propagation();
                                 if !event.is_held {
                                     key_settled.set(true);
+                                    key_finish(cx);
                                     let _ =
                                         root.update(cx, |root, _| root.pane_escape_latched = true);
                                     window.close_dialog(cx);
@@ -99,15 +174,20 @@ impl Editor {
                             {
                                 window.prevent_default();
                                 cx.stop_propagation();
-                                let current = buttons.iter().position(|button| button.is_focused(window));
+                                let current =
+                                    buttons.iter().position(|button| button.is_focused(window));
                                 let next = match (current, modifiers.shift) {
-                                    (Some(index), true) => (index + buttons.len() - 1) % buttons.len(),
+                                    (Some(index), true) => {
+                                        (index + buttons.len() - 1) % buttons.len()
+                                    }
                                     (Some(index), false) => (index + 1) % buttons.len(),
                                     (None, true) => buttons.len() - 1,
                                     (None, false) => 0,
                                 };
                                 buttons[next].focus(window, cx);
-                            } else if (keys.is_focused(window) || event.is_held) && matches!(key, "enter" | "space") {
+                            } else if (keys.is_focused(window) || event.is_held)
+                                && matches!(key, "enter" | "space")
+                            {
                                 window.prevent_default();
                                 cx.stop_propagation();
                             }
@@ -178,53 +258,7 @@ impl Editor {
                                         .h(px(metrics.stroke_width))
                                         .bg(border),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(metrics.item_spacing_x))
-                                        .child(
-                                            div()
-                                                .relative()
-                                                .child(
-                                                    Button::new("dashboard-widget-reset-confirm")
-                                                        .label("Confirm")
-                                                        .small()
-                                                        .h(px(28.0))
-                                                        .track_focus(&confirm_focus)
-                                                        .tab_stop(true)
-                                                        .on_click(move |_, window, cx| {
-                                                            if window.is_window_active()
-                                                                && confirm_owner
-                                                                    .contains_focused(window, cx)
-                                                                && !confirm_settled.get()
-                                                                && accept(window, cx)
-                                                            {
-                                                                confirm_settled.set(true);
-                                                                window.close_dialog(cx);
-                                                            }
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .left(px(2.0))
-                                                        .top(px(5.0))
-                                                        .bottom(px(5.0))
-                                                        .w(px(2.0))
-                                                        .rounded_full()
-                                                        .bg(appearance::to_hsla(palette.error)),
-                                                ),
-                                        )
-                                        .child(
-                                            Button::new("dashboard-widget-reset-cancel")
-                                                .label("Cancel")
-                                                .small()
-                                                .h(px(28.0))
-                                                .track_focus(&cancel_focus)
-                                                .tab_stop(true)
-                                                .on_click(move |_, window, cx| dismiss(window, cx)),
-                                        ),
-                                ),
+                                .child(footer),
                         ),
                 )
         });

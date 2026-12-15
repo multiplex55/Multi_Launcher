@@ -4231,3 +4231,20 @@ Before Save, both layouts retained SHA-256 `2D1E0B616ECEE5C85698D34ED7E91C59F0DE
 | Stock | `F1E628499D1DCE79599E3C39CBFC4BAD07518297FCF768AF287A85AB2C2A0E5A` | Displaying the selected panel also materialized five default queries, `preferred_columns = 3` and `visible_rows = 2`. |
 
 The Quick Tools default settings difference remains open under Properties. Badge geometry and separators differ. Both editors normalize the layout during rendering. The cost of this work has not been measured.
+
+### P019 Dashboard Editor Reset review Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest run `5641ee88-76ed-4c4d-9d24-247afd7605a2` passed 28/28. Tests cover stale openings, mount, host, selection and revision, measured button order and clipping, held activation and Escape. Held keys were sampled in automated tests only.
+
+The first GPUI build closed the review on the first Escape in both hosts. The Jump interceptor consumed Escape, but GPUI still entered the dialog capture handler. The handler now checks `window.default_prevented()` before processing the key. The [final Windows pair](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-reset-review-jump-mode) used `target/fast-dev/multi_launcher.exe` with SHA-256 `C8A7B7198688B87B3ADF9509CD14E9DCE88D18A03C40D8CE27B997B88D8C8233`.
+
+Attached and native reviews in both frontends showed only A Confirm and B Cancel. Neither the title X nor the underlying editor received a hint. In both hosts the first Escape cleared the hints and left the review open. A second fresh Escape left the stock review open and closed only the GPUI review. In attached stock, Return before choosing a button was inert. B followed by a fresh Space canceled and preserved count 7 with Show recent completions unchecked.
+
+In both native editors, B followed by a fresh Space preserved 7 and the unchecked setting. On reopening, A only focused Confirm. A fresh Return reset Timers to 5 with completions checked. The Pinned Commands sibling remained. Stock's instruction banner and badge anchoring differ, as does the attached review position.
+
+Both processes exited 0 without Save. Final settings matched the baseline SHA-256 `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81` in both profiles. Both dashboard files retained SHA-256 `6B42227A6EAA9D74CF378FFB4CD06FEA5772BE4A33D0F7EDA463912461D4088A`.

@@ -55,7 +55,7 @@ The selected panel contributes to the same measured frame as the editor toolbar 
 
 Stock `render_selected_settings` registers Reset after the slot actions. Timers uses the widget settings counter in `src/dashboard/widgets/active_timers.rs`. When visible, Count and Show recent completions follow Pop Out or Dock and precede Rows. Missing or malformed Timers fields leave the available Reset button eligible.
 
-GPUI binds Reset for Recent Notes, Quick Tools, Todo, Recent Commands, Frequent Commands, Timers, Clipboard and Snippets, and Pinned Commands. The two command-count widgets share a renderer. [Paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-properties-jump-mode) verified Timers Count, Show recent completions, Reset focus and separate confirmation. GPUI also verified Pinned Commands Reset after switching selection. Other Reset routes still need physical verification. Additional property targets and confirmation hints remain open.
+GPUI binds Reset for Recent Notes, Quick Tools, Todo, Recent Commands, Frequent Commands, Timers, Clipboard and Snippets, and Pinned Commands. The two command-count widgets share a renderer. [Paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-properties-jump-mode) verified Timers Count, Show recent completions, Reset focus and separate confirmation. GPUI also verified Pinned Commands Reset after switching selection. Other Reset routes still need physical verification. Additional property targets remain open.
 
 ## Warning recovery
 
@@ -64,3 +64,9 @@ Stock `dashboard_editor_dialog.rs` lines 1144–1172 collects normalized layout 
 With a live selection and at least one warning, Auto-place nearest free slot appears after Compact layout and before Add in Jump order. The selected slot need not be named in the warning. Both nearest actions use the same checked placement operation. An unchanged successful placement can clear a blocked warning. A full grid can still expose the action and explain why placement failed.
 
 [Paired Windows evidence](../VALIDATION_LOG.md#p019-dashboard-editor-warning-recovery) verified focus-only J and a fresh Space repairing an overlapping Quick Tools slot without writing until Save. Stock materialized default Quick Tools settings when the selected panel was displayed. Matching that behavior in GPUI remains open.
+
+## Reset review Jump Mode
+
+Each opening of the widget Reset review owns its measured Confirm and Cancel buttons. The scoped dispatcher checks the active host and dialog, editor mount, selected slot, draft revision and opening generation. The title X stays accessible through ordinary navigation. The editor receives no hints while the review owns focus.
+
+A focuses Confirm and B focuses Cancel. Fresh activation follows the existing checked review callbacks. The capture handler respects keys already consumed by Jump. [Paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-reset-review-jump-mode) verified cancellation and a Timers reset without changing the sibling slot. In both hosts the first Escape removes the hints. A second Escape closes only the GPUI review and leaves the stock review open. Remove review hints remain open.

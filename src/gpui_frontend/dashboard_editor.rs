@@ -307,6 +307,7 @@ pub(super) struct Editor {
     focus: FocusHandle,
     jump: jump::ToolbarJump,
     slot_chooser: Option<slot_fields::SlotChooser>,
+    reset_jump: Option<reset_confirmation::ResetJump>,
     collapse_focus: FocusHandle,
     title_close_focus: FocusHandle,
     collapsed: bool,
@@ -399,6 +400,7 @@ impl Editor {
             focus: cx.focus_handle(),
             jump,
             slot_chooser: None,
+            reset_jump: None,
             collapse_focus: cx.focus_handle(),
             title_close_focus: cx.focus_handle(),
             collapsed: false,
@@ -523,6 +525,7 @@ impl Editor {
     pub(super) fn revoke(&mut self) {
         self.jump.retire();
         self.slot_chooser = None;
+        self.reset_jump = None;
         self.preview_pointer = None;
         if let Some(lease) = &self.lease {
             lease.store(false, Ordering::Release);
@@ -653,6 +656,7 @@ impl Editor {
         self.transfer_source = Some(authority);
         self.jump.retire();
         self.slot_chooser = None;
+        self.reset_jump = None;
         self.preview_pointer = None;
         self.rehosting = true;
         let root = self.root.clone();
@@ -668,6 +672,7 @@ impl Editor {
     pub(super) fn set_host_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.jump.retire();
         self.slot_chooser = None;
+        self.reset_jump = None;
         self.rehosting = value;
         if !value {
             self.recent_notes_transfer = None;
@@ -2653,6 +2658,7 @@ impl FloatingEditor {
                                 editor.collapsed = !editor.collapsed;
                                 editor.jump.retire();
                                 editor.slot_chooser = None;
+                                editor.reset_jump = None;
                                 editor.collapse_focus.focus(window, cx);
                                 cx.notify();
                             }

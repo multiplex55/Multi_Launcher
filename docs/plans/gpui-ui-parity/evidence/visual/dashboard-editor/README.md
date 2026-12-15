@@ -142,3 +142,12 @@ The attached captures show Show recent completions checked in stock and unchecke
 | Native after repair | [Stock repaired](egui/p019-jump-warning-repaired.jpg) | [GPUI repaired](gpui/p019-jump-warning-repaired.jpg) |
 
 Both editors show the amber warning and red conflict with Preview unchecked. Selecting `repair` adds J between Compact and Add. Activation moves only the selected slot, clears the messages and makes Save available. Separators and badge placement differ. The [paired receipt](../../../VALIDATION_LOG.md#p019-dashboard-editor-warning-recovery) includes the unchanged pre-Save files and the Quick Tools defaults difference after Save.
+
+## P019 Dashboard Editor Reset review Jump Mode
+
+| Host | Stock | GPUI |
+| --- | --- | --- |
+| Attached | [Stock attached review](egui/p019-jump-reset-dialog-attached.jpg) | [GPUI attached review](gpui/p019-jump-reset-dialog-attached.jpg) |
+| Native | [Stock native review](egui/p019-jump-reset-dialog-native.jpg) | [GPUI native review](gpui/p019-jump-reset-dialog-native.jpg) |
+
+Only Confirm and Cancel have hints. The banner, badge anchors and attached dialog placement differ. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-reset-review-jump-mode) verified separate keyboard activation and cancellation. The first Escape clears the hints in both frontends. The second closes only the GPUI review and leaves the stock review open.
