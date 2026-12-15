@@ -6,6 +6,8 @@ use multi_launcher::dashboard::config::GridConfig;
 use multi_launcher::dashboard::placement::{Placement, PlacementOutcome, SplitDirection};
 use multi_launcher::dashboard::widgets::WidgetRegistry;
 use multi_launcher::plugin::Plugin;
+use jump::Control;
+mod jump;
 mod recent_notes_properties;
 mod quick_tools_properties;
 mod recent_commands_properties;
@@ -301,6 +303,7 @@ pub(super) struct Editor {
     pub(super) settings_origin: Option<settings_editor::SettingsShellReceipt>,
     pub(super) transfer_source: Option<HostAuthority>,
     focus: FocusHandle,
+    jump: jump::ToolbarJump,
     collapse_focus: FocusHandle,
     title_close_focus: FocusHandle,
     collapsed: bool,
@@ -371,10 +374,12 @@ impl Editor {
         host: AnyWindowHandle,
         host_native: Option<NativeWindow>,
         presentation: Arc<presentation::Lane>,
+        jump_controller: JumpModeController,
         cx: &mut Context<Self>,
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
+        let jump = jump::ToolbarJump::new(jump_controller, mount.clone(), cx);
         Self {
             open: true,
             root,
@@ -388,6 +393,7 @@ impl Editor {
             settings_origin: None,
             transfer_source: None,
             focus: cx.focus_handle(),
+            jump,
             collapse_focus: cx.focus_handle(),
             title_close_focus: cx.focus_handle(),
             collapsed: false,
@@ -509,6 +515,7 @@ impl Editor {
                 || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx)))
     }
     pub(super) fn revoke(&mut self) {
+        self.jump.retire();
         self.preview_pointer = None;
         if let Some(lease) = &self.lease {
             lease.store(false, Ordering::Release);
@@ -637,6 +644,7 @@ impl Editor {
         self.quick_tools_focused = self.quick_tools_pointer_focus.take()
             .unwrap_or_else(|| self.quick_tools_focused_field(window, cx));
         self.transfer_source = Some(authority);
+        self.jump.retire();
         self.preview_pointer = None;
         self.rehosting = true;
         let root = self.root.clone();
@@ -650,6 +658,7 @@ impl Editor {
     }
 
     pub(super) fn set_host_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.jump.retire();
         self.rehosting = value;
         if !value {
             self.recent_notes_transfer = None;
@@ -1867,17 +1876,18 @@ impl Editor {
         let first = draft.slots.first().map(|slot| slot.token);
         let revision = self.revision;
         let mut toggles = div().flex().items_center().flex_wrap().gap(px(6.0));
-        for (index, (id, label, checked)) in [
-            ("dashboard-editor-preview-toggle", "Show preview", self.show_preview),
-            ("dashboard-editor-snap-toggle", "Snap to free space on edit", self.snap_on_edit),
-            ("dashboard-editor-swap-toggle", "Show swap", self.show_swap),
-            ("dashboard-editor-remove-toggle", "Show remove", self.show_remove),
-        ].into_iter().enumerate() {
+        for (control, id, label, checked) in [
+            (Control::Preview, "dashboard-editor-preview-toggle", "Show preview", self.show_preview),
+            (Control::Snap, "dashboard-editor-snap-toggle", "Snap to free space on edit", self.snap_on_edit),
+            (Control::Swap, "dashboard-editor-swap-toggle", "Show swap", self.show_swap),
+            (Control::Remove, "dashboard-editor-remove-toggle", "Show remove", self.show_remove),
+        ] {
             let receipt = self.mount.clone();
             let weak = cx.weak_entity();
-            toggles = toggles.child(Checkbox::new(id)
+            let checkbox = Checkbox::new(id)
+                .track_focus(self.jump.handle(control)).tab_stop(true)
                 .accessibility_label(label).checked(checked).disabled(self.busy || self.rehosting)
-                .when(!self.popout, |checkbox| checkbox.min_h(px(26.0)))
+                .when(!self.popout || self.jump.enabled(), |checkbox| checkbox.min_h(px(26.0)))
                 .child(div().flex().items_center().gap(px(4.0))
                     .child(CheckboxIndicator::new().checked(checked)
                         .size(px(16.0)).rounded(px(3.0)).border_1()
@@ -1892,8 +1902,8 @@ impl Editor {
                             return;
                         }
                         let checked = value == CheckboxState::Checked;
-                        match index {
-                            0 => {
+                        match control {
+                            Control::Preview => {
                                 view.show_preview = checked;
                                 view.preview_pointer = None;
                                 if checked && view.selected.is_none()
@@ -1902,19 +1912,21 @@ impl Editor {
                                     view.select_slot(token, &receipt, revision, window, cx);
                                 }
                             }
-                            1 => view.snap_on_edit = checked,
-                            2 => view.show_swap = checked,
-                            _ => view.show_remove = checked,
+                            Control::Snap => view.snap_on_edit = checked,
+                            Control::Swap => view.show_swap = checked,
+                            Control::Remove => view.show_remove = checked,
+                            _ => return,
                         }
                         cx.notify();
                     });
-                }));
+                });
+            toggles = toggles.child(self.jump.wrap(checkbox, control, cx));
         }
         let selected = draft.slots.iter().find(|slot| self.selected == Some(slot.token))
             .map(|slot| (slot.token, slot.placement()));
         let receipt = self.mount.clone();
         let revision = self.revision;
-        toggles = toggles.child(Button::new("dashboard-editor-auto-place-nearest")
+        let nearest = Button::new("dashboard-editor-auto-place-nearest")
             .label("Auto-place nearest")
             .small()
             .h(px(28.0))
@@ -1929,8 +1941,10 @@ impl Editor {
                 view.edit_checked(window, cx, |draft| {
                     draft.place_nearest(token, expected).map(|outcome| outcome.changed())
                 });
-            })))
-            .child(self.compact_layout_control(cx));
+            }));
+        toggles = toggles
+            .child(self.jump.button(nearest, Control::Nearest, cx))
+            .child(self.jump.button(self.compact_layout_control(cx), Control::Compact, cx));
         let mut preview = div()
             .id("dashboard-editor-preview")
             .role(Role::Group)
@@ -1995,15 +2009,15 @@ impl Editor {
     }
 
     fn draft_toolbar(&self, disabled: bool, placement_conflict: bool, cx: &mut Context<Self>) -> Div {
-        let save_disabled = disabled || (placement_conflict && !self.placement_fields_pending(cx));
+        let save_disabled = disabled || self.save_conflict_blocks(placement_conflict, cx);
         let mut toolbar = div().flex().flex_wrap().items_center().gap(px(6.0))
-            .child(self.add_slot_control(disabled, cx))
-            .child(Button::new("dashboard-editor-reload").small().h(px(28.0))
+            .child(self.jump.button(self.add_slot_control(disabled, cx), Control::Add, cx))
+            .child(self.jump.button(Button::new("dashboard-editor-reload").small().h(px(28.0))
                 .label("Reload from disk").disabled(self.busy)
-                .on_click(cx.listener(|view, _, window, cx| view.request_reload(window, cx))))
-            .child(Button::new("dashboard-editor-save").small().h(px(28.0))
+                .on_click(cx.listener(|view, _, window, cx| view.request_reload(window, cx))), Control::Reload, cx))
+            .child(self.jump.button(Button::new("dashboard-editor-save").small().h(px(28.0))
                 .label("Save").disabled(save_disabled)
-                .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))))
+                .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))), Control::Save, cx))
             .when(placement_conflict, |bar| {
                 bar.child(Label::new("Resolve slot conflicts before saving.")
                     .id("dashboard-editor-save-conflict").text_sm()
@@ -2015,7 +2029,7 @@ impl Editor {
         ] {
             let receipt = self.mount.clone();
             let revision = self.revision;
-            toolbar = toolbar.child(Button::new(id).small().h(px(28.0)).label(label)
+            let button = Button::new(id).small().h(px(28.0)).label(label)
                 .disabled(disabled).on_click(cx.listener(move |view, _, window, cx| {
                     if view.presentation.exit_draining()
                         || !view.mount_is_current(&receipt) || view.revision != revision
@@ -2034,11 +2048,12 @@ impl Editor {
                     }
                     view.persist_presentation(cx);
                     cx.notify();
-                })));
+                }));
+            toolbar = toolbar.child(self.jump.button(button, if expand { Control::Expand } else { Control::Collapse }, cx));
         }
         toolbar
-            .child(self.split_control(SplitDirection::Horizontal, disabled, cx))
-            .child(self.split_control(SplitDirection::Vertical, disabled, cx))
+            .child(self.jump.button(self.split_control(SplitDirection::Horizontal, disabled, cx), Control::SplitH, cx))
+            .child(self.jump.button(self.split_control(SplitDirection::Vertical, disabled, cx), Control::SplitV, cx))
     }
 
     fn compact_layout_control(&self, cx: &mut Context<Self>) -> Button {
@@ -2109,7 +2124,7 @@ impl Editor {
                     view.quick_tools_pointer_focus = Some(view.quick_tools_focused_field(window, cx));
                 }
             }))
-            .child(Button::new("dashboard-editor-host").small().h(px(28.0))
+            .child(self.jump.button(Button::new("dashboard-editor-host").small().h(px(28.0))
                 .label(if self.popout { "Dock" } else { "Pop Out" })
                 .disabled(self.busy || self.rehosting)
                 .on_click(cx.listener(|view, event, window, cx| {
@@ -2126,7 +2141,7 @@ impl Editor {
                         view.quick_tools_pointer_focus = None;
                     }
                     view.request_rehost(previous_focus, window, cx);
-                })))
+                })), Control::Host, cx))
     }
 
 }
@@ -2395,16 +2410,18 @@ impl Render for Editor {
         }
         let snapshot = self.painted.clone();
         let disabled = self.busy || self.unverified;
+        if let Some(draft) = &snapshot {
+            self.sync_grid_fields(&draft.grid, window, cx);
+            self.sync_placement_fields(&draft.slots, window, cx);
+        }
+        self.begin_toolbar_jump(window, cx);
         if let Some(draft) = snapshot {
-            let grid = &draft.grid;
             let slots = &draft.slots;
-            self.sync_grid_fields(grid, window, cx);
-            self.sync_placement_fields(slots, window, cx);
             let attached = !self.popout;
             let rule = appearance::to_hsla(appearance::current(cx).palette.control_border);
             let divider = || div().w_full().h(px(1.0)).bg(rule)
                 .when(attached, |line| line.flex_shrink_0());
-            panel = panel.child(self.grid_controls(grid, disabled, cx))
+            panel = panel.child(self.grid_controls(&draft.grid, disabled, cx))
                 .child(divider())
                 .child(self.preview(&draft, cx).when(attached, |preview| preview.flex_shrink_0()))
                 .child(divider())
@@ -2440,6 +2457,10 @@ impl Render for Editor {
         }
         div()
             .id("dashboard-editor")
+            .key_context("DashboardEditorWindow")
+            .capture_any_mouse_down(cx.listener(|view, _, _, cx| {
+                if view.jump.retire() { cx.notify(); }
+            }))
             .role(Role::Group)
             .aria_label("Dashboard Editor")
             .when(self.popout, |surface| {
@@ -2452,6 +2473,7 @@ impl Render for Editor {
             .min_h(px(0.0))
             .child(self.host_control(cx).flex_shrink_0().px_2().pt_2())
             .child(panel.vertical_scrollbar(&self.body_scroll))
+            .children(self.jump.publish(cx))
             .children(self.popout.then(|| {
                 div().flex().flex_shrink_0().p_2()
                     .child(Button::new("dashboard-editor-close").small().label("Cancel / Close")
@@ -2622,6 +2644,7 @@ impl FloatingEditor {
                                 && editor.current(window, cx) && !window.has_active_dialog(cx)
                             {
                                 editor.collapsed = !editor.collapsed;
+                                editor.jump.retire();
                                 editor.collapse_focus.focus(window, cx);
                                 cx.notify();
                             }
@@ -2703,6 +2726,7 @@ impl FloatingEditor {
                 .overflow_hidden()
                 .when(!collapsed, |body| body.child(view).child(grip)),
         )
+        .key_context("DashboardEditorWindow")
         .capture_any_mouse_down(cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)))
         .on_mouse_down(
             MouseButton::Left,
@@ -2861,7 +2885,7 @@ impl RootWindow {
             let collapsed = self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).collapsed);
             let presentation = self.dashboard_editor_presentation(cx);
             let view = cx.new(|cx| {
-                let mut editor = Editor::new(root, host, Some(native), presentation, cx);
+                let mut editor = Editor::new(root, host, Some(native), presentation, self.search_jump_mode.fresh(), cx);
                 editor.collapsed = collapsed;
                 editor
             });
@@ -2944,7 +2968,7 @@ impl RootWindow {
         let collapsed = self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).collapsed);
         let presentation = self.dashboard_editor_presentation(cx);
         let view = cx.new(|cx| {
-            let mut editor = Editor::new(root, window.window_handle(), self.native_window, presentation, cx);
+            let mut editor = Editor::new(root, window.window_handle(), self.native_window, presentation, self.search_jump_mode.fresh(), cx);
             editor.collapsed = collapsed;
             editor
         });

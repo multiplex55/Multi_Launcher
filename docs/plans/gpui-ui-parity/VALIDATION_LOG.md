@@ -4139,3 +4139,18 @@ Stock attached Timer showed A–F on opening. GPUI showed A–G with an addition
 Stock also retained Alarm02.wav in the native host. B then fresh Space checked Alarm.wav and kept the chooser open. Clicking outside closed the chooser in both frontends. Stock keyboard focus restoration on reopening remains unverified. Both processes exited 0, neither used Play or created Timer or Alarm storage files, and both Paste Sequences shortcuts remained null.
 
 The [ten captures](evidence/visual/timer/README.md#p019-timer-sound-chooser-jump-mode) show differences in native placement, focus borders and badge positioning. Exact wheel response, physical held-key replay and native mixed-DPI behavior remain open.
+
+### P019 Dashboard Editor toolbar Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest run `b38ede9c-b90c-4501-9644-cce623f6ebd9` passed 13/13 tests. Four toolbar tests cover stock order without a selected slot, clipping and disabled controls, stale host, grid, revision and selection rejection, and focus-only resolution with held keys. Both Windows runs used `target/fast-dev/multi_launcher.exe` with SHA-256 `BB37A97F7EDE182A759365F1B544F25DC5790385C3C1A3B2AA1E2E7E3FAEDE7D` in separate disposable profiles. Roots measured 1516 × 937 and detached editors 982 × 752.
+
+Stock took pointer focus on Rows. The initial GPUI numeric focus ring seen with UI Automation did not yield hints on the first Shift+Space attempts. Clicking the Preview heading or blank editor body established focus. Both attached editors then showed the [same A–P toolbar sequence](gui/dashboard-editor.md#toolbar-jump-mode). D only focused Show preview. Fresh Space toggled it and a second toggle restored it. B focused Rows and separate entry changed the draft to 4 × 3. K Reload, L Save, I Compact and O Split horizontally each left the draft intact. A focused Pop Out and a fresh Space transferred the 4 × 3 draft.
+
+After explicit GPUI native window activation, both native editors showed A–P. K only focused Reload, with a visible GPUI focus ring. Stock Alt+F4 closed the editor directly in this replay. GPUI displayed its existing “Discard Dashboard draft?” review and OK closed the editor. Sibling Settings remained in both runs. Neither profile created `dashboard.json` and both processes exited 0.
+
+The [four captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-toolbar-jump-mode) show the stock instruction banner and additional targets, differing wrapping, badges and native title suffix. Initial focus, physical repeat behavior, modal Jump, warning-only placement, per-slot and preview targets remain open.

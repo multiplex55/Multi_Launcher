@@ -204,12 +204,14 @@ pub(super) fn dispatch(
     let regex = context_stack_has_primary(contexts, "RegexUtilityWindow");
     let image = context_stack_has_primary(contexts, "NoteImageViewer");
     let timer = context_stack_has_primary(contexts, "TimerWindow");
-    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !image && !timer {
+    let dashboard = context_stack_has_primary(contexts, "DashboardEditorWindow");
+    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !image && !timer && !dashboard {
         return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
             .unwrap_or(false);
     }
     let mut note = None;
     let mut timer_view = None;
+    let mut dashboard_editor = None;
     let handled = root.update(app, |root, cx| {
         if root.root_window.is_some_and(|owner| owner.window_id() == window.window_handle().window_id())
             && root.retire_dashboard_pinned_jump()
@@ -239,6 +241,14 @@ pub(super) fn dispatch(
         }
         if image {
             return root.handle_note_image_jump(receipt, window, cx);
+        }
+        if dashboard {
+            if let Some(view) = &root.dashboard_editor
+                && exact_host(root, root.dashboard_editor_popup.as_ref(), view.read(cx).popout, receipt, window)
+            {
+                dashboard_editor = Some(view.clone());
+            }
+            return false;
         }
         if timer || timer_sound {
             if let Some(view) = &root.timer_view
@@ -293,7 +303,10 @@ pub(super) fn dispatch(
         false
     })
     .unwrap_or(false);
-    // Both editors revalidate the root owner outside its update.
+    // These editors revalidate the root owner outside its update.
+    if let Some(view) = dashboard_editor {
+        return view.update(app, |view, cx| view.handle_toolbar_jump(receipt, window, cx));
+    }
     if let Some(view) = timer_view {
         return view.update(app, |view, cx| {
             if timer_sound {

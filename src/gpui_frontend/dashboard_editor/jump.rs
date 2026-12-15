@@ -1,0 +1,620 @@
+//! Parent toolbar only. A completed hint transfers focus to the existing
+//! control. All mutations continue through its normal checked listener.
+use super::*;
+use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Control {
+    Host,
+    Rows,
+    Columns,
+    Preview,
+    Snap,
+    Swap,
+    Remove,
+    Nearest,
+    Compact,
+    Add,
+    Reload,
+    Save,
+    Expand,
+    Collapse,
+    SplitH,
+    SplitV,
+}
+
+impl Control {
+    const ALL: [Self; 16] = [
+        Self::Host,
+        Self::Rows,
+        Self::Columns,
+        Self::Preview,
+        Self::Snap,
+        Self::Swap,
+        Self::Remove,
+        Self::Nearest,
+        Self::Compact,
+        Self::Add,
+        Self::Reload,
+        Self::Save,
+        Self::Expand,
+        Self::Collapse,
+        Self::SplitH,
+        Self::SplitV,
+    ];
+
+    fn spec(self) -> (&'static str, &'static str, TargetKind) {
+        use TargetKind::{Button, Checkbox, Slider};
+        match self {
+            Self::Host => ("host/presentation", "Move Dashboard Editor", Button),
+            Self::Rows => ("grid/rows", "Grid rows", Slider),
+            Self::Columns => ("grid/columns", "Grid columns", Slider),
+            Self::Preview => ("show-preview", "Show preview", Checkbox),
+            Self::Snap => ("snap-on-edit", "Snap to free space on edit", Checkbox),
+            Self::Swap => ("show-swap", "Show swap", Checkbox),
+            Self::Remove => ("show-remove", "Show remove", Checkbox),
+            Self::Nearest => ("auto-place-nearest", "Auto-place nearest", Button),
+            Self::Compact => ("compact-layout", "Compact layout", Button),
+            Self::Add => ("slot/add", "Add slot", Button),
+            Self::Reload => ("reload", "Reload dashboard", Button),
+            Self::Save => ("save", "Save dashboard", Button),
+            Self::Expand => ("slots/expand-all", "Expand all slots", Button),
+            Self::Collapse => ("slots/collapse-all", "Collapse all slots", Button),
+            Self::SplitH => ("slot/split-horizontal", "Split slot horizontally", Button),
+            Self::SplitV => ("slot/split-vertical", "Split slot vertically", Button),
+        }
+    }
+
+    fn allowed(self, scope: Scope) -> bool {
+        if scope.blocked {
+            return false;
+        }
+        if self == Self::Host {
+            return true;
+        }
+        scope.loaded
+            && match self {
+                Self::Preview | Self::Snap | Self::Swap | Self::Remove | Self::Reload => true,
+                Self::Rows | Self::Columns => !scope.unverified && scope.grid.is_some(),
+                Self::Save => !scope.unverified && !scope.save_blocked,
+                _ => !scope.unverified,
+            }
+    }
+
+    fn selected(
+        core: &scoped_jump::ScopedJump,
+        scope: Scope,
+        frame: &JumpGeometryFrame,
+        id: &TargetId,
+    ) -> Option<Self> {
+        if frame.generation != core.generation || !frame.has_target(id) {
+            return None;
+        }
+        Self::ALL
+            .into_iter()
+            .find(|control| control.allowed(scope) && core.id(control.spec().0) == *id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scope {
+    popout: bool,
+    revision: u64,
+    selected: Option<SlotToken>,
+    grid: Option<[EntityId; 2]>,
+    preview: bool,
+    loaded: bool,
+    unverified: bool,
+    save_blocked: bool,
+    blocked: bool,
+}
+
+impl Scope {
+    fn accepts(self, painted: Option<Self>) -> bool {
+        !self.blocked && painted == Some(self)
+    }
+
+    fn new(editor: &Editor, window: &Window, cx: &App) -> Self {
+        let loaded = editor.draft.is_some() && editor.painted.is_some();
+        let conflict = editor
+            .painted
+            .as_ref()
+            .is_some_and(|draft| !draft.problems.is_empty());
+        let current = editor.draft.as_ref().is_none_or(|draft| {
+            draft.try_lock().is_ok_and(|draft| {
+                editor
+                    .selected
+                    .is_none_or(|token| draft.slots().iter().any(|slot| slot.token == token))
+            })
+        });
+        Self {
+            popout: editor.popout,
+            revision: editor.revision,
+            selected: editor.selected,
+            grid: editor
+                .current_grid_fields()
+                .map(|fields| fields.inputs.each_ref().map(|input| input.entity_id())),
+            preview: editor.show_preview,
+            loaded,
+            unverified: editor.unverified,
+            save_blocked: editor.save_conflict_blocks(conflict, cx),
+            blocked: !editor.mounted(window.window_handle().window_id(), editor.popout)
+                || editor.rehosting
+                || editor.busy
+                || (!editor.popout && editor.collapsed)
+                || editor.presentation.exit_draining()
+                || editor.preview_pointer.is_some()
+                || editor.placement_drag_active()
+                || !current,
+        }
+    }
+}
+
+pub(super) struct ToolbarJump {
+    core: scoped_jump::ScopedJump,
+    mount: utility_mount::MountReceipt,
+    handles: [FocusHandle; Control::ALL.len()],
+    scope: Option<Scope>,
+    draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+    blur: Option<Subscription>,
+    activation: Option<Subscription>,
+}
+
+impl ToolbarJump {
+    pub(super) fn new(
+        controller: JumpModeController,
+        mount: utility_mount::MountReceipt,
+        cx: &mut Context<Editor>,
+    ) -> Self {
+        Self {
+            core: scoped_jump::ScopedJump::new("dashboard-editor", controller),
+            mount,
+            handles: std::array::from_fn(|_| cx.focus_handle()),
+            scope: None,
+            draft: None,
+            blur: None,
+            activation: None,
+        }
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.core.controller.enabled
+    }
+
+    pub(super) fn retire(&mut self) -> bool {
+        self.blur = None;
+        self.activation = None;
+        self.core.controller.retire()
+    }
+
+    pub(super) fn handle(&self, control: Control) -> &FocusHandle {
+        &self.handles[control as usize]
+    }
+
+    pub(super) fn wrap(
+        &self,
+        element: impl IntoElement,
+        control: Control,
+        app: &App,
+    ) -> AnyElement {
+        let (name, label, kind) = control.spec();
+        self.core.wrap(
+            element,
+            name.into(),
+            label,
+            kind,
+            control as u64,
+            self.draft
+                .clone()
+                .filter(|_| self.scope.is_some_and(|scope| control.allowed(scope))),
+            app,
+        )
+    }
+
+    pub(super) fn button(&self, button: Button, control: Control, app: &App) -> AnyElement {
+        self.wrap(
+            button.track_focus(self.handle(control)).tab_stop(true),
+            control,
+            app,
+        )
+    }
+
+    pub(super) fn publish(&mut self, cx: &mut Context<Editor>) -> Option<AnyElement> {
+        let draft = self.draft.take()?;
+        let slot = self.core.frame.clone();
+        let mount = self.mount.clone();
+        let scope = self.scope?;
+        Some(
+            self.core
+                .publish(draft, cx, move |view, frame, window, cx, changed| {
+                    if !view.mount_is_current(&mount) || !Rc::ptr_eq(&slot, &view.jump.core.frame) {
+                        return;
+                    }
+                    if !view.owns_focus(window, cx)
+                        || !window.is_window_active()
+                        || Scope::new(view, window, cx) != scope
+                    {
+                        if view.jump.retire() {
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    let controller = &mut view.jump.core.controller;
+                    if controller.reconcile_frame(Some(frame))
+                        || (changed && controller.is_active() && frame.matches_active_session)
+                    {
+                        cx.notify();
+                    }
+                }),
+        )
+    }
+}
+
+impl Editor {
+    pub(super) fn save_conflict_blocks(&self, conflict: bool, cx: &App) -> bool {
+        conflict && !self.placement_fields_pending(cx)
+    }
+
+    pub(super) fn begin_toolbar_jump(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.jump.mount.matches(&self.mount) {
+            self.jump = ToolbarJump::new(self.jump.core.controller.fresh(), self.mount.clone(), cx);
+        }
+        if !self.jump.enabled() {
+            return;
+        }
+        let scope = Scope::new(self, window, cx);
+        if self.jump.scope != Some(scope) {
+            self.jump.retire();
+            self.jump.core.frame = Default::default();
+            self.jump.scope = Some(scope);
+            if let Some(fields) = self.current_grid_fields() {
+                let inputs = fields.inputs.each_ref().map(|input| input.focus_handle(cx));
+                [
+                    self.jump.handles[Control::Rows as usize],
+                    self.jump.handles[Control::Columns as usize],
+                ] = inputs;
+            }
+        }
+        self.jump.draft = if scope.blocked {
+            None
+        } else {
+            self.jump.core.begin()
+        };
+    }
+
+    pub(in crate::gpui_frontend) fn handle_toolbar_jump(
+        &mut self,
+        receipt: PhysicalKeydown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.jump.enabled() {
+            return false;
+        }
+        let held_activation = receipt.held
+            && receipt.modifiers == Modifiers::default()
+            && matches!(receipt.virtual_key, 0x0d | 0x20)
+            && Control::ALL.iter().any(|&control| {
+                !matches!(control, Control::Rows | Control::Columns)
+                    && self.jump.handle(control).is_focused(window)
+            });
+        if !held_activation && !self.jump.core.controller.should_process_key_down(receipt) {
+            return false;
+        }
+        let contexts = window.context_stack();
+        let owned = self.mount_is_current(&self.jump.mount)
+            && self.owns_focus(window, cx)
+            && self.current(window, cx)
+            && !window.has_active_dialog(cx)
+            && !["Dialog", "AlertDialog", "PopupMenu", "List"]
+                .iter()
+                .any(|name| context_stack_has_primary(&contexts, name))
+            && (self.popout
+                || self.root.upgrade().is_some_and(|root| {
+                    let workspace = &root.read(cx).floating_workspace;
+                    workspace.is_mounted(FLOATING_KEY, self.floating_mount_identity())
+                        && workspace.active_capture().is_none()
+                }));
+        if !owned {
+            if self.jump.retire() {
+                cx.notify();
+            }
+            return scoped_jump::consume_owned_held(&mut self.jump.core.controller, receipt);
+        }
+        if held_activation {
+            return true;
+        }
+        let scope = Scope::new(self, window, cx);
+        if !scope.accepts(self.jump.scope) {
+            self.jump.retire();
+            self.jump.core.frame = Default::default();
+            cx.notify();
+        }
+        let core = &mut self.jump.core;
+        let slot = core.frame.clone();
+        let frame = slot.borrow();
+        let retired = core.controller.reconcile_frame(frame.as_ref());
+        let result = core
+            .controller
+            .process_key_down(receipt, frame.as_ref(), core.generation);
+        let selected = result
+            .selected_target
+            .as_ref()
+            .and_then(|id| Control::selected(core, scope, frame.as_ref()?, id));
+        drop(frame);
+        if core.controller.is_active() && self.jump.blur.is_none() {
+            let generation = core.generation;
+            if let Some(focus) = window.focused(cx) {
+                self.jump.blur = Some(cx.on_blur(&focus, window, move |view, _, cx| {
+                    if view.jump.core.generation == generation && view.jump.retire() {
+                        cx.notify();
+                    }
+                }));
+                self.jump.activation = Some(cx.observe_window_activation(
+                    window,
+                    move |view, window, cx| {
+                        if !window.is_window_active()
+                            && view.jump.core.generation == generation
+                            && view.jump.retire()
+                        {
+                            cx.notify();
+                        }
+                    },
+                ));
+            }
+        } else if !core.controller.is_active() {
+            self.jump.blur = None;
+            self.jump.activation = None;
+        }
+        if let Some(control) = selected {
+            self.jump.handle(control).focus(window, cx);
+        }
+        if retired || result.repaint {
+            cx.notify();
+        }
+        result.consumed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Control, Scope};
+    use crate::gpui_frontend::{
+        JumpGeometryDraft, JumpGeometryFrame, JumpModeController, PhysicalKeydown,
+        clipped_jump_geometry, scoped_jump::ScopedJump,
+    };
+    use gpui_kit::{Bounds, EntityId, Modifiers, point, px, size};
+    use multi_launcher::dashboard::checked_editor::DashboardDraft;
+    use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
+    use multi_launcher::launcher::jump_mode::TargetMetadata;
+
+    fn ready() -> Scope {
+        Scope {
+            popout: false,
+            revision: 7,
+            selected: None,
+            grid: Some([EntityId::from(2), EntityId::from(3)]),
+            preview: false,
+            loaded: true,
+            unverified: false,
+            save_blocked: false,
+            blocked: false,
+        }
+    }
+
+    fn mounted() -> ScopedJump {
+        ScopedJump::new(
+            "dashboard-editor",
+            JumpModeController::new(true, Default::default(), Default::default()),
+        )
+    }
+
+    fn measured(core: &ScopedJump, scope: Scope, height: f32) -> JumpGeometryFrame {
+        let mut draft = JumpGeometryDraft::new(core.generation);
+        let viewport = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(height)));
+        for control in Control::ALL
+            .into_iter()
+            .rev()
+            .filter(|control| control.allowed(scope))
+        {
+            let (name, label, kind) = control.spec();
+            let meta = TargetMetadata::new(core.id(name), label, kind, control as u64);
+            let row = Bounds::new(
+                point(px(0.), px(control as usize as f32 * 32.)),
+                size(px(100.), px(28.)),
+            );
+            if let Some(geometry) = clipped_jump_geometry(meta, row, viewport) {
+                draft.targets.push(geometry);
+            }
+        }
+        draft.finish(
+            None,
+            &[],
+            &core.controller.alphabet,
+            resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
+        )
+    }
+
+    #[test]
+    fn dashboard_toolbar_matches_stock_order_without_a_selected_slot() {
+        for popout in [false, true] {
+            let mut core = mounted();
+            let scope = Scope { popout, ..ready() };
+            let frame = measured(&core, scope, 512.);
+            assert!(core.controller.start(&frame));
+            let names = [
+                "host/presentation",
+                "grid/rows",
+                "grid/columns",
+                "show-preview",
+                "snap-on-edit",
+                "show-swap",
+                "show-remove",
+                "auto-place-nearest",
+                "compact-layout",
+                "slot/add",
+                "reload",
+                "save",
+                "slots/expand-all",
+                "slots/collapse-all",
+                "slot/split-horizontal",
+                "slot/split-vertical",
+            ];
+            assert_eq!(frame.targets.len(), names.len());
+            for (letter, name) in (b'A'..).zip(names) {
+                let id = core.id(name);
+                assert_eq!(
+                    core.controller.hint_for(&id).unwrap().as_str().as_bytes(),
+                    &[letter]
+                );
+                assert!(Control::selected(&core, scope, &frame, &id).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_toolbar_omits_clipped_conflicting_unmounted_and_read_only_controls() {
+        let core = mounted();
+        let scope = ready();
+        let clipped = measured(&core, scope, 354.);
+        assert!(clipped.has_target(&core.id("reload")));
+        assert!(!clipped.has_target(&core.id("save")));
+        let conflict = Scope {
+            save_blocked: true,
+            ..scope
+        };
+        assert!(!Control::Save.allowed(conflict));
+        assert!(Control::Add.allowed(conflict));
+        let missing = Scope {
+            grid: None,
+            ..scope
+        };
+        assert!(!Control::Rows.allowed(missing) && !Control::Columns.allowed(missing));
+        let read_only = Scope {
+            unverified: true,
+            ..scope
+        };
+        assert!(Control::Reload.allowed(read_only) && Control::Preview.allowed(read_only));
+        assert!(!Control::Rows.allowed(read_only) && !Control::SplitH.allowed(read_only));
+        assert!(
+            measured(
+                &core,
+                Scope {
+                    blocked: true,
+                    ..scope
+                },
+                512.
+            )
+            .targets
+            .is_empty()
+        );
+        assert_eq!(
+            measured(
+                &core,
+                Scope {
+                    loaded: false,
+                    ..scope
+                },
+                512.
+            )
+            .targets
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn dashboard_toolbar_rejects_replaced_host_selection_revision_and_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(
+            &path,
+            br#"{"grid":{"rows":2,"cols":2},"slots":[{"widget":"active_timers","row":0,"col":0}]}"#,
+        )
+        .unwrap();
+        let draft = DashboardDraft::load(&path).unwrap();
+        let scope = ready();
+        assert!(scope.accepts(Some(scope)));
+        for stale in [
+            Scope {
+                selected: Some(draft.slots()[0].token),
+                ..scope
+            },
+            Scope {
+                revision: 8,
+                ..scope
+            },
+            Scope {
+                popout: true,
+                ..scope
+            },
+            Scope {
+                grid: Some([EntityId::from(4), EntityId::from(3)]),
+                ..scope
+            },
+            Scope {
+                blocked: true,
+                ..scope
+            },
+            Scope {
+                preview: true,
+                ..scope
+            },
+        ] {
+            assert!(!stale.accepts(Some(scope)));
+        }
+        let core = mounted();
+        let frame = measured(&core, scope, 512.);
+        assert!(Control::selected(&mounted(), scope, &frame, &core.id("slot/add")).is_none());
+    }
+
+    #[test]
+    fn dashboard_toolbar_hints_only_resolve_focus_and_own_repeats_until_fresh_activation() {
+        for (key, control) in [
+            (b'A', Control::Host),
+            (b'B', Control::Rows),
+            (b'D', Control::Preview),
+            (b'J', Control::Add),
+            (b'L', Control::Save),
+        ] {
+            let mut core = mounted();
+            let scope = ready();
+            let frame = measured(&core, scope, 512.);
+            assert!(core.controller.start(&frame));
+            let event = PhysicalKeydown {
+                hwnd: 42,
+                virtual_key: key.into(),
+                scan_code: 0,
+                extended: false,
+                modifiers: Modifiers::default(),
+                held: false,
+            };
+            let outcome = core
+                .controller
+                .process_key_down(event, Some(&frame), core.generation);
+            assert!(outcome.consumed && !core.controller.is_active());
+            assert_eq!(
+                Control::selected(&core, scope, &frame, &outcome.selected_target.unwrap()),
+                Some(control)
+            );
+            let held = core.controller.process_key_down(
+                PhysicalKeydown {
+                    held: true,
+                    ..event
+                },
+                Some(&frame),
+                core.generation,
+            );
+            assert!(held.consumed && held.selected_target.is_none());
+            let fresh = core.controller.process_key_down(
+                PhysicalKeydown {
+                    virtual_key: 0x20,
+                    ..event
+                },
+                Some(&frame),
+                core.generation,
+            );
+            assert!(!fresh.consumed && fresh.selected_target.is_none());
+        }
+    }
+}

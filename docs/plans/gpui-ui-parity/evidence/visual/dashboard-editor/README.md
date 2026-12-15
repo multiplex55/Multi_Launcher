@@ -89,3 +89,12 @@ The grouped follow-up `4FAD71A5E39DEF0ADDA4F3511B93CEA6D2B7A9FCC425A26BC59A10730
 ## Attached shell and slot Swap
 
 The [paired attached shell and Swap replay](../dashboard/README.md#paired-attached-shell-and-swap) covers sibling Settings, titlebar collapse, compact resize, slot disclosure, direct Swap, Pop Out and Dock, and dirty title Close.
+
+## P019 Dashboard Editor toolbar Jump Mode
+
+| Host | Stock | GPUI |
+| --- | --- | --- |
+| Attached beside Settings, 1516 × 937 root | [Stock attached](egui/p019-jump-toolbar-attached.jpg) | [GPUI attached](gpui/p019-jump-toolbar-attached.jpg) |
+| Detached, 982 × 752 | [Stock native](egui/p019-jump-toolbar-native.jpg) | [GPUI native](gpui/p019-jump-toolbar-native.jpg) |
+
+Both show A–P on the toolbar. Stock also shows an instruction banner and further hints beginning at Q. GPUI wraps controls differently and positions badges differently. Its Jump-enabled checkboxes have a minimum height of 26 px. The stock native title includes a numeric suffix. The [replay receipt](../../../VALIDATION_LOG.md#p019-dashboard-editor-toolbar-jump-mode) records initial focus, fresh activation, draft retention and the differing close behavior.

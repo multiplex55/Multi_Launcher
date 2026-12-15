@@ -94,10 +94,19 @@ pub(super) fn parse_dimension(text: &str) -> Option<i64> {
 }
 
 impl Editor {
-    fn current_grid_fields(&self) -> Option<&GridFields> {
+    pub(super) fn current_grid_fields(&self) -> Option<&GridFields> {
         self.grid_fields
             .as_ref()
             .filter(|fields| self.mount_is_current(&fields.mount))
+    }
+
+    pub(super) fn placement_drag_active(&self) -> bool {
+        self.current_grid_fields().is_some_and(|fields| {
+            fields.drags.iter().any(|drag| drag.borrow().is_some())
+        }) || self.placement_fields.values().any(|fields| {
+            self.mount_is_current(&fields.mount)
+                && fields.drags.iter().any(|drag| drag.borrow().is_some())
+        })
     }
 
     pub(super) fn live_grid(&self) -> Option<GridConfig> {
@@ -990,7 +999,8 @@ fn grid_numeric(
             app.stop_propagation();
         },
     );
-    numeric_element(caption, name, &input, disabled, capture)
+    let control = if axis == 0 { Control::Rows } else { Control::Columns };
+    numeric_row(caption, editor.jump.wrap(numeric_input(name, &input, disabled, capture), control, cx))
 }
 
 pub(super) fn numeric_element(
@@ -1000,28 +1010,39 @@ pub(super) fn numeric_element(
     disabled: bool,
     capture: impl IntoElement,
 ) -> AnyElement {
+    numeric_row(caption, numeric_input(name, input, disabled, capture))
+}
+
+fn numeric_row(caption: &'static str, input: impl IntoElement) -> AnyElement {
     div()
         .flex()
         .items_center()
         .gap(px(6.))
         .child(Label::new(caption).id(caption).text_sm())
-        .child(
-            div()
-                .relative()
-                .w(px(40.))
-                .flex_shrink_0()
-                .child(Styled::h(
-                    Input::new(input)
-                        .small()
-                        .px(px(4.))
-                        .text_align(gpui::TextAlign::Center)
-                        .aria_label(name)
-                        .readonly(disabled),
-                    px(28.),
-                ))
-                .child(capture),
-        )
+        .child(input)
         .into_any_element()
+}
+
+fn numeric_input(
+    name: &'static str,
+    input: &Entity<InputState>,
+    disabled: bool,
+    capture: impl IntoElement,
+) -> Div {
+    div()
+        .relative()
+        .w(px(40.))
+        .flex_shrink_0()
+        .child(Styled::h(
+            Input::new(input)
+                .small()
+                .px(px(4.))
+                .text_align(gpui::TextAlign::Center)
+                .aria_label(name)
+                .readonly(disabled),
+            px(28.),
+        ))
+        .child(capture)
 }
 
 #[cfg(test)]
