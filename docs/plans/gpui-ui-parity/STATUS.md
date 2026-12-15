@@ -25,7 +25,7 @@ The Note checkpoint changes [stock save ownership](../../../src/gui/note_panel.r
 
 MUX resumed from GitLab SHA `47b94ab5d064744727787aa8765f07b74336a4f0` on the existing `feat/gpui-ui-parity-gitlab` checkout, which tracks `origin/feat/gpui-ui-parity`. The link-form checkpoint matched first-open attached placement and field dimensions, and corrected native GPUI Escape dismissal. Paired replay confirmed Unicode prefill, empty and synthetic URL insertion, and one Undo. Link New kept a byte-identical target after Undo in both frontends. [Paired evidence](evidence/visual/note-editor/README.md#mux-paired-attached-link-forms)
 
-Checkpoints through `2b033f143` remained local at the last synchronization check. For each checkpoint, the GitLab HTTPS push and readback required credentials. GitLab SSH readback still showed the handoff SHA `47b94ab5d064744727787aa8765f07b74336a4f0`. GitHub is absent from the configured push destinations and its independent readback required authentication.
+GitLab accepted checkpoint `bddb2d9c4` and both HTTPS and SSH readback confirmed that SHA on `feat/gpui-ui-parity`. GitHub is absent from the configured push destinations and its independent readback still requires authentication.
 
 The image-width checkpoint restored Width and Reset Jump targets, repaired the guarded Reset action, and verified native Reset, one Undo and Dock on MUX. Quick Notes GPUI keyboard dismissal and focus through Pop Out and Dock also passed. [Image and Quick Notes replay](VALIDATION_LOG.md#mux-g12-image-menu-and-quick-notes-baseline)
 
@@ -57,7 +57,9 @@ Paired Notes completion now fills Add, Alias and Unused Assets with the same Tab
 
 Paired root Search Backlinks matched the first five `note` completions, exact slug guidance, ambiguity, empty and missing results, and checked Peer opening. Both disabled profiles returned to `note` without a Backlinks completion. The GPUI relationship worker is bounded and uses the canonical resolver off the Notes cache lock. [Root Backlinks replay](VALIDATION_LOG.md#mux-g05-g12-root-notes-backlinks)
 
-Continue G05/P0.01 and G12 with **exact-ID Todo Links Search**, the prerequisite for the Notes Mentions Todo rows. Reuse the stock forward-link projection for `todo links id:<id>` with current Todo and Note snapshots. Preserve the Todo provider's authority and use the existing checked destinations for a Note open or exact Todo query. Then admit the Mentions action that selects this exact Todo query. Keep fuzzy and JSON Todo Links and full launcher acceptance open. [Launcher criteria](gui/launcher.md)
+GPUI exact-ID Todo Links now resolves the canonical Note and Todo rows through current snapshots, with paired Windows title-query comparison and checked destinations. The route preserves legacy IDs with spaces, action filters and canonical Usage. The stock Search router still consumes the `id:` operand. All nine focused library and launcher checks passed. [Exact-ID Todo Links replay](VALIDATION_LOG.md#mux-g05-g12-exact-id-todo-links-search)
+
+Continue G05/P0.01 and G12 with **root Notes Mentions and checked Todo handoff**. Reuse canonical relationship projection with captured Notes and Todo inputs, and bind Note and Todo rows to the exact reviewed snapshots. Confirm that selecting a Todo mention sets its exact Todo Links query and needs a separate action to open the destination. Keep fuzzy and JSON Todo Links, broader Note Links and full launcher acceptance open. [Launcher criteria](gui/launcher.md)
 
 ## Local setup on MUX
 

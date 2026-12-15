@@ -86,6 +86,10 @@ fn usage_action(usage: &str, query: &str) -> Action {
     }
 }
 
+pub fn todo_links_usage_action() -> Action {
+    usage_action(TODO_LINKS_USAGE, "todo links ")
+}
+
 fn resolve_todo_matches<'a>(entries: &'a [TodoEntry], query: &str) -> Vec<&'a TodoEntry> {
     let q = query.trim();
     if q.is_empty() {
@@ -107,6 +111,91 @@ fn resolve_todo_matches<'a>(entries: &'a [TodoEntry], query: &str) -> Vec<&'a To
         .iter()
         .filter(|t| matcher.fuzzy_match(&t.text, q).is_some())
         .collect()
+}
+
+/// Project exact-ID relationships from caller-owned snapshots without reading
+/// legacy Todo data or the global link-index cache.
+pub fn todo_links_for_id(id: &str, todos: &[TodoEntry], notes: &[Note]) -> Vec<Action> {
+    let todo = match resolve_todo_links_source(todos, &format!("id:{id}")) {
+        Ok(todo) => todo,
+        Err(guidance) => return guidance,
+    };
+    let index = build_index_from_notes_and_todos(notes, todos);
+    todo_links_rows(todo, notes, todos, &index, false)
+}
+
+fn resolve_todo_links_source<'a>(todos: &'a [TodoEntry], query: &str) -> Result<&'a TodoEntry, Vec<Action>> {
+    let matches = resolve_todo_matches(todos, query);
+    if matches.is_empty() {
+        return Err(vec![Action {
+            label: format!("No todo found for \"{query}\""),
+            desc: "Links".into(),
+            action: "query:todo links ".into(),
+            args: None,
+        }]);
+    }
+    if matches.len() > 1 {
+        let mut actions = vec![Action {
+            label: format!(
+                "Ambiguous todo query \"{query}\" ({} matches)",
+                matches.len()
+            ),
+            desc: "Links".into(),
+            action: "query:todo links ".into(),
+            args: None,
+        }];
+        actions.extend(matches.iter().take(8).map(|t| Action {
+            label: format!("Candidate: {} [{}]", t.text, t.id),
+            desc: "Links".into(),
+            action: format!("query:todo links id:{}", t.id),
+            args: None,
+        }));
+        return Err(actions);
+    }
+    matches.into_iter().next().ok_or_else(Vec::new)
+}
+
+fn todo_links_rows(todo: &TodoEntry, notes: &[Note], todos: &[TodoEntry], index: &LinkIndex, json_mode: bool) -> Vec<Action> {
+    let source = EntityKey::new(LinkTarget::Todo, todo.id.clone());
+    let mut actions: Vec<Action> = index
+        .get_forward_links(&source)
+        .into_iter()
+        .map(|link| format_todo_link_row(notes, todos, &link, "attached"))
+        .collect();
+    if json_mode {
+        let json_rows: Vec<serde_json::Value> = index
+            .get_forward_links(&source)
+            .into_iter()
+            .map(|link| {
+                serde_json::json!({
+                    "type": match link.target_type { LinkTarget::Note=>"note", LinkTarget::Todo=>"todo", LinkTarget::Bookmark=>"bookmark", LinkTarget::Layout=>"layout", LinkTarget::File=>"file" },
+                    "title": link.display_text.clone().unwrap_or_else(|| link.target_id.clone()),
+                    "target": format_link_id(&link),
+                    "anchor": link.anchor.clone().unwrap_or_default(),
+                    "status": "attached"
+                })
+            })
+            .collect();
+        actions.insert(
+            0,
+            Action {
+                label: serde_json::to_string_pretty(&json_rows)
+                    .unwrap_or_else(|_| "[]".into()),
+                desc: "Links JSON".into(),
+                action: "noop".into(),
+                args: None,
+            },
+        );
+    }
+    if actions.is_empty() {
+        actions.push(Action {
+            label: format!("No links for todo {}", todo.id),
+            desc: "Links".into(),
+            action: format!("query:todo links id:{}", todo.id),
+            args: None,
+        });
+    }
+    actions
 }
 
 fn format_todo_link_row(
@@ -1014,7 +1103,7 @@ impl TodoPlugin {
         if let Some(rest) = crate::common::strip_prefix_ci(trimmed, "todo links") {
             let rest = rest.trim();
             if rest.is_empty() {
-                return vec![usage_action(TODO_LINKS_USAGE, "todo links ")];
+                return vec![todo_links_usage_action()];
             }
             let json_mode = rest.contains("--json");
             let query = rest.replace("--json", "").trim().to_string();
@@ -1022,78 +1111,12 @@ impl TodoPlugin {
                 Ok(g) => g,
                 Err(_) => return Vec::new(),
             };
-            let matches = resolve_todo_matches(&guard, &query);
-            if matches.is_empty() {
-                return vec![Action {
-                    label: format!("No todo found for \"{query}\""),
-                    desc: "Links".into(),
-                    action: "query:todo links ".into(),
-                    args: None,
-                }];
-            }
-            if matches.len() > 1 {
-                let mut actions = vec![Action {
-                    label: format!(
-                        "Ambiguous todo query \"{query}\" ({} matches)",
-                        matches.len()
-                    ),
-                    desc: "Links".into(),
-                    action: "query:todo links ".into(),
-                    args: None,
-                }];
-                actions.extend(matches.iter().take(8).map(|t| Action {
-                    label: format!("Candidate: {} [{}]", t.text, t.id),
-                    desc: "Links".into(),
-                    action: format!("query:todo links id:{}", t.id),
-                    args: None,
-                }));
-                return actions;
-            }
-            let Some(todo) = matches.first() else {
-                return Vec::new();
+            let todo = match resolve_todo_links_source(&guard, &query) {
+                Ok(todo) => todo,
+                Err(guidance) => return guidance,
             };
-            let todos = guard.clone();
-            let (notes, index) = get_todo_links_index(&todos);
-            let source = EntityKey::new(LinkTarget::Todo, todo.id.clone());
-            let mut actions: Vec<Action> = index
-                .get_forward_links(&source)
-                .into_iter()
-                .map(|link| format_todo_link_row(&notes, &todos, &link, "attached"))
-                .collect();
-            if json_mode {
-                let json_rows: Vec<serde_json::Value> = index
-                    .get_forward_links(&source)
-                    .into_iter()
-                    .map(|link| {
-                        serde_json::json!({
-                            "type": match link.target_type { LinkTarget::Note=>"note", LinkTarget::Todo=>"todo", LinkTarget::Bookmark=>"bookmark", LinkTarget::Layout=>"layout", LinkTarget::File=>"file" },
-                            "title": link.display_text.clone().unwrap_or_else(|| link.target_id.clone()),
-                            "target": format_link_id(&link),
-                            "anchor": link.anchor.clone().unwrap_or_default(),
-                            "status": "attached"
-                        })
-                    })
-                    .collect();
-                actions.insert(
-                    0,
-                    Action {
-                        label: serde_json::to_string_pretty(&json_rows)
-                            .unwrap_or_else(|_| "[]".into()),
-                        desc: "Links JSON".into(),
-                        action: "noop".into(),
-                        args: None,
-                    },
-                );
-            }
-            if actions.is_empty() {
-                actions.push(Action {
-                    label: format!("No links for todo {}", todo.id),
-                    desc: "Links".into(),
-                    action: format!("query:todo links id:{}", todo.id),
-                    args: None,
-                });
-            }
-            return actions;
+            let (notes, index) = get_todo_links_index(&guard);
+            return todo_links_rows(todo, &notes, &guard, &index, json_mode);
         }
 
         const RM_PREFIX: &str = "todo rm ";

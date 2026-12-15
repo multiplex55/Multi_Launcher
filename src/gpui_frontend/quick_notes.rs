@@ -37,6 +37,7 @@ fn notes_owner_needed(
         || (include_notes && enabled.is_none_or(|plugins| plugins.contains("omni_search")))
         || dashboard
         || super::link_search::provider_enabled(enabled, capabilities)
+        || super::todo_links::enabled(enabled, capabilities)
 }
 
 fn notes_wake_reprojects(query: &str, omni_allowed: bool, link_allowed: bool) -> bool {
@@ -3570,7 +3571,9 @@ impl RootWindow {
                             root.enabled_plugins.as_ref(),
                             root.enabled_capabilities.as_ref(),
                         );
-                        if notes_wake_reprojects(&query, omni, link) {
+                        if notes_wake_reprojects(&query, omni, link)
+                            || (root.todo_edit_search_enabled() && super::todo_links::is_query(&query))
+                        {
                             if !(omni
                                 && super::omni_search::is_omni_query(&query)
                                 && root.external_launch.defer_notes_wake_for_omni())

@@ -19,6 +19,7 @@ mod destructive_review;
 mod recycle_clean;
 mod browser_tabs;
 mod note_remove;
+mod todo_links;
 mod unused_note_assets;
 mod note_templates;
 mod multi_manager_auto;
@@ -356,6 +357,7 @@ enum LauncherResultOrigin {
     NoteRemove { version: u64, note: Arc<multi_launcher::plugins::note::Note> },
     NoteNew { version: u64 },
     TodoEdit(todo_view::TodoSearchEntry),
+    TodoLink(Arc<todo_links::Receipt>),
     TimerMutation(timer_search::SearchRow),
     StopwatchSearch(stopwatch_search::SearchRow),
     CachedCommand,
@@ -3022,7 +3024,8 @@ struct RootWindow {
     tempfile_view: Option<Entity<tempfile_view::TempfileView>>,
     tempfile_alias: Option<Entity<tempfile_alias::AliasView>>,
     tempfile_search: tempfile_search::Owner,
-    note_backlinks_search: search_providers::BacklinksFlight,
+    relationship_search: search_providers::RelationshipFlight,
+    todo_links: Option<todo_links::Projection>,
     tempfile_clear: tempfile_clear::Owner,
     missing_search: missing_search::Owner,
     snippet_fill: Option<Entity<snippet_fill::SnippetFill>>,
@@ -12081,9 +12084,10 @@ impl RootWindow {
         self.refresh_launcher_results_inner(query, false, true, cx);
     }
 
-    fn start_note_backlinks_search(
+    fn start_relationship_search<P: Send + 'static>(
         &mut self,
-        request: search_providers::BacklinksRequest,
+        project: impl FnOnce() -> Option<P> + Send + 'static,
+        install: impl FnOnce(&mut Self, P) -> bool + 'static,
         query: String,
         scroll_to_search: bool,
         cx: &mut Context<Self>,
@@ -12097,16 +12101,16 @@ impl RootWindow {
         let generation = self.launcher_results.generation;
         let signal = self.launcher_results.generation_signal.clone();
         let Some(permit) = self.restart_admission.admit() else { return; };
-        if !self.note_backlinks_search.begin(generation, scroll_to_search) { return; }
+        if !self.relationship_search.begin(generation, scroll_to_search) { return; }
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
             if signal.load(Ordering::Acquire) != generation { return None; }
-            request.project()
+            project()
         });
         cx.spawn(async move |weak, cx| {
             let projection = task.await;
             let _ = weak.update(cx, |root, cx| {
-                let next = root.note_backlinks_search.settle(root.launcher_results.generation);
+                let next = root.relationship_search.settle(root.launcher_results.generation);
                 if root.restart_admission.is_fenced() { return; }
                 if let Some(scroll) = next {
                     // Re-evaluate membership and snapshot ownership for the latest
@@ -12122,7 +12126,7 @@ impl RootWindow {
                 if root.launcher_results.generation != generation
                     || root.launcher_results.query != query
                     || root.query.read(cx).value().as_str() != query
-                    || !root.search_catalog.providers.install_backlinks(projection)
+                    || !install(root, projection)
                 {
                     return;
                 }
@@ -12184,12 +12188,19 @@ impl RootWindow {
             missing_search::enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
         };
         if missing_enabled { self.start_missing_watch(cx); }
-        // A live capability change can enable Link after startup with Notes and Omni disabled.
+        // Link and Todo can need Note snapshots even when direct Notes Search is disabled.
         if !self.search_catalog.providers.notes_started.load(Ordering::Acquire)
-            && link_search::provider_enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
-            && link_search::needs_note_snapshot(&multi_launcher::common::query::split_action_filters(&query).0)
+            && ((link_search::provider_enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                && link_search::needs_note_snapshot(&multi_launcher::common::query::split_action_filters(&query).0))
+                || (self.todo_edit_search_enabled() && todo_links::is_query(&query)))
         {
             self.ensure_notes_owner(cx);
+        }
+        if let Some(request) = self.todo_links_request(&query) {
+            self.start_relationship_search(
+                move || request.project(), Self::install_todo_links, query, scroll_to_search, cx,
+            );
+            return false;
         }
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         if effective.as_deref().is_none_or(|enabled| enabled.contains("notes"))
@@ -12198,7 +12209,11 @@ impl RootWindow {
                 &multi_launcher::common::query::split_action_filters(&query).0,
             )
         {
-            self.start_note_backlinks_search(request, query, scroll_to_search, cx);
+            self.start_relationship_search(
+                move || request.project(),
+                |root, projection| root.search_catalog.providers.install_backlinks(projection),
+                query, scroll_to_search, cx,
+            );
             return false;
         }
         self.search_catalog.providers.prepare_legacy_macro_projection(&query);
@@ -12282,6 +12297,8 @@ impl RootWindow {
                 self.enabled_capabilities.as_ref(),
             ));
         }
+        let todo_links = self.todo_links_rows(&query);
+        raw_provider_actions.extend(todo_links.iter().map(|row| ("todo".to_owned(), row.action.clone())));
         let timer_mutations: HashMap<_, _> = self.timer_search_rows_for_publication(&query)
             .into_iter().map(|entry| {
                 raw_provider_actions.push(("timer".into(), entry.action.clone()));
@@ -12296,7 +12313,10 @@ impl RootWindow {
             .cloned()
             .map(|entry| (entry.action.action.clone(), entry))
             .collect();
-        let raw_provider_results_empty = raw_provider_actions.is_empty();
+        // An explicitly filtered-out Usage row still belongs to Todo Links.
+        // Do not replace it with fuzzy matches for unrelated commands.
+        let raw_provider_results_empty = raw_provider_actions.is_empty()
+            && !(self.todo_edit_search_enabled() && todo_links::bare_query(&query));
         let omni_projection = self.search_catalog.providers.omni.projection(&query);
         let history_projection = self.search_catalog.providers.history.projection(&query);
         let provider_actions = raw_provider_actions
@@ -12358,6 +12378,7 @@ impl RootWindow {
                 } else if provider == "todo" {
                     todo_view::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                         || todo_entries.get(&action.action).is_some_and(|(projected, _)| projected == action)
+                        || todo_links.iter().any(|row| &row.action == action)
                 } else if provider == "calendar" {
                     calendar_view::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "mouse_gestures" {
@@ -12443,6 +12464,10 @@ impl RootWindow {
         for result in &mut actions {
             if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "missing") {
                 result.origin = LauncherResultOrigin::Missing { index: self.missing_row_index(&query, &result.action) };
+            } else if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "todo")
+                && let Some(row) = todo_links.iter().find(|row| row.action == result.action)
+            {
+                result.origin = LauncherResultOrigin::TodoLink(row.clone());
             } else if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "todo")
                 && let Some((projected, entry)) = todo_entries.get(&result.action.action)
                 && projected == &result.action
@@ -13985,6 +14010,10 @@ impl RootWindow {
             self.start_timer_search_mutation(entry.clone(), query, generation, index, search_command_epoch, source, window, cx);
             return;
         }
+        if let LauncherResultOrigin::TodoLink(receipt) = &result.origin {
+            self.activate_todo_link(receipt.clone(), generation, index, source, window, cx);
+            return;
+        }
         if let LauncherResultOrigin::TodoEdit(entry) = result.origin {
             self.present_search_todo(entry, generation, index, search_command_epoch, window, cx);
             return;
@@ -14304,6 +14333,15 @@ impl RootWindow {
                 match parse_action(&result.action) {
                     Ok(Command::Todo(multi_launcher::commands::TodoCommand::Dialog)) => self.open_todo_list_view(window, cx),
                     Ok(Command::Todo(multi_launcher::commands::TodoCommand::View)) => self.open_todo_view(window, cx),
+                    Ok(Command::Query(command)) if result.action == multi_launcher::plugins::todo::todo_links_usage_action()
+                        && todo_links::bare_query(&query) => {
+                        let Some(permit) = self.restart_admission.admit() else { return; };
+                        let outcome = multi_launcher::commands::handlers::handle_query(&command, source);
+                        if let Err(error) = self.apply_query_set_outcome(outcome, permit, window, cx) {
+                            self.launcher_search_error = Some(error);
+                        }
+                        cx.notify();
+                    }
                     _ => {}
                 }
             }
@@ -22459,7 +22497,8 @@ pub(crate) fn run_foundation_window(
                 tempfile_view: None,
                 tempfile_alias: None,
                 tempfile_search: tempfile_search::Owner::default(),
-                note_backlinks_search: search_providers::BacklinksFlight::default(),
+                relationship_search: search_providers::RelationshipFlight::default(),
+                todo_links: None,
                 tempfile_clear: tempfile_clear::Owner::default(),
                 missing_search: missing_search::Owner::default(),
                 snippet_fill: None,

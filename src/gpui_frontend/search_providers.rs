@@ -183,6 +183,8 @@ impl multi_launcher::plugin::Plugin for TodoViewBare {
             vec![multi_launcher::plugins::todo::todo_dialog_action()]
         } else if query.trim().eq_ignore_ascii_case("todo view") {
             vec![multi_launcher::plugins::todo::todo_view_action()]
+        } else if query.trim().eq_ignore_ascii_case("todo links") {
+            vec![multi_launcher::plugins::todo::todo_links_usage_action()]
         } else { Vec::new() }
     }
 }
@@ -317,14 +319,14 @@ pub(super) fn note_backlinks_query(effective: &str) -> bool {
 // The stock resolver builds a relationship index and may initialize Todo data.
 // Only project it on the worker. Publication and activation use the same snapshot.
 #[derive(Default)]
-pub(super) enum BacklinksFlight {
+pub(super) enum RelationshipFlight {
     #[default]
     Idle,
     Running,
     Queued { generation: u64, scroll: bool },
 }
 
-impl BacklinksFlight {
+impl RelationshipFlight {
     pub(super) fn begin(&mut self, generation: u64, scroll: bool) -> bool {
         if matches!(self, Self::Idle) {
             *self = Self::Running;
@@ -1644,7 +1646,7 @@ mod tests {
 
     #[test]
     fn note_backlinks_single_flight_replays_only_the_latest_live_generation() {
-        let mut flight = super::BacklinksFlight::default();
+        let mut flight = super::RelationshipFlight::default();
         assert!(flight.begin(1, true));
         assert!(!flight.begin(2, true));
         assert!(!flight.begin(3, false));

@@ -1623,12 +1623,9 @@ mod tests {
 }
 
 impl RootWindow {
-    fn todo_edit_search_enabled(&self) -> bool {
+    pub(super) fn todo_edit_search_enabled(&self) -> bool {
         self.plugin_membership_pending.is_none_or(|plugin| plugin.id() != "todo")
-            && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("todo"))
-            && multi_launcher::settings::provider_search_capability_enabled(
-                self.enabled_capabilities.as_ref(), "todo",
-            )
+            && super::todo_links::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
     }
 
     pub(super) fn project_todo_edit_rows(
@@ -1666,7 +1663,8 @@ impl RootWindow {
                             && multi_launcher::plugins::todo::todo_edit_filter(
                                 &multi_launcher::common::query::split_action_filters(&query).0,
                             ).is_some();
-                        if direct_edit || (omni_search::is_omni_query(&query)
+                        if direct_edit || (root.todo_edit_search_enabled() && super::todo_links::is_query(&query))
+                            || (omni_search::is_omni_query(&query)
                             && root
                                 .enabled_plugins
                                 .as_ref()

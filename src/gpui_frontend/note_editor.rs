@@ -142,6 +142,11 @@ pub(super) enum OpenOrigin {
         query: String,
         receipt: Arc<super::link_search::NoteReceipt>,
     },
+    TodoLink {
+        generation: u64,
+        index: usize,
+        receipt: Arc<super::todo_links::Receipt>,
+    },
     Quick {
         mount: utility_mount::MountReceipt,
         version: u64,
@@ -6907,6 +6912,8 @@ impl RootWindow {
     }
     fn note_origin_enabled(&self, origin: &OpenOrigin, expected: &Note, version: u64) -> bool {
         match origin {
+            OpenOrigin::TodoLink { generation, index, receipt } =>
+                receipt.current_note(self, *generation, *index, expected, version),
             OpenOrigin::Link { generation, index, query, receipt } => {
                 version == receipt.version
                     && same_source(&receipt.note, expected)
@@ -7306,18 +7313,24 @@ impl RootWindow {
         let admission = self.restart_admission.clone();
         let expected_worker = expected.clone();
         let host = window.window_handle();
+        let todo_source = match &origin {
+            OpenOrigin::TodoLink { receipt, .. } => Some(receipt.clone()),
+            _ => None,
+        };
         let task = cx.background_executor().spawn(async move {
-            note::read_note_exact_if(&expected_worker.slug, Some(&expected_worker.path), || {
+            let current = || {
                 open_attempt_current(&worker_epoch, attempt)
                     && note::note_version() == version
                     && !admission.is_fenced()
                     && json_utility::native_host_current(&visibility, revision, Some(native), false)
                     && current_foreground_identity() == Some(native.identity)
-            })
+            };
+            if todo_source.is_some_and(|source| !source.durable_current(current)) { return None; }
+            Some(note::read_note_exact_if(&expected_worker.slug, Some(&expected_worker.path), current))
         });
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let result = task.await;
+            let Some(result) = task.await else { return; };
             let _ = host.update(cx, |_, window, cx| {
                 let _ = root.update(cx, |root, cx| {
                     if !open_attempt_current(&open_epoch, attempt)
@@ -7339,6 +7352,7 @@ impl RootWindow {
                         return;
                     }
                     let origin_current = match &origin {
+                        OpenOrigin::TodoLink { receipt, .. } => root.query.read(cx).value().as_str() == receipt.query(),
                         OpenOrigin::Link { query, .. } => root.query.read(cx).value().as_str() == query,
                         OpenOrigin::Omni {
                             generation,
