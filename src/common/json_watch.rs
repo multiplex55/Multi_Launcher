@@ -87,6 +87,10 @@ where
                     EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
                 ) && event_targets_path(&event, &target, false)
                 {
+                    #[cfg(windows)]
+                    if is_association_store(&target) {
+                        settle_replacement(&target, std::thread::sleep);
+                    }
                     let target = target.clone();
                     let callbacks = Arc::clone(&callbacks_clone);
                     crate::common::repair_watch::dispatch_or_defer_path(
@@ -114,6 +118,40 @@ where
     }
 
     Ok(JsonWatcher { path: path_buf, id })
+}
+
+#[cfg(windows)]
+fn is_association_store(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        name.eq_ignore_ascii_case(crate::plugins::folders::FOLDERS_FILE)
+            || name.eq_ignore_ascii_case(crate::plugins::bookmarks::BOOKMARKS_FILE)
+    })
+}
+
+// ReplaceFileW can deliver its last rename notification before releasing the
+// replacement handle. Wait only on the existing Windows notify thread, never
+// in a callback that a repair fence may replay on the caller's thread.
+#[cfg(windows)]
+fn settle_replacement(path: &Path, mut wait: impl FnMut(std::time::Duration)) {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    for attempt in 0.. {
+        {
+            // A repair owns the next dispatch if it already fenced this path.
+            // Release each probe's permit before waiting or invoking subscribers.
+            let Some(_permit) = crate::common::repair_watch::try_read_path(path) else { return; };
+            let Err(error) = std::fs::File::open(path) else { return; };
+            if error.kind() != std::io::ErrorKind::NotFound
+                && !error.raw_os_error().is_some_and(|code| {
+                    [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION]
+                        .iter().any(|error| error.0 == code as u32)
+                })
+            {
+                return;
+            }
+        }
+        let Some(delay) = super::atomic_file::replace_retry_delay(attempt) else { return; };
+        wait(delay);
+    }
 }
 
 #[cfg(test)]
@@ -255,5 +293,70 @@ mod tests {
 
         rx.recv_timeout(std::time::Duration::from_secs(3))
             .expect("atomic replacement should notify the exact target watcher");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn association_watcher_retries_an_exclusive_handle_and_yields_to_repair() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("folders.json");
+        assert!(is_association_store(&path));
+        assert!(!is_association_store(&dir.path().join("settings.json")));
+        std::fs::write(&path, "[]").unwrap();
+        let mut exclusive = Some(std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap());
+        let mut waits = 0;
+        settle_replacement(&path, |_| {
+            waits += 1;
+            drop(exclusive.take());
+        });
+        assert_eq!(waits, 1);
+
+        std::fs::remove_file(&path).unwrap();
+        let fence = crate::common::repair_watch::RepairWatchFence::new([path.clone()]).unwrap();
+        settle_replacement(&path, |_| panic!("a fenced path must defer without waiting"));
+        drop(fence);
+        let mut missing_waits = 0;
+        settle_replacement(&path, |_| missing_waits += 1);
+        assert!(missing_waits > 0);
+        assert!(super::super::atomic_file::replace_retry_delay(missing_waits).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn association_watcher_observes_replace_file_with_backup_without_another_write() {
+        use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
+        use windows::core::HSTRING;
+        for store in ["bookmarks.json", "folders.json"] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join(store);
+            let staged = dir.path().join("staged.json");
+            let backup = dir.path().join("prior.json");
+            std::fs::write(&path, "[]").unwrap();
+            let new = if store == "bookmarks.json" {
+                r#"[{"url":"https://new.example"}]"#
+            } else {
+                r#"[{"path":"C:/new","label":"new"}]"#
+            };
+            std::fs::write(&staged, new).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let watched = path.clone();
+            let _watcher = watch_json(&path, move || {
+                if std::fs::read_to_string(&watched).is_ok_and(|text| text == new) {
+                    let _ = tx.send(());
+                }
+            }).unwrap();
+            // SAFETY: all paths are live, NUL-terminated Windows strings
+            // naming distinct files in this test's private directory.
+            unsafe {
+                ReplaceFileW(
+                    &HSTRING::from(path.as_path()), &HSTRING::from(staged.as_path()),
+                    &HSTRING::from(backup.as_path()), REPLACE_FILE_FLAGS(0), None, None,
+                )
+            }.unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap_or_else(|_| panic!("{store}: replacement never became readable to the subscriber"));
+            assert_eq!(std::fs::read_to_string(backup).unwrap(), "[]");
+        }
     }
 }

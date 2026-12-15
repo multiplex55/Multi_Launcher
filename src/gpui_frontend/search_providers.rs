@@ -992,7 +992,7 @@ pub(super) struct InstalledLauncherProviders {
     folders: Option<Arc<multi_launcher::plugins::folders::FoldersPlugin>>,
     bookmarks: Option<Arc<multi_launcher::plugins::bookmarks::BookmarksPlugin>>,
     pub(super) omni: super::omni_search::Provider,
-    pub(super) omni_wake: Arc<super::HashWakeSignal>,
+    pub(super) association_watch: Arc<super::omni_search::AssociationWatch>,
     pub(super) notes_wake: Arc<super::HashWakeSignal>,
     pub(super) notes_started: Arc<std::sync::atomic::AtomicBool>,
     pub(super) notes_worker: Arc<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>>,
@@ -1000,7 +1000,7 @@ pub(super) struct InstalledLauncherProviders {
 }
 
 impl Drop for InstalledLauncherProviders {
-    fn drop(&mut self) { self.omni_wake.close(); self.notes_wake.close(); }
+    fn drop(&mut self) { self.association_watch.close(); self.notes_wake.close(); }
 }
 
 impl InstalledLauncherProviders {
@@ -1173,18 +1173,17 @@ impl InstalledLauncherProviders {
     }
     #[cfg(not(test))]
     pub(super) fn new(enabled_plugins: Option<&HashSet<String>>) -> Self {
-        let wake = Arc::new(super::HashWakeSignal::default());
-        let folder_wake = wake.clone();
-        let bookmark_wake = wake.clone();
+        use super::omni_search::{AssociationWatch, Source};
+        let watch = Arc::new(AssociationWatch::default());
         Self::with_providers(
             enabled_plugins
                 .is_none_or(|enabled| enabled.contains("folders") || enabled.contains("omni_search"))
-                .then(|| multi_launcher::plugins::folders::FoldersPlugin::new_with_wake(Arc::new(move || folder_wake.notify()))),
+                .then(|| multi_launcher::plugins::folders::FoldersPlugin::new_with_wake(watch.callback(Source::Folder))),
             enabled_plugins
                 .is_none_or(|enabled| enabled.contains("bookmarks") || enabled.contains("omni_search"))
-                .then(|| multi_launcher::plugins::bookmarks::BookmarksPlugin::new_with_wake(Arc::new(move || bookmark_wake.notify()))),
+                .then(|| multi_launcher::plugins::bookmarks::BookmarksPlugin::new_with_wake(watch.callback(Source::Bookmark))),
             enabled_plugins.is_none_or(|enabled| enabled.contains("favorites")),
-            wake,
+            watch,
         )
     }
 
@@ -1192,7 +1191,7 @@ impl InstalledLauncherProviders {
         folders: Option<multi_launcher::plugins::folders::FoldersPlugin>,
         bookmarks: Option<multi_launcher::plugins::bookmarks::BookmarksPlugin>,
         watch_favorites: bool,
-        omni_wake: Arc<super::HashWakeSignal>,
+        association_watch: Arc<super::omni_search::AssociationWatch>,
     ) -> Self {
         let folders = folders.map(Arc::new);
         let bookmarks = bookmarks.map(Arc::new);
@@ -1206,7 +1205,7 @@ impl InstalledLauncherProviders {
             network: super::network_search::Owner::default(),
             layout: super::layout_preview::Owner::default(),
             omni,
-            omni_wake,
+            association_watch,
             notes_wake: Arc::new(super::HashWakeSignal::default()),
             notes_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             notes_worker: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1287,7 +1286,7 @@ impl InstalledLauncherProviders {
 
     #[cfg(test)]
     pub(super) fn test_without_persisted_providers() -> Self {
-        Self::with_providers(None, None, false, Arc::new(super::HashWakeSignal::default()))
+        Self::with_providers(None, None, false, Default::default())
     }
 
     pub(super) fn plugins<'a>(

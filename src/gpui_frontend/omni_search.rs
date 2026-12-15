@@ -6,6 +6,86 @@ use multi_launcher::plugins::omni_search::{
 };
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, RwLock};
+use std::sync::atomic::AtomicU8;
+
+#[derive(Clone, Copy)]
+pub(super) enum Source { Folder = 1, Bookmark = 2 }
+
+#[derive(Default)]
+pub(super) struct AssociationWatch {
+    signal: Arc<HashWakeSignal>,
+    pending: AtomicU8,
+}
+
+impl AssociationWatch {
+    pub(super) fn callback(self: &Arc<Self>, source: Source) -> Arc<dyn Fn() + Send + Sync> {
+        let watch = self.clone();
+        Arc::new(move || {
+            watch.pending.fetch_or(source as u8, Ordering::Release);
+            watch.signal.notify();
+        })
+    }
+
+    fn drain(&self) -> Changes {
+        Changes(self.pending.swap(0, Ordering::AcqRel))
+    }
+
+    pub(super) fn close(&self) { self.signal.close(); }
+}
+
+#[derive(Clone, Copy)]
+struct Changes(u8);
+
+impl Changes {
+    fn has(self, source: Source) -> bool { self.0 & source as u8 != 0 }
+
+    fn affects_query(self, query: &str, settings: &OmniSearchSettings,
+        enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+        let effective = multi_launcher::common::query::split_action_filters(query).0;
+        let direct = |provider: &str| enabled.is_none_or(|set| set.contains(provider))
+            && multi_launcher::settings::provider_search_capability_enabled(caps, provider);
+        match effective.split_whitespace().next() {
+            Some(head) if head.eq_ignore_ascii_case("o") =>
+                (self.has(Source::Folder) && child_enabled(&OmniSource::Folder, settings, enabled, caps))
+                || (self.has(Source::Bookmark) && child_enabled(&OmniSource::Bookmark, settings, enabled, caps)),
+            Some(head) if head.eq_ignore_ascii_case("f") =>
+                self.has(Source::Folder) && direct("folders")
+                    && multi_launcher::common::strip_prefix_ci(&effective, "f add ").is_none(),
+            Some(head) if head.eq_ignore_ascii_case("bm") =>
+                self.has(Source::Bookmark) && direct("bookmarks")
+                    && !effective.eq_ignore_ascii_case("bm") && !effective.eq_ignore_ascii_case("bm add")
+                    && multi_launcher::common::strip_prefix_ci(&effective, "bm add ").is_none(),
+            _ => false,
+        }
+    }
+}
+
+type AliasMap = HashMap<String, Option<String>>;
+
+impl LauncherSearchCatalog {
+    // Saved targets use the same exact-mode alias precedence as the shared
+    // composer. Compare both sources together before replacing either map.
+    pub(super) fn apply_association_aliases(&mut self, query: &str,
+        folders: Option<AliasMap>, bookmarks: Option<AliasMap>) -> bool {
+        use multi_launcher::actions::search::{alias_matches_lc, parse_app_prefix};
+        use multi_launcher::common::query::{action_matches_filters, split_action_filters};
+        let changed = (self.match_exact || self.fuzzy_weight <= 0.0)
+            && parse_app_prefix(query).is_some_and(|term| {
+                let (term, filters) = split_action_filters(term);
+                let needle = term.trim().to_lowercase();
+                !needle.is_empty() && self.actions.iter().zip(&self.filter_metadata).any(|(row, metadata)| {
+                    action_matches_filters(metadata, &filters)
+                        && alias_matches_lc(&row.action, &needle, &self.folder_aliases_lc, &self.bookmark_aliases_lc)
+                            != alias_matches_lc(&row.action, &needle,
+                                folders.as_ref().unwrap_or(&self.folder_aliases_lc),
+                                bookmarks.as_ref().unwrap_or(&self.bookmark_aliases_lc))
+                })
+            });
+        if let Some(aliases) = folders { self.folder_aliases_lc = aliases; }
+        if let Some(aliases) = bookmarks { self.bookmark_aliases_lc = aliases; }
+        changed
+    }
+}
 
 pub(super) fn is_omni_query(raw: &str) -> bool {
     let effective = multi_launcher::common::query::split_action_filters(raw).0;
@@ -297,29 +377,31 @@ impl RootWindow {
         cx.notify();
     }
     pub(super) fn start_omni_watch(&mut self, cx: &mut Context<Self>) {
-        let signal = self.search_catalog.providers.omni_wake.clone();
+        let watch = self.search_catalog.providers.association_watch.clone();
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            while signal.wait().await {
+            while watch.signal.wait().await {
+                let changes = watch.drain();
+                if changes.0 == 0 { continue; }
                 if root
                     .update(cx, |root, cx| {
-                        if root.restart_admission.is_fenced()
-                            || root
-                                .enabled_plugins
-                                .as_ref()
-                                .is_some_and(|enabled| !enabled.contains("omni_search"))
-                            || !multi_launcher::settings::provider_search_capability_enabled(
-                                root.enabled_capabilities.as_ref(),
-                                "omni_search",
-                            )
-                        {
-                            return;
-                        }
+                        if root.restart_admission.is_fenced() { return; }
                         let query = root.query.read(cx).value().to_string();
+                        let providers = &root.search_catalog.providers;
+                        let folders = changes.has(Source::Folder).then(|| providers.folder_aliases()).flatten();
+                        let bookmarks = changes.has(Source::Bookmark).then(|| providers.bookmark_aliases()).flatten();
+                        let effective = plugin_editor::effective_membership(
+                            root.enabled_plugins.as_ref(), root.plugin_membership_pending);
+                        let routed = changes.affects_query(&query, &providers.omni.settings(),
+                            effective.as_deref(), root.enabled_capabilities.as_ref());
+                        let local = root.search_catalog.apply_association_aliases(&query, folders, bookmarks);
+                        if !routed && !local { return; }
                         if is_omni_query(&query) {
+                            root.refresh_launcher_results_preserving_entered_omni(query, cx);
+                        } else {
                             root.refresh_launcher_results_with_viewport(query, false, cx);
-                            cx.notify();
                         }
+                        cx.notify();
                     })
                     .is_err()
                 {
@@ -665,6 +747,99 @@ mod tests {
         collections::{HashMap, HashSet},
         sync::{Arc, Mutex},
     };
+
+    #[test]
+    fn association_watch_coalesces_both_sources_and_closes_one_receiver() {
+        use super::{AssociationWatch, Source};
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let watch = Arc::new(AssociationWatch::default());
+        let folder = watch.callback(Source::Folder);
+        let bookmark = watch.callback(Source::Bookmark);
+        let mut cx = Context::from_waker(Waker::noop());
+        let poll = |cx: &mut Context<'_>| std::pin::pin!(watch.signal.wait()).poll(cx);
+        assert_eq!(poll(&mut cx), Poll::Pending);
+        folder();
+        folder();
+        bookmark();
+        assert_eq!(poll(&mut cx), Poll::Ready(true));
+        let both = watch.drain();
+        assert!(both.has(Source::Folder) && both.has(Source::Bookmark));
+        assert_eq!(watch.drain().0, 0);
+        assert_eq!(poll(&mut cx), Poll::Pending);
+        bookmark();
+        assert_eq!(poll(&mut cx), Poll::Ready(true));
+        let one = watch.drain();
+        assert!(!one.has(Source::Folder) && one.has(Source::Bookmark));
+        watch.close();
+        assert_eq!(poll(&mut cx), Poll::Ready(false));
+    }
+
+    #[test]
+    fn association_watch_distinguishes_direct_queries_from_omni_categories_and_static_commands() {
+        use super::{Changes, Source};
+        let folder = Changes(Source::Folder as u8);
+        let bookmark = Changes(Source::Bookmark as u8);
+        let mut settings = super::OmniSearchSettings::default();
+        let direct = HashSet::from(["folders".to_owned(), "bookmarks".to_owned()]);
+        let omni_off = HashMap::from([("omni_search".to_owned(), Vec::new())]);
+        let direct_off = HashMap::from([("folders".to_owned(), Vec::new()), ("bookmarks".to_owned(), Vec::new())]);
+        for (source, other, queries) in [
+            (folder, bookmark, ["f", "F list", "kind:folder f mux", "f rm dev"]),
+            (bookmark, folder, ["bm list", "BM mux", "bm list dev !id:other", "bm rm dev"]),
+        ] {
+            for query in queries {
+                assert!(source.affects_query(query, &settings, Some(&direct), Some(&omni_off)), "{query}");
+                assert!(!other.affects_query(query, &settings, None, None), "{query}");
+                assert!(!source.affects_query(query, &settings, Some(&HashSet::new()), None));
+                assert!(!source.affects_query(query, &settings, None, Some(&direct_off)));
+            }
+            assert!(source.affects_query("kind:app O shared", &settings, None, Some(&direct_off)));
+            assert!(!source.affects_query("o shared", &settings, Some(&direct), None));
+            assert!(!source.affects_query("o shared", &settings, None, Some(&omni_off)));
+            for unrelated in ["", "files", "bm", "bm add", "bm add example.org", "f add C:/dev",
+                "app mux", "mux", "note list", "g f list"] {
+                assert!(!source.affects_query(unrelated, &settings, None, None), "{unrelated}");
+            }
+        }
+        settings.include_folders = false;
+        assert!(!folder.affects_query("o", &settings, None, None));
+        assert!(bookmark.affects_query("o", &settings, None, None));
+        settings.include_bookmarks = false;
+        assert!(!bookmark.affects_query("o", &settings, None, None));
+        assert!(bookmark.affects_query("bm list", &settings, None, None));
+    }
+
+    #[test]
+    fn association_watch_updates_exact_app_aliases_without_retargeting_stale_rows() {
+        use super::super::{LauncherSearchResults, tests::completion_catalog};
+        let action = Action { label: "Saved".into(), desc: "Local".into(),
+            action: "https://target.invalid/reference".into(), args: None };
+        let mut catalog = completion_catalog(vec![action.clone()], true, None);
+        let aliases = |alias: Option<&str>| HashMap::from([(action.action.clone(), alias.map(str::to_owned))]);
+        let query = "app MuxWitness";
+        assert!(!catalog.apply_association_aliases("muxwitness", None, Some(aliases(Some("muxwitness")))));
+        assert!(catalog.compose("muxwitness", Vec::new(), true).is_empty());
+        let mut results = LauncherSearchResults::default();
+        results.replace(query.into(), catalog.compose(query, Vec::new(), true), Default::default(), 2);
+        let generation = results.generation;
+        assert_eq!(results.resolve_result(generation, 0, query).unwrap().action, action);
+        assert!(!catalog.apply_association_aliases(query, None, Some(aliases(Some("muxwitness")))));
+        assert!(!catalog.apply_association_aliases("app muxwitness id:unrelated", Some(aliases(None)), None));
+        assert!(catalog.compose(query, Vec::new(), true).is_empty());
+        // Removing the explicit Folder entry unmasks the Bookmark alias.
+        assert!(catalog.apply_association_aliases(query, Some(HashMap::new()), None));
+        assert_eq!(catalog.compose(query, Vec::new(), true)[0].action, action);
+        assert!(catalog.apply_association_aliases(query, None, Some(aliases(Some("changed")))));
+        results.replace(query.into(), catalog.compose(query, Vec::new(), true), Default::default(), 2);
+        assert!(results.actions.is_empty());
+        assert!(results.resolve_result(generation, 0, query).is_none());
+        catalog.match_exact = false;
+        catalog.fuzzy_weight = 0.75;
+        assert!(!catalog.apply_association_aliases(query, None, Some(aliases(Some("muxwitness")))));
+        catalog.fuzzy_weight = 0.0;
+        assert!(catalog.apply_association_aliases(query, None, Some(HashMap::new())));
+    }
 
     #[test]
     fn alias_children_follow_omni_gate_independent_of_direct_search() {

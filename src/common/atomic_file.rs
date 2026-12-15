@@ -215,7 +215,7 @@ fn replace_existing_with_flags(src: &Path, dst: &Path, write_through: bool, is_c
 /// A short bounded retry window handles transient Windows file sharing without
 /// turning a genuine permissions failure into a long application stall.
 #[cfg(any(windows, test))]
-fn replace_retry_delay(attempt: u32) -> Option<std::time::Duration> {
+pub(super) fn replace_retry_delay(attempt: u32) -> Option<std::time::Duration> {
     const DELAYS_MS: [u64; 6] = [5, 10, 20, 40, 80, 160];
     DELAYS_MS
         .get(attempt as usize)
