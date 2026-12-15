@@ -449,3 +449,12 @@ The paired comparison exposed two remaining differences. Stock requires a real s
 - [egui Grouped Examples](g15-reference-first-paint-egui-9da1f8fa.jpg)
 - [GPUI pop details](g15-reference-pop-api-9da1f8fa.jpg)
 - [egui pop details](g15-reference-pop-api-egui-9da1f8fa.jpg)
+
+## Dependency Explorer paired Windows replay
+
+Both frontends used the stable `416483e3` launcher with SHA-256 `2FD6F7A473F5B171A4298663D290E564F3DDF03110A7ACE8AAECD1B650842F85` and separate 1516 × 937 disposable profiles initialized from identical settings. The Pad contained `total = 2 + 3` and `total * 4`. Both seeded Explorer from line 2, showed scalar 20 and the direct upstream relationship to `total`, then returned source focus to line 1 when the relationship was clicked. Stock selected the entire first line. GPUI placed a caret at its beginning, exposing a selection parity gap. Both preserved the source and retained Explorer with the same inactive message after Pad close and Discard. GPUI Pop Out and Dock also retained the inactive companion. Both launchers exited.
+
+Stock initially positioned the attached Explorer beside the Pad at x933, y47 with a collapse control and compact disclosures. GPUI overlapped the Pad at x53, y181 with a different title and button treatment. The remaining selection, visual and inherited native-host scenarios stay open.
+
+- [Stock inactive Explorer](g15-dependencies-inactive-egui-416483e3.jpg)
+- [GPUI inactive Explorer](g15-dependencies-inactive-gpui-416483e3.jpg)

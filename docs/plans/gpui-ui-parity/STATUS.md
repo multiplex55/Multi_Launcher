@@ -3,6 +3,7 @@
 ## Current checkpoint
 
 - Branch: `feat/gpui-ui-parity`
+- Dependency Explorer and the shared Pad caret receipt checkpoint `416483e35c500040ea91d51a00173617f7cb8de1` was verified on GitLab. The stable Windows SHA-256 was `2FD6F7A473F5B171A4298663D290E564F3DDF03110A7ACE8AAECD1B650842F85`.
 - Paired Reference and Recovery evidence checkpoint `bfccde06a3cfb18faec09ebcf92770f1abec5fa8` was verified on GitLab. The GitHub read-only check required credentials, and GitHub was absent from `origin`'s reported push destinations.
 - Launcher key ownership `75514d761ecd3fce40cde2fb392e8b436965c0a4` and Notes Settings `b8a269b7a3e16b2aba965c656f36201154e9801f` were pushed and verified on GitLab. They follow Note Save Conflict `f670b109` and the Note Editor shortcut `fc1512de`.
 - Latest source checkpoint `9da1f8fac9f079bc6bcdf80964644fb2e49ba520` (Reference accessibility), Clipboard Modify factory reset `d11fece1` and Calculation Pad Reference `301fb39a` were pushed and verified on GitLab.
@@ -11,7 +12,7 @@
 
 ## Active work
 
-G15/P0.11 [Calculation Pad Examples & Reference](gui/calculation-pad-reference.md) recovered from the first-paint fault. The corrected artifact opened on Windows and passed exact insertion, independent Pop Out and Dock, and one Undo. The latest source package adds [Dependency Explorer](gui/calculation-pad-dependencies.md) and shares the checked Pad caret receipt across both companions. Paired Windows replay for these changes and the Reference geometry, collapse and density work remain open.
+G15/P0.11 [Calculation Pad Examples & Reference](gui/calculation-pad-reference.md) recovered from the first-paint fault. The corrected artifact opened on Windows and passed exact insertion, independent Pop Out and Dock, and one Undo. Both modes in the [paired Dependency Explorer replay](evidence/visual/calculation-pad/README.md#dependency-explorer-paired-windows-replay) seeded line 2, followed the direct upstream relationship and retained an inactive companion after Pad close. GPUI also popped out and docked the inactive Explorer. Stock selected the full upstream source line while GPUI moved only the caret. The source selection correction and Reference placement, collapse and density are the current package.
 
 G13/P0.07 Clipboard Modify Settings now has a confirmed factory reset and exact timestamped backup. Six shared store tests and the grouped launcher checks passed. Native Settings interaction remains open.
 
@@ -21,7 +22,7 @@ G06/P0.14 now has [paired Bookmarks Restore and Reset outcomes](evidence/visual/
 
 ## Immediate next actions
 
-1. Address the Reference side-by-side placement and collapse control against the matched captures. Replay the checked caret and Dependency Explorer navigation on Windows.
+1. Address Reference side-by-side placement and collapse and the Explorer full-line selection difference. Replay the checked Reference caret, updated navigation and Reference presentation on Windows.
 2. When native control is available, batch Reference and Clipboard Settings replay with Notes conflict and settings, source menus, existing image menu and Quick Notes focus and dismissal.
 3. Continue with the next independently actionable P0 GUI family based on source and [the parity matrix](PARITY_MATRIX.md).
 
@@ -38,4 +39,4 @@ At startup, follow [the mandatory resumption sequence](../../CODEX_KICKSTART_GPU
 
 For Note Conflict native replay, set `ML_NOTES_DIR` in the launched child's environment to its synthetic profile's `notes` directory. The ordinary default resolves beside the executable. Test with the case-variant `alpha.MD` fixture and confirm that lowercase `alpha.md` resolves to the same path before launching.
 
-The scoped shared and stock Dependency Explorer run `fa367fa3-b935-420f-8534-86bfcfc7e4a8` and GPUI launcher run `50f757d0-ef8f-4445-83dd-107c94693128` each passed all nine selected tests. Independent review confirmed that source caret keys need a dispatched editor action and a current, focused Pad. Matched native replay remains open.
+The scoped shared and stock Dependency Explorer run `fa367fa3-b935-420f-8534-86bfcfc7e4a8` and GPUI launcher run `50f757d0-ef8f-4445-83dd-107c94693128` each passed all nine selected tests. Independent review confirmed that source caret keys need a dispatched editor action and a current, focused Pad. Reference caret eligibility and the Explorer's remaining native and visual cases stay open.
