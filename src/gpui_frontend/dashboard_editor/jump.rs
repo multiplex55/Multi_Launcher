@@ -3,7 +3,7 @@
 use super::*;
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 mod properties;
-pub(super) use properties::{QuickBindings, QuickControl};
+pub(super) use properties::{PinnedControl, QuickBindings, QuickControl};
 mod slots;
 pub(super) use slots::SlotControl;
 
@@ -292,7 +292,7 @@ impl ToolbarJump {
                         || !window.is_window_active()
                         || Scope::new(view, window, cx) != scope
                         || !view.jump.slots.matches(view)
-                        || !view.property_targets_current()
+                        || !view.property_frame_current(cx)
                     {
                         if view.jump.retire() {
                             cx.notify();
@@ -323,7 +323,7 @@ impl Editor {
             return;
         }
         let scope = Scope::new(self, window, cx);
-        let properties_changed = !self.property_targets_current();
+        let properties_changed = !self.property_frame_current(cx);
         if self.jump.scope != Some(scope) || !self.jump.slots.matches(self) || properties_changed {
             self.jump.retire();
             self.jump.core.frame = Default::default();
@@ -334,7 +334,7 @@ impl Editor {
                     .jump
                     .properties
                     .as_ref()
-                    .is_some_and(|p| p.has_quick_tools())
+                    .is_some_and(|p| p.has_row_controls())
             {
                 self.jump.properties = properties::PropertyTargets::new(self, cx);
             }
@@ -406,7 +406,7 @@ impl Editor {
         let scope = Scope::new(self, window, cx);
         if !scope.accepts(self.jump.scope)
             || !self.jump.slots.matches(self)
-            || !self.property_targets_current()
+            || !self.property_frame_current(cx)
         {
             self.jump.retire();
             self.jump.core.frame = Default::default();

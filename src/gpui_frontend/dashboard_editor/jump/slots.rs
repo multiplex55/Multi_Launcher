@@ -357,10 +357,11 @@ pub(super) mod tests {
 
     pub(in super::super) fn collapsed_pair(
         core: &ScopedJump,
+        selected: usize,
     ) -> (Scope, SlotRows, JumpGeometryFrame) {
         let draft = fixture();
         let scope = Scope {
-            selected: Some(draft.slots()[1].token),
+            selected: Some(draft.slots()[selected].token),
             ..ready()
         };
         let mut rows = rows(&draft);

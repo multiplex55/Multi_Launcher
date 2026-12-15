@@ -59,67 +59,17 @@ impl QuickControl {
     }
 }
 
-/// Stock merges two independent counters and breaks ties by the length-prefixed
-/// semantic path. Leave the editor's target identities and slot decoding intact.
-struct Orders {
-    properties: Vec<u64>,
-    reset: u64,
-}
+pub(in crate::gpui_frontend::dashboard_editor) type QuickBindings<'a> =
+    RowBindings<'a, QuickControl>;
 
-impl Orders {
-    fn new(scope: Scope, slots: &slots::SlotRows) -> Option<Self> {
-        let mut parents = Control::ALL
-            .into_iter()
-            .filter(|&role| role != Control::FreeSlot || role.allowed(scope))
-            .map(|role| (role.order(), role.spec().0.to_owned()))
-            .collect::<Vec<_>>();
-        let selected = slots.append_property_order(scope, &mut parents)?;
-        let reset = parents.last()?.0 + Control::ORDER_STRIDE;
-        parents.push((reset, format!("slot/{selected}/reset-settings")));
-        let prefix = format!("slot/{selected}/widget/quick_tools");
-        let namespace = format!("{}:{prefix}", prefix.len());
-        let properties = parents
-            .into_iter()
-            .map(|(order, name)| {
-                if format!("{}:{name}", name.len()) < namespace {
-                    order + 1
-                } else {
-                    order.saturating_sub(1)
-                }
-            })
-            .collect();
-        Some(Self { properties, reset })
-    }
-
-    fn at(&self, index: usize) -> u64 {
-        self.properties
-            .get(index)
-            .copied()
-            .unwrap_or_else(|| self.reset + 2 + index as u64)
-    }
-}
-
-struct Target {
-    name: String,
-    label: &'static str,
-    kind: TargetKind,
-    order: u64,
-    focus: FocusHandle,
-}
-
-pub(super) struct Targets {
-    rows: HashMap<QuickControl, Target>,
-    pub(super) reset_order: u64,
-}
-
-impl Targets {
-    pub(super) fn new(
+impl RowTargets<QuickControl> {
+    pub(super) fn quick_tools(
         editor: &Editor,
         identity: &JumpIdentity,
         cx: &mut Context<Editor>,
     ) -> Option<Self> {
         let fields = editor.current_quick_tools_fields()?;
-        let orders = Orders::new(editor.jump.scope?, &editor.jump.slots)?;
+        let orders = Orders::new(editor.jump.scope?, &editor.jump.slots, "quick_tools")?;
         let previous = editor
             .jump
             .properties
@@ -165,35 +115,6 @@ impl Targets {
             reset_order: orders.reset,
         })
     }
-
-    pub(super) fn action_focused(&self, window: &Window) -> bool {
-        self.rows.values().any(|target| {
-            matches!(target.kind, TargetKind::Button | TargetKind::Checkbox)
-                && target.focus.is_focused(window)
-        })
-    }
-
-    pub(super) fn resolve(
-        &self,
-        core: &scoped_jump::ScopedJump,
-        frame: &JumpGeometryFrame,
-        id: &TargetId,
-    ) -> Option<FocusHandle> {
-        if frame.generation != core.generation {
-            return None;
-        }
-        let order = frame.target_geometry(id)?.metadata.visual_order();
-        self.rows
-            .values()
-            .find(|target| target.order == order && core.id(target.name.clone()) == *id)
-            .map(|target| target.focus.clone())
-    }
-}
-
-pub(in crate::gpui_frontend::dashboard_editor) struct QuickBindings<'a> {
-    core: &'a scoped_jump::ScopedJump,
-    targets: Option<&'a Targets>,
-    draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
 }
 
 impl Editor {
@@ -225,18 +146,6 @@ impl Editor {
 }
 
 impl QuickBindings<'_> {
-    fn wrap(&self, target: &Target, element: impl IntoElement, cx: &App) -> AnyElement {
-        self.core.wrap(
-            element,
-            target.name.clone(),
-            target.label,
-            target.kind,
-            target.order,
-            self.draft.clone(),
-            cx,
-        )
-    }
-
     pub(in crate::gpui_frontend::dashboard_editor) fn input(
         &self,
         role: QuickControl,
@@ -247,23 +156,6 @@ impl QuickBindings<'_> {
             return input.into_any_element();
         };
         self.wrap(target, input, cx)
-    }
-
-    pub(in crate::gpui_frontend::dashboard_editor) fn button(
-        &self,
-        role: QuickControl,
-        button: Button,
-        cx: &App,
-    ) -> AnyElement {
-        let Some(target) = self.targets.and_then(|t| t.rows.get(&role)) else {
-            return button.into_any_element();
-        };
-        let button = button
-            .track_focus(&target.focus)
-            .tab_stop(true)
-            .min_w(px(34.))
-            .min_h(px(28.));
-        self.wrap(target, button, cx)
     }
 
     pub(in crate::gpui_frontend::dashboard_editor) fn auto_submit(
@@ -315,8 +207,8 @@ mod tests {
     #[test]
     fn quick_tools_matches_stock_interleaving_and_skips_disabled_arrows() {
         let mut core = mounted();
-        let (scope, slots, frame) = collapsed_pair(&core);
-        let orders = Orders::new(scope, &slots).unwrap();
+        let (scope, slots, frame) = collapsed_pair(&core, 1);
+        let orders = Orders::new(scope, &slots, "quick_tools").unwrap();
         let identity = fields();
         let token = scope.selected.unwrap();
         let mut draft = JumpGeometryDraft::new(core.generation);
@@ -397,7 +289,7 @@ mod tests {
     #[test]
     fn quick_tools_row_identity_survives_moves_but_retires_stale_owners_and_edges() {
         let core = mounted();
-        let (scope, _, _) = collapsed_pair(&core);
+        let (scope, _, _) = collapsed_pair(&core, 1);
         let fields = fields();
         let owner = Owner {
             token: scope.selected.unwrap(),

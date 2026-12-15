@@ -3,7 +3,9 @@
 use super::*;
 use clipboard_snippets_properties::Count as ClipboardCount;
 use recent_commands_properties::CountWidget;
+mod pinned;
 mod quick_tools;
+pub(in crate::gpui_frontend::dashboard_editor) use pinned::PinnedControl;
 pub(in crate::gpui_frontend::dashboard_editor) use quick_tools::{QuickBindings, QuickControl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,11 +201,129 @@ impl Owner {
     }
 }
 
+/// Stock merges two independent counters and breaks ties by the length-prefixed
+/// semantic path. Leave the editor's target identities and slot decoding intact.
+struct Orders {
+    properties: Vec<u64>,
+    reset: u64,
+}
+
+impl Orders {
+    fn new(scope: Scope, slots: &slots::SlotRows, widget: &str) -> Option<Self> {
+        let mut parents = Control::ALL
+            .into_iter()
+            .filter(|&role| role != Control::FreeSlot || role.allowed(scope))
+            .map(|role| (role.order(), role.spec().0.to_owned()))
+            .collect::<Vec<_>>();
+        let selected = slots.append_property_order(scope, &mut parents)?;
+        let reset = parents.last()?.0 + Control::ORDER_STRIDE;
+        parents.push((reset, format!("slot/{selected}/reset-settings")));
+        let prefix = format!("slot/{selected}/widget/{widget}");
+        let namespace = format!("{}:{prefix}", prefix.len());
+        let properties = parents
+            .into_iter()
+            .map(|(order, name)| {
+                if format!("{}:{name}", name.len()) < namespace {
+                    order + 1
+                } else {
+                    order.saturating_sub(1)
+                }
+            })
+            .collect();
+        Some(Self { properties, reset })
+    }
+
+    fn at(&self, index: usize) -> u64 {
+        self.properties
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| self.reset + 2 + index as u64)
+    }
+}
+
+struct Target {
+    name: String,
+    label: &'static str,
+    kind: TargetKind,
+    order: u64,
+    focus: FocusHandle,
+}
+
+struct RowTargets<C> {
+    rows: HashMap<C, Target>,
+    pub(super) reset_order: u64,
+}
+
+impl<C> RowTargets<C> {
+    pub(super) fn action_focused(&self, window: &Window) -> bool {
+        self.rows.values().any(|target| {
+            matches!(
+                target.kind,
+                TargetKind::Button | TargetKind::Checkbox | TargetKind::ComboBox
+            ) && target.focus.is_focused(window)
+        })
+    }
+
+    pub(super) fn resolve(
+        &self,
+        core: &scoped_jump::ScopedJump,
+        frame: &JumpGeometryFrame,
+        id: &TargetId,
+    ) -> Option<FocusHandle> {
+        if frame.generation != core.generation {
+            return None;
+        }
+        let order = frame.target_geometry(id)?.metadata.visual_order();
+        self.rows
+            .values()
+            .find(|target| target.order == order && core.id(target.name.clone()) == *id)
+            .map(|target| target.focus.clone())
+    }
+}
+
+pub(in crate::gpui_frontend::dashboard_editor) struct RowBindings<'a, C> {
+    core: &'a scoped_jump::ScopedJump,
+    targets: Option<&'a RowTargets<C>>,
+    draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+}
+
+impl<C: Eq + std::hash::Hash> RowBindings<'_, C> {
+    fn wrap(&self, target: &Target, element: impl IntoElement, cx: &App) -> AnyElement {
+        self.core.wrap(
+            element,
+            target.name.clone(),
+            target.label,
+            target.kind,
+            target.order,
+            self.draft.clone(),
+            cx,
+        )
+    }
+
+    pub(in crate::gpui_frontend::dashboard_editor) fn button(
+        &self,
+        role: C,
+        button: Button,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(target) = self.targets.and_then(|t| t.rows.get(&role)) else {
+            return button.into_any_element();
+        };
+        let button = button
+            .track_focus(&target.focus)
+            .tab_stop(true)
+            .min_w(px(34.))
+            .min_h(px(28.));
+        self.wrap(target, button, cx)
+    }
+}
+
 pub(super) struct PropertyTargets {
     owner: Owner,
     count: Option<Counts<FocusHandle>>,
     toggle: FocusHandle,
-    quick: Option<quick_tools::Targets>,
+    quick: Option<RowTargets<QuickControl>>,
+    pinned: Option<pinned::Targets>,
     reset: FocusHandle,
     draft: std::rc::Weak<RefCell<JumpGeometryDraft>>,
 }
@@ -216,7 +336,8 @@ impl PropertyTargets {
         let quick = owner
             .quick
             .as_ref()
-            .and_then(|identity| quick_tools::Targets::new(editor, identity, cx));
+            .and_then(|identity| RowTargets::quick_tools(editor, identity, cx));
+        let pinned = pinned::Targets::new(editor, &owner, cx);
         let retained = editor.jump.properties.as_ref().filter(|previous| {
             previous.owner.token == owner.token && previous.owner.widget == owner.widget
         });
@@ -224,6 +345,7 @@ impl PropertyTargets {
             owner,
             count,
             quick,
+            pinned,
             toggle: cx.focus_handle(),
             reset: retained
                 .map(|p| p.reset.clone())
@@ -232,8 +354,8 @@ impl PropertyTargets {
         })
     }
 
-    pub(super) fn has_quick_tools(&self) -> bool {
-        self.owner.quick.is_some()
+    pub(super) fn has_row_controls(&self) -> bool {
+        self.owner.quick.is_some() || self.pinned.is_some()
     }
 
     pub(super) fn bind(&mut self, draft: Option<&Rc<RefCell<JumpGeometryDraft>>>) {
@@ -252,6 +374,11 @@ impl PropertyTargets {
                 .quick
                 .as_ref()
                 .and_then(|quick| quick.resolve(core, frame, id))
+                .or_else(|| {
+                    self.pinned
+                        .as_ref()
+                        .and_then(|p| p.controls.resolve(core, frame, id))
+                })
         {
             return Some(focus);
         }
@@ -271,6 +398,10 @@ impl PropertyTargets {
         self.reset.is_focused(window)
             || self.toggle.is_focused(window)
             || self
+                .pinned
+                .as_ref()
+                .is_some_and(|p| p.controls.action_focused(window))
+            || self
                 .quick
                 .as_ref()
                 .is_some_and(|quick| quick.action_focused(window))
@@ -278,7 +409,11 @@ impl PropertyTargets {
 }
 
 impl Editor {
-    pub(super) fn property_targets_current(&self) -> bool {
+    pub(super) fn property_frame_current(&self, cx: &App) -> bool {
+        self.property_targets_current() && self.pinned_targets_current(cx)
+    }
+
+    fn property_targets_current(&self) -> bool {
         self.jump.properties.as_ref().map(|p| &p.owner) == Owner::current(self).as_ref()
     }
 
@@ -445,6 +580,10 @@ impl ToolbarJump {
             && let Some(quick) = &targets.quick
         {
             order = quick.reset_order;
+        } else if property == Property::Reset
+            && let Some(pinned) = &targets.pinned
+        {
+            order = pinned.controls.reset_order;
         }
         self.core.wrap(
             element,

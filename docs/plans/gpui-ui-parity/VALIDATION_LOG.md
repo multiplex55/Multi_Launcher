@@ -4313,3 +4313,25 @@ F alone focused Show system snapshot and left it unchecked. A fresh Space checke
 One GPUI programmatic selection through Windows UI Automation followed immediately by the Jump shortcut did not display hints. An attempted digit left the field unchanged. Restoring pointer focus after the view settled brought the hints back, and subsequent native selections and hints worked. Initial focus, the stock instruction banner, badge placement and dirty close behavior still differ.
 
 Both processes exited 0 without Dashboard Save. Both dashboard files retained SHA-256 `7990F20B6B5C94AA815BD33D2B5C82289DA8A593A10F0C13531B314BCB2542DD`. The Dashboard Editor presentation changed from docked to popout, moving settings SHA-256 from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`.
+
+### P019 Dashboard Editor Pinned Commands parent Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest run `656c5be3-3b33-4146-8309-e7618c2a3da4` passed 36/36. The focused cases cover the merged hint order, row tokens, selection and catalog changes, and eligibility without current choices. The [paired Windows replay](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-pinned-commands-parent-jump-mode) used `target/fast-dev/multi_launcher.exe` with SHA-256 `4AD02802412543B265E6D961677E54B837EA62087E783E0A0920E2843F2DB427`. The first two rows had the same missing action ID. The third had a distinct ID. The test catalog offered Cedar, Jade and Linen.
+
+| Host | First Choice / Remove | Second Choice / Remove | Third Choice / Remove | Add action | Layout |
+| --- | --- | --- | --- | --- | --- |
+| Attached, scrolled | B / C | D / E | F / G | H | I |
+| Native, full view | B / C | F / H | J / K | N | P |
+
+Both attached editors focused the first Choice with B. A separate Return opened the Action chooser. Clicking Jade changed only the first row. The second missing ID and distinct third row remained intact across Pop Out.
+
+Both full native editors showed A Dock and ZK Reset. F followed by Return opened the second chooser. Escape left the values unchanged. H focused Remove with three rows still present. Fresh Return removed only the second row. Shift+Space immediately reopened Jump. With two rows, J focused Add action and a separate Return appended Cedar after Jade and the original third row. P focused Layout with List still selected. Return opened Grid and List. Clicking Grid changed the layout in both editors.
+
+No pinned command ran and neither frontend saved the Dashboard. GPUI prompted to discard the dirty draft. Stock closed directly. Both exited 0. Both dashboard files retained SHA-256 `1098EA17EA1274ED56577192BB0294DAA33B57A743AAF7D12502B4D247A9D29F` and both Actions files retained SHA-256 `3FE00D8ADED415290D82446EF089187E09ACE70CD42B58C1644DAFD4576A907F`. Pop Out changed settings SHA-256 from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. Disclosure state is stored separately.
+
+Toolbar clipping, the stock instruction banner, badge anchoring and glyphs differ. This replay covered parent hints and ordinary menu interaction. Action and Layout item hints remain open.

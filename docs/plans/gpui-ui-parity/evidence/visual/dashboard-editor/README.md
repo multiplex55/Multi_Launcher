@@ -180,3 +180,12 @@ Both native views show B and C for layout, F, O and Y for queries, ZI for Add to
 | Frequent Commands, native | [Stock Frequent Commands, native](egui/p019-jump-count-properties-frequent-native.jpg) | [GPUI Frequent Commands, native](gpui/p019-jump-count-properties-frequent-native.jpg) |
 
 With the grid scrolled out of view, Show system snapshot receives D. It receives F in the full native editor, after the two count inputs and the two grid inputs. Recent and Frequent Commands each show B for Count. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-count-and-toggle-jump-mode) records independent edits, the pending Snippets value across Pop Out, focus before checkbox activation and one GPUI focus retry. The stock instruction banner and badge placement differ.
+
+## P019 Dashboard Editor Pinned Commands parent Jump Mode
+
+| Host | Stock | GPUI |
+| --- | --- | --- |
+| Attached, scrolled | [Stock attached](egui/p019-jump-pinned-properties-attached.jpg) | [GPUI attached](gpui/p019-jump-pinned-properties-attached.jpg) |
+| Native, full view | [Stock native](egui/p019-jump-pinned-properties-native.jpg) | [GPUI native](gpui/p019-jump-pinned-properties-native.jpg) |
+
+Both attached panels show B/C, D/E and F/G for the three Choice and Remove pairs. The full native view shows B/C, F/H and J/K, followed by N Add action and P Layout. Toolbar clipping, the instruction banner, glyphs and badge anchors differ. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-pinned-commands-parent-jump-mode) verified separate activation, exact edits to duplicate missing IDs, keyboard reentry after removal and the ordinary Grid selection.

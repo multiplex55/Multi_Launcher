@@ -1,4 +1,5 @@
 use super::*;
+use super::jump::PinnedControl;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName};
 use multi_launcher::dashboard::checked_editor::PinnedCommandsProperty;
@@ -32,8 +33,16 @@ impl Catalog {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RowToken(u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct RowToken(pub(super) u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct JumpIdentity {
+    pub(super) slot: SlotToken,
+    pub(super) selection_epoch: u64,
+    pub(super) rows: Vec<RowToken>,
+    pub(super) catalog: Option<CatalogRevision>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
@@ -282,6 +291,19 @@ impl Editor {
         })
     }
 
+    pub(super) fn pinned_jump_identity(&self, slot: SlotToken, cx: &App) -> Option<JumpIdentity> {
+        let config = self.pinned_commands_config(slot)?.ok()?;
+        let state = &self.pinned_commands;
+        let rows = state.matching_rows(slot, &config.action_ids)?;
+        Some(JumpIdentity {
+            slot,
+            selection_epoch: state.selection_epoch,
+            rows: rows.iter().map(|row| row.token).collect(),
+            catalog: state.catalog.as_ref().map(|catalog| catalog.revision)
+                .filter(|revision| Some(*revision) == self.pinned_catalog_revision(cx)),
+        })
+    }
+
     fn pinned_commands_receipt(&self, slot: SlotToken, cx: &Context<Self>) -> Receipt {
         Receipt {
             editor: cx.weak_entity(),
@@ -345,6 +367,8 @@ impl Editor {
             return false;
         }
         let reset = matches!(edit, Edit::Reset);
+        let removing_focus = matches!(&edit, Edit::Remove(row)
+            if self.pinned_remove_focused(row.token, window));
         let config = match self.pinned_commands_config(receipt.slot) {
             Some(Ok(config)) => config,
             Some(Err(_)) if reset => PinnedCommandsConfig::default(),
@@ -451,6 +475,9 @@ impl Editor {
             Ok(changed) => {
                 if changed {
                     self.pinned_commands.rows.insert(receipt.slot, rows);
+                    if removing_focus {
+                        self.focus.focus(window, cx);
+                    }
                     self.preview_pointer = None;
                     self.dirty = true;
                     self.revision = self.revision.wrapping_add(1);
@@ -544,6 +571,7 @@ impl Editor {
             .catalog
             .as_ref()
             .filter(|catalog| Some(catalog.revision) == self.pinned_catalog_revision(cx));
+        let jump = self.pinned_bindings(slot, disabled, cx);
         for (index, row) in rows.iter().enumerate() {
             let row = row.clone();
             let token = row.token.0;
@@ -563,7 +591,8 @@ impl Editor {
                             .text_sm()
                             .flex_shrink_0(),
                     )
-                    .child(choice_menu(
+                    .child(jump.menu(PinnedControl::Choice(row.token), |trigger| choice_menu(
+                        trigger,
                         ("dashboard-pinned-property-choice", token),
                         "Pinned action",
                         caption,
@@ -582,8 +611,9 @@ impl Editor {
                         },
                         receipt.clone(),
                         disabled || catalog.is_none(),
-                    ))
-                    .child(
+                    ), cx))
+                    .child(jump.button(
+                        PinnedControl::Remove(row.token),
                         Button::new(("dashboard-pinned-property-remove", token))
                             .label("✕")
                             .small()
@@ -600,14 +630,16 @@ impl Editor {
                                     );
                                 }
                             })),
-                    ),
+                        cx,
+                    )),
             );
         }
         let add = receipt.clone();
         Some(
             panel
                 .child(
-                    div().flex().child(
+                    div().flex().child(jump.button(
+                        PinnedControl::Add,
                         Button::new("dashboard-pinned-property-add")
                             .label("Add action")
                             .small()
@@ -618,9 +650,11 @@ impl Editor {
                                     view.apply_pinned_commands_edit(&add, Edit::Add, window, cx);
                                 }
                             })),
-                    ),
+                        cx,
+                    )),
                 )
-                .child(div().flex().child(choice_menu(
+                .child(div().flex().child(jump.menu(PinnedControl::Layout, |trigger| choice_menu(
+                    trigger,
                     "dashboard-pinned-property-layout",
                     "Pinned layout",
                     layout_caption(config.layout).into(),
@@ -638,7 +672,7 @@ impl Editor {
                     },
                     receipt,
                     disabled,
-                )))
+                ), cx)))
                 .into_any_element(),
         )
     }
@@ -652,6 +686,7 @@ fn layout_caption(layout: PinnedLayout) -> &'static str {
 }
 
 fn choice_menu(
+    jump_trigger: Option<FocusHandle>,
     id: impl Into<ElementId>,
     accessible_name: &'static str,
     caption: String,
@@ -660,6 +695,7 @@ fn choice_menu(
     disabled: bool,
 ) -> AnyElement {
     ChoiceMenu {
+        jump_trigger,
         id: id.into(),
         accessible_name,
         caption,
@@ -672,6 +708,7 @@ fn choice_menu(
 
 #[derive(IntoElement)]
 struct ChoiceMenu {
+    jump_trigger: Option<FocusHandle>,
     id: ElementId,
     accessible_name: &'static str,
     caption: String,
@@ -691,7 +728,7 @@ impl RenderOnce for ChoiceMenu {
             trigger: cx.focus_handle(),
             opening: Default::default(),
         });
-        let trigger = state.read(app).trigger.clone();
+        let trigger = self.jump_trigger.unwrap_or_else(|| state.read(app).trigger.clone());
         let opening = state.read(app).opening.clone();
         let opening_state = opening.clone();
         let receipt = self.receipt.clone();
