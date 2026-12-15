@@ -309,3 +309,15 @@ The retained Quick Notes and Note Editor were exercised against egui with dispos
 | Windowing | Verified ordinary attached placement, retained move and resize, title collapse, compact Pop Out and Dock, exact dirty draft and related Todo transfer. [Placement](#attached-client-placement) [Details transfer](#attached-sizing-with-notes-details) | Remaining native settings, platform and final acceptance scenarios |
 
 The corrections above were verified in grouped locked candidates and selected earlier behavior was rerun under the corrected Windows Nextest runner. The scoped daily-driver comparison is recorded here. Full G12 acceptance remains open under the original goal.
+
+## Paired Save Conflict and GPUI Plain Links
+
+The stable `b7bfa29d` launcher with SHA-256 `DA30411DC3500F86B9F06191255EB59FC01F306FA7055B70817EFD09E1BF0314` ran both 1516 × 937 profiles with distinct `ML_NOTES_DIR` fixture directories. Both showed the three conflict choices for `note new alpha` with an unindexed case-variant `alpha.MD`. Cancel preserved the draft and left the original as the only note, at SHA-256 `F564EF0D701DC382FDF65B360B59776F3F78A929F7099058314689723C0A72E7`.
+
+GPUI Save as New kept the original and created `alpha-1.md`, with the candidate SHA-256 `5F311A22F283B8791F7B0740412FEBC7EBC01044F27EEE06BAFF76C356648FFD`. Stock Save as New left only lowercase `alpha.md` with the same candidate bytes, replacing the original. A separate GPUI explicit Overwrite correctly replaced its disposable original and left the candidate at the requested identity. At matched size, GPUI displayed a wider prompt and rendered its title as body text. Stock used a separate title bar.
+
+In the GPUI Overwrite fixture, Plain Links reported one synthetic URL and zero directories, files, protected candidates or skipped paths. Cancel retained the URL, Convert replaced it with `[example](https://example.test/alpha)`, and one Undo restored the plain URL. Discard closed the unsaved draft. No URL was opened.
+
+- [Stock Note exists](g12-note-conflict-egui-da30411d.jpg)
+- [GPUI Note exists](g12-note-conflict-gpui-da30411d.jpg)
+- [GPUI Convert Plain Links](g12-note-plain-links-gpui-da30411d.jpg)

@@ -3613,6 +3613,14 @@ The paired `416483e3` launcher used separate disposable profiles with identical 
 
 The stable corrected launcher built in 1m 12s at SHA-256 `9919123017F5F35A7039360211940816BBF6491227CC9AF81A278F3E70BC2E28`. In a fresh disposable GPUI profile, the same default-size Settings window revealed both confirmation buttons immediately after staging. A pointer click on Confirm reset succeeded. The new configuration and original backup matched the two hashes above.
 
+### Explorer placement and companion collapse
+
+Locked fast-dev launcher Nextest `c77f0e95-8cec-4739-8838-d47bee782178` passed all 12 selected tests, including both companion placement and collapse tests, the full UTF-8 line selection, checked caret actions and Clipboard confirmation authority. The stable `b7bfa29d` built in 1m 09s at SHA-256 `DA30411DC3500F86B9F06191255EB59FC01F306FA7055B70817EFD09E1BF0314`. The paired replay matched the Explorer's first frame and Reference's collapsed anchor. GPUI completed compact drag, expansion, close/reopen with retained location, inherited native Explorer, cross-window full-line navigation and Dock of the inactive companion. [Paired screenshots](evidence/visual/calculation-pad/README.md#matched-explorer-placement-and-reference-collapse)
+
+### Note Save Conflict and Plain Links native findings
+
+Paired `b7bfa29d` Cancel preserved the exact unindexed `alpha.MD` and draft. GPUI Save as New published `alpha-1.md` and the stock route replaced the original via lowercase `alpha.md`. GPUI explicit Overwrite used a separate disposable fixture and wrote the exact reviewed candidate. A subsequent unsaved Plain Links run confirmed the one-URL report, unchanged Cancel, exact Convert and one-step Undo. Discard kept the saved file's bytes. [Native captures and hashes](evidence/visual/note-editor/README.md#paired-save-conflict-and-gpui-plain-links)
+
 ## P0.14 paired Bookmarks Restore and stock Reset
 
 On stable `9da1f8fa`, both frontend modes staged the exact disposable Restore of `owned-stage-restore` without changing live Bookmarks. Next launch consumed each descriptor, preserved the same original bytes, installed exact snapshot bytes and kept Actions unchanged. Stock Reset on the same binary matched the earlier GPUI Reset behavior on the same Recovery source, including the empty store and byte-exact preservation. [Native captures and hashes](evidence/visual/data-health/README.md#paired-bookmarks-restore-and-stock-reset)

@@ -468,3 +468,14 @@ In GPUI, searching `pop` showed disabled Insert for an untouched Pad, enabled it
 - [Stock Groups](g15-reference-client-fit-egui-99191230.jpg)
 - [GPUI Groups](g15-reference-client-fit-gpui-99191230.jpg)
 - [GPUI full upstream line selection](g15-dependencies-full-line-gpui-99191230.jpg)
+
+## Matched Explorer placement and Reference collapse
+
+The paired stable `b7bfa29d` binary had SHA-256 `DA30411DC3500F86B9F06191255EB59FC01F306FA7055B70817EFD09E1BF0314`. Both 1516 × 937 profiles showed Reference at x895, y47 before and after the first collapse, with a 390 px wide compact title. Both opened the attached Explorer at x933, y47 with a 560 × 500 frame, two host rows and compact disclosures. GPUI displays those rows slightly more densely. The GPUI collapsed Explorer dragged to x860, y136, then expanded to its full size and reopened at the moved origin after Close.
+
+GPUI also popped out the Pad with the unsaved two-line draft, opened a separate Explorer from the native Pad, chose line 2 and followed its direct upstream relationship. The native Pad focused and selected the exact first line with the source intact. Closing and discarding the native Pad left Explorer available with the inactive message. Dock moved the intact Explorer back to the launcher. Both owned launchers exited. Horizontal reveal from a scrolled wide source, which requires additional comparison, and visual details such as control tint and icon size remain open.
+
+| Scenario | egui | GPUI |
+| --- | --- | --- |
+| Reference first collapse | [Stock](g15-reference-anchor-egui-da30411d.jpg) | [GPUI](g15-reference-anchor-gpui-da30411d.jpg) |
+| Explorer initial location | [Stock](g15-dependencies-client-fit-egui-da30411d.jpg) | [GPUI](g15-dependencies-client-fit-gpui-da30411d.jpg) |
