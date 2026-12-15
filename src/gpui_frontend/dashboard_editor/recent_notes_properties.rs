@@ -1,5 +1,7 @@
 use super::*;
-use gpui_kit::EntityInputHandler;
+use super::jump::NotesControl;
+use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
+use std::cell::RefCell;
 use gpui_kit::component::{Sizable as _, Size};
 use multi_launcher::dashboard::checked_editor::RecentNotesProperty;
 use multi_launcher::dashboard::widgets::{NoteOpenMode, RecentNotesConfig};
@@ -10,11 +12,18 @@ const MODES: [(NoteOpenMode, &str); 3] = [
     (NoteOpenMode::Query, "Fill query only"),
 ];
 
+pub(super) const TAG: usize = 0;
+pub(super) const COUNT: usize = 1;
+
 pub(super) struct Fields {
-    token: SlotToken,
+    pub(super) token: SlotToken,
     mount: utility_mount::MountReceipt,
-    tag: Entity<InputState>,
-    mode: Entity<SelectState<Vec<String>>>,
+    pub(super) inputs: [Entity<InputState>; 2],
+    pub(super) mode: Entity<SelectState<Vec<String>>>,
+    pub(super) mode_focus: FocusHandle,
+    drag: Rc<RefCell<Option<NumberDrag>>>,
+    count_settlement: Option<(u64, u64)>,
+    _count_event: Subscription,
     _tag_event: Subscription,
     _mode_event: Subscription,
 }
@@ -69,16 +78,16 @@ enum PropertyKind {
     QuickTools,
 }
 
-fn new_tag(value: String, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+fn new_property_input(value: String, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     cx.new(|cx| InputState::new(window, cx).default_value(value))
 }
 
 fn transfer_error(error: TextareaTransferError) -> String {
-    format!("Could not move the Recent Notes tag input. {error:?}")
+    format!("Could not move the Dashboard property input. {error:?}")
 }
 
 impl Editor {
-    fn recent_notes_config(
+    pub(super) fn recent_notes_config(
         &self,
         token: SlotToken,
     ) -> Option<Result<RecentNotesConfig, serde_json::Error>> {
@@ -151,8 +160,9 @@ impl Editor {
             && let Some(config) = self.recent_notes_config(token)
         {
             let config = config.unwrap_or_default();
-            let tag = new_tag(config.filter_tag.unwrap_or_default(), window, cx);
-            self.install_recent_notes_fields(token, config.open_mode, tag, window, cx);
+            let tag = new_property_input(config.filter_tag.unwrap_or_default(), window, cx);
+            let count = new_property_input(config.count.to_string(), window, cx);
+            self.install_recent_notes_fields(token, config.open_mode, [tag, count], window, cx);
         }
     }
 
@@ -160,7 +170,7 @@ impl Editor {
         &mut self,
         token: SlotToken,
         open_mode: NoteOpenMode,
-        tag: Entity<InputState>,
+        inputs: [Entity<InputState>; 2],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -182,14 +192,15 @@ impl Editor {
             )
         });
         let tag_event = cx.subscribe_in(
-            &tag,
+            &inputs[TAG],
             window,
             move |view, input, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change)
                     && view
                         .recent_notes_fields
                         .as_ref()
-                        .is_some_and(|fields| fields.tag == *input)
+                        .is_some_and(|fields| fields.inputs[TAG] == *input)
+                    && !input.read(cx).has_active_composition()
                 {
                     let tag = input.read(cx).value().to_string();
                     view.apply_recent_notes_property(
@@ -199,6 +210,36 @@ impl Editor {
                         window,
                         cx,
                     );
+                }
+            },
+        );
+        let source_mount = mount.clone();
+        let count_event = cx.subscribe_in(
+            &inputs[COUNT],
+            window,
+            move |view, input, event: &InputEvent, window, cx| {
+                if !view.current_recent_notes_fields().is_some_and(|fields| {
+                    fields.token == token
+                        && fields.mount.matches(&source_mount)
+                        && &fields.inputs[COUNT] == input
+                }) {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    }
+                    | InputEvent::Blur => {
+                        if view.settle_recent_notes_fields(window, cx)
+                            && matches!(event, InputEvent::PressEnter { .. })
+                            && input.focus_handle(cx).is_focused(window)
+                        {
+                            view.focus.focus(window, cx);
+                        }
+                    }
+                    _ => {}
                 }
             },
         );
@@ -227,8 +268,12 @@ impl Editor {
         self.recent_notes_fields = Some(Fields {
             token,
             mount,
-            tag,
+            inputs,
+            mode_focus: mode.focus_handle(cx),
             mode,
+            drag: Default::default(),
+            count_settlement: None,
+            _count_event: count_event,
             _tag_event: tag_event,
             _mode_event: mode_event,
         });
@@ -277,7 +322,9 @@ impl Editor {
                 if changed {
                     self.preview_pointer = None;
                     self.dirty = true;
+                    let previous_revision = self.revision;
                     self.revision = self.revision.wrapping_add(1);
+                    self.rebase_unchanged_numeric_edits(previous_revision);
                     self.status = None;
                 }
                 true
@@ -305,6 +352,10 @@ impl Editor {
         {
             return;
         }
+        if !self.settle_recent_notes_fields(window, cx) {
+            return;
+        }
+        let receipt = self.recent_notes_receipt(cx);
         let Some(authority) = self.host_authority(cx) else {
             return;
         };
@@ -314,6 +365,8 @@ impl Editor {
             weak.update(app, |view, cx| {
                 if view.selected != Some(token)
                     || view.unverified
+                    || view.recent_notes_composing(cx)
+                    || view.recent_notes_receipt(cx) != receipt
                     || !view.review_is_current(&authority, revision, window, cx)
                 {
                     return false;
@@ -343,12 +396,13 @@ impl Editor {
         let result = self.recent_notes_config(token)?;
         let revision = self.revision;
         let disabled = disabled || self.rehosting || !self.mount_is_current(&mount);
+        let reset_inputs = fields.inputs.clone();
         let reset = Button::new("dashboard-recent-notes-reset")
             .small()
             .label("Reset to defaults")
             .disabled(disabled)
             .on_click(cx.listener(move |view, _, window, cx| {
-                if view.mount_is_current(&mount) && view.revision == revision {
+                if view.notes_control_current(&mount, revision, &reset_inputs) {
                     view.review_recent_notes_reset(token, window, cx);
                 }
             }));
@@ -378,9 +432,8 @@ impl Editor {
             ),
         };
         let mount = fields.mount.clone();
-        let less = mount.clone();
-        let more = mount.clone();
-        let toggle = mount.clone();
+        let toggle_inputs = fields.inputs.clone();
+        let jump = self.notes_bindings(token, disabled);
         let snippet_editor = cx.weak_entity();
         let colors = appearance::current(cx).palette;
         let count = config.count.clamp(1, 50);
@@ -393,43 +446,8 @@ impl Editor {
                         .items_center()
                         .gap_1()
                         .child(Label::new("Show"))
-                        .child(
-                            Button::new("dashboard-recent-notes-count-down")
-                                .small()
-                                .label("−")
-                                .accessibility_label("Show fewer notes")
-                                .disabled(disabled || count <= 1)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if view.revision == revision {
-                                        view.apply_recent_notes_property(
-                                            token,
-                                            &less,
-                                            RecentNotesProperty::Count(count.saturating_sub(1)),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                })),
-                        )
-                        .child(Label::new(config.count.to_string()))
-                        .child(
-                            Button::new("dashboard-recent-notes-count-up")
-                                .small()
-                                .label("+")
-                                .accessibility_label("Show more notes")
-                                .disabled(disabled || count >= 50)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if view.revision == revision {
-                                        view.apply_recent_notes_property(
-                                            token,
-                                            &more,
-                                            RecentNotesProperty::Count(count + 1),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                })),
-                        )
+                        .child(jump.notes_control(NotesControl::Count,
+                            count_input(fields, count, disabled, cx), cx))
                         .child(Label::new("notes")),
                 )
                 .child(
@@ -439,16 +457,20 @@ impl Editor {
                         .gap_2()
                         .child(Label::new("Filter by tag"))
                         .child(
-                            div().flex_1().min_w(px(0.0)).child(
-                                Input::new(&fields.tag)
+                            div().flex_1().min_w(px(0.0)).max_w(px(280.)).child(jump.notes_control(
+                                NotesControl::Tag,
+                                Input::new(&fields.inputs[TAG])
                                     .with_size(Size::Small)
                                     .aria_label("Filter by tag")
-                                    .readonly(disabled),
-                            ),
+                                    .readonly(disabled), cx,
+                            )),
                         ),
                 )
-                .child(
+                .child(jump.notes_control(NotesControl::Snippet,
                     Checkbox::new("dashboard-recent-notes-snippet")
+                        .when_some(jump.notes_focus(NotesControl::Snippet), |checkbox, focus| {
+                            checkbox.track_focus(focus).tab_stop(true).min_h(px(26.))
+                        })
                         .accessibility_label("Show snippet")
                         .child(
                             div()
@@ -468,7 +490,9 @@ impl Editor {
                                                 .text_color(appearance::to_hsla(
                                                     colors.primary_text,
                                                 ))
-                                        }),
+                                        })
+                                        .text_xs()
+                                        .child(if show { "✓" } else { "" }),
                                 )
                                 .child(Label::new("Show snippet")),
                         )
@@ -476,10 +500,12 @@ impl Editor {
                         .disabled(disabled)
                         .on_change(move |checked, _, window, app| {
                             let _ = snippet_editor.update(app, |view, cx| {
-                                if view.revision == revision {
+                                if view.notes_control_current(&mount, revision, &toggle_inputs)
+                                    && view.settle_recent_notes_fields(window, cx)
+                                {
                                     view.apply_recent_notes_property(
                                         token,
-                                        &toggle,
+                                        &mount,
                                         RecentNotesProperty::ShowSnippet(
                                             checked == CheckboxState::Checked,
                                         ),
@@ -488,35 +514,126 @@ impl Editor {
                                     );
                                 }
                             });
-                        }),
-                )
-                .child(
+                        }), cx,
+                ))
+                .child(jump.notes_control(NotesControl::Mode,
                     div().w(px(190.0)).child(
                         Select::new(&fields.mode)
                             .accessibility_label("Open mode")
                             .disabled(disabled),
-                    ),
-                )
+                    ), cx,
+                ))
                 .into_any_element(),
         )
     }
 
-    pub(super) fn recent_notes_tag_has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.recent_notes_fields
-            .as_ref()
-            .is_some_and(|fields| fields.tag.focus_handle(cx).is_focused(window))
+    pub(super) fn current_recent_notes_fields(&self) -> Option<&Fields> {
+        self.recent_notes_fields.as_ref().filter(|fields| {
+            self.selected == Some(fields.token) && self.mount_is_current(&fields.mount)
+        })
     }
 
-    pub(super) fn recent_notes_tag_is_composing(
+    fn notes_control_current(
         &self,
+        mount: &utility_mount::MountReceipt,
+        revision: u64,
+        inputs: &[Entity<InputState>; 2],
+    ) -> bool {
+        self.current_recent_notes_fields().is_some_and(|fields| {
+            fields.mount.matches(mount) && &fields.inputs == inputs
+                && (self.revision == revision
+                    || fields.count_settlement == Some((revision, self.revision)))
+        })
+    }
+
+    pub(super) fn focused_recent_notes_field(&self, window: &Window, cx: &App) -> Option<usize> {
+        self.current_recent_notes_fields()?.inputs.iter()
+            .position(|input| input.focus_handle(cx).is_focused(window))
+    }
+
+    pub(super) fn recent_notes_drag_active(&self) -> bool {
+        self.current_recent_notes_fields().is_some_and(|fields| fields.drag.borrow().is_some())
+    }
+
+    pub(super) fn recent_notes_composing(&self, cx: &App) -> bool {
+        self.current_recent_notes_fields().is_some_and(|fields| {
+            fields.inputs.iter().any(|input| input.read(cx).has_active_composition())
+        })
+    }
+
+    pub(super) fn recent_notes_receipt(
+        &self,
+        cx: &App,
+    ) -> Option<[(Entity<InputState>, SharedString); 2]> {
+        Some(self.current_recent_notes_fields()?.inputs.each_ref()
+            .map(|input| (input.clone(), input.read(cx).value())))
+    }
+
+    pub(super) fn recent_notes_pending(&self, cx: &App) -> bool {
+        let Some(fields) = self.current_recent_notes_fields() else {
+            return false;
+        };
+        self.recent_notes_config(fields.token).and_then(Result::ok).is_some_and(|config| {
+            notes_pending(&config, fields.inputs[TAG].read(cx).value().as_str(),
+                fields.inputs[COUNT].read(cx).value().as_str())
+        })
+    }
+
+    pub(super) fn settle_recent_notes_fields(
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.recent_notes_fields.as_ref().is_some_and(|fields| {
-            fields
-                .tag
-                .update(cx, |tag, cx| tag.marked_text_range(window, cx).is_some())
-        })
+        let Some(fields) = self.current_recent_notes_fields() else {
+            return true;
+        };
+        if self.recent_notes_composing(cx) {
+            self.status = Some("Finish composing the Recent Notes field before continuing.".into());
+            cx.notify();
+            return false;
+        }
+        let token = fields.token;
+        let Some(result) = self.recent_notes_config(token) else {
+            return false;
+        };
+        // Invalid settings only mount Reset. Their placeholder fields have no draft edits.
+        let Ok(config) = result else {
+            return true;
+        };
+        let tag = fields.inputs[TAG].read(cx).value();
+        let input = fields.inputs[COUNT].clone();
+        let value = input.read(cx).value();
+        if !notes_pending(&config, tag.as_str(), value.as_str()) {
+            return true;
+        }
+        if self.busy || self.unverified || self.rehosting
+            || !self.current(window, cx) || window.has_active_dialog(cx)
+        {
+            return false;
+        }
+        let before = self.revision;
+        if tag.trim() != config.filter_tag.as_deref().unwrap_or_default().trim()
+            && !self.set_recent_notes_property(token, RecentNotesProperty::FilterTag(tag.to_string()), cx)
+        {
+            return false;
+        }
+        let count = normalized_count(value.as_str(), config.count);
+        if count != config.count
+            && !self.set_recent_notes_property(token, RecentNotesProperty::Count(count), cx)
+        {
+            return false;
+        }
+        if self.revision != before
+            && let Some(fields) = &mut self.recent_notes_fields
+            && fields.token == token && fields.inputs[COUNT] == input
+        {
+            fields.count_settlement = Some((before, self.revision));
+        }
+        let normalized = count.to_string();
+        if normalized.as_str() != value.as_str() {
+            input.update(cx, |field, cx| field.set_value(normalized, window, cx));
+        }
+        true
     }
 
     pub(in crate::gpui_frontend) fn focus_recent_notes_after_transfer(
@@ -576,11 +693,11 @@ impl Editor {
             input.focus_handle(cx).focus(window, cx);
             return;
         }
-        if std::mem::take(&mut self.recent_notes_tag_focused)
-            && let Some(fields) = self.recent_notes_fields.as_ref()
-            && self.mount_is_current(&fields.mount)
+        if let Some(index) = self.recent_notes_focused_field.take()
+            && let Some(fields) = self.current_recent_notes_fields()
+            && let Some(input) = fields.inputs.get(index)
         {
-            fields.tag.focus_handle(cx).focus(window, cx);
+            input.focus_handle(cx).focus(window, cx);
         } else if let Some(index) = self.quick_tools_focused.take()
             && let Some(fields) = self.quick_tools_fields.as_ref()
             && self.mount_is_current(&fields.mount)
@@ -623,7 +740,7 @@ impl Editor {
             if !self.recent_notes_config(fields.token).is_some_and(|config| config.is_ok()) {
                 return Ok(None);
             }
-            (Some(fields.token), &fields.mount, vec![fields.tag.clone()], self.recent_notes_tag_focused.then_some(0), PropertyKind::RecentNotes, None, None)
+            (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.recent_notes_focused_field, PropertyKind::RecentNotes, None, None)
         } else if let Some(fields) = recent_commands {
             let kind = match fields.kind {
                 recent_commands_properties::CountWidget::RecentCommands => PropertyKind::RecentCommands,
@@ -686,7 +803,7 @@ impl Editor {
             .ok_or_else(|| "The Recent Notes transfer changed.".to_owned())?;
         let mut inputs = Vec::with_capacity(transfer.inputs.len());
         for source in &transfer.inputs {
-            let input = new_tag(source.read(cx).value().to_string(), window, cx);
+            let input = new_property_input(source.read(cx).value().to_string(), window, cx);
             let receipt = source.read(cx).preflight_transfer_to(input.read(cx))
                 .map_err(transfer_error)?;
             inputs.push((input, receipt));
@@ -720,6 +837,10 @@ impl Editor {
                             .is_some_and(|field| field.mount.matches(source) && transfer.inputs.first() == Some(&field.input)),
                         PropertyKind::SlotPlacement => transfer.token.and_then(|token| self.placement_fields.get(&token))
                             .is_some_and(|fields| fields.mount.matches(source) && fields.inputs.as_slice() == transfer.inputs.as_slice()),
+                        PropertyKind::RecentNotes => self.selected == transfer.token && transfer.token
+                            .and_then(|token| self.recent_notes_fields.as_ref().filter(|fields| fields.token == token))
+                            .is_some_and(|fields| fields.mount.matches(source)
+                                && fields.inputs.as_slice() == transfer.inputs.as_slice()),
                         PropertyKind::QuickTools => self.selected == transfer.token && transfer.token
                             .and_then(|token| self.quick_tools_fields.as_ref().filter(|fields| fields.token == token))
                             .is_some_and(|fields| fields.mount.matches(source)
@@ -797,7 +918,7 @@ impl Editor {
             PropertyKind::Todo => self.todo_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| fields.inputs.clone()),
             PropertyKind::RecentNotes => self.recent_notes_fields.as_ref().filter(|fields| Some(fields.token) == token)
-                .map(|fields| vec![fields.tag.clone()]),
+                .map(|fields| fields.inputs.to_vec()),
             PropertyKind::RecentCommands => self.recent_commands_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .filter(|fields| fields.kind == recent_commands_properties::CountWidget::RecentCommands)
                 .map(|fields| vec![fields.input.clone()]),
@@ -869,9 +990,9 @@ impl Editor {
                 let token = slot()?;
                 let config = self.recent_notes_config(token).and_then(Result::ok)
                     .ok_or_else(|| "The selected Recent Notes slot changed.".to_owned())?;
-                let tag = fields.into_iter().next()
-                    .ok_or_else(|| "The prepared Recent Notes tag changed.".to_owned())?;
-                self.install_recent_notes_fields(token, config.open_mode, tag, window, cx);
+                let inputs = fields.try_into()
+                    .map_err(|_| "The prepared Recent Notes fields changed.".to_owned())?;
+                self.install_recent_notes_fields(token, config.open_mode, inputs, window, cx);
             }
             PropertyKind::RecentCommands => {
                 let token = slot()?;
@@ -983,4 +1104,141 @@ fn transfer_fields(
         }).map_err(transfer_error)?;
         Ok(target)
     }).collect()
+}
+
+fn notes_pending(config: &RecentNotesConfig, tag: &str, count: &str) -> bool {
+    tag.trim() != config.filter_tag.as_deref().unwrap_or_default().trim()
+        || count != config.count.to_string()
+}
+
+fn normalized_count(value: &str, saved: usize) -> usize {
+    placement_fields::parse_dimension(value)
+        .map(|count| count.clamp(1, 50) as usize)
+        .unwrap_or(saved)
+}
+
+fn count_input(fields: &Fields, value: usize, disabled: bool, cx: &Context<Editor>) -> AnyElement {
+    let editor = cx.weak_entity();
+    let input = fields.inputs[COUNT].clone();
+    let token = fields.token;
+    let mount = fields.mount.clone();
+    let current = move |view: &Editor, window: &mut Window, cx: &mut Context<Editor>| {
+        view.current_recent_notes_fields().is_some_and(|active| {
+            active.token == token && active.mount.matches(&mount) && active.inputs[COUNT] == input
+        }) && !view.busy
+            && !view.unverified
+            && !view.rehosting
+            && view.current(window, cx)
+            && !window.has_active_dialog(cx)
+    };
+    let press = (
+        editor.clone(),
+        current.clone(),
+        fields.drag.clone(),
+        fields.inputs[COUNT].clone(),
+    );
+    let step = (
+        editor.clone(),
+        current.clone(),
+        fields.drag.clone(),
+        fields.inputs[COUNT].clone(),
+    );
+    let release = (editor, current, fields.drag.clone(), fields.inputs[COUNT].clone());
+    let capture = number_drag_area(
+        move |event, window, cx| {
+            let (editor, current, drag, input) = &press;
+            if disabled
+                || input.focus_handle(cx).is_focused(window)
+                || !editor
+                    .update(cx, |view, cx| current(view, window, cx))
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            *drag.borrow_mut() = Some(NumberDrag::new(
+                event.position,
+                value as f64,
+                1.0,
+                Precision::Whole,
+                1. ..=50.,
+            ));
+            window.prevent_default();
+            cx.stop_propagation();
+        },
+        move |event, inside, window, cx| {
+            let (editor, current, drag, input) = &step;
+            if disabled
+                || !window.is_window_active()
+                || event.pressed_button != Some(MouseButton::Left)
+            {
+                drag.borrow_mut().take();
+                return;
+            }
+            let next = drag.borrow_mut().as_mut().and_then(|active| {
+                active.update(
+                    event.position,
+                    inside,
+                    event.modifiers.shift,
+                    window.scale_factor(),
+                )
+            });
+            if let Some(next) = next {
+                let _ = editor.update(cx, |view, cx| {
+                    if !current(view, window, cx) {
+                        drag.borrow_mut().take();
+                    } else if view.set_recent_notes_property(
+                        token,
+                        RecentNotesProperty::Count(next as usize),
+                        cx,
+                    ) {
+                        input.update(cx, |field, cx| {
+                            field.set_value(format!("{next:.0}"), window, cx)
+                        });
+                    }
+                });
+            }
+        },
+        move |event, inside, window, cx| {
+            let (editor, current, drag, input) = &release;
+            let Some(drag) = drag.borrow_mut().take() else {
+                return;
+            };
+            if !disabled
+                && drag.is_click(event.position, inside)
+                && editor
+                    .update(cx, |view, cx| current(view, window, cx))
+                    .unwrap_or(false)
+            {
+                input.focus_handle(cx).focus(window, cx);
+                input.update(cx, |field, cx| field.select_all(window, cx));
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        },
+    );
+    placement_fields::numeric_input("Recent note count", &fields.inputs[COUNT], disabled, capture)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RecentNotesConfig, normalized_count, notes_pending};
+
+    #[test]
+    fn recent_notes_count_clamps_stock_numbers_and_restores_invalid_text() {
+        for (value, expected) in [("−3", 1), ("0", 1), ("12.8", 12), ("50", 50),
+            ("1e3", 50), ("bad", 7), ("NaN", 7), ("", 7)] {
+            assert_eq!(normalized_count(value, 7), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn recent_notes_pending_tracks_tag_and_unsettled_number_independently() {
+        let config = RecentNotesConfig { count: 7, filter_tag: Some("fixture-tag".into()),
+            ..Default::default() };
+        assert!(!notes_pending(&config, " fixture-tag ", "7"));
+        assert!(notes_pending(&config, "fixture-tagx", "7"));
+        assert!(notes_pending(&config, "fixture-tag", "09"));
+        assert!(notes_pending(&config, "fixture-tag", ""));
+    }
 }

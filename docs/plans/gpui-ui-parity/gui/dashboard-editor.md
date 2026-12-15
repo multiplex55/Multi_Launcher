@@ -114,3 +114,13 @@ The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-todo-prop
 Status, Sort and Query suggestions use the shared Dashboard list measurement and their own opening, focus and scroll state. Opening settles the current Query override before capturing the draft revision. Selection requires the same slot, mount, query input, ordered options and foreground host. A hint moves focus. A fresh Space or Return applies the checked setting and keeps the chooser open. A pointer choice applies it and closes the chooser. Query suggestions update the retained input without dispatching a command.
 
 The [first Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-todo-chooser-jump-mode) exposed a native Suggestions popup that overlapped its trigger. The corrected paired replay verified Suggestions above the trigger in the native editor and below it when attached. The same wheel step exposed different rows. In the scrolled attached replay, two Escapes also closed the stock editor. GPUI dismissed only the chooser and retained the query through Pop Out.
+
+## Recent Notes parent Jump Mode
+
+Recent Notes uses one editable Count field with whole-number dragging and a checked range of 1–50. Enter or blur settles the number. Malformed text restores the saved value. The transfer receipt carries both Tag and Count, including the focused field, and checks the mounted input identities before moving them. Active composition blocks the transfer. Invalid settings retain Reset. The Tag field shrinks to fit and caps its width at 280 px. Show snippet displays a checkmark when enabled.
+
+Direct Save after a transfer exposed a focus loss when the editor became busy. Save now moves editor-owned focus onto the mounted Save button before monitoring it for blur. The [verification log](../VALIDATION_LOG.md#p019-dashboard-editor-recent-notes-parent-jump-mode) records both earlier no-write failures and the focused reruns.
+
+Jump measures Count, Filter by tag, Show snippet and the existing Open Mode trigger. In the [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-recent-notes-parent-jump-mode), both native editors assigned B/C/F/H and both scrolled attached editors assigned B/C/D/E. Snippet changed only on fresh Space. Return opened the three modes and Escape retained Dialog.
+
+Dock clamped a pending 59 to 50. GPUI restored Count focus after Dock and Tag focus after Pop Out. Stock preserved the values without an equivalent visible Tag focus ring on Pop Out. Direct GPUI Save from restored Tag focus succeeded. Both saved layouts decoded to the expected three changes and retained the Timers sibling and opaque witness. Open Mode option hints remain separate.

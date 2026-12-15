@@ -336,8 +336,8 @@ pub(super) struct Editor {
     clipboard_snippets_pointer_focus: Option<Option<usize>>,
     recent_notes_transfer: Option<recent_notes_properties::Transfer>,
     recent_notes_transfer_id: u64,
-    recent_notes_tag_focused: bool,
-    recent_notes_pointer_focus: Option<bool>,
+    recent_notes_focused_field: Option<usize>,
+    recent_notes_pointer_focus: Option<Option<usize>>,
     todo_fields: Option<todo_properties::Fields>,
     todo_focused_field: Option<usize>,
     todo_pointer_focus: Option<Option<usize>>,
@@ -431,7 +431,7 @@ impl Editor {
             clipboard_snippets_pointer_focus: None,
             recent_notes_transfer: None,
             recent_notes_transfer_id: 0,
-            recent_notes_tag_focused: false,
+            recent_notes_focused_field: None,
             recent_notes_pointer_focus: None,
             todo_fields: None,
             todo_focused_field: None,
@@ -516,7 +516,7 @@ impl Editor {
     }
     fn effective_dirty(&self, cx: &App) -> bool {
         self.dirty || self.slot_label_pending(cx) || self.placement_fields_pending(cx) || self.todo_query_pending(cx)
-            || self.recent_commands_count_pending(cx) || self.timers_count_pending(cx)
+            || self.recent_commands_count_pending(cx) || self.timers_count_pending(cx) || self.recent_notes_pending(cx)
             || self.clipboard_snippets_pending(cx) || self.quick_tools_pending(cx)
     }
 
@@ -524,7 +524,7 @@ impl Editor {
         self.rehosting || self.busy
             || (self.open && (self.effective_dirty(cx) || self.unverified
                 || self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx)
-                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx)
+                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx)
                 || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx)))
     }
     pub(super) fn revoke(&mut self) {
@@ -603,16 +603,16 @@ impl Editor {
 
     fn request_rehost(
         &mut self,
-        previous_tag_focus: Option<bool>,
+        previous_notes_focus: Option<Option<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return false;
         }
-        if self.recent_notes_tag_is_composing(window, cx) {
+        if self.recent_notes_composing(cx) {
             self.status =
-                Some("Finish composing the Recent Notes tag before changing windows.".into());
+                Some("Finish composing the Recent Notes field before changing windows.".into());
             cx.notify();
             return false;
         }
@@ -642,8 +642,8 @@ impl Editor {
         };
         let source = self.mount.clone();
         let target = !self.popout;
-        self.recent_notes_tag_focused =
-            previous_tag_focus.unwrap_or_else(|| self.recent_notes_tag_has_focus(window, cx));
+        self.recent_notes_focused_field =
+            previous_notes_focus.unwrap_or_else(|| self.focused_recent_notes_field(window, cx));
         self.todo_focused_field = self.todo_pointer_focus.take()
             .unwrap_or_else(|| self.todo_focused_field(window, cx));
         self.slot_label_focused = self.slot_label_pointer_focus.take()
@@ -854,14 +854,14 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx) {
+        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before reloading.".into());
             cx.notify();
             return;
         }
         if !self.effective_dirty(cx) || (self.unverified && !self.todo_query_pending(cx)
             && !self.recent_commands_count_pending(cx) && !self.slot_label_pending(cx)
-            && !self.placement_fields_pending(cx) && !self.timers_count_pending(cx)
+            && !self.placement_fields_pending(cx) && !self.timers_count_pending(cx) && !self.recent_notes_pending(cx)
             && !self.clipboard_snippets_pending(cx) && !self.quick_tools_pending(cx)) {
             self.load(window, cx);
             return;
@@ -871,6 +871,7 @@ impl Editor {
         let query = self.todo_query_discard_receipt(cx);
         let count = self.recent_commands_count_receipt(cx);
         let timers = self.timers_count_receipt(cx);
+        let notes = self.recent_notes_receipt(cx);
         let clipboard_snippets = self.clipboard_snippets_receipt(cx);
         let quick_tools = self.quick_tools_receipt(cx);
         let labels = self.slot_label_receipt(cx);
@@ -884,6 +885,7 @@ impl Editor {
             let query = query.clone();
             let count = count.clone();
             let timers = timers.clone();
+            let notes = notes.clone();
             let clipboard_snippets = clipboard_snippets.clone();
             let quick_tools = quick_tools.clone();
             let labels = labels.clone();
@@ -905,6 +907,8 @@ impl Editor {
                             || view.recent_commands_count_receipt(cx) != count
                             || view.timers_count_composing(cx)
                             || view.timers_count_receipt(cx) != timers
+                            || view.recent_notes_composing(cx)
+                            || view.recent_notes_receipt(cx) != notes
                             || view.clipboard_snippets_composing(cx)
                             || view.clipboard_snippets_receipt(cx) != clipboard_snippets
                             || view.quick_tools_composing(cx)
@@ -985,8 +989,20 @@ impl Editor {
         let Some(draft) = self.draft.clone() else {
             return;
         };
-        let Some(focus) = window.focused(cx) else {
+        let Some(origin) = window.focused(cx) else {
             return;
+        };
+        // Kit buttons suppress pointer focus. Take the lease on Save before busy
+        // makes the edited input read-only and blurs it. Never reclaim other owners.
+        let focus = if self.owns_focus(window, cx) {
+            let save = self.jump.handle(Control::Save).clone();
+            save.focus(window, cx);
+            if !save.is_focused(window) {
+                return;
+            }
+            save
+        } else {
+            origin
         };
         let Some(root) = self.root.upgrade() else {
             return;
@@ -1148,7 +1164,7 @@ impl Editor {
                 }) {
                     return;
                 }
-                if view.recent_notes_tag_is_composing(window, cx) || view.quick_tools_composing(cx) {
+                if view.recent_notes_composing(cx) || view.quick_tools_composing(cx) {
                     view.status = Some("Finish composing the Dashboard property before closing.".into());
                     cx.notify();
                 } else if window.is_window_active() && authority.owns(view, window) {
@@ -1170,7 +1186,7 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx) {
+        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before closing.".into());
             cx.notify();
             return;
@@ -1184,6 +1200,7 @@ impl Editor {
         let query = self.todo_query_discard_receipt(cx);
         let count = self.recent_commands_count_receipt(cx);
         let timers = self.timers_count_receipt(cx);
+        let notes = self.recent_notes_receipt(cx);
         let clipboard_snippets = self.clipboard_snippets_receipt(cx);
         let quick_tools = self.quick_tools_receipt(cx);
         let labels = self.slot_label_receipt(cx);
@@ -1197,6 +1214,7 @@ impl Editor {
             let query = query.clone();
             let count = count.clone();
             let timers = timers.clone();
+            let notes = notes.clone();
             let clipboard_snippets = clipboard_snippets.clone();
             let quick_tools = quick_tools.clone();
             let labels = labels.clone();
@@ -1216,6 +1234,8 @@ impl Editor {
                             || view.recent_commands_count_receipt(cx) != count
                             || view.timers_count_composing(cx)
                             || view.timers_count_receipt(cx) != timers
+                            || view.recent_notes_composing(cx)
+                            || view.recent_notes_receipt(cx) != notes
                             || view.clipboard_snippets_composing(cx)
                             || view.clipboard_snippets_receipt(cx) != clipboard_snippets
                             || view.quick_tools_composing(cx)
@@ -1325,7 +1345,7 @@ impl Editor {
     }
 
     fn settle_layout_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.recent_notes_tag_is_composing(window, cx) || self.todo_has_composition(cx) || self.quick_tools_composing(cx) {
+        if self.recent_notes_composing(cx) || self.todo_has_composition(cx) || self.quick_tools_composing(cx) {
             self.status = Some("Finish composing the Properties field before changing the layout.".into());
             cx.notify();
             return false;
@@ -1338,6 +1358,7 @@ impl Editor {
 
     fn settle_property_counts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.settle_recent_commands_count(window, cx) && self.settle_timers_count(window, cx)
+            && self.settle_recent_notes_fields(window, cx)
             && self.settle_clipboard_snippets_fields(window, cx)
             && self.settle_quick_tools_fields(window, cx)
     }
@@ -1628,7 +1649,7 @@ impl Editor {
             self.preview_pointer = None;
             if self.selected != Some(token) {
                 self.pinned_commands.selection_changed();
-                self.recent_notes_tag_focused = false;
+                self.recent_notes_focused_field = None;
                 self.quick_tools_focused = None;
             }
             self.selected = Some(token);
@@ -1835,7 +1856,7 @@ impl Editor {
             return;
         }
         if selection_after_swap.is_some() {
-            if self.recent_notes_tag_is_composing(window, cx) || self.todo_has_composition(cx) {
+            if self.recent_notes_composing(cx) || self.todo_has_composition(cx) {
                 self.status = Some("Finish composing the Properties field before swapping.".into());
                 cx.notify();
                 return;
@@ -2121,7 +2142,7 @@ impl Editor {
         div().id("dashboard-editor-host-focus").flex().items_center()
             .capture_any_mouse_down(cx.listener(|view, event: &MouseDownEvent, window, cx| {
                 if event.button == MouseButton::Left {
-                    view.recent_notes_pointer_focus = Some(view.recent_notes_tag_has_focus(window, cx));
+                    view.recent_notes_pointer_focus = Some(view.focused_recent_notes_field(window, cx));
                     view.todo_pointer_focus = Some(view.todo_focused_field(window, cx));
                     view.slot_label_pointer_focus = Some(view.focused_slot_label(window, cx));
                     view.placement_field_pointer_focus = Some(view.focused_placement_field(window, cx));

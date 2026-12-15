@@ -5,9 +5,11 @@ use clipboard_snippets_properties::Count as ClipboardCount;
 use recent_commands_properties::CountWidget;
 mod pinned;
 mod quick_tools;
+mod recent_notes;
 mod todo;
 pub(in crate::gpui_frontend::dashboard_editor) use pinned::PinnedControl;
 pub(in crate::gpui_frontend::dashboard_editor) use quick_tools::{QuickBindings, QuickControl};
+pub(in crate::gpui_frontend::dashboard_editor) use recent_notes::NotesControl;
 pub(in crate::gpui_frontend::dashboard_editor) use todo::{TodoBindings, TodoControl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +329,7 @@ pub(super) struct PropertyTargets {
     quick: Option<RowTargets<QuickControl>>,
     pinned: Option<pinned::Targets>,
     todo: Option<todo::Targets>,
+    notes: Option<recent_notes::Targets>,
     reset: FocusHandle,
     draft: std::rc::Weak<RefCell<JumpGeometryDraft>>,
 }
@@ -342,6 +345,7 @@ impl PropertyTargets {
             .and_then(|identity| RowTargets::quick_tools(editor, identity, cx));
         let pinned = pinned::Targets::new(editor, &owner, cx);
         let todo = todo::Targets::new(editor, &owner, cx);
+        let notes = recent_notes::Targets::new(editor, &owner, cx);
         let retained = editor.jump.properties.as_ref().filter(|previous| {
             previous.owner.token == owner.token && previous.owner.widget == owner.widget
         });
@@ -351,6 +355,7 @@ impl PropertyTargets {
             quick,
             pinned,
             todo,
+            notes,
             toggle: cx.focus_handle(),
             reset: retained
                 .map(|p| p.reset.clone())
@@ -360,7 +365,10 @@ impl PropertyTargets {
     }
 
     pub(super) fn has_row_controls(&self) -> bool {
-        self.owner.quick.is_some() || self.pinned.is_some() || self.todo.is_some()
+        self.owner.quick.is_some()
+            || self.pinned.is_some()
+            || self.todo.is_some()
+            || self.notes.is_some()
     }
 
     pub(super) fn bind(&mut self, draft: Option<&Rc<RefCell<JumpGeometryDraft>>>) {
@@ -389,6 +397,11 @@ impl PropertyTargets {
                         .as_ref()
                         .and_then(|p| p.controls.resolve(core, frame, id))
                 })
+                .or_else(|| {
+                    self.notes
+                        .as_ref()
+                        .and_then(|p| p.controls.resolve(core, frame, id))
+                })
         {
             return Some(focus);
         }
@@ -407,6 +420,10 @@ impl PropertyTargets {
     pub(super) fn action_focused(&self, window: &Window) -> bool {
         self.reset.is_focused(window)
             || self.toggle.is_focused(window)
+            || self
+                .notes
+                .as_ref()
+                .is_some_and(|p| p.controls.action_focused(window))
             || self
                 .todo
                 .as_ref()
@@ -427,6 +444,7 @@ impl Editor {
         self.property_targets_current()
             && self.pinned_targets_current(cx)
             && self.todo_targets_current()
+            && self.notes_targets_current()
     }
 
     fn property_targets_current(&self) -> bool {
@@ -604,6 +622,10 @@ impl ToolbarJump {
             && let Some(todo) = &targets.todo
         {
             order = todo.controls.reset_order;
+        } else if property == Property::Reset
+            && let Some(notes) = &targets.notes
+        {
+            order = notes.controls.reset_order;
         }
         self.core.wrap(
             element,

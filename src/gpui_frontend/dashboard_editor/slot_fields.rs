@@ -451,7 +451,7 @@ impl WidgetMenuReceipt {
         }
         let selected = view.selected == Some(self.token);
         if selected
-            && (view.recent_notes_tag_is_composing(window, cx)
+            && (view.recent_notes_composing(cx)
                 || view.todo_has_composition(cx))
         {
             view.status = Some(

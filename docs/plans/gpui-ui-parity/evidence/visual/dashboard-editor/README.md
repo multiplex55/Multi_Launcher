@@ -230,3 +230,18 @@ All 12 captures use the corrected executable with SHA-256 `8CFBB88C3A2CD365C9C74
 | Scrolled Suggestions | [Stock](egui/p019-jump-todo-chooser-scrolled.jpg) | [GPUI](gpui/p019-jump-todo-chooser-scrolled.jpg) |
 
 All 18 captures use SHA-256 `1B7494A5892EF3D4EEB429C316AB1942826447D6855E62790D1F4EBE3A918C6B`. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-todo-chooser-jump-mode) shows Suggestions above the native trigger and below the attached trigger. Both scrolled lists show six hints. Stock spans `todo rm` through `todo edit`, while GPUI spans `todo pset` through `todo export`. GPUI is wider. Badge styling and the stock instruction banner differ.
+
+## P019 Dashboard Editor Recent Notes parent Jump Mode
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Native parent hints | [Stock](egui/p019-jump-recent-notes-properties-native.jpg) | [GPUI](gpui/p019-jump-recent-notes-properties-native.jpg) |
+| Show snippet focused before Space | [Stock](egui/p019-jump-recent-notes-properties-snippet-focus.jpg) | [GPUI](gpui/p019-jump-recent-notes-properties-snippet-focus.jpg) |
+| Open Mode focused before Return | [Stock](egui/p019-jump-recent-notes-properties-mode-focus.jpg) | [GPUI](gpui/p019-jump-recent-notes-properties-mode-focus.jpg) |
+| Open Mode list | [Stock](egui/p019-jump-recent-notes-properties-mode-open.jpg) | [GPUI](gpui/p019-jump-recent-notes-properties-mode-open.jpg) |
+| Pending Count 59 | [Stock](egui/p019-jump-recent-notes-properties-pending-count.jpg) | [GPUI](gpui/p019-jump-recent-notes-properties-pending-count.jpg) |
+| Docked with Count 50 | [Stock](egui/p019-jump-recent-notes-properties-docked.jpg) | [GPUI](gpui/p019-jump-recent-notes-properties-docked.jpg) |
+| Pop Out after editing Tag | [Stock](egui/p019-jump-recent-notes-properties-rehost.jpg) | [GPUI](gpui/p019-jump-recent-notes-properties-rehost.jpg) |
+| Saved layout | [Stock](egui/p019-jump-recent-notes-properties-saved.jpg) | [GPUI](gpui/p019-jump-recent-notes-properties-saved.jpg) |
+
+All 16 captures use SHA-256 `FA884BA05FCA4D6F31E40E127B1C511847106DFB22DF75A7A546745444B4EABB`. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-recent-notes-parent-jump-mode) matched the four parent hints in each host. GPUI capped Tag at 280 px and displayed the checked snippet tick. Both retained Count 50 and `fixture-tagxy` after Pop Out. GPUI showed restored Tag focus and accepted a direct Save. Stock preserved the values without the same visible focus ring. Control styling, badge placement, the stock instruction banner and attached dimensions still differ.
