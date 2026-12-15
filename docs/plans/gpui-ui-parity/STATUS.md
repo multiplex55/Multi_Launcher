@@ -25,7 +25,7 @@ The Note checkpoint changes [stock save ownership](../../../src/gui/note_panel.r
 
 MUX resumed from GitLab SHA `47b94ab5d064744727787aa8765f07b74336a4f0` on the existing `feat/gpui-ui-parity-gitlab` checkout, which tracks `origin/feat/gpui-ui-parity`. The link-form checkpoint matched first-open attached placement and field dimensions, and corrected native GPUI Escape dismissal. Paired replay confirmed Unicode prefill, empty and synthetic URL insertion, and one Undo. Link New kept a byte-identical target after Undo in both frontends. [Paired evidence](evidence/visual/note-editor/README.md#mux-paired-attached-link-forms)
 
-Checkpoints through `9a22275ab` remain local on MUX. For each checkpoint, the GitLab HTTPS push and readback required credentials. GitLab SSH readback still showed the handoff SHA `47b94ab5d064744727787aa8765f07b74336a4f0`. GitHub is absent from the configured push destinations and its independent readback required authentication.
+Checkpoints through `c4c475915` remain local on MUX. For each checkpoint, the GitLab HTTPS push and readback required credentials. GitLab SSH readback still showed the handoff SHA `47b94ab5d064744727787aa8765f07b74336a4f0`. GitHub is absent from the configured push destinations and its independent readback required authentication.
 
 The image-width checkpoint restored Width and Reset Jump targets, repaired the guarded Reset action, and verified native Reset, one Undo and Dock on MUX. Quick Notes GPUI keyboard dismissal and focus through Pop Out and Dock also passed. [Image and Quick Notes replay](VALIDATION_LOG.md#mux-g12-image-menu-and-quick-notes-baseline)
 
@@ -45,7 +45,9 @@ The two-alias Details density correction matched the stock Mentions height and r
 
 Paired native Discard and failed save/retry matched stock bytes and window retirement. Save as New now reuses the vacated filename when available and preserves the displaced file. Live editor and disk occupants cause a safe suffix retry. Link New matches the stock contextual failure text, keeps the input, and Cancel leaves the parent and filesystem unchanged. [Native close and recovery replay](VALIDATION_LOG.md#mux-g12-native-close-and-vanished-conflict)
 
-Continue G12/P0.09 with **compact re-Dock and confirmed menu density differences from the consolidated replay**. When Details are hidden in the native Note, compare compact re-Dock while retaining explicitly resized geometry, position, focus and Split. Preserve same-host automatic high-water and existing checked transfers. Quick Notes Browse and Note source menu order and outcomes matched, while row spacing, Split source width and compact alias treatment still differ. [Consolidated comparison](VALIDATION_LOG.md#mux-g12-consolidated-quick-notes-and-note-editor-comparison)
+Compact re-Dock after hiding native Details now matches the stock 420 × 320 frame. GPUI retained Split, the attached position and manual dimensions, and kept the expanded frame when Details stayed visible. [Paired compact return](VALIDATION_LOG.md#mux-g12-compact-note-redock)
+
+Continue G12/P0.09 with **local Note and Quick Notes menu density**. The consolidated comparison matched action order and outcomes and measured smaller GPUI row pitch. Keep the menu anchor, submenu, focus and action receipts in the existing owners. Compact Split source wrapping and alias treatment remain open. [Consolidated comparison](VALIDATION_LOG.md#mux-g12-consolidated-quick-notes-and-note-editor-comparison)
 
 ## Local setup on MUX
 

@@ -5827,13 +5827,14 @@ impl RootWindow {
                                     cx,
                                 )
                             }).map_err(|error| format!("The Note Editor Dock window changed before the host switch: {error}"))??;
-                            root.floating_workspace.mount(
-                                floating_workspace::FloatingWindowKey::NoteEditor(key),
-                                floating_mount,
-                            );
                             let Some(old_host) = root.note_native_hosts.remove_current(key, host_receipt) else {
                                 return Err("The Note Editor native host changed during the accepted Dock switch.".to_owned());
                             };
+                            root.floating_workspace.mount_docked_note(
+                                key,
+                                floating_mount,
+                                editor_for_task.read(cx).details.is_visible(),
+                            );
                             root.note_retiring_windows.push(note_editor_host::RetiringWindow {
                                 window: old_host.window,
                                 native: old_host.native,

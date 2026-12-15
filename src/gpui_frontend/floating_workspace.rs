@@ -410,7 +410,8 @@ impl FloatingWorkspace {
         self.raise(key)
     }
 
-    /// Keep the largest automatic content request until this window is retired.
+    /// Keep the largest automatic content request until retirement or a host
+    /// transition that explicitly resets the window's automatic size.
     /// Explicit resize dimensions still take precedence when the frame is fitted.
     pub fn fit_content_sized_client_window(
         &mut self,
@@ -445,6 +446,24 @@ impl FloatingWorkspace {
     /// invalidating input issued by the replaced view.
     pub fn mount(&mut self, key: FloatingWindowKey, mount: MountIdentity) {
         self.mount_at_initial_position(key, mount, None);
+    }
+
+    /// A compact Note returning from its native host starts a new automatic
+    /// size request at the retained position. Manual dimensions always win.
+    pub(super) fn mount_docked_note(
+        &mut self,
+        id: NoteEditorWindowId,
+        mount: MountIdentity,
+        details_visible: bool,
+    ) {
+        let key = FloatingWindowKey::NoteEditor(id);
+        if !details_visible && let Some(index) = self.window_index(key) {
+            let state = &mut self.windows[index];
+            if state.mount.is_none() && state.preferred_size.is_none() {
+                state.automatic_size = None;
+            }
+        }
+        self.mount(key, mount);
     }
 
     pub fn mount_at_initial_position(
@@ -1475,6 +1494,43 @@ mod tests {
         workspace.mount(key, mount(2));
         let docked = workspace.fit_content_sized_client_window(key, details, None).unwrap();
         assert_eq!((docked.fitted.width, docked.fitted.height), (420.0, 320.0));
+    }
+
+    #[test]
+    fn note_dock_resets_only_hidden_details_auto_size_and_retains_position() {
+        let mut workspace = FloatingWorkspace::default();
+        let viewport = AppliedWindowSize { width: 1516.0, height: 937.0 };
+        workspace.set_client_viewport(viewport);
+        let id = NoteEditorWindowId(1);
+        let key = FloatingWindowKey::NoteEditor(id);
+        let compact = PreferredWindowSize { width: 420.0, height: 320.0 };
+        let expanded = PreferredWindowSize { width: 1446.0, height: 558.0 };
+        workspace.mount(key, mount(1));
+        let initial = workspace.fit_content_sized_client_window(key, compact, None).unwrap();
+        let drag = workspace.reserve_capture(key, mount(1), PointerKind::Move).unwrap();
+        assert!(workspace.begin_capture(drag, 20.0, 24.0, initial));
+        assert!(workspace.update_move(drag, 48.0, 84.0, viewport));
+        assert!(workspace.finish_capture(drag));
+        let large = workspace.fit_content_sized_client_window(key, expanded, None).unwrap();
+        assert_ne!(large.requested.x, initial.requested.x);
+
+        workspace.unmount(key);
+        workspace.mount_docked_note(id, mount(2), true);
+        assert_eq!(workspace.fit_content_sized_client_window(key, compact, None).unwrap(), large);
+        workspace.unmount(key);
+        workspace.mount_docked_note(id, mount(3), false);
+        let docked = workspace.fit_content_sized_client_window(key, compact, None).unwrap();
+        assert_eq!((docked.requested.x, docked.requested.y), (large.requested.x, large.requested.y));
+        assert_eq!((docked.requested.width, docked.requested.height), (420.0, 320.0));
+
+        workspace.fit_content_sized_client_window(key, expanded, None).unwrap();
+        let manual = PreferredWindowSize { width: 612.0, height: 478.0 };
+        assert!(workspace.set_preferred_size(key, manual));
+        workspace.unmount(key);
+        workspace.mount_docked_note(id, mount(4), false);
+        let restored = workspace.fit_content_sized_client_window(key, compact, None).unwrap();
+        assert_eq!((restored.requested.width, restored.requested.height), (manual.width, manual.height));
+        assert_eq!((restored.requested.x, restored.requested.y), (large.requested.x, large.requested.y));
     }
 
     #[test]
