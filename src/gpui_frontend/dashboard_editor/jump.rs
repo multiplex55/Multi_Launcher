@@ -3,6 +3,7 @@
 use super::*;
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 mod properties;
+pub(super) use properties::{QuickBindings, QuickControl};
 mod slots;
 pub(super) use slots::SlotControl;
 
@@ -28,15 +29,16 @@ pub(super) enum Control {
 }
 
 impl Control {
-    // Stock's widget settings use a second order counter. Their two live
-    // Timers fields sort between the host action and the first grid input.
+    // Leave space on either side for stock's independently ordered widget
+    // settings. Timers always fit between the host and first grid input.
+    const ORDER_STRIDE: u64 = 3;
     const FIRST_SLOT: usize = Self::ALL.len() + 2;
 
     fn order(self) -> u64 {
         if self == Self::Host {
             0
         } else {
-            self as u64 + 2
+            (self as u64 + 2) * Self::ORDER_STRIDE
         }
     }
 
@@ -182,6 +184,8 @@ impl Scope {
                 || editor.placement_drag_active()
                 || editor.timers_drag_active()
                 || editor.timers_count_composing(cx)
+                || editor.quick_tools_drag_active()
+                || editor.quick_tools_composing(cx)
                 || !current,
         }
     }
@@ -321,7 +325,13 @@ impl Editor {
             self.jump.core.frame = Default::default();
             self.jump.scope = Some(scope);
             self.jump.slots = slots::SlotRows::new(self);
-            if properties_changed {
+            if properties_changed
+                || self
+                    .jump
+                    .properties
+                    .as_ref()
+                    .is_some_and(|p| p.has_quick_tools())
+            {
                 self.jump.properties = properties::PropertyTargets::new(self, cx);
             }
             if let Some(fields) = self.current_grid_fields() {

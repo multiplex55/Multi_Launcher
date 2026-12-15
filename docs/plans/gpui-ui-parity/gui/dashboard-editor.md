@@ -76,3 +76,11 @@ A focuses Confirm and B focuses Cancel. Fresh activation follows the existing ch
 The review uses the settled slot ID or, when absent, the widget name in `Remove slot '{label}'?`. It asks `Remove this slot from the dashboard?` without the Reset warning. Reset and Remove share focus and key handling, with a separate operation, opening generation and target slot for each review. Removing an unselected slot is allowed. The checked callback requires the same selection, mount, host, revision, token and reviewed slot configuration.
 
 A focuses Remove and B focuses Cancel. The title X cancels without a hint. The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-remove-review-jump-mode) verified that a fresh Return removed only Timers when two slots had the same ID. The sibling remained in place. As in Reset, the first Escape clears hints and only GPUI dismisses the review on the second Escape. Review placement and the stock instruction banner still differ.
+
+## Quick Tools Properties Jump Mode
+
+The selected Quick Tools panel contributes Preferred columns, Visible rows, then Query, Auto submit, enabled move arrows and Remove for each row, followed by Add tool. The editor and widget counters advance separately in stock. GPUI resolves equal positions using the stock length-prefixed semantic paths. Disabled arrows still advance the widget counter. Only measured, eligible controls receive hints.
+
+The active slot, field generation, control epoch, ordered row IDs and input entities identify the current panel. Duplicate query text is allowed. Each row keeps its identity across moves. A hint focuses the existing input or button. Fresh input goes through the checked property listeners, including pending edits and composition guards. A successful removal or move to the list edge returns focus to the editor if the focused action disappears or becomes disabled.
+
+The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-quick-tools-properties-jump-mode) verified the exact native hint sequence, retained query editing across Pop Out, layout and row changes, and keyboard reentry after removal and both edge moves. The replay did not exercise Save. The separate Quick Tools defaults difference documented under [Warning recovery](#warning-recovery) remains open.

@@ -4265,3 +4265,28 @@ Both attached and native reviews exposed only A Remove and B Cancel. The title X
 In both native editors A focused Remove with both rows still present. A fresh Return removed Timers alone. Pinned Commands remained at (0,1). GPUI asked to discard the dirty draft and the replay confirmed discard. Stock closed directly. Both processes exited 0 without Dashboard Save and both dashboard files retained SHA-256 `C208B8E48F1914164A830C1BB4E667606A707F39287731ACE01719B8FFDE2D98`. Only `utility_presentations.dashboard-editor` changed from docked to popout in each settings file. Settings SHA-256 went from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`.
 
 Stock placed the attached review below the editor and the native review at the upper left. GPUI centered the review in its owning viewport. The instruction banner and badge anchors also differ.
+
+### P019 Dashboard Editor Quick Tools Properties Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest run `a241a377-7077-46d7-a141-8b5113150d09` passed 32/32. Tests covered the stock interleaving of toolbar, slot and property hints, disabled move buttons, reordered and removed row identities, replaced inputs, field generations, control epochs and the empty list. The [paired Windows replay](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-quick-tools-properties-jump-mode) used the same `target/fast-dev/multi_launcher.exe`, SHA-256 `67E1DCD9C97FA7DA27BB186F37D3AF3F39FD9410E9A4F073083B1D2908D6743C`.
+
+Both profiles started with two `synthetic alpha` rows with opposite Auto submit values followed by `synthetic beta`. In the attached editor scrolled to the bottom, B and C labeled Preferred columns and Visible rows, D targeted the first Query and Q targeted Add tool. D followed by End and typing `x` changed only the first query to `synthetic alphax`. Pop Out retained the edit.
+
+With the slot sections collapsed, both full native editors showed the following hints at the top of the scroll range. Disabled move buttons had no hints.
+
+| Control group | Query | Auto submit | Move up | Move down | Remove |
+| --- | --- | --- | --- | --- | --- |
+| Tool 1 | F | H | Disabled | J | M |
+| Tool 2 | O | Q | R | T | V |
+| Tool 3 | Y | ZB | ZD | Disabled | ZF |
+
+B and C remained the two layout fields. Add tool received ZI and Reset received ZS. J focused Move down with the rows unchanged. Fresh Return moved the entry together with its Auto submit value. R and T moved a row to the top and bottom respectively. Shift+Space reopened Jump immediately after each move. H followed by Space toggled the first row. B followed by fresh input changed Preferred columns from 3 to 4.
+
+ZF focused Remove with all three rows still present. A fresh Return removed only the last row. With two rows, immediate Shift+Space then X focused Add tool and a fresh Return added a blank row. The first GPUI candidate required a pointer click to recover focus after removal. The final build returned focus to the editor when the focused button disappeared or became disabled. Keyboard-only reentry passed after removal and both edge moves.
+
+GPUI prompted to discard the dirty draft. Stock closed directly. Both processes exited 0. No query execution or Dashboard Save was observed. Both dashboard files retained SHA-256 `A766E59F336DD85802CDB9158C7423E916938F81DAF04F37EBAEA7E513C31363`. Only the Dashboard Editor presentation changed from docked to popout in settings, moving SHA-256 from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. Slot disclosure state is stored separately. The stock instruction banner, inside versus outside badge placement and compact arrow glyphs still differ.

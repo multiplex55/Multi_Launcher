@@ -1,6 +1,8 @@
 //! Property renderers run during layout. Their weak draft lease registers only
 //! mounted controls in the same frame as the toolbar and token-ordered slots.
 use super::*;
+mod quick_tools;
+pub(in crate::gpui_frontend::dashboard_editor) use quick_tools::{QuickBindings, QuickControl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Property {
@@ -14,6 +16,7 @@ struct Owner {
     token: SlotToken,
     widget: String,
     count: Option<EntityId>,
+    quick: Option<quick_tools_properties::JumpIdentity>,
 }
 
 impl Owner {
@@ -40,10 +43,14 @@ impl Owner {
         } else {
             None
         };
+        let quick = (widget == "quick_tools")
+            .then(|| editor.quick_tools_jump_identity())
+            .flatten();
         Some(Self {
             token,
             widget,
             count,
+            quick,
         })
     }
 
@@ -99,6 +106,7 @@ pub(super) struct PropertyTargets {
     owner: Owner,
     count: Option<FocusHandle>,
     recent: FocusHandle,
+    quick: Option<quick_tools::Targets>,
     reset: FocusHandle,
     draft: std::rc::Weak<RefCell<JumpGeometryDraft>>,
 }
@@ -111,13 +119,27 @@ impl PropertyTargets {
                 .current_timers_fields()
                 .map(|fields| fields.input.focus_handle(cx))
         });
+        let quick = owner
+            .quick
+            .as_ref()
+            .and_then(|identity| quick_tools::Targets::new(editor, identity, cx));
+        let retained = editor.jump.properties.as_ref().filter(|previous| {
+            previous.owner.token == owner.token && previous.owner.widget == owner.widget
+        });
         Some(Self {
             owner,
             count,
+            quick,
             recent: cx.focus_handle(),
-            reset: cx.focus_handle(),
+            reset: retained
+                .map(|p| p.reset.clone())
+                .unwrap_or_else(|| cx.focus_handle()),
             draft: Default::default(),
         })
+    }
+
+    pub(super) fn has_quick_tools(&self) -> bool {
+        self.owner.quick.is_some()
     }
 
     pub(super) fn bind(&mut self, draft: Option<&Rc<RefCell<JumpGeometryDraft>>>) {
@@ -131,6 +153,14 @@ impl PropertyTargets {
         frame: &JumpGeometryFrame,
         id: &TargetId,
     ) -> Option<FocusHandle> {
+        if self.owner.allows(scope, Property::Reset)
+            && let Some(focus) = self
+                .quick
+                .as_ref()
+                .and_then(|quick| quick.resolve(core, frame, id))
+        {
+            return Some(focus);
+        }
         match self.owner.selected(core, scope, frame, id)? {
             Property::Count => self.count.clone(),
             Property::Recent => Some(self.recent.clone()),
@@ -139,7 +169,12 @@ impl PropertyTargets {
     }
 
     pub(super) fn action_focused(&self, window: &Window) -> bool {
-        self.reset.is_focused(window) || self.recent.is_focused(window)
+        self.reset.is_focused(window)
+            || self.recent.is_focused(window)
+            || self
+                .quick
+                .as_ref()
+                .is_some_and(|quick| quick.action_focused(window))
     }
 }
 
@@ -233,7 +268,12 @@ impl ToolbarJump {
         element: impl IntoElement,
         cx: &App,
     ) -> AnyElement {
-        let (name, label, kind, order) = targets.owner.spec(property);
+        let (name, label, kind, mut order) = targets.owner.spec(property);
+        if property == Property::Reset
+            && let Some(quick) = &targets.quick
+        {
+            order = quick.reset_order;
+        }
         self.core.wrap(
             element,
             name,
@@ -300,6 +340,7 @@ mod tests {
             token: scope.selected.unwrap(),
             widget: "timers".into(),
             count: Some(EntityId::from(21)),
+            quick: None,
         };
         let frame = with_properties(&core, scope, &owner, slots, 96.);
         assert_eq!(frame.targets.len(), 42);
@@ -347,6 +388,7 @@ mod tests {
             token: scope.selected.unwrap(),
             widget: "timers".into(),
             count: None,
+            quick: None,
         };
         let reset = core.id(owner.spec(Property::Reset).0);
         for widget in [

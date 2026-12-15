@@ -2411,6 +2411,11 @@ impl Render for Editor {
         if let Some(draft) = &snapshot {
             self.sync_grid_fields(&draft.grid, window, cx);
             self.sync_placement_fields(&draft.slots, window, cx);
+            if let Some(slot) = draft.slots.iter().find(|slot| Some(slot.token) == self.selected)
+                && slot.widget == "quick_tools"
+            {
+                self.sync_quick_tools_fields(slot.token, window, cx);
+            }
         }
         self.begin_toolbar_jump(window, cx);
         self.prune_slot_chooser();
@@ -2429,11 +2434,6 @@ impl Render for Editor {
             panel = panel.child(divider())
                 .child(self.slot_list(slots, &draft.problem_tokens(), disabled, cx)
                     .when(attached, |list| list.flex_shrink_0()));
-            if let Some(slot) = slots.iter().find(|slot| Some(slot.token) == self.selected)
-                && slot.widget == "quick_tools"
-            {
-                self.sync_quick_tools_fields(slot.token, window, cx);
-            }
             if let Some(slot) = slots.iter().find(|slot| Some(slot.token) == self.selected)
                 && let Some(properties) = self.selected_properties(slot, disabled, cx)
             {

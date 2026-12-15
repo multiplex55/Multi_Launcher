@@ -1,5 +1,6 @@
 //! Retained Quick Tools Properties for the checked Dashboard draft.
 use super::*;
+use super::jump::{QuickBindings, QuickControl};
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use multi_launcher::dashboard::checked_editor::QuickToolsProperty as Property;
 use multi_launcher::dashboard::widgets::{QuickToolEntry, QuickToolsConfig};
@@ -63,6 +64,14 @@ pub(super) struct Fields {
     _count_events: [Subscription; 2],
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct JumpIdentity {
+    pub(super) generation: u64,
+    pub(super) epoch: u64,
+    pub(super) counts: [EntityId; 2],
+    pub(super) rows: Vec<(u64, EntityId)>,
+}
+
 #[derive(IntoElement)]
 pub(super) struct Properties {
     pub(super) editor: WeakEntity<Editor>,
@@ -117,7 +126,23 @@ impl Editor {
         })
     }
 
-    fn current_quick_tools_fields(&self) -> Option<&Fields> {
+    pub(super) fn quick_tools_jump_identity(&self) -> Option<JumpIdentity> {
+        let fields = self.current_quick_tools_fields()?;
+        Some(JumpIdentity {
+            generation: fields.generation,
+            epoch: fields.control_epoch,
+            counts: fields.inputs.each_ref().map(|input| input.entity_id()),
+            rows: fields.rows.iter().map(|row| (row.id, row.input.entity_id())).collect(),
+        })
+    }
+
+    pub(super) fn quick_tools_drag_active(&self) -> bool {
+        self.current_quick_tools_fields().is_some_and(|fields| {
+            fields.drags.iter().any(|drag| drag.borrow().is_some())
+        })
+    }
+
+    pub(super) fn current_quick_tools_fields(&self) -> Option<&Fields> {
         self.quick_tools_fields.as_ref().filter(|fields| {
             self.selected == Some(fields.token) && self.mount_is_current(&fields.mount)
         })
@@ -497,13 +522,27 @@ impl Editor {
         };
         if !self.apply_quick_tools_property(token, property, cx) { return; }
         if let Some(fields) = self.quick_tools_fields.as_mut() {
-            match action {
-                RowAction::MoveUp if index > 0 && index < fields.rows.len() => fields.rows.swap(index, index - 1),
-                RowAction::MoveDown if index + 1 < fields.rows.len() => fields.rows.swap(index, index + 1),
-                RowAction::Remove if index < fields.rows.len() => { fields.rows.remove(index); }
-                _ => {}
-            }
+            let retired = match action {
+                RowAction::MoveUp if index > 0 && index < fields.rows.len() => {
+                    fields.rows.swap(index, index - 1);
+                    (index == 1).then_some(QuickControl::Up(row_id))
+                }
+                RowAction::MoveDown if index + 1 < fields.rows.len() => {
+                    fields.rows.swap(index, index + 1);
+                    (index + 2 == fields.rows.len()).then_some(QuickControl::Down(row_id))
+                }
+                RowAction::Remove if index < fields.rows.len() => {
+                    fields.rows.remove(index);
+                    Some(QuickControl::Remove(row_id))
+                }
+                _ => None,
+            };
             fields.control_epoch = fields.control_epoch.wrapping_add(1);
+            // Keep the editor's keyboard context when this exact button is
+            // removed or becomes disabled at the new edge of the list.
+            if retired.is_some_and(|role| self.quick_action_focused(role, window)) {
+                self.focus.focus(window, cx);
+            }
         }
         cx.notify();
     }
@@ -635,6 +674,7 @@ impl Editor {
         let generation = fields.generation;
         let control_epoch = fields.control_epoch;
         let border = appearance::to_hsla(appearance::current(cx).palette.control_border);
+        let jump = self.quick_bindings(token, controls_disabled);
         let mut rows = div().flex().flex_col().gap_1();
         for (index, row) in fields.rows.iter().enumerate() {
             let row_id = row.id;
@@ -653,11 +693,11 @@ impl Editor {
                 .flex().items_center().flex_wrap().gap_1()
                 .child(Label::new(format!("Tool {}", index + 1)).id(format!("dashboard-quick-tools-row-label-{row_id}")))
                 .child(div().w(px(280.0)).min_w(px(170.0)).max_w(px(280.0)).child(
-                    Input::new(&input).small()
+                    jump.input(QuickControl::Query(row_id), Input::new(&input).small()
                         .aria_label(format!("Tool {} query", index + 1))
-                        .readonly(controls_disabled),
+                        .readonly(controls_disabled), cx),
                 ))
-                .child(Checkbox::new(format!("dashboard-quick-tools-auto-submit-{row_id}"))
+                .child(jump.auto_submit(row_id, Checkbox::new(format!("dashboard-quick-tools-auto-submit-{row_id}"))
                     .accessibility_label(format!("Tool {} Auto submit", index + 1))
                     .checked(checked).disabled(controls_disabled)
                     .child(div().flex().items_center().gap(px(4.0))
@@ -670,28 +710,28 @@ impl Editor {
                                 view.toggle_quick_tools_auto_submit(row_id, generation, control_epoch, value == CheckboxState::Checked, window, cx);
                             }
                         });
-                    }))
-                .child(Button::new(format!("dashboard-quick-tools-up-{row_id}")).small().label("↑")
+                    }), cx))
+                .child(jump.button(QuickControl::Up(row_id), Button::new(format!("dashboard-quick-tools-up-{row_id}")).small().label("↑")
                     .accessibility_label("Move tool up").tooltip("Move up").disabled(controls_disabled || index == 0)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.quick_tools_control_current(token, &move_up_mount, generation, control_epoch, Some((row_id, &move_up_input)), window, cx) {
                             view.apply_quick_tools_row_action(row_id, generation, control_epoch, RowAction::MoveUp, window, cx);
                         }
-                    })))
-                .child(Button::new(format!("dashboard-quick-tools-down-{row_id}")).small().label("↓")
+                    })), cx))
+                .child(jump.button(QuickControl::Down(row_id), Button::new(format!("dashboard-quick-tools-down-{row_id}")).small().label("↓")
                     .accessibility_label("Move tool down").tooltip("Move down").disabled(controls_disabled || index + 1 == fields.rows.len())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.quick_tools_control_current(token, &move_down_mount, generation, control_epoch, Some((row_id, &move_down_input)), window, cx) {
                             view.apply_quick_tools_row_action(row_id, generation, control_epoch, RowAction::MoveDown, window, cx);
                         }
-                    })))
-                .child(Button::new(format!("dashboard-quick-tools-remove-{row_id}")).small().label("✕")
+                    })), cx))
+                .child(jump.button(QuickControl::Remove(row_id), Button::new(format!("dashboard-quick-tools-remove-{row_id}")).small().label("✕")
                     .accessibility_label("Remove tool").tooltip("Remove").disabled(controls_disabled)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.quick_tools_control_current(token, &remove_mount, generation, control_epoch, Some((row_id, &remove_input)), window, cx) {
                             view.apply_quick_tools_row_action(row_id, generation, control_epoch, RowAction::Remove, window, cx);
                         }
-                    })));
+                    })), cx));
             rows = rows.child(row_view);
         }
         let add_mount = fields.mount.clone();
@@ -705,10 +745,10 @@ impl Editor {
         Some(panel
             .child(Label::new("Quick Tools layout").id("dashboard-quick-tools-layout-heading"))
             .child(Label::new("These settings apply inside this dashboard slot.").id("dashboard-quick-tools-layout-description").text_sm())
-            .child(count_control(fields, CountField::Columns, config.preferred_columns, generation, control_epoch, controls_disabled, cx))
-            .child(count_control(fields, CountField::VisibleRows, config.visible_rows, generation, control_epoch, controls_disabled, cx))
+            .child(count_control(&jump, fields, CountField::Columns, config.preferred_columns, generation, control_epoch, controls_disabled, cx))
+            .child(count_control(&jump, fields, CountField::VisibleRows, config.visible_rows, generation, control_epoch, controls_disabled, cx))
             .child(rows)
-            .child(div().flex().child(add.w_auto()))
+            .child(div().flex().child(jump.button(QuickControl::Add, add.w_auto(), cx)))
             .into_any_element())
     }
 }
@@ -717,6 +757,7 @@ impl Editor {
 enum RowAction { MoveUp, MoveDown, Remove }
 
 fn count_control(
+    jump: &QuickBindings<'_>,
     fields: &Fields,
     field: CountField,
     value: usize,
@@ -789,10 +830,15 @@ fn count_control(
     );
     div().flex().items_center().gap_2()
         .child(Label::new(field.label()).id(format!("dashboard-quick-tools-count-caption-{}", field as usize)).text_sm())
-        .child(div().relative().w(px(42.0))
+        .child(jump.input(
+            match field {
+                CountField::Columns => QuickControl::Columns,
+                CountField::VisibleRows => QuickControl::VisibleRows,
+            },
+            div().relative().w(px(42.0))
             .child(Styled::h(Input::new(&fields.inputs[field as usize])
                 .aria_label(field.label()).small().px(px(5.0)).text_align(gpui::TextAlign::Center)
                 .readonly(disabled), px(28.0)))
-            .child(capture))
+            .child(capture), cx))
         .into_any_element()
 }

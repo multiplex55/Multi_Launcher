@@ -60,6 +60,7 @@ impl SlotControl {
     fn order(self, index: usize) -> u64 {
         // Reserve Section after the header actions even though it paints first.
         (Control::FIRST_SLOT + index * Self::ALL.len() + self as usize) as u64
+            * Control::ORDER_STRIDE
     }
 
     fn allowed(self, scope: Scope, token: SlotToken, row: &SlotRow) -> bool {
@@ -80,6 +81,7 @@ impl SlotControl {
 
 #[derive(Debug, PartialEq, Eq)]
 struct SlotRow {
+    ordinal: usize,
     index: usize,
     expanded: bool,
     label: Option<EntityId>,
@@ -112,6 +114,11 @@ impl SlotRows {
                 (
                     token,
                     SlotRow {
+                        ordinal: editor
+                            .preview_ordinals
+                            .get(&token)
+                            .copied()
+                            .unwrap_or(index + 1),
                         index,
                         expanded: !editor.collapsed_slots.contains(&token),
                         label,
@@ -119,6 +126,33 @@ impl SlotRows {
                     },
                 )
             })
+    }
+
+    // Editor and widget settings registrations advance independent stock
+    // counters, including controls that are outside the current viewport.
+    pub(super) fn append_property_order(
+        &self,
+        scope: Scope,
+        order: &mut Vec<(u64, String)>,
+    ) -> Option<usize> {
+        let mut rows = self.0.iter().collect::<Vec<_>>();
+        rows.sort_unstable_by_key(|(_, row)| row.index);
+        let mut selected = None;
+        for (&token, row) in rows {
+            let ordinal = row.ordinal;
+            if Some(token) == scope.selected {
+                selected = Some(ordinal);
+            }
+            for control in SlotControl::ALL {
+                if control.allowed(scope, token, row) {
+                    order.push((
+                        control.order(row.index),
+                        format!("slot/{ordinal}/{}", control.spec().0),
+                    ));
+                }
+            }
+        }
+        selected
     }
 
     pub(super) fn new(editor: &Editor) -> Self {
@@ -146,7 +180,11 @@ impl SlotRows {
         if core.generation != frame.generation {
             return None;
         }
-        let order = frame.target_geometry(id)?.metadata.visual_order() as usize;
+        let order = frame.target_geometry(id)?.metadata.visual_order();
+        if order % Control::ORDER_STRIDE != 0 {
+            return None;
+        }
+        let order = (order / Control::ORDER_STRIDE) as usize;
         let relative = order.checked_sub(Control::FIRST_SLOT)?;
         let control = SlotControl::ALL[relative % SlotControl::ALL.len()];
         let index = relative / SlotControl::ALL.len();
@@ -270,6 +308,7 @@ pub(super) mod tests {
                     (
                         slot.token,
                         SlotRow {
+                            ordinal: index + 1,
                             index,
                             expanded: true,
                             label: Some(EntityId::from(10 + index as u64)),
@@ -297,7 +336,10 @@ pub(super) mod tests {
                 let (_, label, kind) = role.spec();
                 let meta = TargetMetadata::new(core.id(role.name(token)), label, kind, order);
                 let bounds = Bounds::new(
-                    point(px(0.), px(order as f32 * 32.)),
+                    point(
+                        px(0.),
+                        px((order / super::Control::ORDER_STRIDE) as f32 * 32.),
+                    ),
                     size(px(40.), px(28.)),
                 );
                 if let Some(geometry) = clipped_jump_geometry(meta, bounds, viewport) {
@@ -311,6 +353,22 @@ pub(super) mod tests {
             &core.controller.alphabet,
             resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
         )
+    }
+
+    pub(in super::super) fn collapsed_pair(
+        core: &ScopedJump,
+    ) -> (Scope, SlotRows, JumpGeometryFrame) {
+        let draft = fixture();
+        let scope = Scope {
+            selected: Some(draft.slots()[1].token),
+            ..ready()
+        };
+        let mut rows = rows(&draft);
+        for row in rows.0.values_mut() {
+            row.expanded = false;
+        }
+        let frame = painted(core, scope, &rows, 1376.);
+        (scope, rows, frame)
     }
 
     pub(in super::super) fn selected_pair(
@@ -399,7 +457,12 @@ pub(super) mod tests {
             show_swap: false,
             ..scope
         };
-        let clipped = painted(&core, hidden, &rows, C::Widget.order(1) as f32 * 32. + 1.);
+        let clipped = painted(
+            &core,
+            hidden,
+            &rows,
+            (C::Widget.order(1) / super::Control::ORDER_STRIDE) as f32 * 32. + 1.,
+        );
         for role in [C::Swap, C::SwapSelected, C::Remove, C::Widget, C::Overflow] {
             assert!(!clipped.has_target(&core.id(role.name(second))));
         }

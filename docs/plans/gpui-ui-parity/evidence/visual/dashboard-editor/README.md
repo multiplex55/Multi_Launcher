@@ -160,3 +160,12 @@ Only Confirm and Cancel have hints. The banner, badge anchors and attached dialo
 | Native | [Stock native review](egui/p019-jump-remove-dialog-native.jpg) | [GPUI native review](gpui/p019-jump-remove-dialog-native.jpg) |
 
 The review for `duplicate` exposes only A Remove and B Cancel. Stock places the attached review below the editor and the native review at the upper left. GPUI centers each review in its owning viewport. The instruction banner and edge badges differ. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-remove-review-jump-mode) verified cancellation and fresh Return removing only Timers, leaving Pinned Commands at (0,1). Neither frontend saved the Dashboard.
+
+## P019 Dashboard Editor Quick Tools Properties Jump Mode
+
+| Host | Stock | GPUI |
+| --- | --- | --- |
+| Attached, scrolled to bottom | [Stock attached](egui/p019-jump-quick-tools-attached.jpg) | [GPUI attached](gpui/p019-jump-quick-tools-attached.jpg) |
+| Native, collapsed slot sections | [Stock native](egui/p019-jump-quick-tools-native.jpg) | [GPUI native](gpui/p019-jump-quick-tools-native.jpg) |
+
+Both native views show B and C for layout, F, O and Y for queries, ZI for Add tool and ZS for Reset. Disabled move arrows have no hint. The stock banner, compact arrow glyphs and inside versus outside badge placement differ. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-quick-tools-properties-jump-mode) records duplicate queries, the retained edit across Pop Out, checked row actions and immediate keyboard reentry after moving to either edge or removing the last row.
