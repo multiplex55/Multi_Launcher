@@ -10,6 +10,8 @@ use std::cell::RefCell;
 
 use NumericColorSpace::{GammaByte, Linear};
 
+mod copy;
+
 const LABELS: [&str; 4] = ["Red", "Green", "Blue", "Alpha"];
 
 pub(super) fn channel_text(space: NumericColorSpace, hsv: Hsva) -> [String; 4] {
@@ -17,6 +19,17 @@ pub(super) fn channel_text(space: NumericColorSpace, hsv: Hsva) -> [String; 4] {
         GammaByte => hsv.to_srgba_unmultiplied().map(|v| v.to_string()),
         Linear => hsv.to_rgba_unmultiplied().map(|v| format!("{v:.3}")),
     }
+}
+
+pub(super) fn copy_values(
+    clipboard: &dyn multi_launcher::clipboard_modify::clipboard::ClipboardBackend,
+    space: NumericColorSpace,
+    hsv: Hsva,
+    current: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let channels = channel_text(space, hsv);
+    let count = if hsv.a < 0. { 3 } else { 4 };
+    external_launch::copy_if_current(clipboard, &channels[..count].join(", "), current)
 }
 
 pub(super) fn channel_edit(
@@ -73,6 +86,7 @@ pub(super) fn channel_edit(
 
 pub(super) struct Channels {
     space: NumericColorSpace,
+    copy: copy::CopyAction,
     inputs: [Entity<InputState>; 4],
     drags: [Rc<RefCell<Option<NumberDrag>>>; 4],
     _subscriptions: Vec<Subscription>,
@@ -124,6 +138,7 @@ impl GestureSettingsEditor {
             .collect();
         self.trail_channels = Some(Channels {
             space,
+            copy: copy::CopyAction::new(cx),
             inputs,
             drags: std::array::from_fn(|_| Rc::default()),
             _subscriptions: subscriptions,
@@ -162,6 +177,10 @@ impl GestureSettingsEditor {
 }
 
 impl Channels {
+    pub(super) fn retire_copy(&mut self) {
+        self.copy.retire();
+    }
+
     pub(super) fn refresh(&self, hsv: Hsva, window: &mut Window, cx: &mut App) {
         for (input, text) in self.inputs.iter().zip(channel_text(self.space, hsv)) {
             if !input.focus_handle(cx).is_focused(window) && input.read(cx).value().as_str() != text
@@ -248,7 +267,11 @@ impl Channels {
             .flex_wrap()
             .gap(px(3.))
             .child(toggle)
+            .child(self.copy.button(self.inputs[0].clone(), cx))
             .children((0..if alpha_visible { 4 } else { 3 }).map(|index| self.field(index, cx)))
+            .when_some(self.copy.error.clone(), |row, error| {
+                row.child(div().w_full().text_xs().child(error))
+            })
             .into_any_element()
     }
 

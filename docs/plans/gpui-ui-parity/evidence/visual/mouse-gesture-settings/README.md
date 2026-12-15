@@ -72,3 +72,9 @@ The December 15 Windows pair used stable launcher SHA-256 `621392DFD3D78CD7AA84A
 | Black retains Additive with the alpha field and slider hidden | [Black](egui/p018-trail-additive-black.jpg) | [Black](gpui/p018-trail-additive-black.jpg) |
 
 Both saves retained `[251, 72, 0, 0]` from the opaque seed. On black, switching to Normal restored both alpha controls and alpha 255. Popup dimensions, compact layout, IME and full visual acceptance remain open.
+
+## P018 Trail color Copy
+
+The December 15 Windows pair used stable launcher SHA-256 `0051C5A609B5F33396885D5DE0721EB4C8E8BEE8DF4B4A5FBF5E60F91726CB98` with matching disposable settings and dark 1516 × 937 clients. Both [stock egui](egui/p018-trail-copy.jpg) and [GPUI](gpui/p018-trail-copy.jpg) show the Copy glyph beside the format toggle.
+
+GPUI exposed `Copy color values` to Windows UI Automation. Shift+Tab from Red focused Copy, and Escape dismissed the popup. Stock Tab after a pointer toggle reached File. The [validation receipt](../../../VALIDATION_LOG.md#p018-trail-color-copy) separates fake clipboard output tests from the Windows visibility and focus checks. Copy was never activated during native replay. Live publication and keyboard equivalence remain open.

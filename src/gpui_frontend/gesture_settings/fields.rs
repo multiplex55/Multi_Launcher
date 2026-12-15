@@ -1042,11 +1042,13 @@ fn choice<T: Copy + Eq + 'static, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::super::trail_color::{TrailColors, change_blending, queue_edit};
-    use super::super::trail_channels::{channel_edit, channel_text};
+    use super::super::trail_channels::{channel_edit, channel_text, copy_values};
     use eframe::egui::style::NumericColorSpace::{GammaByte, Linear};
     use super::{Edit, MouseGestureSettings, NumericField, parse_color, parse_range};
     use eframe::egui::ecolor::{Hsva, HsvaGamma};
+    use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
     use std::collections::VecDeque;
+    use std::sync::Mutex;
     use crate::gpui_frontend::{
         note_editor::number_drag::{NumberDrag, Precision},
         point, px,
@@ -1156,6 +1158,74 @@ mod tests {
         assert_eq!(linear.a, projected.a);
         assert_eq!(colors.picked(linear), [0, 0, 255, 0]);
         assert_eq!(change_blending(projected, false).unwrap().a, 0.375);
+    }
+
+    #[derive(Default)]
+    struct ColorClipboard {
+        written: Mutex<Vec<String>>,
+        fail: bool,
+    }
+
+    impl ClipboardBackend for ColorClipboard {
+        fn read_text(&self) -> Result<String, ClipboardError> {
+            panic!("copy must never read the clipboard");
+        }
+
+        fn write_text(&self, _: &str) -> Result<(), ClipboardError> {
+            panic!("copy must never use an unchecked write");
+        }
+
+        #[cfg(not(windows))]
+        fn write_text_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+            self.write_text_acquired_if(text, current)
+        }
+
+        fn write_text_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+            if !current() {
+                return Ok(false);
+            }
+            if self.fail {
+                return Err(ClipboardError::TimedOut);
+            }
+            self.written.lock().unwrap().push(text.to_owned());
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn trail_copy_formats_projected_normal_and_additive_channels_without_reading() {
+        let clipboard = ColorClipboard::default();
+        let seed = TrailColors::default().project([252, 72, 24, 128]);
+        let additive = change_blending(seed, true).unwrap();
+        for (space, hsv) in [
+            (GammaByte, seed),
+            (Linear, seed),
+            (GammaByte, additive),
+            (Linear, additive),
+            (GammaByte, Hsva { a: 0., ..seed }),
+        ] {
+            copy_values(&clipboard, space, hsv, &|| true).unwrap();
+        }
+        assert_eq!(clipboard.written.lock().unwrap().as_slice(), [
+            "251, 72, 24, 128",
+            "0.965, 0.064, 0.009, 0.502",
+            "251, 72, 24",
+            "0.965, 0.064, 0.009",
+            "251, 72, 24, 0",
+        ]);
+    }
+
+    #[test]
+    fn trail_copy_rechecks_authority_after_acquisition_and_reports_failure() {
+        let mut clipboard = ColorClipboard::default();
+        let seed = Hsva::from_srgb([12, 34, 56]);
+        let live = std::cell::Cell::new(true);
+        let revoked = copy_values(&clipboard, GammaByte, seed, &|| live.replace(false));
+        assert_eq!(revoked.unwrap_err(), "Action was superseded.");
+        clipboard.fail = true;
+        let failure = copy_values(&clipboard, Linear, seed, &|| true);
+        assert_eq!(failure.unwrap_err(), format!("Could not copy: {}", ClipboardError::TimedOut));
+        assert!(clipboard.written.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -3976,3 +3976,20 @@ Both frontends opened with opaque `[251, 72, 0, 255]`. Selecting Additive yielde
 After reopening, setting alpha to 255 on projected black and choosing Additive kept Additive selected in both frontends. The alpha field and slider disappeared. Selecting Normal restored both controls and alpha 255. Escape and Reload restored the previously saved bytes. Both owned processes exited 0. The [paired captures](evidence/visual/mouse-gesture-settings/README.md#p018-trail-color-additive-blending) show both projections.
 
 The GPUI cache and numeric format remain editor-local. Cross-widget sharing, the embedded settings swatch, Copy with an isolated clipboard, exact scrub deltas, visual dimensions, compact layout, IME, physical gesture release and hidden-launcher execution remain open.
+
+## P018 Trail color Copy
+
+The dedicated popup formats the projected straight color in the selected numeric space. Normal includes alpha even at zero. Additive omits alpha. The background write uses the shared clipboard effect slot and checks the popup lease, mount, application lifecycle and foreground host again after acquiring the Windows clipboard writer.
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(gpui_frontend::gesture_settings::) | test(gpui_frontend::settings_color_picker::)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest run `216e6c56-e885-49ab-b66d-7343733fd29f` passed 15/15 with 1562 skipped. Compilation took 35.62s and tests took 1.138s. A fake clipboard verified exact comma-separated U8 and three-decimal Linear values for Normal and Additive, zero alpha, no reads, revocation during acquisition and error reporting.
+
+The stable build took 1m 13s. Both Windows processes used `D:\Dev\rust\multi_launcher\target\fast-dev\multi_launcher.exe` at SHA-256 `0051C5A609B5F33396885D5DE0721EB4C8E8BEE8DF4B4A5FBF5E60F91726CB98`. The disposable pair under `target/mux-trail-copy-20261215-084838` started from matching settings SHA-256 `8FB6A6C87B449536416150092F802832D4F7847B918D98A26440DEEBDC18053C`. Gesture activation was disabled and both Paste Sequences shortcuts were null. Both dark clients measured 1516 × 937. Display scale was not recorded independently.
+
+Both [paired captures](evidence/visual/mouse-gesture-settings/README.md#p018-trail-color-copy) show Copy beside the format toggle. Windows UI Automation exposed the GPUI label `Copy color values`. Shift+Tab from Red moved the visible focus ring to Copy. Escape there dismissed the popup. In stock, Tab after a pointer format toggle reached File. Keyboard equivalence remains open.
+
+Neither frontend activated Copy or accessed the production clipboard in this replay. Both settings files retained `[252, 72, 24, 128]` and both owned processes exited 0. Verify live publication with an isolated clipboard. The embedded settings swatch, physical gesture release, hidden-launcher execution and full acceptance remain open.

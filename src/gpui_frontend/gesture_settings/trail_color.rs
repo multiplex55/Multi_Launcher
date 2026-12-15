@@ -49,6 +49,9 @@ pub(super) fn queue_edit(queue: &mut VecDeque<Edit>, edit: Edit) {
 
 impl GestureSettingsEditor {
     pub(super) fn sync_trail_picker(&mut self, color: [u8; 4]) {
+        if let Some(row) = &mut self.trail_channels {
+            row.retire_copy();
+        }
         self.trail_picker.hsv = self.trail_colors.project(color).into();
     }
 
