@@ -29,12 +29,16 @@ pub(super) fn action(query: &str) -> Option<Action> {
     {
         return None;
     }
-    Some(Action {
+    Some(unused_assets_action())
+}
+
+fn unused_assets_action() -> Action {
+    Action {
         label: "notes unused".into(),
         desc: "Note".into(),
         action: "note:unused_assets".into(),
         args: None,
-    })
+    }
 }
 
 pub(super) fn current_provider(
@@ -46,7 +50,11 @@ pub(super) fn current_provider(
     let effective = multi_launcher::common::query::split_action_filters(query).0;
     enabled.is_none_or(|set| set.contains("notes"))
         && multi_launcher::settings::provider_search_capability_enabled(capabilities, "notes")
-        && action(&effective).as_ref() == Some(row)
+        && if super::search_providers::bare_notes_query(&effective) {
+            *row == unused_assets_action()
+        } else {
+            action(&effective).as_ref() == Some(row)
+        }
 }
 
 #[derive(Clone)]

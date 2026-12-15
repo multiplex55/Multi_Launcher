@@ -292,6 +292,17 @@ impl NoteSnapshots {
     }
 }
 
+pub(super) fn bare_notes_query(query: &str) -> bool {
+    query.trim().eq_ignore_ascii_case("note") || query.trim().eq_ignore_ascii_case("notes")
+}
+
+fn installed_note_root_query(row: &Action) -> bool {
+    row.args.is_none() && matches!(row.action.as_str(),
+        "query:note search " | "query:note list" | "query:note templates" |
+        "query:note new " | "query:note add " | "query:note open " |
+        "query:note today" | "query:note rm ")
+}
+
 #[derive(Default)]
 pub(super) struct QuickNotesBare {
     owner: Arc<std::sync::Mutex<Option<Arc<multi_launcher::plugins::note::NotePlugin>>>>,
@@ -308,11 +319,23 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
     fn query_prefixes(&self) -> &[&str] { &["note", "notes"] }
     fn search(&self, query: &str) -> Vec<Action> {
         if let Ok(mut slot) = self.remove_projected.lock() { *slot = None; }
+        if let Ok(mut slot) = self.note_queries_projected.lock() { *slot = None; }
         if let Some(action) = super::unused_note_assets::action(query) {
             return vec![action];
         }
-        if query.trim().eq_ignore_ascii_case("note") || query.trim().eq_ignore_ascii_case("notes") {
-            vec![multi_launcher::plugins::note::quick_notes_action()]
+        if bare_notes_query(query) {
+            // Keep the command list navigable while the watcher starts. Its wake
+            // reprojects the query with the installed plugin's optional features.
+            let mut rows = self.owner.lock().ok().and_then(|owner| owner.clone()).map_or_else(
+                || multi_launcher::plugins::note::note_root_actions(false, false),
+                |plugin| plugin.search(query),
+            );
+            rows.retain(|row| installed_note_root_query(row)
+                || matches!(row.action.as_str(), "note:dialog" | "note:unused_assets"));
+            if let Ok(mut slot) = self.note_queries_projected.lock() {
+                *slot = Some((query.to_owned(), rows.clone()));
+            }
+            rows
         } else {
             let command = query.trim().split_whitespace().nth(1).unwrap_or("").to_ascii_lowercase();
             let bare_new = command == "new" && query.split_whitespace().count() == 2;
@@ -880,10 +903,15 @@ impl InstalledLauncherProviders {
         self.quick_notes.note_remove_source(effective, action)
     }
     pub(super) fn note_query_row(&self, effective: &str, action: &Action, templates_enabled: bool) -> bool {
-        if action.action != "query:note new " {
+        if bare_notes_query(effective) {
+            if !installed_note_root_query(action)
+                || (action.action == "query:note templates" && !templates_enabled)
+            {
+                return false;
+            }
+        } else if action.action != "query:note new " {
             return false;
-        }
-        if action.args.is_some() {
+        } else if action.args.is_some() {
             let Some(name) = template_list_name(action) else { return false; };
             if !templates_enabled || multi_launcher::plugins::note::get_template(&name).is_none() {
                 return false;
@@ -1327,6 +1355,55 @@ mod tests {
     }
 
     #[test]
+    fn bare_notes_publish_installed_stock_rows_and_require_explicit_selection() {
+        use super::super::{LauncherSearchResults, QuerySelectionMove, notes_provider_row_is_current};
+        use multi_launcher::commands::{Command, parse_action};
+        let catalog = super::super::tests::completion_catalog(Vec::new(), true, None);
+        let providers = &catalog.providers;
+        let notes = &providers.quick_notes as &dyn Plugin;
+        let mut results = LauncherSearchResults::default();
+        let expected = [
+            "note:dialog", "query:note search ", "query:note list", "query:note new ",
+            "query:note add ", "query:note open ", "query:note today", "query:note rm ",
+            "note:unused_assets",
+        ];
+        for query in ["note", "NoTeS", "kind:note note"] {
+            let rows = super::search_routed([notes], query, None, None);
+            assert_eq!(rows.iter().map(|(_, row)| row.action.as_str()).collect::<Vec<_>>(), expected);
+            let effective = multi_launcher::common::query::split_action_filters(query).0;
+            for (name, row) in &rows {
+                assert_eq!(name, "notes");
+                assert!(notes_provider_row_is_current(providers, query, row, None, None));
+                assert!(!notes_provider_row_is_current(providers, query, row, Some(&HashSet::new()), None));
+                assert!(!notes_provider_row_is_current(providers, query, row, None,
+                    Some(&HashMap::from([("notes".to_owned(), Vec::new())]))));
+                let mut forged = row.clone();
+                forged.label.push('!');
+                assert!(!notes_provider_row_is_current(providers, query, &forged, None, None));
+                if row.action.starts_with("query:") {
+                    assert!(matches!(parse_action(row), Ok(Command::Query(_))));
+                    assert!(providers.note_query_row(&effective, row, true));
+                    assert!(!providers.note_query_row("note list", row, true));
+                }
+            }
+            let composed = catalog.compose(query, rows, false);
+            assert_eq!(composed.iter().map(|row| row.action.action.as_str()).collect::<Vec<_>>(), expected);
+            let old = results.generation;
+            results.replace(query.into(), composed, Default::default(), 2);
+            assert_eq!(results.enter_target(query), None);
+            assert!(results.move_selection(QuerySelectionMove::Down));
+            assert_eq!(results.enter_target(query), Some((results.generation, 0)));
+            assert_eq!(results.resolve_action(results.generation, 0, query),
+                Some(multi_launcher::plugins::note::quick_notes_action()));
+            assert_eq!(results.resolve_action(old, 0, query), None);
+        }
+        assert!(super::search_routed([notes], "note", Some(&HashSet::new()), None).is_empty());
+        let search = notes.search("note").remove(1);
+        notes.search("note unused");
+        assert!(!providers.note_query_row("note", &search, true));
+    }
+
+    #[test]
     fn note_provider_projects_body_search_to_exact_stock_open() {
         use multi_launcher::plugin::Plugin;
         let dir = tempfile::tempdir().unwrap();
@@ -1339,6 +1416,9 @@ mod tests {
         std::fs::write(dir.path().join("templates/default.md"), "# Default").unwrap();
         let provider = super::QuickNotesBare::default();
         *provider.owner.lock().unwrap() = Some(std::sync::Arc::new(multi_launcher::plugins::note::NotePlugin::new()));
+        let root = provider.search("notes");
+        assert_eq!(root[3].action, "query:note templates");
+        assert_eq!(root[4].action, "query:note new ");
         let rows = provider.search("note search needle");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action, "note:open:alpha");
@@ -1403,6 +1483,7 @@ mod tests {
         let settings = multi_launcher::plugins::note::NotePluginSettings { templates_enabled: false, ..Default::default() };
         disabled.apply_settings(&serde_json::to_value(settings).unwrap());
         *provider.owner.lock().unwrap() = Some(std::sync::Arc::new(disabled));
+        assert!(!provider.search("note").iter().any(|row| row.action == "query:note templates"));
         assert!(provider.search("note today")[0].args.is_none());
         assert!(provider.search("note new alpha --template today").is_empty());
         let aliases = provider.search("note aliases shared");

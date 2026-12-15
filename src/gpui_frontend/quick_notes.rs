@@ -48,6 +48,38 @@ fn notes_wake_reprojects(query: &str, omni_allowed: bool, link_allowed: bool) ->
         || (link_allowed && super::link_search::needs_note_snapshot(&effective))
 }
 
+// A watcher wake can insert Templates into an already navigable bare menu.
+// Only carry the selected command across this synchronous republication.
+struct BareNotesSelection {
+    query: String,
+    action: Action,
+}
+
+impl BareNotesSelection {
+    fn capture(results: &LauncherSearchResults, query: &str) -> Option<Self> {
+        if results.query != query
+            || !super::search_providers::bare_notes_query(
+                &multi_launcher::common::query::split_action_filters(query).0,
+            )
+        {
+            return None;
+        }
+        let row = results.actions.get(results.selected?)?;
+        matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "notes")
+            .then(|| Self { query: query.to_owned(), action: row.action.clone() })
+    }
+
+    fn index(&self, results: &LauncherSearchResults) -> Option<usize> {
+        if self.query != results.query {
+            return None;
+        }
+        results.actions.iter().position(|row| {
+            matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "notes")
+                && row.action == self.action
+        })
+    }
+}
+
 pub(super) fn current_provider(
     query: &str,
     action: &Action,
@@ -55,8 +87,7 @@ pub(super) fn current_provider(
     capabilities: Option<&HashMap<String, Vec<String>>>,
 ) -> bool {
     let effective = multi_launcher::common::query::split_action_filters(query).0;
-    (effective.trim().eq_ignore_ascii_case("note")
-        || effective.trim().eq_ignore_ascii_case("notes"))
+    super::search_providers::bare_notes_query(&effective)
         && enabled.is_none_or(|set| set.contains("notes"))
         && multi_launcher::settings::provider_search_capability_enabled(capabilities, "notes")
         && *action == note::quick_notes_action()
@@ -3544,7 +3575,14 @@ impl RootWindow {
                                 && super::omni_search::is_omni_query(&query)
                                 && root.external_launch.defer_notes_wake_for_omni())
                             {
+                                let selection = BareNotesSelection::capture(&root.launcher_results, &query);
                                 root.refresh_launcher_results_with_viewport(query, false, cx);
+                                if let Some(index) = selection.and_then(|s| s.index(&root.launcher_results)) {
+                                    root.launcher_results.selected = Some(index);
+                                    if let Some(child) = root.launcher_results.selected_scroll_child() {
+                                        root.launcher_results_scroll.scroll_to_item(child);
+                                    }
+                                }
                             }
                         }
                     })
@@ -3690,6 +3728,35 @@ mod tests {
     }
 
     #[test]
+    fn bare_notes_wake_retains_only_the_exact_selected_provider_action() {
+        use super::{BareNotesSelection, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        let row = |action| LauncherSearchResult {
+            action, origin: LauncherResultOrigin::Provider("notes".into()),
+            display_label: None, hide_description: false,
+        };
+        let before = multi_launcher::plugins::note::note_root_actions(false, false);
+        let after = multi_launcher::plugins::note::note_root_actions(false, true);
+        let mut results = LauncherSearchResults::default();
+        results.replace("note".into(), before.into_iter().map(row).collect(), Default::default(), 2);
+        assert!(BareNotesSelection::capture(&results, "note").is_none());
+        let index = results.actions.iter().position(|r| r.action.action == "query:note new ").unwrap();
+        results.selected = Some(index);
+        assert!(BareNotesSelection::capture(&results, "notes").is_none());
+        let selection = BareNotesSelection::capture(&results, "note").unwrap();
+        results.replace("note".into(), after.into_iter().map(row).collect(), Default::default(), 2);
+        assert_eq!(selection.index(&results), Some(index + 1));
+        results.selected = Some(index + 1);
+        results.actions[index + 1].origin = LauncherResultOrigin::CachedCommand;
+        assert_eq!(selection.index(&results), None);
+        assert!(BareNotesSelection::capture(&results, "note").is_none());
+        results.actions[index + 1].origin = LauncherResultOrigin::Provider("notes".into());
+        results.actions[index + 1].action.label.push('!');
+        assert_eq!(selection.index(&results), None);
+        results.query = "note rm Alpha".into();
+        assert!(BareNotesSelection::capture(&results, "note rm Alpha").is_none());
+    }
+
+    #[test]
     fn bare_notes_admission_rejects_typed_disabled_and_forged_rows() {
         let action = multi_launcher::plugins::note::quick_notes_action();
         assert!(current_provider("NoTeS", &action, None, None));
@@ -3700,7 +3767,8 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(routed.len(), 1);
+        assert!(routed.len() > 1);
+        assert_eq!(routed[0].1, action);
         assert!(current_provider("kind:note note", &routed[0].1, None, None));
         assert!(!current_provider("note list", &action, None, None));
         assert!(!current_provider(

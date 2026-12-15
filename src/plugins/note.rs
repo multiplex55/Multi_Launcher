@@ -3699,8 +3699,10 @@ fn note_command_suggestions(
     commands
 }
 
-fn note_root_suggestions(backlinks_enabled: bool, templates_enabled: bool) -> Vec<Action> {
+/// Stock bare Notes results, also available before the Notes watcher starts.
+pub fn note_root_actions(backlinks_enabled: bool, templates_enabled: bool) -> Vec<Action> {
     let mut commands = vec![
+        quick_notes_action(),
         note_command_action("note search", "query:note search "),
         note_command_action("note list", "query:note list"),
         note_command_action("note tag", "query:note tag"),
@@ -3772,12 +3774,7 @@ impl Plugin for NotePlugin {
         {
             let rest = rest.trim();
             if rest.is_empty() {
-                let mut actions = vec![quick_notes_action()];
-                actions.extend(note_root_suggestions(
-                    self.backlinks_enabled,
-                    self.templates_enabled,
-                ));
-                return actions;
+                return note_root_actions(self.backlinks_enabled, self.templates_enabled);
             }
 
             let mut parts = rest.splitn(2, ' ');
