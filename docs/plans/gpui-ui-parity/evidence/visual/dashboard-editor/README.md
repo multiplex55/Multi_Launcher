@@ -189,3 +189,13 @@ With the grid scrolled out of view, Show system snapshot receives D. It receives
 | Native, full view | [Stock native](egui/p019-jump-pinned-properties-native.jpg) | [GPUI native](gpui/p019-jump-pinned-properties-native.jpg) |
 
 Both attached panels show B/C, D/E and F/G for the three Choice and Remove pairs. The full native view shows B/C, F/H and J/K, followed by N Add action and P Layout. Toolbar clipping, the instruction banner, glyphs and badge anchors differ. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-pinned-commands-parent-jump-mode) verified separate activation, exact edits to duplicate missing IDs, keyboard reentry after removal and the ordinary Grid selection.
+
+## P019 Dashboard Editor Pinned Commands chooser Jump Mode
+
+| Chooser | Stock | GPUI |
+| --- | --- | --- |
+| Action, attached | [Stock Action](egui/p019-jump-pinned-chooser-action-attached.jpg) | [GPUI Action](gpui/p019-jump-pinned-chooser-action-attached.jpg) |
+| Action, native | [Stock Action](egui/p019-jump-pinned-chooser-action-native.jpg) | [GPUI Action](gpui/p019-jump-pinned-chooser-action-native.jpg) |
+| Layout, native | [Stock Layout](egui/p019-jump-pinned-chooser-layout-native.jpg) | [GPUI Layout](gpui/p019-jump-pinned-chooser-layout-native.jpg) |
+
+The Action list has A Cedar, B Jade and C Linen. Layout shows A Grid and B List. Parent hints are suppressed. The stock banner, badge positions and attached dimensions differ. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-pinned-commands-chooser-jump-mode) records focus before selection, keyboard and pointer closure behavior, the watched Favorites replacement, the stock attached Escape result and the separate external Actions refresh gap.

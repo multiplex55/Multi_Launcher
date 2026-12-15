@@ -1,11 +1,11 @@
 //! One controlled child per editor. Popup focus and checked draft values are
 //! independent, including after a keyboard edit leaves Widget type open.
 use super::*;
+#[cfg(test)]
 use crate::gpui_frontend::scoped_jump::badge_slot;
-use gpui_kit::accesskit::Toggled;
 use gpui_kit::base::actions::{Confirm, SelectDown, SelectUp};
 use gpui_kit::component::popover::Popover;
-use multi_launcher::launcher::jump_mode::{TargetId, TargetKind, TargetMetadata};
+use multi_launcher::launcher::jump_mode::TargetId;
 
 impl MenuKind {
     fn choices(self) -> Vec<String> {
@@ -173,36 +173,16 @@ impl Editor {
         let Some(menu) = &self.slot_chooser else {
             return false;
         };
-        let contexts = window.context_stack();
         menu.jump.generation == opening
             && menu.mounted(self)
-            && window.is_window_active()
-            && !window.has_active_dialog(cx)
-            && menu.opening.host.owns(self, window)
-            && menu
-                .opening
-                .host
-                .visibility
-                .request_revision
-                .load(Ordering::Acquire)
-                == menu.opening.host.visibility_revision
-            && self.focus.contains(&menu.receipt.trigger, window)
-            && (menu.popup.is_focused(window) || menu.popup.contains_focused(window, cx))
-            && context_stack_has_primary(&contexts, "DashboardSlotChooser")
-            && context_stack_has_primary(&contexts, "PopupMenu")
-            && !context_stack_has_primary(&contexts, "Dialog")
-            && !context_stack_has_primary(&contexts, "AlertDialog")
-            && self.root.upgrade().is_some_and(|root| {
-                let root = root.read(cx);
-                !root.restart_admission.is_fenced()
-                    && self.tracked_host(root, menu.opening.host.native)
-                    && (self.popout
-                        || (!root.root_menu_or_dialog_open(&contexts)
-                            && root
-                                .floating_workspace
-                                .is_mounted(FLOATING_KEY, self.floating_mount_identity())
-                            && root.floating_workspace.active_capture().is_none()))
-            })
+            && self.chooser_owns_input(
+                &menu.opening.host,
+                &menu.receipt.trigger,
+                &menu.popup,
+                "DashboardSlotChooser",
+                window,
+                cx,
+            )
     }
 
     fn open_slot_chooser(
@@ -216,6 +196,7 @@ impl Editor {
             || window.has_active_dialog(cx)
             || !self.focus.contains(&receipt.trigger, window)
             || self.slot_chooser.is_some()
+            || self.pinned_chooser.is_some()
         {
             return;
         }
@@ -434,13 +415,12 @@ impl Editor {
         let theme = appearance::current(cx);
         let palette = theme.palette;
         let opening = menu.jump.generation;
-        let draft = menu.jump.begin();
+        let mut options = chooser_rows::ChoiceRows::new(&menu.jump, theme);
         let mut list = div()
             .id("dashboard-slot-options")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&menu.scroll);
-        let mut badges = Vec::new();
         for (index, label) in menu.names.iter().enumerate() {
             let choice = Choice {
                 owner: menu.owner(),
@@ -450,85 +430,19 @@ impl Editor {
                 MenuKind::Widget => label == &menu.receipt.target.expected.widget,
                 MenuKind::Overflow => label == menu.receipt.target.expected.overflow.as_str(),
             };
-            let row = div()
-                .id(("dashboard-slot-option", index))
-                .role(Role::MenuItem)
-                .aria_label(label.clone())
-                .aria_toggled(if checked {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                })
-                .track_focus(&menu.rows[index])
-                .flex()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .h(px(32.))
-                .px(px(6.))
-                .rounded(px(3.))
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .when(checked, |row| {
-                    row.bg(appearance::to_hsla(palette.selection_fill))
-                })
-                .hover(|row| row.bg(appearance::to_hsla(palette.control_hover_fill)))
-                .focus(|row| row.border_color(appearance::to_hsla(palette.focus)))
-                .child(Label::new(label.clone()).text_sm().truncate())
-                .when(checked, |row| row.child("✓"))
-                .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    cx.stop_propagation();
+            list = list.child(options.row(
+                index,
+                label,
+                menu.receipt.kind.option_name(label),
+                checked,
+                &menu.rows[index],
+                cx,
+                move |view, window, cx| {
                     view.activate_slot_choice(choice, Activation::Pointer, window, cx);
-                }));
-            let Some(draft) = draft.clone() else {
-                list = list.child(row);
-                continue;
-            };
-            let id = menu.jump.id(menu.receipt.kind.option_name(label));
-            if let Some(badge) = jump_hint_badge(
-                menu.jump.controller.hint_for(&id),
-                &id,
-                opening,
-                menu.jump.frame.clone(),
-                palette,
-                theme.metrics,
-            ) {
-                // Kit labels default to their call-site ID. These badges share
-                // a viewport, so each needs its own accessibility identity.
-                badges.push(
-                    div()
-                        .id(("dashboard-slot-hint", index))
-                        .absolute()
-                        .inset_0()
-                        .child(badge),
-                );
-            }
-            let meta = TargetMetadata::new(id, label.clone(), TargetKind::Selectable, index as u64);
-            let height = px(jump_mode::jump_badge_height(theme.metrics));
-            let inset = px(jump_mode::jump_badge_width(4, theme.metrics) + 2.);
-            list = list.child(JumpGeometryElement::observe(
-                row,
-                meta,
-                move |target, window, _| {
-                    let Some(mut target) = target else { return };
-                    let viewport = window.content_mask().bounds;
-                    let Some(slot) = badge_slot(
-                        target.visible_bounds,
-                        viewport,
-                        height,
-                        inset,
-                        window.scale_factor(),
-                    ) else {
-                        return;
-                    };
-                    target.bounds = viewport;
-                    target.visible_bounds = slot;
-                    draft.borrow_mut().targets.push(target);
                 },
             ));
         }
-        let publisher = draft.map(|draft| {
+        let publisher = options.draft.map(|draft| {
             menu.jump
                 .publish(draft, cx, move |view, frame, window, cx, changed| {
                     let Some(menu) = view.slot_chooser.as_mut().filter(|menu| {
@@ -585,7 +499,7 @@ impl Editor {
                     .w_full()
                     .h(px(32. * menu.names.len().min(6) as f32))
                     .child(list)
-                    .children(badges)
+                    .children(options.badges)
                     .children(publisher),
             )
             .into_any_element()

@@ -1,12 +1,13 @@
 use super::*;
 use super::jump::PinnedControl;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+mod chooser;
+pub(super) use chooser::PinnedChooser;
+use chooser::Selection;
 use gpui_kit::component::{Icon, IconName};
 use multi_launcher::dashboard::checked_editor::PinnedCommandsProperty;
 use multi_launcher::dashboard::widgets::{
     PinnedCommandsConfig, PinnedLayout, pinned_settings_choices,
 };
-use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CatalogRevision {
@@ -140,12 +141,6 @@ struct Receipt {
     catalog: Option<CatalogRevision>,
 }
 
-#[derive(Clone)]
-struct MenuOpening {
-    host: HostAuthority,
-    trigger: FocusHandle,
-}
-
 impl Receipt {
     fn current(&self, view: &Editor) -> bool {
         view.open
@@ -156,60 +151,6 @@ impl Receipt {
             && !view.busy
             && !view.unverified
             && !view.rehosting
-    }
-
-    fn deliver_menu(
-        self,
-        edit: Edit,
-        opening: MenuOpening,
-        menu_focus: Option<FocusHandle>,
-        retries: u8,
-        window: &mut Window,
-        app: &mut App,
-    ) {
-        let mut edit = Some(edit);
-        let wait = self
-            .editor
-            .update(app, |view, cx| {
-                if !self.current(view)
-                    || !window.is_window_active()
-                    || !opening.host.owns(view, window)
-                    || opening
-                        .host
-                        .visibility
-                        .request_revision
-                        .load(Ordering::Acquire)
-                        != opening.host.visibility_revision
-                    || window.has_active_dialog(cx)
-                {
-                    return false;
-                }
-                let contexts = window.context_stack();
-                if context_stack_has_primary(&contexts, "PopupMenu") {
-                    return menu_focus.is_some() && window.focused(cx) == menu_focus;
-                }
-                if context_stack_has_primary(&contexts, "Dialog")
-                    || context_stack_has_primary(&contexts, "AlertDialog")
-                {
-                    return false;
-                }
-                if opening.trigger.is_focused(window)
-                    && let Some(edit) = edit.take()
-                    && view.current(window, cx)
-                {
-                    view.apply_pinned_commands_edit(&self, edit, window, cx);
-                }
-                false
-            })
-            .unwrap_or(false);
-        if wait
-            && retries > 0
-            && let Some(edit) = edit
-        {
-            window.on_next_frame(move |window, app| {
-                self.deliver_menu(edit, opening, menu_focus, retries - 1, window, app)
-            });
-        }
     }
 }
 
@@ -338,10 +279,10 @@ impl Editor {
         if !interactive && self.pinned_commands.subscription.is_none() {
             return;
         }
-        // A catalog publication can arrive while a menu owns focus. Refresh
-        // the projection so the next menu has current options, but leave the
-        // draft and its row receipts alone until the editor owns interaction.
+        // A catalog publication may replace an open Action list. Rebind only
+        // its options, leaving the draft and the row identities untouched.
         self.refresh_pinned_commands_catalog(cx);
+        self.refresh_pinned_chooser(window, cx);
         if !interactive {
             cx.notify();
             return;
@@ -577,8 +518,6 @@ impl Editor {
             let token = row.token.0;
             let caption =
                 catalog.map_or_else(|| row.key.clone(), |catalog| catalog.caption(&row.key));
-            let choices = catalog.map(|catalog| catalog.choices.clone());
-            let choice_row = row.clone();
             let remove = receipt.clone();
             panel = panel.child(
                 div()
@@ -596,19 +535,7 @@ impl Editor {
                         ("dashboard-pinned-property-choice", token),
                         "Pinned action",
                         caption,
-                        move || {
-                            choices
-                                .iter()
-                                .flat_map(|options| options.iter())
-                                .map(|(key, label)| {
-                                    (
-                                        label.clone(),
-                                        choice_row.key == *key,
-                                        Edit::Replace(choice_row.clone(), key.clone()),
-                                    )
-                                })
-                                .collect()
-                        },
+                        Selection::Action(row.clone()),
                         receipt.clone(),
                         disabled || catalog.is_none(),
                     ), cx))
@@ -658,18 +585,7 @@ impl Editor {
                     "dashboard-pinned-property-layout",
                     "Pinned layout",
                     layout_caption(config.layout).into(),
-                    move || {
-                        [PinnedLayout::Grid, PinnedLayout::List]
-                            .into_iter()
-                            .map(|layout| {
-                                (
-                                    layout_caption(layout).into(),
-                                    layout == config.layout,
-                                    Edit::Layout(layout),
-                                )
-                            })
-                            .collect()
-                    },
+                    Selection::Layout(config.layout),
                     receipt,
                     disabled,
                 ), cx)))
@@ -690,7 +606,7 @@ fn choice_menu(
     id: impl Into<ElementId>,
     accessible_name: &'static str,
     caption: String,
-    choices: impl Fn() -> Vec<(String, bool, Edit)> + 'static,
+    selection: Selection,
     receipt: Receipt,
     disabled: bool,
 ) -> AnyElement {
@@ -699,7 +615,7 @@ fn choice_menu(
         id: id.into(),
         accessible_name,
         caption,
-        choices: Box::new(choices),
+        selection,
         receipt,
         disabled,
     }
@@ -712,30 +628,26 @@ struct ChoiceMenu {
     id: ElementId,
     accessible_name: &'static str,
     caption: String,
-    choices: Box<dyn Fn() -> Vec<(String, bool, Edit)>>,
+    selection: Selection,
     receipt: Receipt,
     disabled: bool,
 }
 
 struct ChoiceMenuState {
     trigger: FocusHandle,
-    opening: Rc<RefCell<Option<MenuOpening>>>,
+    popup: FocusHandle,
 }
 
 impl RenderOnce for ChoiceMenu {
     fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.id.clone(), app, |_, cx| ChoiceMenuState {
             trigger: cx.focus_handle(),
-            opening: Default::default(),
+            popup: cx.focus_handle(),
         });
         let trigger = self.jump_trigger.unwrap_or_else(|| state.read(app).trigger.clone());
-        let opening = state.read(app).opening.clone();
-        let opening_state = opening.clone();
-        let receipt = self.receipt.clone();
-        let open_receipt = receipt.clone();
-        let open_trigger = trigger.clone();
+        let popup = state.read(app).popup.clone();
         let pressed_trigger = trigger.clone();
-        let pressed_receipt = receipt.clone();
+        let pressed_receipt = self.receipt.clone();
         let disabled = self.disabled;
         let menu = Button::new(self.id)
             .small()
@@ -761,44 +673,10 @@ impl RenderOnce for ChoiceMenu {
                             .flex_shrink_0()
                             .child(Icon::new(IconName::ChevronDown).size_3()),
                     ),
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                let Some(opening) = opening.borrow().clone() else {
-                    return menu;
-                };
-                for (label, checked, edit) in (self.choices)() {
-                    let receipt = receipt.clone();
-                    let opening = opening.clone();
-                    menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
-                        move |_, window, cx| {
-                            let receipt = receipt.clone();
-                            let opening = opening.clone();
-                            let edit = edit.clone();
-                            let menu_focus = window.focused(cx);
-                            window.on_next_frame(move |window, app| {
-                                receipt.deliver_menu(edit, opening, menu_focus, 2, window, app)
-                            });
-                        },
-                    ));
-                }
-                menu
-            })
-            .on_open_change(move |open, window, cx| {
-                *opening_state.borrow_mut() = if *open {
-                    open_receipt.editor.upgrade().and_then(|editor| {
-                        let view = editor.read(cx);
-                        let host = view
-                            .host_authority(cx)
-                            .filter(|host| host.owns(view, window))?;
-                        open_receipt.current(view).then(|| MenuOpening {
-                            host,
-                            trigger: open_trigger.clone(),
-                        })
-                    })
-                } else {
-                    None
-                };
-            });
+            );
+        let menu = self.receipt.editor.clone().update(app, |view, cx| {
+            view.pinned_popover(menu, self.receipt, self.selection, trigger, popup, disabled, cx)
+        }).unwrap_or_else(|_| Empty.into_any_element());
         div()
             .capture_any_mouse_down(move |event, window, cx| {
                 if !disabled

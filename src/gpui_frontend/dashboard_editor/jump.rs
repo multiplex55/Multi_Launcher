@@ -359,7 +359,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.jump.enabled() || self.slot_chooser.is_some() {
+        if !self.jump.enabled() || self.slot_chooser.is_some() || self.pinned_chooser.is_some() {
             return false;
         }
         let held_activation = receipt.held

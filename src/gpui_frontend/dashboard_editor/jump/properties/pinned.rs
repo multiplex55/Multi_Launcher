@@ -1,5 +1,4 @@
-//! Pinned Commands Jump stops at the two existing dropdown triggers.
-//! Popup choices continue through the catalog-checked menu receipts.
+//! Parent targets for Pinned Commands. Each open chooser owns its item hints.
 use super::*;
 use pinned_commands_properties::{JumpIdentity, RowToken};
 

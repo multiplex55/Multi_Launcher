@@ -4334,4 +4334,23 @@ Both full native editors showed A Dock and ZK Reset. F followed by Return opened
 
 No pinned command ran and neither frontend saved the Dashboard. GPUI prompted to discard the dirty draft. Stock closed directly. Both exited 0. Both dashboard files retained SHA-256 `1098EA17EA1274ED56577192BB0294DAA33B57A743AAF7D12502B4D247A9D29F` and both Actions files retained SHA-256 `3FE00D8ADED415290D82446EF089187E09ACE70CD42B58C1644DAFD4576A907F`. Pop Out changed settings SHA-256 from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. Disclosure state is stored separately.
 
-Toolbar clipping, the stock instruction banner, badge anchoring and glyphs differ. This replay covered parent hints and ordinary menu interaction. Action and Layout item hints remain open.
+Toolbar clipping, the stock instruction banner, badge anchoring and glyphs differ. This replay covered parent hints and ordinary menu interaction. The following checkpoint covers Action and Layout item hints.
+
+### P019 Dashboard Editor Pinned Commands chooser Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest run `520aebd5-a886-4b80-831a-ff016b038462` passed 39/39. The new tests cover exact row identity and stale catalog rejection, independent Grid/List order, and clipped item hints across openings and repeated keys. The [paired Windows captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-pinned-commands-chooser-jump-mode) used `target/fast-dev/multi_launcher.exe` with SHA-256 `06C48236367970DCA022A78EAFC667085ACE30A6250C5699C0E5BF3CC07BE849` in separate disposable profiles.
+
+Both attached Action choosers showed only A Cedar, B Jade and C Linen. B focused Jade without changing the draft. Fresh Return selected Jade, then C and fresh Space selected Linen in the same opening. Clicking Cedar selected it and closed the chooser. The duplicate missing ID in the second row remained unresolved. Pop Out retained Cedar, and opening the second native Action chooser kept the rows independent.
+
+Both native Layout choosers showed A Grid and B List. A moved focus with List still selected. Fresh Space selected Grid and kept the menu open. With hints active, Escape cleared the hints and the next Escape closed only the chooser. GPUI also verified these two stages for attached Action. Two Escapes in the attached stock Action replay closed the editor and required reopening. The shared Widget chooser still showed A–F and supported Escape in both frontends.
+
+With Quartz selected and focused in the third row’s Action chooser, the fixture replaced Quartz with Onyx in `fav.json`. Both frontends kept the chooser open and displayed the now unresolved `fav:Quartz` value. After Onyx appeared, fresh Return was inert. Reentering Jump and pressing B followed by Return selected Onyx. GPUI also cleared the old Jade focus when Quartz was added.
+
+A separate preliminary replacement of `actions.json` refreshed stock while GPUI retained its published in-memory actions. Return before a GPUI refresh selected the previously focused Jade. GPUI has no corresponding external Actions file watcher in this path. The test restored the Actions fixture. This source difference remains open.
+
+No pinned action ran and neither editor saved the Dashboard. Both processes exited 0. Both final Dashboard files matched SHA-256 `1098EA17EA1274ED56577192BB0294DAA33B57A743AAF7D12502B4D247A9D29F` and both final Actions files matched `3FE00D8ADED415290D82446EF089187E09ACE70CD42B58C1644DAFD4576A907F`. The externally edited Favorites files returned to `[]` with SHA-256 `A5338D955B09046EC0B16F3A9625B7955C763AAE07DC722E474E6078745F932F`. Only the docked-to-popout preference changed settings from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. Disclosure state is stored separately. The stock instruction banner, badge placement and attached dimensions remain visual differences.
