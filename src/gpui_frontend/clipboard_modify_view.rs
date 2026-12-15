@@ -110,6 +110,47 @@ fn configuration_reload_blocked(rehosting: bool, effect: bool, review: bool, man
 fn queued_read_can_start(queued: Option<bool>, reading: bool, runtime_ready: bool) -> bool {
     queued.is_some() && !reading && runtime_ready
 }
+
+// Existing native windows take the activation path before this decision.
+// A native Settings parent can promote a docked document without rereading it.
+fn clipboard_open_plan(
+    was_open: bool,
+    parent: Option<settings_editor::SettingsPresentation>,
+    remembered_popout: bool,
+) -> ClipboardOpenPlan {
+    let popout = parent == Some(settings_editor::SettingsPresentation::Popout) || remembered_popout;
+    let initial_read = if was_open {
+        None
+    } else if parent.is_some() && popout {
+        Some(InitialReadPoint::TransferCommitted)
+    } else {
+        Some(InitialReadPoint::Open)
+    };
+    ClipboardOpenPlan { initial_read, popout }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitialReadPoint { Open, TransferCommitted }
+
+struct ClipboardOpenPlan {
+    initial_read: Option<InitialReadPoint>,
+    popout: bool,
+}
+
+impl ClipboardOpenPlan {
+    // A Settings transfer has no read authority until its editor commits.
+    // An explicit pending reload always wins over the implicit first read.
+    fn settle_read(&self, queued: &mut Option<bool>, point: InitialReadPoint) {
+        if self.initial_read == Some(point) && queued.is_none() {
+            *queued = Some(true);
+        }
+    }
+}
+
+struct SettingsTransfer {
+    origin: settings_actions::ClipboardOpenOrigin,
+    plan: ClipboardOpenPlan,
+}
 fn dock_reveal_is_current(
     expected: &utility_mount::MountReceipt,
     mounted: &utility_mount::MountReceipt,
@@ -325,6 +366,7 @@ pub(super) struct ClipboardModifyView {
     pub open: bool,
     pub(super) popout: bool,
     pub(super) rehosting: bool,
+    settings_transfer: Option<SettingsTransfer>,
     floating_dock_staged: bool,
     rehost_readonly: bool,
     pending_dock_reveal: Option<utility_mount::MountReceipt>,
@@ -477,9 +519,13 @@ impl ClipboardModifyView {
         }
         self.popout = value;
     }
+    pub(super) fn settings_origin(&self) -> Option<&settings_actions::ClipboardOpenOrigin> {
+        self.settings_transfer.as_ref().map(|transfer| &transfer.origin)
+    }
     pub(super) fn set_hosted_rehosting(&mut self, value: bool) {
         self.rehosting = value;
         if !value {
+            self.settings_transfer = None;
             self.floating_dock_staged = false;
             if self.pending_editor_transfer.is_none() {
                 self.transition_focus_hint = None;
@@ -717,6 +763,12 @@ impl ClipboardModifyView {
         let visibility_revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
         let gesture = Some(hash_dock::Gesture { source: native, foreground_authorized: true, visibility_revision });
         let receipt = self.mount.clone();
+        self.stage_rehost(window, cx);
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| { let _ = root.update(cx, |root, cx| root.start_clipboard_modify_rehost(popout, gesture, receipt, cx)); }).detach();
+        true
+    }
+    fn stage_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.transition_focus_hint = transfer::focused_target(self, window, cx);
         self.rehosting = true;
         self.floating_dock_staged = false;
@@ -726,13 +778,11 @@ impl ClipboardModifyView {
         self.sync_editor_readonly(cx);
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
         self.focus.focus(window, cx);
-        let root = self.root.clone();
-        cx.spawn(async move |_, cx| { let _ = root.update(cx, |root, cx| root.start_clipboard_modify_rehost(popout, gesture, receipt, cx)); }).detach();
         cx.notify();
-        true
     }
     pub(super) fn shutdown_host(&mut self) {
         self.open = false;
+        self.settings_transfer = None;
         self.pending_editor_transfer = None;
         self.lost_source_recovery_failed = false;
         self.transition_focus_hint = None;
@@ -949,6 +999,7 @@ impl ClipboardModifyView {
             || self.native != native
             || !self.rehosting
             || !visible_foreground
+            || self.settings_origin().is_some_and(|origin| !origin.retained(root, cx))
         {
             return Err("Clipboard Modify's destination is not the exact visible, foreground host for this editor transfer.".into());
         }
@@ -967,6 +1018,9 @@ impl ClipboardModifyView {
         };
         self.post_transition_focus = pending.focus;
         self.recovery_focus_target = None;
+        if let Some(transfer) = &self.settings_transfer {
+            transfer.plan.settle_read(&mut self.queued_read, InitialReadPoint::TransferCommitted);
+        }
         Ok(())
     }
 
@@ -1085,6 +1139,7 @@ impl ClipboardModifyView {
         self.recovery_focus_target = focus;
         self.pending_editor_transfer = None;
         self.lost_source_recovery_failed = false;
+        self.settings_transfer = None;
         self.rehosting = false;
         self.floating_dock_staged = false;
         self.rehost_readonly = false;
@@ -1383,6 +1438,7 @@ impl ClipboardModifyView {
             open: false,
             popout: false,
             rehosting: false,
+            settings_transfer: None,
             floating_dock_staged: false,
             rehost_readonly: false,
             pending_dock_reveal: None,
@@ -3506,6 +3562,30 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_clipboard_modify_with_origin(section, None, window, cx);
+    }
+
+    pub(super) fn open_clipboard_modify_from_settings(
+        &mut self,
+        origin: settings_actions::ClipboardOpenOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !origin.current(self, cx) || self.clipboard_modify_startup.refresh_pending
+            || self.external_launch.clipboard_effect_pending()
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).rehosting)
+        { return; }
+        self.open_clipboard_modify_with_origin(Section::Modify, Some(origin), window, cx);
+    }
+
+    fn open_clipboard_modify_with_origin(
+        &mut self,
+        section: Section,
+        origin: Option<settings_actions::ClipboardOpenOrigin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.restart_admission.is_fenced() {
             return;
         }
@@ -3525,7 +3605,10 @@ impl RootWindow {
             self.native_window,
         ) {
             let Some(native) = popup.native else { return; };
-            if current_foreground_identity() != Some(root_native.identity) || view.read(cx).rehosting {
+            let source = origin.as_ref().map_or(root_native, |origin| origin.shell().native);
+            if current_foreground_identity() != Some(source.identity) || view.read(cx).rehosting
+                || !view.read(cx).is_mounted_in(popup.window.window_id(), true)
+            {
                 return;
             }
             let Some(permit) = self.restart_admission.admit() else { return; };
@@ -3539,21 +3622,34 @@ impl RootWindow {
             let guard = view.read(cx).activation_revision.clone();
             let revision = guard.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
             let worker = guard.clone();
-            cx.spawn(async move |_, cx| {
+            // Like Dashboard's native Settings opener, make one guarded USER32
+            // attempt while the UI still owns the exact live section and shell.
+            // A worker cannot see disclosure changes or newer auxiliary actions.
+            if let Some(origin) = &origin
+                && !activate_for_secondary_window_if(
+                    &guard, revision, native, Some(source.identity),
+                    &|| receipt.is_current() && origin.current(self, cx),
+                )
+            { return; }
+            cx.spawn(async move |root, cx| {
                 let _permit = permit;
-                cx.background_executor().spawn(async move {
-                    activate_for_secondary_window_if(
-                        &worker, revision, native, Some(root_native.identity), &|| {
-                            worker_receipt.is_current()
-                                && !admission.is_fenced()
-                                && json_utility::native_host_current(
-                                    &visibility, visibility_revision, Some(root_native), false,
-                                )
-                        },
-                    );
-                }).await;
+                if origin.is_none() {
+                    cx.background_executor().spawn(async move {
+                        activate_for_secondary_window_if(
+                            &worker, revision, native, Some(source.identity), &|| {
+                                worker_receipt.is_current()
+                                    && !admission.is_fenced()
+                                    && json_utility::native_host_current(
+                                        &visibility, visibility_revision, Some(source), false,
+                                    )
+                            },
+                        );
+                    }).await;
+                }
                 if !receipt.is_current() || guard.load(Ordering::Acquire) != revision
                     || current_foreground_identity() != Some(native.identity)
+                    || origin.as_ref().is_some_and(|origin|
+                        !root.update(cx, |root, cx| origin.retained(root, cx)).unwrap_or(false))
                 {
                     return;
                 }
@@ -3574,6 +3670,19 @@ impl RootWindow {
             .clone()
             .unwrap_or_else(|| cx.new(|cx| ClipboardModifyView::new(window, cx, root, native, admission)));
         let was_open = view.read(cx).open;
+        let remembered_popout = (!was_open || origin.is_some())
+            && multi_launcher::settings::UtilityToolKey::parse("clipboard-modify")
+                .ok()
+                .is_some_and(|key| self.utility_presentations.preference(key)
+                    == Some(multi_launcher::settings::RememberedPresentation::Popout));
+        let plan = clipboard_open_plan(was_open, origin.as_ref().map(|origin| origin.shell().presentation), remembered_popout);
+        if origin.is_some() && was_open {
+            let current = view.read(cx);
+            if !current.is_mounted_in(window.window_handle().window_id(), false)
+                || (plan.popout && (current.reading || current.pumping || current.preview.is_active()
+                    || current.blocked()))
+            { return; }
+        }
         if !was_open {
             self.floating_workspace
                 .retire(view.read(cx).floating_workspace_key());
@@ -3588,21 +3697,39 @@ impl RootWindow {
             }
             view.reopen(window, cx);
             view.select_section(section, window, cx);
+            plan.settle_read(&mut view.queued_read, InitialReadPoint::Open);
             if !was_open && waiting && view.runtime.is_none() {
-                view.queued_read = Some(true);
                 view.feedback = Some("Loading Clipboard Modify settings…".into());
             }
         });
         self.clipboard_modify_view = Some(view.clone());
-        if !was_open {
-            view.update(cx, |view, _| {
-                if view.queued_read.is_none() { view.queued_read = Some(true); }
+        if let Some(origin) = origin
+            && plan.popout
+        {
+            let gesture = hash_dock::Gesture {
+                source: origin.shell().native,
+                foreground_authorized: true,
+                visibility_revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            };
+            let receipt = view.update(cx, |view, cx| {
+                if view.reading || view.pumping || view.preview.is_active() || view.blocked() { return None; }
+                if let Err(error) = transfer::source_eligibility(view, cx) {
+                    view.feedback = Some(error);
+                    cx.notify();
+                    return None;
+                }
+                view.settings_transfer = Some(SettingsTransfer { origin, plan });
+                view.stage_rehost(window, cx);
+                Some(view.mount_receipt())
             });
-            let popout = multi_launcher::settings::UtilityToolKey::parse("clipboard-modify")
-                .ok()
-                .is_some_and(|key| self.utility_presentations.preference(key)
-                    == Some(multi_launcher::settings::RememberedPresentation::Popout));
-            if popout {
+            if let Some(receipt) = receipt {
+                self.start_clipboard_modify_rehost(true, Some(gesture), receipt, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if !was_open {
+            if plan.popout {
                 let weak = view.downgrade();
                 let mount = view.read(cx).mount.clone();
                 window.defer(cx, move |window, app| {
@@ -3656,6 +3783,38 @@ mod tests {
         current_undo_provider, held_activation, pump_is_current, read_result_current,
         redacted_read_error,
     };
+    #[test]
+    fn clipboard_open_promotes_a_live_editor_without_a_second_initial_read() {
+        use super::{InitialReadPoint::*, clipboard_open_plan, settings_editor::SettingsPresentation::*};
+        let promote = clipboard_open_plan(true, Some(Popout), false);
+        assert!(promote.popout);
+        for mut queued in [None, Some(false)] {
+            let original = queued;
+            promote.settle_read(&mut queued, Open);
+            promote.settle_read(&mut queued, TransferCommitted);
+            assert_eq!(queued, original);
+        }
+        let retained = clipboard_open_plan(true, Some(Attached), false);
+        assert!(!retained.popout && retained.initial_read.is_none());
+    }
+    #[test]
+    fn clipboard_open_requires_successful_settings_popout_before_first_read() {
+        use super::{InitialReadPoint::*, clipboard_open_plan, settings_editor::SettingsPresentation::*};
+        for (parent, remembered) in [(Popout, false), (Attached, true)] {
+            let fresh = clipboard_open_plan(false, Some(parent), remembered);
+            assert!(fresh.popout);
+            let mut queued = None;
+            fresh.settle_read(&mut queued, Open);
+            assert_eq!(queued, None, "failed transfer must leave no queued read");
+            fresh.settle_read(&mut queued, TransferCommitted);
+            assert_eq!(queued, Some(true));
+        }
+        for (parent, remembered) in [(Some(Attached), false), (None, true)] {
+            let mut queued = None;
+            clipboard_open_plan(false, parent, remembered).settle_read(&mut queued, Open);
+            assert_eq!(queued, Some(true), "attached Settings and Search retain the normal first read");
+        }
+    }
     #[test]
     fn rehost_requires_a_live_idle_mount_and_a_different_host() {
         assert!(super::rehost_idle(true, false, false, false, false, false));

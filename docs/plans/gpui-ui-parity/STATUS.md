@@ -25,7 +25,7 @@ The Note checkpoint changes [stock save ownership](../../../src/gui/note_panel.r
 
 MUX resumed from GitLab SHA `47b94ab5d064744727787aa8765f07b74336a4f0` on the existing `feat/gpui-ui-parity-gitlab` checkout, which tracks `origin/feat/gpui-ui-parity`. The link-form checkpoint matched first-open attached placement and field dimensions, and corrected native GPUI Escape dismissal. Paired replay confirmed Unicode prefill, empty and synthetic URL insertion, and one Undo. Link New kept a byte-identical target after Undo in both frontends. [Paired evidence](evidence/visual/note-editor/README.md#mux-paired-attached-link-forms)
 
-GitLab accepted checkpoint `03ea082cc` and both HTTPS and SSH readback confirmed `03ea082ccdd77fe60d20f14b29e6a083737249c2` on `feat/gpui-ui-parity`. GitHub is absent from the configured push destinations and its independent readback still requires authentication.
+GitLab accepted checkpoint `99453eb94` and both HTTPS and SSH readback confirmed `99453eb94c43c6975d21aa45891eff9f5f7e0bff` on `feat/gpui-ui-parity`. GitHub is absent from the configured push destinations and its independent readback still requires authentication.
 
 The image-width checkpoint restored Width and Reset Jump targets, repaired the guarded Reset action, and verified native Reset, one Undo and Dock on MUX. Quick Notes GPUI keyboard dismissal and focus through Pop Out and Dock also passed. [Image and Quick Notes replay](VALIDATION_LOG.md#mux-g12-image-menu-and-quick-notes-baseline)
 
@@ -71,7 +71,9 @@ P0.02 saved App Search Repair now works from the clicked context row and selecte
 
 P0.03/P0.04 Folder and Bookmark Search now apply canonical external changes to the current admitted direct query and Omni projection. Native Windows confirmed atomic replacement, exact saved App alias refresh, unrelated selection, disabled Search capabilities and last-good display with durable malformed-file refusal. [Provider watcher replay](VALIDATION_LOG.md#mux-p003-p004-watched-folder-and-bookmark-search)
 
-Continue P0.07 with **Open Clipboard Modify from Settings**. Reuse the Clipboard Modify window owner, capture the exact attached or native Settings origin, and retain the Settings draft and current utility presentation. Use checked targeted tests with a fake clipboard where applicable. The first-open production read requires an isolated clipboard for paired native replay. P0.05 physical Explorer ingress remains open because the controller fences the drop destination to the Explorer window. P0.06 Omni sources have existing paired scope and the mixed watcher replay. Remaining G05 providers, physical keypad, foreground, broader Note Links and fuzzy and JSON Todo Links stay open. [Launcher criteria](gui/launcher.md)
+P0.07 GPUI Settings now exposes **Open Clipboard Modify** in attached and native Settings. Focused checks cover stale Settings mounts, exact popout commitment before the initial protected read, and no reread on promotion. Paired native opener invocation remains open until an isolated clipboard is available. Wider Clipboard Modify Settings controls and placement remain open. [Settings opener evidence](VALIDATION_LOG.md#mux-p007-clipboard-modify-settings-opener)
+
+Continue P0.08 with **focused Enter in the Snippet Editor Tag field**. Route Enter and Add tag through the same normalized edit and verify disposable Save, reopen and Cancel with no clipboard effect. P0.05 physical Explorer ingress remains open because the controller fences the drop destination to the Explorer window. P0.06 Omni sources have existing paired scope and the mixed watcher replay. Remaining G05 providers, physical keypad, foreground, broader Note Links and fuzzy and JSON Todo Links stay open. [User priorities](USER_PRIORITIES.md)
 
 ## Local setup on MUX
 

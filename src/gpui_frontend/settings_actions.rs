@@ -332,6 +332,48 @@ fn run_clipboard_configuration(
     }.to_owned())
 }
 
+#[derive(Clone)]
+pub(super) struct ClipboardOpenOrigin {
+    operation: settings_editor::SettingsOperationReceipt,
+    host: settings_editor::SettingsHostOwner,
+    section: EntityId,
+    mount: utility_mount::MountReceipt,
+    attempt: u64,
+    disclosure: u64,
+}
+
+impl ClipboardOpenOrigin {
+    pub(super) fn shell(&self) -> &settings_editor::SettingsShellReceipt {
+        self.operation.shell_receipt()
+    }
+
+    pub(super) fn lease_current(&self) -> bool {
+        self.operation.host_current(&self.host, self.section, &self.mount, self.attempt, self.shell().window)
+    }
+
+    // Activation deliberately moves the foreground to the child. Settlement
+    // still requires the original section and shell, without requiring focus.
+    pub(super) fn retained(&self, root: &RootWindow, cx: &App) -> bool {
+        !root.restart_admission.is_fenced() && !root.settings_host.transition_pending()
+            && self.lease_current() && root.settings_shell_session_current(self.shell())
+            && root.settings_editor.disclosure_revision() == self.disclosure
+            && root.settings_editor.section_expanded(settings_editor::MainSection::ActionsFeedback)
+            && !root.settings_editor.attached_collapsed()
+            && root.settings_actions.as_ref().is_some_and(|actions| {
+                let view = actions.read(cx);
+                !view.busy() && view.clipboard_reset.is_none()
+                    && self.operation.session_current(actions.entity_id(), &view.mount, view.aux_attempt)
+            })
+    }
+
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.retained(root, cx)
+            && root.settings_operation_visible_current(&self.operation, self.section,
+                &self.mount, self.attempt, self.shell().window, cx)
+            && current_foreground_identity() == Some(self.shell().native.identity)
+    }
+}
+
 pub(super) struct ActionsSettings {
     root: WeakEntity<RootWindow>,
     host: settings_editor::SettingsHostOwner,
@@ -998,6 +1040,52 @@ impl ActionsSettings {
         }).detach();
         cx.notify();
     }
+    fn open_clipboard_utility(
+        &mut self,
+        issued: &settings_editor::SettingsOperationReceipt,
+        disclosure: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.clipboard_reset.is_some() || !self.control_current(&self.mount, window, cx) { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let state = root.read(cx);
+        let id = window.window_handle().window_id();
+        if disclosure != state.settings_editor.disclosure_revision()
+            || !state.settings_editor.section_expanded(settings_editor::MainSection::ActionsFeedback)
+            || state.settings_editor.attached_collapsed()
+            || !state.settings_operation_visible_current(issued, cx.entity_id(), &self.mount, self.aux_attempt, id, cx)
+            || state.clipboard_modify_startup.refresh_pending
+            || state.external_launch.clipboard_effect_pending()
+        { return; }
+        let Some(host) = state.root_window else { return; };
+        let attempt = self.aux_attempt.wrapping_add(1).max(1);
+        let Some(operation) = state.capture_settings_operation(cx.entity_id(), self.mount.clone(), attempt, id, cx) else { return; };
+        self.aux_attempt = attempt;
+        let origin = ClipboardOpenOrigin {
+            operation, disclosure, attempt, section: cx.entity_id(), mount: self.mount.clone(), host: self.host.clone(),
+        };
+        // Release the section update before checking the live receipt. Native
+        // Settings supplies activation authority, never the editor's root host.
+        window.defer(cx, move |window, cx| {
+            if !window.is_window_active() || window.has_active_dialog(cx)
+                || !root.read(cx).settings_interaction_current(window, cx)
+                || !origin.current(root.read(cx), cx)
+            { return; }
+            let open = |window: &mut Window, cx: &mut App| {
+                if window.window_handle().window_id() == host.window_id() && !window.has_active_dialog(cx) {
+                    root.update(cx, |root, cx| root.open_clipboard_modify_from_settings(origin, window, cx));
+                }
+            };
+            if id == host.window_id() {
+                open(window, cx);
+            } else {
+                let _ = host.update(cx, |_, window, cx| open(window, cx));
+            }
+        });
+        cx.notify();
+    }
+
     fn stage_clipboard_reset(
         &mut self,
         issued: &settings_editor::SettingsOperationReceipt,
@@ -1846,11 +1934,19 @@ impl Render for ActionsSettings {
                     self.clipboard_status = Some("Reset cancelled because the configuration or Settings host changed. Review it again.".into());
                 }
                 let reviewing = self.clipboard_reset.is_some();
+                let issued = self.host.operation(cx.entity_id(), self.mount.clone(), self.aux_attempt, visibility, window_id);
+                let open = issued.clone();
+                let disclosure = root.settings_editor.disclosure_revision();
+                panel = panel.child(Button::new("clipboard-modify-utility-open").label("Open Clipboard Modify")
+                    .disabled(busy || reviewing || open.is_none() || startup.refresh_pending
+                        || root.external_launch.clipboard_effect_pending())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(issued) = &open { view.open_clipboard_utility(issued, disclosure, window, cx); }
+                    })));
                 panel = panel.child(Button::new("clipboard-modify-config-reload").label("Reload configuration").disabled(blocked || reviewing)
                     .on_click(cx.listener(|view, _, window, cx| view.update_clipboard_configuration(None, window, cx))));
                 panel = panel.child(Button::new("clipboard-modify-config-open").label("Open clipboard_modifiers.json").disabled(loading || reviewing)
                     .on_click(cx.listener(|view, _, window, cx| view.open_clipboard_configuration(window, cx))));
-                let issued = self.host.operation(cx.entity_id(), self.mount.clone(), self.aux_attempt, visibility, window_id);
                 panel = panel.child(Button::new("clipboard-modify-config-reset").label("Reset to factory defaults")
                     .disabled(blocked || reviewing || issued.is_none())
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -2237,6 +2333,32 @@ mod tests {
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
         ScopedSettingsAcknowledgement, Settings,
     };
+
+    #[test]
+    fn clipboard_open_requires_the_issuing_settings_and_section_mounts() {
+        use super::{ClipboardOpenOrigin, settings_editor::SettingsEditorState, utility_mount,
+            ForegroundIdentity, NativeWindow, WindowId};
+        let mut shell = SettingsEditorState::default();
+        let window = WindowId::from(7);
+        let native = NativeWindow { identity: ForegroundIdentity { hwnd: 11, process_id: 12, thread_id: 13 } };
+        shell.attach(window, native);
+        let section = gpui_kit::EntityId::from(99);
+        let owner = utility_mount::MountOwner::default();
+        let issue = |shell: &SettingsEditorState| {
+            let mount = owner.attach();
+            let host = shell.host_owner();
+            let operation = host.operation(section, mount.clone(), 1, 21, window).unwrap();
+            ClipboardOpenOrigin { operation, host, mount, section, attempt: 1, disclosure: shell.disclosure_revision() }
+        };
+        let first = issue(&shell);
+        assert!(first.lease_current());
+        let second = issue(&shell);
+        assert!(!first.lease_current());
+        assert!(second.lease_current());
+        shell.retire();
+        shell.attach(window, native);
+        assert!(!second.lease_current());
+    }
 
     #[test]
     fn clipboard_factory_reset_cancel_and_stale_buttons_never_authorize_a_write() {

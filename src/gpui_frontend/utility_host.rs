@@ -713,6 +713,28 @@ impl HostedUtility for super::clipboard_modify_view::ClipboardModifyView {
     fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
     fn open(&self) -> bool { self.open }
     fn rehosting(&self) -> bool { self.rehosting }
+    fn popout_activation_source(&self, root: &RootWindow) -> Option<(AnyWindowHandle, bool)> {
+        if let Some(origin) = self.settings_origin()
+            && origin.shell().presentation == settings_editor::SettingsPresentation::Popout
+        {
+            return Some((root.native_settings_source_window(origin.shell())?, true));
+        }
+        Some((root.root_window?, false))
+    }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.settings_origin().is_none_or(|origin| {
+            !modal && self.rehosting && origin.shell().window == window.window_handle().window_id()
+                && origin.current(root, cx)
+        })
+    }
+    fn transfer_requires_activation(&self) -> bool { self.settings_origin().is_some() }
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.settings_origin().is_none_or(|origin| {
+            origin.retained(root, cx)
+                && Self::popup(root).is_some_and(|popup| self.is_mounted_in(popup.window.window_id(), true)
+                    && popup.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)))
+        })
+    }
     fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, target_popout: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> { super::clipboard_modify_view::ClipboardModifyView::begin_editor_transfer(self, source, target_popout) }
     fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let result = super::clipboard_modify_view::ClipboardModifyView::prepare_editor_transfer(self, ticket, source, destination, target_popout, native, window, cx);
@@ -2296,7 +2318,7 @@ impl HostedUtility for dashboard_editor::Editor {
     fn mounted(&self, id: WindowId, popout: bool) -> bool { self.mounted(id, popout) }
     fn popout_activation_source(&self, root: &RootWindow) -> Option<(AnyWindowHandle, bool)> {
         if let Some(receipt) = &self.settings_origin {
-            Some((root.dashboard_settings_source_window(receipt)?, true))
+            Some((root.native_settings_source_window(receipt)?, true))
         } else {
             Some((root.root_window?, false))
         }

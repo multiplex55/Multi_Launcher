@@ -1076,7 +1076,7 @@ impl RootWindow {
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
     }
 
-    pub(super) fn dashboard_settings_source_window(
+    pub(super) fn native_settings_source_window(
         &self,
         receipt: &settings_editor::SettingsShellReceipt,
     ) -> Option<AnyWindowHandle> {
