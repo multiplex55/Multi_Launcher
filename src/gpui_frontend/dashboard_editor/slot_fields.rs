@@ -11,6 +11,8 @@ pub(super) struct LabelField {
     base: String,
     widget_menu: MenuState,
     overflow_menu: MenuState,
+    // Retired with the token's label and menu triggers on removal or rehost.
+    header_focus: Option<[FocusHandle; 5]>,
     _subscription: Subscription,
 }
 
@@ -30,6 +32,25 @@ impl MenuState {
 enum MenuKind { Widget, Overflow }
 
 impl LabelField {
+    pub(super) fn action_handle(&self, control: SlotControl) -> Option<&FocusHandle> {
+        let index = match control {
+            SlotControl::Widget => return Some(&self.widget_menu.focus),
+            SlotControl::Overflow => return Some(&self.overflow_menu.focus),
+            SlotControl::Remove => 0,
+            SlotControl::Select => 1,
+            SlotControl::SwapSelected => 2,
+            SlotControl::Swap => 3,
+            SlotControl::Section => 4,
+            _ => return None,
+        };
+        self.header_focus.as_ref()?.get(index)
+    }
+
+    pub(super) fn action_focused(&self, window: &Window) -> bool {
+        self.widget_menu.focus.is_focused(window) || self.overflow_menu.focus.is_focused(window)
+            || self.header_focus.as_ref().is_some_and(|handles| handles.iter().any(|h| h.is_focused(window)))
+    }
+
     fn menu(&self, kind: MenuKind) -> &MenuState {
         match kind {
             MenuKind::Widget => &self.widget_menu,
@@ -125,6 +146,7 @@ impl Editor {
                 base,
                 widget_menu: MenuState::new(cx.focus_handle()),
                 overflow_menu: MenuState::new(cx.focus_handle()),
+                header_focus: self.jump.enabled().then(|| std::array::from_fn(|_| cx.focus_handle())),
                 _subscription: subscription,
             },
         );
@@ -259,6 +281,7 @@ impl Editor {
         disabled: bool,
         minimum_width: f32,
         native_fill: Option<gpui::Hsla>,
+        cx: &App,
     ) -> Option<impl IntoElement + use<>> {
         let field = self
             .slot_labels
@@ -279,7 +302,7 @@ impl Editor {
                             .flex_shrink_0(),
                 )
                 .child(
-                    div().flex_1().min_w(px(minimum_width)).max_w(px(280.)).child({
+                    div().flex_1().min_w(px(minimum_width)).max_w(px(280.)).child(self.jump.slot({
                         let input = Input::new(&field.input)
                             .small()
                             .h(px(24.))
@@ -289,7 +312,7 @@ impl Editor {
                             Some(fill) => input.bg(fill),
                             None => input,
                         }
-                    }),
+                    }, token, SlotControl::Id, cx)),
                 ),
         )
     }
@@ -342,6 +365,7 @@ impl Editor {
         let pressed_receipt = receipt.clone();
         Some(
             div()
+                .when(self.jump.enabled(), |trigger| trigger.w(px(width)))
                 .capture_any_mouse_down(move |event, window, cx| {
                     if !disabled
                         && event.button == MouseButton::Left
@@ -353,7 +377,7 @@ impl Editor {
                         pressed_receipt.trigger.focus(window, cx);
                     }
                 })
-                .child(
+                .child(self.jump.slot(
                     Button::new(id)
                         .small()
                         .h(px(28.))
@@ -425,7 +449,13 @@ impl Editor {
                                 None
                             };
                         }),
-                )
+                    token,
+                    match kind {
+                        MenuKind::Widget => SlotControl::Widget,
+                        MenuKind::Overflow => SlotControl::Overflow,
+                    },
+                    cx,
+                ))
                 .into_any_element(),
         )
     }

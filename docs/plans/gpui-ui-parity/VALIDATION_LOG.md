@@ -4154,3 +4154,22 @@ Stock took pointer focus on Rows. The initial GPUI numeric focus ring seen with 
 After explicit GPUI native window activation, both native editors showed A–P. K only focused Reload, with a visible GPUI focus ring. Stock Alt+F4 closed the editor directly in this replay. GPUI displayed its existing “Discard Dashboard draft?” review and OK closed the editor. Sibling Settings remained in both runs. Neither profile created `dashboard.json` and both processes exited 0.
 
 The [four captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-toolbar-jump-mode) show the stock instruction banner and additional targets, differing wrapping, badges and native title suffix. Initial focus, physical repeat behavior, modal Jump, warning-only placement, per-slot and preview targets remain open.
+
+### P019 Dashboard Editor slot Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest run `bf94ba49-db1a-45b8-95d7-68f28f6ae26d` passed 16/16. The three new cases check two-slot hint order with duplicate labels, conditional visibility and clipping, and stale ownership after input replacement, host change, reorder and removal. Duplicate labels and stale reorder were tested in Rust only.
+
+The paired Windows runs used `target/fast-dev/multi_launcher.exe` with SHA-256 `093F9E2F1AE33EFCC5E01255C1C523F7BC13325DE17800AF36155ED204382271`, separate disposable profiles, 1516 × 937 roots and 982 × 752 native editors. Both profiles started with settings SHA-256 `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` and both Paste Sequences shortcuts unset. The layout contained `weather_site` named `slot-one` and `pinned_commands` named `slot-two`.
+
+In both attached editors Q focused the first ID unchanged. End, X and Return changed only that label to `slot-onex`. U focused the disclosure while it stayed expanded. Fresh Space collapsed it and exposed the second row. A pointer click expanded the row again before the full native capture, after Pop Out in stock and before it in GPUI.
+
+Both native editors showed [the same Q–ZM sequence](gui/dashboard-editor.md#slot-jump-mode) with neither slot selected. V focused Widget type. Fresh Space opened its menu. GPUI suppressed parent hints and Escape closed the menu. Stock showed only chooser hints A–F. The first Escape cleared those hints and the second closed the menu. R focused Remove and fresh Space opened each frontend’s existing review. Cancel kept both slots. T focused Swap without changing the source. S focused Select and a fresh Space selected the first slot, exposing Swap with selected on the second.
+
+Stock then assigned B and C to Weather Location and URL template, moving Rows to D, with Reset near the end. GPUI lacks those targets. The [eight captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-slot-jump-mode) show that compact wrapping and clipping also affect the set of visible inputs. Chooser options, confirmation controls, preview cells, widget properties and Reset remain open.
+
+Stock Alt+F4 closed directly. GPUI discarded the edit through its existing prompt. Neither run used Save. In both profiles `dashboard.json` retained SHA-256 `101A57D9EE46DE7570B2E07693C078A76A7EEA7CCE622E8524B9A9739838763D` before and after replay. Both processes exited 0.

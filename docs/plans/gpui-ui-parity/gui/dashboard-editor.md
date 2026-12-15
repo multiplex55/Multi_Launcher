@@ -23,4 +23,17 @@ Stock registers the parent controls in `src/gui/dashboard_editor_dialog.rs` line
 
 Hints transfer focus only. The ordinary checked listeners still own editing, saving and host transfer. The selected slot token, draft revision, grid inputs, host mount and eligible controls must still match the measured state. A child menu or modal owns input ahead of the toolbar. GPUI uses a 26 px minimum checkbox height when Jump is enabled.
 
-[Paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-toolbar-jump-mode) covers the attached and native toolbar. Initial focus and dirty native Alt+F4 differed. The separate warning-only Auto-place free slot control is absent in GPUI. Per-slot and preview cell hints, child items and confirmation hints remain open.
+[Paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-toolbar-jump-mode) covers the attached and native toolbar. Initial focus and dirty native Alt+F4 differed. The separate warning-only Auto-place free slot control is absent in GPUI. The slot controls below extend the same frame.
+
+## Slot Jump Mode
+
+The stock slot registrations in `src/gui/dashboard_editor_dialog.rs` start at line 1358. GPUI uses `dashboard_editor/jump/slots.rs` with the editor’s existing mounted frame. Draft order determines traversal. The slot token identifies each control even when two labels match. Removal, reorder, disclosure, visibility, swap source and field replacement invalidate stale targets. The actual label, numeric inputs, header actions and menu triggers receive focus.
+
+With both slots expanded, no selection, Show remove and Show swap enabled, the native replay produced these hints.
+
+| Controls in order | First slot | Second slot |
+| --- | --- | --- |
+| ID, Remove, Select, Swap, disclosure | Q, R, S, T, U | ZC, ZD, ZE, ZF, ZG |
+| Widget type, Row, Column, Row span, Column span, Overflow | V, W, X, Y, ZA, ZB | ZH, ZI, ZJ, ZK, ZL, ZM |
+
+The disclosure appears visually first. Its logical position follows Swap. Selecting another slot adds Swap with selected before Swap when Show swap is enabled. Collapsing a slot removes the second group. [Paired evidence](../VALIDATION_LOG.md#p019-dashboard-editor-slot-jump-mode) verifies separate activation and the selected branch. Stock additionally registers selected widget fields and Reset, so hint letters can differ after selection. GPUI still needs child menu items, confirmation controls, preview cells, widget properties and Reset.

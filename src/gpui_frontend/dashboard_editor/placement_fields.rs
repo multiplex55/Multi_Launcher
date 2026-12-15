@@ -867,13 +867,10 @@ fn numeric(
             app.stop_propagation();
         },
     );
-    numeric_element(
-        field.caption(),
-        field.caption(),
-        &control.2,
-        disabled,
-        capture,
-    )
+    numeric_row(field.caption(), editor.jump.slot(
+        numeric_input(field.caption(), &control.2, disabled, capture),
+        token, SlotControl::PLACEMENT[index], cx,
+    ))
 }
 
 fn grid_numeric(

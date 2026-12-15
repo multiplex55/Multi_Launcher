@@ -6,7 +6,7 @@ use multi_launcher::dashboard::config::GridConfig;
 use multi_launcher::dashboard::placement::{Placement, PlacementOutcome, SplitDirection};
 use multi_launcher::dashboard::widgets::WidgetRegistry;
 use multi_launcher::plugin::Plugin;
-use jump::Control;
+use jump::{Control, SlotControl};
 mod jump;
 mod recent_notes_properties;
 mod quick_tools_properties;
@@ -1655,10 +1655,15 @@ impl Editor {
             let marker = format!("{}S{ordinal}{}", if selected { "* " } else { "" }, if conflict { " !" } else { "" });
             let identity = div().flex().items_center().flex_1()
                 .min_w(px(if self.popout { 142.0 } else { ATTACHED_SLOT_ROW_IDENTITY_MIN_WIDTH })).gap(px(4.0))
-                .child(Button::new(SharedString::from(format!("dashboard-editor-disclosure-{token:?}")))
+                .child(self.slot_jump_button(Button::new(SharedString::from(format!("dashboard-editor-disclosure-{token:?}")))
                     .label(if expanded { "▼" } else { "▶" })
                     .accessibility_label(format!("{} slot {} {label}", if expanded { "Collapse" } else { "Expand" }, index + 1))
                     .small().ghost().w(px(20.0)).flex_shrink_0().px_0().disabled(disabled)
+                    .when(self.jump.enabled(), |button| {
+                        let metrics = appearance::current(cx).metrics;
+                        button.w(px(jump_mode::jump_badge_width(2, metrics).ceil().max(20.)))
+                            .min_h(px(jump_mode::jump_badge_height(metrics).ceil()))
+                    })
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.presentation.exit_draining()
                             || !view.slot_control_current(token, &disclosure, epoch, window, cx)
@@ -1672,7 +1677,7 @@ impl Editor {
                         }
                         view.persist_presentation(cx);
                         cx.notify();
-                    })))
+                    })), token, SlotControl::Section, cx))
                 .child(Label::new(marker).id("dashboard-slot-marker").text_sm().font_semibold().flex_shrink_0()
                     .when(conflict, |label| label.text_color(appearance::to_hsla(palette.error))))
                 .child(Label::new(slot.preview_label()).id("dashboard-slot-title").text_sm()
@@ -1681,30 +1686,32 @@ impl Editor {
                 .children(self.slot_label_control(
                     token, disabled, if self.popout { 48.0 } else { ATTACHED_LABEL_MIN_WIDTH },
                     self.popout.then(|| appearance::to_hsla(palette.window_surface)),
+                    cx,
                 ));
             let mut actions = div().flex().items_center().flex_wrap().flex_shrink_0().max_w_full().gap(px(4.0));
             if self.show_swap {
                 actions = actions
-                    .child(self.swap_control(token, disabled, cx))
-                    .children(self.swap_with_selected_control(token, disabled, cx));
+                    .child(self.slot_jump_button(self.swap_control(token, disabled, cx), token, SlotControl::Swap, cx))
+                    .children(self.swap_with_selected_control(token, disabled, cx)
+                        .map(|button| self.slot_jump_button(button, token, SlotControl::SwapSelected, cx)));
             }
-            actions = actions.child(Button::new(SharedString::from(format!(
+            actions = actions.child(self.slot_jump_button(Button::new(SharedString::from(format!(
                     "dashboard-editor-slot-{token:?}"
                 )))
                 .label("Select").accessibility_label(format!("Select slot {} {label}", index + 1))
                 .small().h(px(28.0)).px(px(5.0)).disabled(disabled).selected(selected)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.select_slot(token, &receipt, epoch, window, cx);
-                })));
+                })), token, SlotControl::Select, cx));
             if self.show_remove {
                 let receipt = self.mount.clone();
-                actions = actions.child(Button::new("dashboard-editor-remove")
+                actions = actions.child(self.slot_jump_button(Button::new("dashboard-editor-remove")
                     .label("Remove").small().h(px(28.0)).px(px(5.0)).disabled(disabled)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.slot_control_current(token, &receipt, epoch, window, cx) {
                             view.remove_review(token, window, cx);
                         }
-                    })));
+                    })), token, SlotControl::Remove, cx));
             }
             let header = div().id("dashboard-slot-header").flex().items_center().flex_wrap().gap(px(4.0))
                 .rounded(px(2.0)).border_1().border_color(gpui::transparent_black())

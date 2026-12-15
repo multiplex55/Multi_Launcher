@@ -98,3 +98,14 @@ The [paired attached shell and Swap replay](../dashboard/README.md#paired-attach
 | Detached, 982 × 752 | [Stock native](egui/p019-jump-toolbar-native.jpg) | [GPUI native](gpui/p019-jump-toolbar-native.jpg) |
 
 Both show A–P on the toolbar. Stock also shows an instruction banner and further hints beginning at Q. GPUI wraps controls differently and positions badges differently. Its Jump-enabled checkboxes have a minimum height of 26 px. The stock native title includes a numeric suffix. The [replay receipt](../../../VALIDATION_LOG.md#p019-dashboard-editor-toolbar-jump-mode) records initial focus, fresh activation, draft retention and the differing close behavior.
+
+## P019 Dashboard Editor slot Jump Mode
+
+| State | Stock | GPUI |
+| --- | --- | --- |
+| Attached, two slots | [Stock attached](egui/p019-jump-slots-attached.jpg) | [GPUI attached](gpui/p019-jump-slots-attached.jpg) |
+| First slot collapsed | [Stock collapsed](egui/p019-jump-slots-collapsed.jpg) | [GPUI collapsed](gpui/p019-jump-slots-collapsed.jpg) |
+| Native, both expanded | [Stock native](egui/p019-jump-slots-native.jpg) | [GPUI native](gpui/p019-jump-slots-native.jpg) |
+| Weather selected | [Stock selected](egui/p019-jump-slots-selected.jpg) | [GPUI selected](gpui/p019-jump-slots-selected.jpg) |
+
+The 982 × 752 unselected editors show Q–ZM across both rows. GPUI allows room for a two-letter disclosure badge and bounds each combo hint to the trigger width with Jump enabled. The compact layouts wrap and clip differently, changing which edge inputs are visible. Stock Weather property hints and Reset change the selected sequence. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-slot-jump-mode) records the edit, separate activation, menu and confirmation differences, and unchanged layout bytes.

@@ -2,6 +2,8 @@
 //! control. All mutations continue through its normal checked listener.
 use super::*;
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
+mod slots;
+pub(super) use slots::SlotControl;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Control {
@@ -103,6 +105,9 @@ struct Scope {
     selected: Option<SlotToken>,
     grid: Option<[EntityId; 2]>,
     preview: bool,
+    show_swap: bool,
+    show_remove: bool,
+    swap: Option<SlotToken>,
     loaded: bool,
     unverified: bool,
     save_blocked: bool,
@@ -122,7 +127,13 @@ impl Scope {
             .is_some_and(|draft| !draft.problems.is_empty());
         let current = editor.draft.as_ref().is_none_or(|draft| {
             draft.try_lock().is_ok_and(|draft| {
-                editor
+                editor.painted.as_ref().is_some_and(|painted| {
+                    draft
+                        .slots()
+                        .iter()
+                        .map(|s| s.token)
+                        .eq(painted.slots.iter().map(|s| s.token))
+                }) && editor
                     .selected
                     .is_none_or(|token| draft.slots().iter().any(|slot| slot.token == token))
             })
@@ -135,6 +146,9 @@ impl Scope {
                 .current_grid_fields()
                 .map(|fields| fields.inputs.each_ref().map(|input| input.entity_id())),
             preview: editor.show_preview,
+            show_swap: editor.show_swap,
+            show_remove: editor.show_remove,
+            swap: editor.swap,
             loaded,
             unverified: editor.unverified,
             save_blocked: editor.save_conflict_blocks(conflict, cx),
@@ -155,6 +169,7 @@ pub(super) struct ToolbarJump {
     mount: utility_mount::MountReceipt,
     handles: [FocusHandle; Control::ALL.len()],
     scope: Option<Scope>,
+    slots: slots::SlotRows,
     draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
     blur: Option<Subscription>,
     activation: Option<Subscription>,
@@ -171,6 +186,7 @@ impl ToolbarJump {
             mount,
             handles: std::array::from_fn(|_| cx.focus_handle()),
             scope: None,
+            slots: Default::default(),
             draft: None,
             blur: None,
             activation: None,
@@ -233,6 +249,7 @@ impl ToolbarJump {
                     if !view.owns_focus(window, cx)
                         || !window.is_window_active()
                         || Scope::new(view, window, cx) != scope
+                        || !view.jump.slots.matches(view)
                     {
                         if view.jump.retire() {
                             cx.notify();
@@ -263,10 +280,11 @@ impl Editor {
             return;
         }
         let scope = Scope::new(self, window, cx);
-        if self.jump.scope != Some(scope) {
+        if self.jump.scope != Some(scope) || !self.jump.slots.matches(self) {
             self.jump.retire();
             self.jump.core.frame = Default::default();
             self.jump.scope = Some(scope);
+            self.jump.slots = slots::SlotRows::new(self);
             if let Some(fields) = self.current_grid_fields() {
                 let inputs = fields.inputs.each_ref().map(|input| input.focus_handle(cx));
                 [
@@ -294,10 +312,13 @@ impl Editor {
         let held_activation = receipt.held
             && receipt.modifiers == Modifiers::default()
             && matches!(receipt.virtual_key, 0x0d | 0x20)
-            && Control::ALL.iter().any(|&control| {
+            && (Control::ALL.iter().any(|&control| {
                 !matches!(control, Control::Rows | Control::Columns)
                     && self.jump.handle(control).is_focused(window)
-            });
+            }) || self
+                .slot_labels
+                .values()
+                .any(|field| field.action_focused(window)));
         if !held_activation && !self.jump.core.controller.should_process_key_down(receipt) {
             return false;
         }
@@ -325,7 +346,7 @@ impl Editor {
             return true;
         }
         let scope = Scope::new(self, window, cx);
-        if !scope.accepts(self.jump.scope) {
+        if !scope.accepts(self.jump.scope) || !self.jump.slots.matches(self) {
             self.jump.retire();
             self.jump.core.frame = Default::default();
             cx.notify();
@@ -337,10 +358,15 @@ impl Editor {
         let result = core
             .controller
             .process_key_down(receipt, frame.as_ref(), core.generation);
-        let selected = result
-            .selected_target
-            .as_ref()
-            .and_then(|id| Control::selected(core, scope, frame.as_ref()?, id));
+        let core = &self.jump.core;
+        let selected = result.selected_target.as_ref().and_then(|id| {
+            let frame = frame.as_ref()?;
+            if let Some(control) = Control::selected(core, scope, frame, id) {
+                return Some(self.jump.handle(control).clone());
+            }
+            let (token, control) = self.jump.slots.selected(core, scope, frame, id)?;
+            self.slot_jump_focus(token, control, cx)
+        });
         drop(frame);
         if core.controller.is_active() && self.jump.blur.is_none() {
             let generation = core.generation;
@@ -366,8 +392,8 @@ impl Editor {
             self.jump.blur = None;
             self.jump.activation = None;
         }
-        if let Some(control) = selected {
-            self.jump.handle(control).focus(window, cx);
+        if let Some(focus) = selected {
+            focus.focus(window, cx);
         }
         if retired || result.repaint {
             cx.notify();
@@ -388,13 +414,16 @@ mod tests {
     use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
     use multi_launcher::launcher::jump_mode::TargetMetadata;
 
-    fn ready() -> Scope {
+    pub(super) fn ready() -> Scope {
         Scope {
             popout: false,
             revision: 7,
             selected: None,
             grid: Some([EntityId::from(2), EntityId::from(3)]),
             preview: false,
+            show_swap: true,
+            show_remove: true,
+            swap: None,
             loaded: true,
             unverified: false,
             save_blocked: false,
@@ -402,14 +431,14 @@ mod tests {
         }
     }
 
-    fn mounted() -> ScopedJump {
+    pub(super) fn mounted() -> ScopedJump {
         ScopedJump::new(
             "dashboard-editor",
             JumpModeController::new(true, Default::default(), Default::default()),
         )
     }
 
-    fn measured(core: &ScopedJump, scope: Scope, height: f32) -> JumpGeometryFrame {
+    pub(super) fn measured(core: &ScopedJump, scope: Scope, height: f32) -> JumpGeometryFrame {
         let mut draft = JumpGeometryDraft::new(core.generation);
         let viewport = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(height)));
         for control in Control::ALL
