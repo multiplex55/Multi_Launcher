@@ -3490,6 +3490,21 @@ fn launcher_result_grid_geometry(
     (gap_pixels / scale, cell_pixels / scale)
 }
 
+fn launcher_list_text_width(window: &Window, text: &str, font_size: f32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: window.text_style().font(),
+        color: gpui::Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window.text_system().shape_line(text.to_owned().into(), px(font_size), &[run], None).width.as_f32()
+}
+
 fn render_launcher_result_cell(
     result: &LauncherSearchResult,
     display_label: &str,
@@ -3498,6 +3513,8 @@ fn render_launcher_result_cell(
     list: bool,
     full_folder_path: bool,
     horizontal_padding: f32,
+    list_width: f32,
+    window: &Window,
     generation: u64,
     absolute_index: usize,
     selected: bool,
@@ -3523,6 +3540,15 @@ fn render_launcher_result_cell(
     } else {
         action.desc.clone()
     };
+    let visible_description = (!hide_description && !description.is_empty()).then_some(description.as_str());
+    let wraps = compact_list_row && {
+        let primary = if visible_description.is_some() { format!("{display_label} : ") } else { display_label.to_owned() };
+        primary.contains(['\n', '\r'])
+            || visible_description.is_some_and(|text| text.contains(['\n', '\r']))
+            || launcher_list_text_width(window, &primary, metrics.body_text_size)
+                + visible_description.map_or(0.0, |text| launcher_list_text_width(window, text, metrics.small_text_size))
+                > (list_width - 2.0 * (metrics.button_padding_x + metrics.stroke_width)).max(0.0)
+    };
     let target_id = search_jump_result_target_id(generation, absolute_index);
     let hint = jump_hint_badge(
         hint,
@@ -3533,6 +3559,9 @@ fn render_launcher_result_cell(
         metrics,
     );
     let context_result = result.clone();
+    let list_idle = launcher_result::list_row_visuals(palette, selected, launcher_result::ListRowInteraction::Idle);
+    let list_hover = launcher_result::list_row_visuals(palette, selected, launcher_result::ListRowInteraction::Hovered);
+    let list_pressed = launcher_result::list_row_visuals(palette, selected, launcher_result::ListRowInteraction::Pressed);
     let cell = div()
         .id(launcher_result_row_id(generation, absolute_index))
         .relative()
@@ -3546,8 +3575,10 @@ fn render_launcher_result_cell(
             cell.gap_y(px(metrics.item_spacing_y))
                 .py(px(metrics.panel_padding))
         })
-        .when(compact_list_row, |cell| cell.h(px(metrics.row_min_height)))
-        .px(px(horizontal_padding))
+        .when(compact_list_row && !wraps, |cell| cell.h(px(metrics.row_min_height)))
+        .when(wraps, |cell| cell.min_h(px(metrics.row_min_height))
+            .py(px((metrics.button_padding_y - metrics.stroke_width).max(0.0))))
+        .px(px(if compact_list_row { metrics.button_padding_x } else { horizontal_padding }))
         .rounded(px(metrics.corner_radius))
         .bg(appearance::to_hsla(if selected {
             palette.selection_fill
@@ -3555,6 +3586,14 @@ fn render_launcher_result_cell(
             palette.panel_surface
         }))
         .text_color(appearance::to_hsla(palette.primary_text))
+        .when(compact_list_row, |cell| {
+            cell.bg(appearance::to_hsla(list_idle.fill))
+                .border(px(metrics.stroke_width))
+                .border_color(appearance::to_hsla(list_idle.border))
+                .text_color(appearance::to_hsla(list_idle.text))
+                .hover(move |style| style.bg(appearance::to_hsla(list_hover.fill)).border_color(appearance::to_hsla(list_hover.border)))
+                .active(move |style| style.bg(appearance::to_hsla(list_pressed.fill)).border_color(appearance::to_hsla(list_pressed.border)))
+        })
         .role(Role::Button)
         .aria_label(if hide_description || (list && description.is_empty()) {
             display_label.to_owned()
@@ -3586,7 +3625,7 @@ fn render_launcher_result_cell(
                 cx,
             );
         }))
-        .when(compact_list_row, |cell| {
+        .when(compact_list_row && !wraps, |cell| {
             cell.child(
                 div()
                     .flex()
@@ -3608,16 +3647,43 @@ fn render_launcher_result_cell(
                             .line_height(px(metrics.line_height)),
                     )
                     .children((!hide_description && !description.is_empty()).then(|| {
-                        Label::new(format!(" : {description}"))
+                        Label::new(" : ")
+                            .id("launcher-search-result-separator")
+                            .text_size(px(metrics.body_text_size))
+                            .line_height(px(metrics.line_height))
+                    }))
+                    .children((!hide_description && !description.is_empty()).then(|| {
+                        Label::new(description.clone())
                             .min_w(px(0.0))
                             .flex_shrink_1()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .id("launcher-search-result-description")
+                            .text_color(appearance::to_hsla(list_idle.secondary_text))
                             .text_size(px(metrics.small_text_size))
                             .line_height(px(metrics.line_height))
                     })),
             )
+        })
+        .when(wraps, |cell| {
+            // A single text flow wraps the title and suffix together. GPUI's
+            // styled text uses one font size per flow, so the wrapped suffix
+            // retains its secondary color at the title size.
+            let text = match visible_description {
+                Some(description) => format!("{display_label} : {description}"),
+                None => display_label.to_owned(),
+            };
+            let suffix_start = display_label.len() + 3;
+            let styled = StyledText::new(text).with_highlights(visible_description.map(|_| {
+                (suffix_start..suffix_start + description.len(), HighlightStyle {
+                    color: Some(appearance::to_hsla(list_idle.secondary_text)),
+                    ..Default::default()
+                })
+            }));
+            cell.child(div().w_full().min_w(px(0.0))
+                .text_size(px(metrics.body_text_size))
+                .line_height(px((metrics.row_min_height - 2.0 * metrics.button_padding_y).max(metrics.line_height)))
+                .whitespace_normal().child(styled))
         })
         .when_some(generated_text, |cell, kind| {
             cell.child(render_generated_text_content(
@@ -3649,7 +3715,7 @@ fn render_launcher_result_cell(
             }))
         })
         .children(hint);
-    if let Some(draft) = jump_geometry_draft {
+    let cell = if let Some(draft) = jump_geometry_draft {
         let metadata = TargetMetadata::new(
             target_id,
             display_label.to_owned(),
@@ -3659,6 +3725,13 @@ fn render_launcher_result_cell(
         JumpGeometryElement::new(cell, metadata, draft).into_any_element()
     } else {
         cell.into_any_element()
+    };
+    if compact_list_row && absolute_index == 0 {
+        div().w_full().pt(px(metrics.item_spacing_y)).child(cell).into_any_element()
+    } else if list && !compact_list_row {
+        div().w_full().px(px(metrics.panel_padding)).child(cell).into_any_element()
+    } else {
+        cell
     }
 }
 
@@ -18193,6 +18266,8 @@ impl Render for RootWindow {
                                     false,
                                     false,
                                     grid_padding,
+                                    search_width,
+                                    window,
                                     result_generation,
                                     absolute_index,
                                     self.launcher_results.selected == Some(absolute_index),
@@ -18229,6 +18304,8 @@ impl Render for RootWindow {
                         true,
                         show_full_folder_path && matches!(&self.launcher_results.actions[first_index].origin, LauncherResultOrigin::Provider(name) if name == "folders"),
                         list_padding,
+                        search_width,
+                        window,
                         result_generation,
                         first_index,
                         self.launcher_results.selected == Some(first_index),
@@ -18873,6 +18950,9 @@ impl Render for RootWindow {
                     .flex_col()
                     .gap_y(px(metrics.item_spacing_y))
                     .w_full()
+                    .when(!result_layout.grid, |viewport| {
+                        viewport.w(px(search_width)).ml(px(-metrics.panel_padding))
+                    })
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()

@@ -1,5 +1,45 @@
 //! Display text policy for ordinary launcher results.
 use multi_launcher::actions::Action;
+use multi_launcher::gui::theme::SemanticPalette;
+use multi_launcher::settings::ThemeColor;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListRowInteraction {
+    Idle,
+    Hovered,
+    Pressed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ListRowVisuals {
+    pub fill: ThemeColor,
+    pub border: ThemeColor,
+    pub text: ThemeColor,
+    pub secondary_text: ThemeColor,
+}
+
+/// The stock selectable button keeps the interaction's frame when selected,
+/// while its selection replaces the fill and primary text color.
+pub(super) fn list_row_visuals(
+    palette: SemanticPalette,
+    selected: bool,
+    interaction: ListRowInteraction,
+) -> ListRowVisuals {
+    let (fill, border) = match interaction {
+        ListRowInteraction::Idle => (palette.control_fill, palette.control_border),
+        ListRowInteraction::Hovered => (palette.control_hover_fill, palette.control_hover_border),
+        ListRowInteraction::Pressed => (palette.control_active_fill, palette.focus),
+    };
+    ListRowVisuals {
+        fill: if selected { palette.selection_fill } else { fill },
+        border,
+        text: if selected { palette.selection_border } else { palette.primary_text },
+        secondary_text: ThemeColor {
+            a: (f32::from(palette.primary_text.a) * 0.6).round() as u8,
+            ..palette.primary_text
+        },
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GeneratedTextKind {
@@ -61,8 +101,8 @@ pub(super) fn list_description(description: &str, full_path: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        GeneratedTextKind, ascii_art_caption, ascii_art_visual_line, generated_text_kind,
-        list_description, lorem_paragraph_display, uses_compact_list_row,
+        GeneratedTextKind, ListRowInteraction, ascii_art_caption, ascii_art_visual_line, generated_text_kind,
+        list_description, list_row_visuals, lorem_paragraph_display, uses_compact_list_row,
     };
     use multi_launcher::plugin::Plugin;
 
@@ -75,6 +115,26 @@ mod tests {
         );
         assert_eq!(list_description(text, true), text);
         assert_eq!(list_description("", false), "");
+    }
+
+    #[test]
+    fn list_rows_follow_the_resolved_theme_for_selection_and_interaction() {
+        use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
+        use multi_launcher::settings::ThemeSettings;
+        let palette = resolve_theme(&ThemeSettings::default(), SystemAppearance::Dark).palette;
+        let idle = list_row_visuals(palette, false, ListRowInteraction::Idle);
+        let hovered = list_row_visuals(palette, false, ListRowInteraction::Hovered);
+        let pressed = list_row_visuals(palette, false, ListRowInteraction::Pressed);
+        let selected = list_row_visuals(palette, true, ListRowInteraction::Idle);
+        let selected_hover = list_row_visuals(palette, true, ListRowInteraction::Hovered);
+        assert_eq!((idle.fill, idle.border), (palette.control_fill, palette.control_border));
+        assert_eq!((hovered.fill, hovered.border), (palette.control_hover_fill, palette.control_hover_border));
+        assert_eq!((pressed.fill, pressed.border), (palette.control_active_fill, palette.focus));
+        assert_eq!((selected.fill, selected.text), (palette.selection_fill, palette.selection_border));
+        assert_eq!((selected_hover.fill, selected_hover.border), (palette.selection_fill, palette.control_hover_border));
+        assert_eq!(idle.text, palette.primary_text);
+        assert_eq!(idle.secondary_text, selected.secondary_text);
+        assert!(idle.secondary_text.a < idle.text.a);
     }
 
     #[test]
