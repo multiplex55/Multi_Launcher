@@ -345,3 +345,16 @@ GPUI title close dismissed the conflict in the attached and native Note. Escape 
 | --- | --- | --- |
 | Note exists | [Stock](g12-centered-conflict-egui-5715ece1.jpg) | [GPUI](g12-centered-conflict-settled-gpui-5715ece1.jpg) |
 | Convert plain links | [Stock](g12-centered-plain-links-egui-5715ece1.jpg) | [GPUI attached](g12-centered-plain-links-gpui-5715ece1.jpg) and [GPUI native](g12-centered-plain-links-native-gpui-5715ece1.jpg) |
+## MUX link form baseline
+
+On MUX, both frontends ran the same locked fast-dev build of `47b94ab5d064744727787aa8765f07b74336a4f0` at SHA-256 `F4FE2F24A10C278A8823E2B9E3AB20A8862DD5806CDDD93452CFEC5FED96A25E`. Each used a separate disposable working directory, the same dark 1516 × 937 settings, disabled Paste Sequence Next and Cancel shortcuts and a synthetic Note containing “Café link sample.” Both outer launchers measured 1518 × 969.
+
+Stock attached Insert Link and Link New opened directly below the 420 × 320 editor, aligned with its left edge and separated by about 16 pixels. The forms used a centered, tinted title with collapse and close controls, a Pop Out row and 280 × 24 fields. Stock Link New displayed “New note name” and disabled Link with an empty field. GPUI attached Insert Link overlapped the editor and used a left-aligned title, a boxed close control, and approximately 442 × 32 fields. Its native form also stretched the fields across the content.
+
+Stock attached Cancel returned to the editor. One Escape closed its popped-out Insert Link child and left the editor in Edit. Two Escape presses left GPUI's native Insert Link open with the Link text field focused. Its native title Close dismissed the child without closing the launcher. Stock native capture intermittently showed the overlapping launcher, so the native comparison does not establish matched content presentation. Neither fixture's source file changed.
+
+## MUX paired attached link forms
+
+The final locked Windows artifact at SHA-256 `497ED681D1A48B6464D9A25E59047CC34B7930B08EC275C61885C433B9A6F111` opened both forms at about (17, 383) in each frontend, with a 460-pixel width, centered title, 280 × 24 fields, and footer actions. GPUI's frame was approximately four pixels taller. Its title-close mark, input fill, label spacing, and window shadow still differed. [Stock Insert Link](egui/mux-attached-insert-link.jpg), [GPUI Insert Link](gpui/mux-attached-insert-link.jpg), [stock Link New](egui/mux-attached-link-new.jpg), [GPUI Link New](gpui/mux-attached-link-new.jpg)
+
+Both frontends prefilled Café and produced `[Café]()` for an empty URL and `[Café](https://example.test/mux)` for the synthetic URL. One Undo restored the selection after either insertion. The URL was never opened. Stock Link New on the final build matched the preceding GPUI correction's `[[cafe-peer]]` replacement and one Undo. Both target files survived and matched at SHA-256 `02B96914B9C6CF6C8D0A48B4BD08C7889CA61DC809663DDF45DF7C43B4CF9BEF`. Both parent files kept their original bytes. GPUI retained the prefilled text when Dock moved its native Insert Link into the attached form, and the attached Link New title Close restored the source selection. The compact native Note-parent and full native visual comparison stay open.

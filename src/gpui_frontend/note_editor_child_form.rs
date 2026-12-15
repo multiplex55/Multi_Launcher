@@ -15,6 +15,23 @@ pub(in crate::gpui_frontend) const MIN_SIZE: PreferredWindowSize = PreferredWind
     height: 220.,
 };
 const STALE_FORM: &str = "The note, editor, or selection changed. Close and reopen this form.";
+const FORM_TITLE_HEIGHT: f32 = 43.0;
+
+fn initial_form_position(
+    kind: ChildKind,
+    note: Option<FloatingRect>,
+    viewport_height: f32,
+) -> Option<(f32, f32)> {
+    match kind {
+        ChildKind::Table => Some((
+            20.0,
+            (viewport_height - DEFAULT_SIZE.height - 20.0).max(0.0),
+        )),
+        ChildKind::InsertLink | ChildKind::LinkNew => {
+            note.map(|note| (note.x, note.y + note.height + 16.0))
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpui_frontend) enum ChildKind {
@@ -204,7 +221,7 @@ impl FormHost {
     }
 }
 
-use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use floating_workspace::{FloatingRect, FloatingWindowKey, MountIdentity, PointerKind};
 
 struct ChildForm {
     editor: WeakEntity<NoteEditor>,
@@ -214,7 +231,9 @@ struct ChildForm {
     popout: bool,
     submitting: bool,
     rehosting: bool,
+    collapsed: bool,
     focus: FocusHandle,
+    title_focus: FocusHandle,
     resize_focus: FocusHandle,
     last_field: Option<usize>,
     fields: FormFields,
@@ -575,6 +594,7 @@ impl ChildForm {
         };
         let (fields, subscriptions, field_focus_subscriptions) = Self::inputs(draft, window, cx);
         let focus = cx.focus_handle();
+        let title_focus = cx.focus_handle();
         let activation =
             (kind == ChildKind::Table).then(|| Self::observe_dimension_activation(window, cx));
         focus.focus(window, cx);
@@ -586,7 +606,9 @@ impl ChildForm {
             popout,
             submitting: false,
             rehosting: false,
+            collapsed: false,
             focus,
+            title_focus,
             resize_focus: cx.focus_handle(),
             last_field: None,
             fields,
@@ -967,6 +989,36 @@ impl ChildForm {
                 .filter(|index| self.fields.inputs().nth(*index).is_some()))
     }
 
+    fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window)
+            || self.focus.contains_focused(window, cx)
+            || self.title_focus.is_focused(window)
+            || self.resize_focus.is_focused(window)
+            || self
+                .fields
+                .inputs()
+                .any(|input| input.focus_handle(cx).is_focused(window))
+    }
+
+    fn toggle_collapsed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.submitting || self.rehosting {
+            return;
+        }
+        if self.collapsed {
+            self.collapsed = false;
+            let index = self.focused_field(window, cx).unwrap_or(0);
+            if let Some(input) = self.fields.inputs().nth(index) {
+                input.focus_handle(cx).focus(window, cx);
+            } else {
+                self.focus.focus(window, cx);
+            }
+        } else {
+            self.collapsed = true;
+            self.title_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     fn rebind(
         &mut self,
         host: FormWindow,
@@ -1032,10 +1084,14 @@ impl ChildForm {
         self.generation = host.generation;
         self.popout = host.popout;
         self.rehosting = false;
-        let focus = focused
-            .and_then(|index| self.fields.inputs().nth(index))
-            .map(|input| input.focus_handle(cx))
-            .unwrap_or_else(|| self.focus.clone());
+        let focus = if self.collapsed {
+            self.title_focus.clone()
+        } else {
+            focused
+                .and_then(|index| self.fields.inputs().nth(index))
+                .map(|input| input.focus_handle(cx))
+                .unwrap_or_else(|| self.focus.clone())
+        };
         focus.focus(window, cx);
         cx.notify();
         Ok(())
@@ -1116,6 +1172,8 @@ impl NoteEditor {
             return;
         };
         let key = host.key();
+        let parent_key = self.floating_key;
+        let parent_size = self.preferred_size();
         let root = self.root.clone();
         cx.defer(move |app| {
             let _ = root.update(app, |root, cx| {
@@ -1129,12 +1187,14 @@ impl NoteEditor {
                 {
                     return;
                 }
-                let height = root
+                let viewport = root
                     .root_body_viewport
-                    .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()))
-                    .height;
-                let initial = (kind == ChildKind::Table)
-                    .then_some((20., (height - DEFAULT_SIZE.height - 20.).max(0.)));
+                    .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+                let note = root
+                    .floating_workspace
+                    .fitted_rect(parent_key, parent_size, viewport)
+                    .map(|geometry| geometry.fitted);
+                let initial = initial_form_position(kind, note, viewport.height);
                 root.floating_workspace
                     .mount_at_initial_position(key, mount, initial);
                 let preferred = root.form_attached_preference(kind);
@@ -1927,9 +1987,21 @@ impl Render for ChildForm {
                     .flex_col()
                     .gap_1()
                     .child(Label::new("Text:"))
-                    .child(Input::new(&fields.text).aria_label("Link text"))
+                    .child(
+                        Input::new(&fields.text)
+                            .small()
+                            .w(px(280.))
+                            .h(px(24.))
+                            .aria_label("Link text"),
+                    )
                     .child(Label::new("URL:"))
-                    .child(Input::new(&fields.url).aria_label("Link URL"))
+                    .child(
+                        Input::new(&fields.url)
+                            .small()
+                            .w(px(280.))
+                            .h(px(24.))
+                            .aria_label("Link URL"),
+                    )
                     .into_any_element(),
             ),
             FormFields::LinkNew(name) => {
@@ -1944,8 +2016,19 @@ impl Render for ChildForm {
                         .flex_col()
                         .gap_1()
                         .child(Label::new("New note name"))
-                        .child(Input::new(name).aria_label("New note name"))
-                        .when(empty, |fields| fields.child(Label::new("Name is required")))
+                        .child(
+                            Input::new(name)
+                                .small()
+                                .w(px(280.))
+                                .h(px(24.))
+                                .aria_label("New note name"),
+                        )
+                        .when(empty, |fields| {
+                            fields.child(
+                                Label::new("Name is required")
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                        })
                         .into_any_element(),
                 )
             }
@@ -1955,13 +2038,31 @@ impl Render for ChildForm {
             .track_focus(&self.focus)
             .capture_action(
                 cx.listener(|form, _: &gpui_kit::base::input::Escape, window, cx| {
-                    if form.focus.contains_focused(window, cx) {
+                    let owns_focus = if form.kind == ChildKind::Table {
+                        form.focus.contains_focused(window, cx)
+                    } else {
+                        form.owns_focus(window, cx)
+                    };
+                    if owns_focus {
                         form.cancel(window, cx);
                         cx.stop_propagation();
                     }
                 }),
             )
             .capture_key_down(cx.listener(|form, event: &KeyDownEvent, window, cx| {
+                if form.kind != ChildKind::Table
+                    && event.keystroke.key == "escape"
+                    && event.keystroke.modifiers == Modifiers::default()
+                    && !event.is_held
+                    && !form.submitting
+                    && !form.rehosting
+                    && form.owns_focus(window, cx)
+                {
+                    form.cancel(window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.modifiers != Modifiers::default()
                     || form.submitting
                     || form.rehosting
@@ -2004,14 +2105,25 @@ impl Render for ChildForm {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        Button::new("note-child-form-presentation")
-                            .label(if self.popout { "Dock" } else { "Pop out" })
+                    .child({
+                        let button = Button::new("note-child-form-presentation")
+                            .label(if self.popout {
+                                "Dock"
+                            } else if self.kind == ChildKind::Table {
+                                "Pop out"
+                            } else {
+                                "Pop Out"
+                            })
                             .disabled(self.submitting || self.rehosting)
                             .on_click(
                                 cx.listener(|form, _, window, cx| form.change_host(window, cx)),
-                            ),
-                    )
+                            );
+                        if self.kind == ChildKind::Table {
+                            button
+                        } else {
+                            button.small()
+                        }
+                    })
                     .child(
                         div()
                             .min_w(px(0.))
@@ -2036,18 +2148,28 @@ impl Render for ChildForm {
                     .flex()
                     .flex_shrink_0()
                     .gap_1()
-                    .child(
-                        Button::new(submit_id)
+                    .child({
+                        let button = Button::new(submit_id)
                             .label(submit_label)
                             .disabled(required_missing || self.submitting || self.rehosting)
-                            .on_click(cx.listener(|form, _, window, cx| form.submit(window, cx))),
-                    )
-                    .child(
-                        Button::new(cancel_id)
+                            .on_click(cx.listener(|form, _, window, cx| form.submit(window, cx)));
+                        if self.kind == ChildKind::Table {
+                            button
+                        } else {
+                            button.small().h(px(24.))
+                        }
+                    })
+                    .child({
+                        let button = Button::new(cancel_id)
                             .label("Cancel")
                             .disabled(self.submitting)
-                            .on_click(cx.listener(|form, _, window, cx| form.cancel(window, cx))),
-                    ),
+                            .on_click(cx.listener(|form, _, window, cx| form.cancel(window, cx)));
+                        if self.kind == ChildKind::Table {
+                            button
+                        } else {
+                            button.small().h(px(24.))
+                        }
+                    }),
             )
     }
 }
@@ -2277,7 +2399,12 @@ impl RootWindow {
                 let Some(host) = owner.read(cx).child_forms.get(kind) else {
                     return false;
                 };
-                let focus = host.view.read(cx).focus.clone();
+                let view = host.view.read(cx);
+                let focus = if view.collapsed {
+                    view.title_focus.clone()
+                } else {
+                    view.focus.clone()
+                };
                 focus.focus(window, cx);
                 focus.is_focused(window)
             }
@@ -2305,6 +2432,8 @@ impl RootWindow {
             let view = host.view.read(cx);
             let focus = if resize {
                 view.resize_focus.clone()
+            } else if view.collapsed {
+                view.title_focus.clone()
             } else {
                 view.focus.clone()
             };
@@ -2334,7 +2463,11 @@ impl RootWindow {
         self.form_host_by_id(id, cx).is_some_and(|host| {
             let view = host.view.read(cx);
             host.attached_mount().is_some()
-                && (view.focus.contains_focused(window, cx) || view.resize_focus.is_focused(window))
+                && (if view.kind == ChildKind::Table {
+                    view.focus.contains_focused(window, cx) || view.resize_focus.is_focused(window)
+                } else {
+                    view.owns_focus(window, cx)
+                })
         })
     }
 
@@ -2353,7 +2486,13 @@ impl RootWindow {
         let view = host.view.clone();
         let state = view.read(cx);
         let resize_focus = state.resize_focus.clone();
-        let focused = state.focus.contains_focused(window, cx) || resize_focus.is_focused(window);
+        let link_form = kind != ChildKind::Table;
+        let collapsed = link_form && state.collapsed;
+        let focused = if link_form {
+            state.owns_focus(window, cx)
+        } else {
+            state.focus.contains_focused(window, cx) || resize_focus.is_focused(window)
+        };
         let viewport = self
             .root_body_viewport
             .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
@@ -2361,51 +2500,151 @@ impl RootWindow {
         let fitted = self
             .floating_workspace
             .fitted_rect(key, preferred, viewport)?;
+        let visible = if collapsed {
+            fitted.fit_title_only(FORM_TITLE_HEIGHT, viewport)
+        } else {
+            fitted
+        };
         let movement = self
             .floating_workspace
             .reserve_capture(key, mount, PointerKind::Move)?;
         let resizing = self
             .floating_workspace
             .reserve_capture(key, mount, PointerKind::Resize)?;
-        let title = div()
-            .id(("note-table-title", id))
-            .flex()
-            .flex_1()
-            .h_full()
-            .items_center()
-            .child(Label::new(kind.title()).text_size(px(metrics.heading_text_size)));
-        let title = div()
-            .flex()
-            .flex_shrink_0()
-            .h(px(36.))
-            .items_center()
-            .px_2()
-            .child(floating_workspace::pointer_region(
-                title, movement, fitted, cx,
-            ))
-            .child(
-                Button::new(("note-table-close", id))
-                    .label("×")
-                    .accessibility_label(format!("Close {}", kind.title()))
-                    .tab_stop(false)
-                    .on_click(cx.listener(move |root, _, window, cx| {
-                        if root
+        let title = if link_form {
+            let title_focus = state.title_focus.clone();
+            let title_view = view.clone();
+            let title_for_escape = title_focus.clone();
+            let escape_view = view.clone();
+            let collapse = Button::new(("note-child-form-collapse", id))
+                .label(if collapsed { "▶" } else { "▼" })
+                .accessibility_label(if collapsed {
+                    format!("Expand {}", kind.title())
+                } else {
+                    format!("Collapse {}", kind.title())
+                })
+                .small()
+                .ghost()
+                .text_size(px(metrics.body_text_size))
+                .w(px(28.))
+                .track_focus(&title_focus)
+                .tab_stop(true)
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    if root
+                        .form_host_by_id(id, cx)
+                        .and_then(FormHost::attached_mount)
+                        == Some(mount)
+                    {
+                        title_view.update(cx, |form, cx| form.toggle_collapsed(window, cx));
+                    }
+                }));
+            let close_view = view.clone();
+            let close = Button::new(("note-child-form-close", id))
+                .label("×")
+                .accessibility_label(format!("Close {}", kind.title()))
+                .small()
+                .ghost()
+                .text_size(px(metrics.body_text_size))
+                .w(px(28.))
+                .tab_stop(false)
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    if root
+                        .form_host_by_id(id, cx)
+                        .and_then(FormHost::attached_mount)
+                        == Some(mount)
+                    {
+                        close_view.update(cx, |form, cx| form.cancel(window, cx));
+                    }
+                }));
+            div()
+                .id(("note-child-form-titlebar", id))
+                .flex()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(FORM_TITLE_HEIGHT))
+                .items_center()
+                .bg(appearance::to_hsla(if focused {
+                    palette.control_active_fill
+                } else {
+                    palette.panel_surface
+                }))
+                .text_color(appearance::to_hsla(palette.primary_text))
+                .capture_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape"
+                        && event.keystroke.modifiers == Modifiers::default()
+                        && !event.is_held
+                        && title_for_escape.is_focused(window)
+                        && root
                             .form_host_by_id(id, cx)
                             .and_then(FormHost::attached_mount)
                             == Some(mount)
-                            && let Some((owner, kind)) = root.form_owner(id, cx)
-                        {
-                            let form = owner
-                                .read(cx)
-                                .child_forms
-                                .get(kind)
-                                .map(|host| host.view.clone());
-                            if let Some(form) = form {
-                                form.update(cx, |form, cx| form.cancel(window, cx));
+                    {
+                        escape_view.update(cx, |form, cx| form.cancel(window, cx));
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(collapse)
+                .child(floating_workspace::pointer_region(
+                    div()
+                        .id(("note-child-form-title", id))
+                        .flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .child(
+                            Label::new(kind.title())
+                                .text_size(px(metrics.heading_text_size))
+                                .truncate(),
+                        ),
+                    movement,
+                    if collapsed {
+                        visible.drag_visible_size()
+                    } else {
+                        fitted
+                    },
+                    cx,
+                ))
+                .child(close)
+                .into_any_element()
+        } else {
+            let title = div()
+                .id(("note-table-title", id))
+                .flex()
+                .flex_1()
+                .h_full()
+                .items_center()
+                .child(Label::new(kind.title()).text_size(px(metrics.heading_text_size)));
+            let close_view = view.clone();
+            div()
+                .flex()
+                .flex_shrink_0()
+                .h(px(36.))
+                .items_center()
+                .px_2()
+                .child(floating_workspace::pointer_region(
+                    title, movement, fitted, cx,
+                ))
+                .child(
+                    Button::new(("note-table-close", id))
+                        .label("×")
+                        .accessibility_label(format!("Close {}", kind.title()))
+                        .tab_stop(false)
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            if root
+                                .form_host_by_id(id, cx)
+                                .and_then(FormHost::attached_mount)
+                                == Some(mount)
+                            {
+                                close_view.update(cx, |form, cx| form.cancel(window, cx));
                             }
-                        }
-                    })),
-            );
+                        })),
+                )
+                .into_any_element()
+        };
         let grip = div()
             .id(("note-table-resize", id))
             .absolute()
@@ -2431,12 +2670,29 @@ impl RootWindow {
                 }
             }))
             .child(Label::new("↘"));
+        let body = div().relative().flex().flex_1().min_h(px(0.)).min_w(px(0.));
+        let body = if collapsed {
+            body
+        } else {
+            body.child(view.clone())
+                .child(floating_workspace::pointer_region(
+                    grip, resizing, fitted, cx,
+                ))
+        };
         Some(
             floating_workspace::floating_frame(
                 SharedString::from(format!("note-editor-form-{id}")),
                 kind.title(),
-                fitted,
-                appearance::to_hsla(palette.panel_surface),
+                if link_form {
+                    visible.relative_to(self.root_scroll.bounds().origin)
+                } else {
+                    visible
+                },
+                appearance::to_hsla(if link_form {
+                    palette.window_surface
+                } else {
+                    palette.panel_surface
+                }),
                 appearance::to_hsla(if focused {
                     palette.focus
                 } else {
@@ -2444,16 +2700,7 @@ impl RootWindow {
                 }),
                 metrics.corner_radius,
                 title,
-                div()
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .min_w(px(0.))
-                    .child(view)
-                    .child(floating_workspace::pointer_region(
-                        grip, resizing, fitted, cx,
-                    )),
+                body,
             )
             .capture_any_mouse_down(
                 cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)),
@@ -2483,10 +2730,10 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChildKind, DEFAULT_SIZE, MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION, MIN_SIZE, PendingFormSize,
-        begin_form_submit, dimension, dimension_step, effective_form_size,
-        form_geometry_mount_current, form_window_matches, prepare_insert_link,
-        table_dimension_drag,
+        ChildKind, DEFAULT_SIZE, FloatingRect, MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION, MIN_SIZE,
+        PendingFormSize, begin_form_submit, dimension, dimension_step, effective_form_size,
+        form_geometry_mount_current, form_window_matches, initial_form_position,
+        prepare_insert_link, table_dimension_drag,
     };
     use crate::gpui_frontend::utility_mount::MountOwner;
     use gpui_kit::{EntityId, WindowId, point, px};
@@ -2540,6 +2787,28 @@ mod tests {
         assert_ne!(link_new.index(), table.index());
         assert_ne!(link_new.index(), link.index());
         assert_eq!(link_new.geometry_key().unwrap().as_str(), "note-link-new");
+    }
+
+    #[test]
+    fn note_link_forms_open_below_their_note_and_table_placement_stays_unchanged() {
+        let note = FloatingRect {
+            x: 17.0,
+            y: 47.0,
+            width: 420.0,
+            height: 320.0,
+        };
+        assert_eq!(
+            initial_form_position(ChildKind::InsertLink, Some(note), 937.0),
+            Some((17.0, 383.0))
+        );
+        assert_eq!(
+            initial_form_position(ChildKind::LinkNew, Some(note), 937.0),
+            Some((17.0, 383.0))
+        );
+        assert_eq!(
+            initial_form_position(ChildKind::Table, Some(note), 937.0),
+            Some((20.0, 457.0))
+        );
     }
 
     #[test]
