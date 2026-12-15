@@ -75,6 +75,7 @@ pub(super) struct DetailsFrame<'a> {
     draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
     previous: HashMap<DetailControl, FocusHandle>,
     controls: HashMap<DetailControl, FocusHandle>,
+    pub(super) extra_rows_top: Option<Rc<Cell<Option<Pixels>>>>,
 }
 
 impl DetailsFrame<'_> {
@@ -338,6 +339,16 @@ impl<T> WriteQueue<T> {
     }
 }
 
+// The attached editor normally leaves room for its title, toolbar and a
+// readable document. Additional Backlinks rows consume spare document space
+// before growing the frame, retaining about 80px for the document itself.
+fn attached_details_height(full: f32, before_extra_rows: Option<f32>) -> f32 {
+    const EDITOR_SPACE: f32 = 228.0;
+    const MIN_EDITOR_SPACE: f32 = 162.0;
+    let initial = before_extra_rows.unwrap_or(full).clamp(0.0, full);
+    (initial + EDITOR_SPACE).max(full + MIN_EDITOR_SPACE)
+}
+
 fn note_tag_query(tag: &str) -> String {
     format!("note list #{tag}")
 }
@@ -445,10 +456,7 @@ impl NoteEditor {
         if !self.details.visible {
             return 0.0;
         }
-        // Reserve room for the toolbar, title bar and a usable document body
-        // while the Details content remains independently scrollable.
-        const EDITOR_SPACE: f32 = 228.0;
-        self.details.attached_height.get().as_f32() + EDITOR_SPACE
+        self.details.attached_height.get().as_f32()
     }
 
     #[inline(never)]
@@ -467,11 +475,13 @@ impl NoteEditor {
             self.aliases.sync(&self.note.aliases, window, cx);
         }
         let jump = self.take_details_jump(window, cx);
+        let measure_attached = self.presentation == note_editor_host::Presentation::Docked;
         let mut frame = DetailsFrame {
             jump: jump.as_ref(),
             draft: jump.as_ref().and_then(|jump| jump.scope.begin()),
             previous: std::mem::take(&mut self.details.controls),
             controls: HashMap::new(),
+            extra_rows_top: measure_attached.then(|| Rc::new(Cell::new(None))),
         };
         let tags = self.render_details_tags(&mut frame, cx);
         let aliases = self.render_details_aliases(&mut frame, cx);
@@ -484,6 +494,7 @@ impl NoteEditor {
             self.details_focus.focus(window, cx);
         }
         self.details.controls = frame.controls;
+        let extra_rows_top = frame.extra_rows_top;
         let publisher = jump.as_ref().zip(frame.draft).map(|(jump, draft)| {
             let generation = jump.scope.generation;
             jump.scope.publish(draft, cx, move |view, frame, window, cx, changed| {
@@ -504,7 +515,6 @@ impl NoteEditor {
         self.details.jump = jump;
 
         let scroll = self.details.scroll.clone();
-        let measure_attached = self.presentation == note_editor_host::Presentation::Docked;
         let attached_height = self.details.attached_height.clone();
         let root = self.root.clone();
         Some(
@@ -551,10 +561,12 @@ impl NoteEditor {
                         .gap_2()
                         .children(sections.into_iter().flatten())
                         .children(publisher)
-                        .when(measure_attached, |this| {
+                        .when_some(extra_rows_top, |this, extra_rows_top| {
                             this.child(canvas(
                                 move |bounds, window, cx| {
-                                    let height = bounds.size.height;
+                                    // Both measurements share a prepaint and scroll offset.
+                                    let initial = extra_rows_top.get().map(|top| (top - bounds.origin.y).as_f32());
+                                    let height = px(attached_details_height(bounds.size.height.as_f32(), initial));
                                     if attached_height.replace(height) != height {
                                         window.defer(cx, move |_, cx| {
                                             let _ = root.update(cx, |_, cx| cx.notify());
@@ -981,6 +993,16 @@ mod tests {
         Settings,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn note_details_attached_rows_consume_spare_document_height_before_growing() {
+        use super::attached_details_height;
+
+        assert_eq!(attached_details_height(330.0, None), 558.0);
+        assert_eq!(attached_details_height(370.0, Some(330.0)), 558.0);
+        assert_eq!(attached_details_height(454.0, Some(330.0)), 616.0);
+        assert_eq!(attached_details_height(578.0, Some(330.0)), 740.0);
+    }
 
     #[test]
     fn note_details_jump_keeps_alias_fields_and_link_occurrences_distinct() {

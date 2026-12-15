@@ -283,6 +283,7 @@ impl NoteEditor {
                 ))
                 .rounded_sm()
                 .p_1()
+                .when(self.presentation == note_editor_host::Presentation::Docked, |group| group.py_2())
                 .child(Label::new(alias.clone()).max_w_full())
                 .child(div().max_w_full().text_xs().child(metadata.clone()))
                 .child(frame.alias_button(
@@ -365,6 +366,7 @@ impl NoteEditor {
         )))
         .label(label)
         .small()
+        .when(index == 0, |button| button.h(px(28.)).px(px(7.)))
         .disabled(disabled)
         .on_click(cx.listener(move |view, _, window, cx| {
             if !view.aliases_visible()

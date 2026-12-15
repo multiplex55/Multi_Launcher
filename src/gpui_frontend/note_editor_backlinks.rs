@@ -790,11 +790,11 @@ impl NoteEditor {
             .foreground(appearance::to_hsla(palette.primary_text))
             .hover(appearance::to_hsla(palette.control_hover_fill))
             .active(appearance::to_hsla(palette.selection_fill));
-        let mut tabs = div().flex().flex_wrap().gap_1();
+        let mut tabs = div().flex().flex_wrap().gap(px(6.));
         for (tab, id, label) in Tab::ALL {
             let mount = mount.clone();
             tabs = tabs.child(wrap(
-                Button::new(id)
+                toolbar_button(id)
                     .label(label)
                     .custom(tab_style)
                     .selected(self.backlinks.tab == tab)
@@ -817,7 +817,9 @@ impl NoteEditor {
             .border_t_1()
             .border_b_1()
             .border_color(border)
-            .py_1()
+            .mt(px(2.))
+            .pt(px(2.))
+            .pb_2()
             .child(Label::new("Backlinks"))
             .child(tabs);
         let presented = self.backlinks.page_rows();
@@ -859,12 +861,20 @@ impl NoteEditor {
                     .flex()
                     .flex_col()
                     .items_start()
-                    .gap_2()
+                    .gap(px(6.))
                     .border_b_1()
                     .border_color(border)
-                    .pb_1()
+                    .pb(px(7.))
+                    .when(index == 1, |row| {
+                        row.when_some(frame.extra_rows_top.clone(), |row, top| {
+                            row.relative().child(canvas(
+                                move |bounds, _, _| top.set(Some(bounds.origin.y)),
+                                |_, _, _, _| {},
+                            ).absolute().top_0().left_0().w_full().h_full())
+                        })
+                    })
                     .child(row_button(
-                        Button::new("note-backlink-title")
+                        toolbar_button("note-backlink-title")
                             .label(row.title.clone())
                             .ghost(),
                         RowAction::Title,
@@ -880,7 +890,7 @@ impl NoteEditor {
                             .child(format!("reason: {}", row.reason)),
                     )
                     .child(div().text_xs().child(row.snippet.clone()))
-                    .child(row_button(Button::new("note-backlink-open").label("Open"), RowAction::Open)),
+                    .child(row_button(toolbar_button("note-backlink-open").label("Open"), RowAction::Open)),
             );
         }
         let page = self.backlinks.page;
