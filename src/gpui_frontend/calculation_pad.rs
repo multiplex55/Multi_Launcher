@@ -10,6 +10,8 @@ use gpui_kit::base::input::TextDecoration;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
 use gpui_kit::component::button::{ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::slider::SliderValue;
+#[path = "calculation_pad_dependencies.rs"]
+pub(super) mod dependencies;
 #[path = "calculation_pad_find.rs"]
 mod find;
 #[path = "calculation_pad_folds.rs"]
@@ -240,6 +242,7 @@ enum ConfigMenuAction {
     EditableInputs(bool),
     OutputWatches(bool),
     Examples,
+    Dependencies,
     CopyAll,
     ChangePresentation,
     RememberSource(bool),
@@ -925,6 +928,52 @@ fn copy_target_format_is_current(view: &CalculationPadView, target: CopyTarget) 
     })
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct SourceCaret {
+    basis: EvaluationBasis,
+    selection: std::ops::Range<usize>,
+    reversed: bool,
+    host_epoch: u64,
+    mount: u64,
+    transition: u64,
+    document_revision: u64,
+}
+
+// Kit retains a selection even before any source interaction and after a
+// programmatic value replacement. Neither is an insertion destination.
+#[derive(Default)]
+struct SourceCaretState {
+    placed: Option<SourceCaret>,
+    dragging: bool,
+}
+
+impl SourceCaretState {
+    fn confirmed(&self, live: Option<SourceCaret>) -> Option<SourceCaret> {
+        live.filter(|current| self.placed.as_ref() == Some(current))
+    }
+}
+
+fn source_caret_action(key: &str, action: Option<&dyn std::any::Any>) -> bool {
+    use gpui_kit::base::{actions, input};
+    let Some(action) = action else { return false; };
+    match key {
+        "left" => action.is::<input::MoveLeft>() || action.is::<actions::SelectLeft>()
+            || action.is::<input::MoveToPreviousWord>() || action.is::<input::SelectToPreviousWordStart>(),
+        "right" => action.is::<input::MoveRight>() || action.is::<actions::SelectRight>()
+            || action.is::<input::MoveToNextWord>() || action.is::<input::SelectToNextWordEnd>(),
+        "up" => action.is::<input::MoveUp>() || action.is::<actions::SelectUp>(),
+        "down" => action.is::<input::MoveDown>() || action.is::<actions::SelectDown>(),
+        "home" => action.is::<input::MoveHome>() || action.is::<input::MoveToStart>()
+            || action.is::<input::SelectToStartOfLine>() || action.is::<input::SelectToStart>(),
+        "end" => action.is::<input::MoveEnd>() || action.is::<input::MoveToEnd>()
+            || action.is::<input::SelectToEndOfLine>() || action.is::<input::SelectToEnd>(),
+        "pageup" => action.is::<input::MovePageUp>(),
+        "pagedown" => action.is::<input::MovePageDown>(),
+        "a" => action.is::<input::SelectAll>(),
+        _ => false,
+    }
+}
+
 fn navigation_source_is_current(session: Option<&CalculationPadSession>, basis: EvaluationBasis, editor: &str, composing: bool) -> bool {
     !composing && session.is_some_and(|session| session.pending_transition().is_none()
         && session.evaluation_basis() == Some(basis) && session.source() == Some(editor))
@@ -1022,6 +1071,8 @@ pub(super) struct CalculationPadView {
     auto_close_delimiter_gate: Rc<Cell<bool>>,
     auto_close_source_guard: Rc<RefCell<String>>,
     _editor_subscription: Subscription,
+    _source_caret_keys: Subscription,
+    source_caret: SourceCaretState,
     session: Option<CalculationPadSession>,
     documents: Vec<calculation_pad::PadDocumentSummary>,
     document_revision: u64,
@@ -1069,6 +1120,66 @@ impl CalculationPadView {
         });
     }
 
+    fn live_source_caret(&self, cx: &App) -> Option<SourceCaret> {
+        let session = self.session.as_ref()?;
+        let basis = session.evaluation_basis()?;
+        let editor = self.editor.read(cx);
+        let selection = editor.selected_range();
+        if !self.open
+            || self.transition_pending
+            || self.updating
+            || self.recovery.busy()
+            || self.rename.is_open()
+            || self.document_panel != DocumentPanel::Closed
+            || self.pending_copy
+            || self.split.saving()
+            || self.config_menu.is_some()
+            || self.admission.is_fenced()
+            || !self.mount.is_current()
+            || !navigation_source_is_current(
+                Some(session),
+                basis,
+                editor.value().as_str(),
+                editor.has_active_composition(),
+            )
+            || self.folds.hides_selection(&selection)
+        {
+            return None;
+        }
+        session.source()?.get(selection.clone())?;
+        Some(SourceCaret {
+            basis,
+            selection,
+            reversed: editor.is_selection_reversed(),
+            host_epoch: self.host_epoch_guard.load(Ordering::Acquire),
+            mount: self.mount.generation(),
+            transition: self.transition,
+            document_revision: self.document_revision,
+        })
+    }
+
+    fn confirmed_source_caret(&self, cx: &App) -> Option<SourceCaret> {
+        self.source_caret.placed.as_ref()?;
+        self.source_caret.confirmed(self.live_source_caret(cx))
+    }
+
+    fn publish_source_caret(&mut self, cx: &mut Context<Self>) {
+        let live = self.live_source_caret(cx);
+        if self.source_caret.placed != live {
+            self.source_caret.placed = live;
+            cx.notify();
+        }
+    }
+
+    fn finish_source_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.source_caret.dragging)
+            && self.editor.focus_handle(cx).is_focused(window)
+            && self.current(window, cx)
+        {
+            self.publish_source_caret(cx);
+        }
+    }
+
     fn subscribe_editor_changes(
         editor: &Entity<TextareaState>,
         window: &mut Window,
@@ -1088,10 +1199,11 @@ impl CalculationPadView {
                 // An edit accepted by this Textarea before the next readonly
                 // paint still belongs to the retained source.
                 view.revoke_copy();
+                view.source_caret.placed = None;
                 let text = editor.read(cx).value().to_string();
                 let Some(session) = view.session.as_mut() else { return; };
                 match session.replace_source(text) {
-                    Ok(_) => {
+                    Ok(changed) => {
                         let source = session.source().unwrap_or("").to_owned();
                         *view.auto_close_source_guard.borrow_mut() = source.clone();
                         let source_colors = SourceSyntaxColors::current(cx);
@@ -1100,6 +1212,9 @@ impl CalculationPadView {
                         editor.update(cx, |editor, cx| editor.set_decorations(decorations, cx));
                         view.message = None;
                         session.advance_automatic();
+                        if changed && editor.focus_handle(cx).is_focused(window) && view.current(window, cx) {
+                            view.publish_source_caret(cx);
+                        }
                     }
                     Err(error) => {
                         view.message = Some(format!("Could not edit document: {error}"));
@@ -1159,6 +1274,25 @@ impl CalculationPadView {
         editor.update(cx, |editor, cx| editor.set_decorations(decorations, cx));
         let save_name = cx.new(|cx| InputState::new(window, cx).placeholder("Saved Pad name"));
         let subscription = Self::subscribe_editor_changes(&editor, window, cx);
+        // GPUI dispatches bound Kit actions before notifying keystroke observers.
+        // Capture the resulting selection, including movement clamped at zero.
+        let source_caret_keys = cx.observe_keystrokes(|view, event, window, cx| {
+            let key = event.keystroke.key.as_str();
+            if !source_caret_action(key, event.action.as_deref().map(|action| action.as_any()))
+                || !view.editor.focus_handle(cx).is_focused(window)
+                || !view.current(window, cx)
+            {
+                return;
+            }
+            if matches!(key, "up" | "down")
+                && view.completion_receipt.as_ref().is_some_and(|receipt| {
+                    view.completion_receipt_is_current(receipt, true, window, cx)
+                })
+            {
+                return;
+            }
+            view.publish_source_caret(cx);
+        });
         let find = find::FindOwner::new(window, cx);
         let watches = watches::OutputWatches::new(window, cx);
         let wake = Arc::new(HashWakeSignal::default());
@@ -1234,6 +1368,8 @@ impl CalculationPadView {
             auto_close_delimiter_gate,
             auto_close_source_guard,
             _editor_subscription: subscription,
+            _source_caret_keys: source_caret_keys,
+            source_caret: SourceCaretState::default(),
             session: Some(session),
             documents: Vec::new(),
             document_revision: 0,
@@ -2133,6 +2269,7 @@ impl CalculationPadView {
         self.auto_close_delimiter_gate = prepared.auto_close_delimiter_gate;
         self.source_colors = prepared.source_colors;
         self._editor_subscription = prepared.editor_subscription;
+        self.source_caret = SourceCaretState::default();
         self.find.install_inputs(prepared.find);
         self.save_name = prepared.save_name;
         self.watches.install_name_input(prepared.watches_name);
@@ -2497,6 +2634,7 @@ impl CalculationPadView {
         }
         self.editor.focus_handle(cx).focus(window, cx);
         let Some(mut session) = self.session.take() else { return; };
+        self.source_caret = SourceCaretState::default();
         let mut recovery = self.recovery.document_loan(&session, &command);
         let was_dirty = session.is_dirty();
         self.document_revision = self.document_revision.wrapping_add(1);
@@ -3011,6 +3149,7 @@ impl CalculationPadView {
             });
             self.completion_receipt = None;
             self.editor.focus_handle(cx).focus(window, cx);
+            self.publish_source_caret(cx);
             cx.notify();
             return true;
         }
@@ -3484,6 +3623,7 @@ impl CalculationPadView {
         match action {
             ConfigMenuAction::RememberSource(desired) => self.save_recovery_preference(receipt, desired, window, cx),
             ConfigMenuAction::Examples => self.open_reference(window, cx),
+            ConfigMenuAction::Dependencies => self.open_dependencies(window, cx),
             ConfigMenuAction::CopyAll => {
                 if let Some(basis) = receipt.basis {
                     self.copy(CopyTarget::CanonicalAll, basis, window, cx);
@@ -4139,9 +4279,13 @@ impl CalculationPadView {
             let examples_selected = selected_in_root.clone();
             menu = menu.submenu("Tools", window, cx, move |menu, _, _| {
                 let selected = examples_selected.clone();
+                let dependencies = examples_selected.clone();
                 menu.item(PopupMenuItem::new("Examples & reference")
                     .disabled(!enabled)
                     .on_click(move |_, _, _| selected.set(Some(ConfigMenuAction::Examples))))
+                    .item(PopupMenuItem::new("Dependencies…")
+                        .disabled(!enabled)
+                        .on_click(move |_, _, _| dependencies.set(Some(ConfigMenuAction::Dependencies))))
             });
             let copy_selected = selected_in_root.clone();
             let host_selected = selected_in_root.clone();
@@ -4860,9 +5004,11 @@ impl CalculationPadView {
             self.project_source_folds(cx);
         }
         self.editor.update(cx, |editor, cx| editor.set_selected_range(range, cx));
+        self.publish_source_caret(cx);
     }
 
     fn set_editor_from_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.source_caret = SourceCaretState::default();
         self.rename.clear_menu();
         self.auto_close_delimiter_gate.set(false);
         self.reset_find_if_document_changed(window, cx);
@@ -6202,6 +6348,9 @@ impl Render for CalculationPadView {
             && !self.format.auto_close_delimiters.conflicted;
         let source_has_focus = watch_pad_focus.is_focused(window);
         let source_is_composing = self.editor.read(cx).has_active_composition();
+        if source_is_composing {
+            self.source_caret = SourceCaretState::default();
+        }
         let source_is_current = canonical_source.as_deref().is_some_and(|source| {
             self.editor.read(cx).value().as_str() == source
                 && self.auto_close_source_guard.borrow().as_str() == source
@@ -6329,7 +6478,21 @@ impl Render for CalculationPadView {
             .min_w_0()
             .gap_1()
             .child(Label::new("Source").text_size(px(17.0)))
-            .child(div().relative().w_full().child(
+            .child(div().relative().w_full()
+                .capture_any_mouse_down(cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                    let inside = view.editor.read(cx).input_bounds().contains(&event.position);
+                    view.source_caret.dragging = event.button == MouseButton::Left
+                        && inside && view.current(window, cx);
+                }))
+                .capture_any_mouse_up(cx.listener(|view, event: &MouseUpEvent, window, cx| {
+                    if event.button == MouseButton::Left {
+                        view.finish_source_drag(window, cx);
+                    }
+                }))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|view, _, window, cx| {
+                    view.finish_source_drag(window, cx);
+                }))
+                .child(
                 Textarea::new(&self.editor)
                     .small()
                     .h(px(panes.source_height))
@@ -6684,6 +6847,59 @@ mod tests {
             result_menu_keyboard_anchor(row, viewport, point(px(0.), px(-620.))),
             Some(point(px(40.), px(400.))),
         );
+    }
+
+    #[test]
+    fn pad_source_caret_only_accepts_dispatched_editor_navigation() {
+        use super::source_caret_action;
+        use gpui_kit::base::{actions, input};
+        // An unbound Ctrl+Alt+Left still reaches the keystroke observer.
+        assert!(!source_caret_action("left", None));
+        assert!(!source_caret_action("left", Some(&input::Copy)));
+        assert!(!source_caret_action("up", Some(&input::AddCursorAbove)));
+        assert!(!source_caret_action("a", Some(&input::MoveLeft)));
+        assert!(source_caret_action("a", Some(&input::SelectAll)));
+        assert!(source_caret_action("left", Some(&input::MoveToPreviousWord)));
+        assert!(source_caret_action("right", Some(&actions::SelectRight)));
+        assert!(source_caret_action("pageup", Some(&input::MovePageUp)));
+        assert!(source_caret_action("pagedown", Some(&input::MovePageDown)));
+    }
+
+    #[test]
+    fn pad_source_caret_requires_placement_even_at_zero_and_rejects_stale_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
+            dir.path().join("settings.json"),
+        ).unwrap();
+        let mut session = super::CalculationPadSession::new(&root);
+        session.replace_source("雪\r\nnext").unwrap();
+        let zero = super::SourceCaret {
+            basis: session.evaluation_basis().unwrap(),
+            selection: 0..0,
+            reversed: false,
+            host_epoch: 1,
+            mount: 1,
+            transition: 0,
+            document_revision: 1,
+        };
+        let mut state = super::SourceCaretState::default();
+        assert!(state.confirmed(Some(zero.clone())).is_none());
+        state.placed = Some(zero.clone());
+        assert_eq!(state.confirmed(Some(zero.clone())), Some(zero.clone()));
+        assert!(state.confirmed(None).is_none());
+        for stale in [
+            super::SourceCaret { selection: 0..3, ..zero.clone() },
+            super::SourceCaret { mount: 2, ..zero.clone() },
+            super::SourceCaret { transition: 1, ..zero.clone() },
+            super::SourceCaret { document_revision: 2, ..zero.clone() },
+        ] {
+            assert!(state.confirmed(Some(stale)).is_none());
+        }
+        session.replace_source("new").unwrap();
+        assert!(state.confirmed(Some(super::SourceCaret {
+            basis: session.evaluation_basis().unwrap(),
+            ..zero
+        })).is_none());
     }
 
     #[test]

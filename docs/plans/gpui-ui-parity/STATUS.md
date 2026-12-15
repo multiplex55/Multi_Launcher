@@ -3,6 +3,7 @@
 ## Current checkpoint
 
 - Branch: `feat/gpui-ui-parity`
+- Paired Reference and Recovery evidence checkpoint `bfccde06a3cfb18faec09ebcf92770f1abec5fa8` was verified on GitLab. The GitHub read-only check required credentials, and GitHub was absent from `origin`'s reported push destinations.
 - Launcher key ownership `75514d761ecd3fce40cde2fb392e8b436965c0a4` and Notes Settings `b8a269b7a3e16b2aba965c656f36201154e9801f` were pushed and verified on GitLab. They follow Note Save Conflict `f670b109` and the Note Editor shortcut `fc1512de`.
 - Latest source checkpoint `9da1f8fac9f079bc6bcdf80964644fb2e49ba520` (Reference accessibility), Clipboard Modify factory reset `d11fece1` and Calculation Pad Reference `301fb39a` were pushed and verified on GitLab.
 - At the latest evidence and Notes checkpoints, `origin` reported only its GitLab push URL. A separate read-only check of the GitHub alias required credentials. GitHub last confirmed `71a088b657b0ae7df821f1d94a3f688221bd9992`. Preserve the current remote configuration.
@@ -10,7 +11,7 @@
 
 ## Active work
 
-G15/P0.11 [Calculation Pad Examples & Reference](gui/calculation-pad-reference.md) recovered from the first-paint fault. The corrected artifact opened on Windows and passed exact insertion, independent Pop Out and Dock, and one Undo. Matched stock replay exposed a missing real-caret eligibility check and remaining geometry, collapse and density differences. The active source package adds Dependency Explorer and shares the checked Pad caret receipt across both companions.
+G15/P0.11 [Calculation Pad Examples & Reference](gui/calculation-pad-reference.md) recovered from the first-paint fault. The corrected artifact opened on Windows and passed exact insertion, independent Pop Out and Dock, and one Undo. The latest source package adds [Dependency Explorer](gui/calculation-pad-dependencies.md) and shares the checked Pad caret receipt across both companions. Paired Windows replay for these changes and the Reference geometry, collapse and density work remain open.
 
 G13/P0.07 Clipboard Modify Settings now has a confirmed factory reset and exact timestamped backup. Six shared store tests and the grouped launcher checks passed. Native Settings interaction remains open.
 
@@ -20,7 +21,7 @@ G06/P0.14 now has [paired Bookmarks Restore and Reset outcomes](evidence/visual/
 
 ## Immediate next actions
 
-1. Verify the in-flight Dependency Explorer and shared real-caret receipt in targeted Windows tests. Then address the Reference side-by-side placement and collapse control against the matched captures.
+1. Address the Reference side-by-side placement and collapse control against the matched captures. Replay the checked caret and Dependency Explorer navigation on Windows.
 2. When native control is available, batch Reference and Clipboard Settings replay with Notes conflict and settings, source menus, existing image menu and Quick Notes focus and dismissal.
 3. Continue with the next independently actionable P0 GUI family based on source and [the parity matrix](PARITY_MATRIX.md).
 
@@ -37,4 +38,4 @@ At startup, follow [the mandatory resumption sequence](../../CODEX_KICKSTART_GPU
 
 For Note Conflict native replay, set `ML_NOTES_DIR` in the launched child's environment to its synthetic profile's `notes` directory. The ordinary default resolves beside the executable. Test with the case-variant `alpha.MD` fixture and confirm that lowercase `alpha.md` resolves to the same path before launching.
 
-Dependency Explorer work was restored after the isolated Reference build. Its source and the caret follow-up remain uncommitted pending focused verification.
+The scoped shared and stock Dependency Explorer run `fa367fa3-b935-420f-8534-86bfcfc7e4a8` and GPUI launcher run `50f757d0-ef8f-4445-83dd-107c94693128` each passed all nine selected tests. Independent review confirmed that source caret keys need a dispatched editor action and a current, focused Pad. Matched native replay remains open.

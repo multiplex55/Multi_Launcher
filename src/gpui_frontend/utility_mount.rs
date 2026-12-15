@@ -33,6 +33,7 @@ pub(super) enum UtilityKind {
     NoteImageViewer,
     NotePrint,
     CalculationReference,
+    CalculationDependencies,
     NoteForm,
     MarkdownStudio,
     DiagramStudio,

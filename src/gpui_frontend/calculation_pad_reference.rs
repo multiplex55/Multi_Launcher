@@ -1,4 +1,5 @@
 //! Independent Examples & Reference browser. Only the retained Pad edits its session.
+use super::SourceCaret as Anchor;
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::calculation_pad::{
@@ -84,17 +85,6 @@ impl Browser {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct Anchor {
-    basis: EvaluationBasis,
-    selection: std::ops::Range<usize>,
-    reversed: bool,
-    host_epoch: u64,
-    mount: u64,
-    transition: u64,
-    document_revision: u64,
-}
-
 struct Review {
     anchor: Anchor,
     example: CalculationExample,
@@ -118,57 +108,24 @@ impl Review {
     }
     fn commit(
         self,
-        current: Option<Anchor>,
+        live: Option<Anchor>,
+        caret: &mut SourceCaretState,
         session: &mut CalculationPadSession,
     ) -> Result<bool, String> {
-        if current.as_ref() != Some(&self.anchor) {
+        if caret.confirmed(live).as_ref() != Some(&self.anchor) {
             return Err(CHANGED.into());
         }
-        session
+        let changed = session
             .apply_reference_example(self.anchor.basis, self.prepared)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if changed {
+            *caret = SourceCaretState::default();
+        }
+        Ok(changed)
     }
 }
 
 impl CalculationPadView {
-    fn reference_anchor(&self, cx: &App) -> Option<Anchor> {
-        let session = self.session.as_ref()?;
-        let basis = session.evaluation_basis()?;
-        let editor = self.editor.read(cx);
-        let selection = editor.selected_range();
-        if !self.open
-            || self.transition_pending
-            || self.updating
-            || self.recovery.busy()
-            || self.rename.is_open()
-            || self.document_panel != DocumentPanel::Closed
-            || self.pending_copy
-            || self.split.saving()
-            || self.config_menu.is_some()
-            || self.admission.is_fenced()
-            || !self.mount.is_current()
-            || !navigation_source_is_current(
-                Some(session),
-                basis,
-                &editor.value().to_string(),
-                editor.has_active_composition(),
-            )
-            || self.folds.hides_selection(&selection)
-        {
-            return None;
-        }
-        session.source()?.get(selection.clone())?;
-        Some(Anchor {
-            basis,
-            selection,
-            reversed: editor.is_selection_reversed(),
-            host_epoch: self.host_epoch_guard.load(Ordering::Acquire),
-            mount: self.mount.generation(),
-            transition: self.transition,
-            document_revision: self.document_revision,
-        })
-    }
-
     fn apply_reference(
         &mut self,
         review: Review,
@@ -181,8 +138,11 @@ impl CalculationPadView {
         {
             return Err(CHANGED.into());
         }
-        let anchor = self.reference_anchor(cx);
-        let changed = review.commit(anchor, self.session.as_mut().ok_or(CHANGED)?)?;
+        let changed = review.commit(
+            self.live_source_caret(cx),
+            &mut self.source_caret,
+            self.session.as_mut().ok_or(CHANGED)?,
+        )?;
         if changed {
             self.revoke_copy();
             self.result_menu = None;
@@ -334,11 +294,9 @@ impl Companion {
     ) -> Self {
         let observer = cx.observe(&pad, |view, pad, cx| {
             let pad = pad.read(cx);
-            if view
-                .review
-                .as_ref()
-                .is_some_and(|review| pad.reference_anchor(cx).as_ref() != Some(&review.anchor))
-            {
+            if view.review.as_ref().is_some_and(|review| {
+                pad.confirmed_source_caret(cx).as_ref() != Some(&review.anchor)
+            }) {
                 view.review = None;
                 view.feedback = Some(CHANGED.into());
                 view.revision = view.revision.wrapping_add(1);
@@ -465,7 +423,7 @@ impl Companion {
             epoch: self.epoch,
             revision: self.revision,
             parent: pad.host_authority_receipt()?,
-            anchor: pad.reference_anchor(cx),
+            anchor: pad.confirmed_source_caret(cx),
         })
     }
     fn parent_current(&self, authority: &HostAuthorityReceipt, cx: &App) -> bool {
@@ -905,7 +863,7 @@ impl Companion {
         let pad = self.parent.upgrade().ok_or(CHANGED)?;
         let state = pad.read(cx);
         let host = state.host;
-        let current = state.reference_anchor(cx).ok_or(CHANGED)?;
+        let current = state.confirmed_source_caret(cx).ok_or(CHANGED)?;
         if ticket.anchor.as_ref() != Some(&current) {
             return Err(CHANGED.into());
         }
@@ -1710,7 +1668,7 @@ impl RootWindow {
 mod tests {
     use super::{
         Anchor, Browser, CalculationPadSession, CalculationPolicy, DocumentOptions, EXAMPLE_GROUPS,
-        Filter, ReferenceId, Review, catalog, example_label_ids,
+        Filter, ReferenceId, Review, SourceCaretState, catalog, example_label_ids,
     };
     use multi_launcher::platform::app_data::AppDataRoot;
 
@@ -1785,21 +1743,39 @@ mod tests {
         assert!(Review::prepare(source, stale.clone(), sample).is_err());
         let prepare = || Review::prepare(source, anchor.clone(), sample).unwrap();
         assert!(prepare().needs_review());
-        assert!(prepare().commit(Some(stale), &mut session).is_err());
+        let mut caret = SourceCaretState::default();
+        assert!(
+            prepare()
+                .commit(Some(anchor.clone()), &mut caret, &mut session)
+                .is_err()
+        );
+        caret.placed = Some(anchor.clone());
+        assert!(
+            prepare()
+                .commit(Some(stale), &mut caret, &mut session)
+                .is_err()
+        );
         let mut moved = anchor.clone();
         moved.host_epoch += 1;
-        assert!(prepare().commit(Some(moved), &mut session).is_err());
+        assert!(
+            prepare()
+                .commit(Some(moved), &mut caret, &mut session)
+                .is_err()
+        );
         assert_eq!(session.source(), Some(source));
         assert!(
             prepare()
-                .commit(Some(anchor.clone()), &mut session)
+                .commit(Some(anchor.clone()), &mut caret, &mut session)
                 .unwrap()
         );
+        assert!(caret.confirmed(Some(anchor.clone())).is_none());
         assert!(session.source().unwrap().starts_with("α = 1\r\n"));
         assert!(session.source().unwrap().ends_with("β = 2\r\nr2"));
+        // A replayed local receipt still cannot bypass the session basis check.
+        caret.placed = Some(anchor.clone());
         assert!(
             prepare()
-                .commit(Some(anchor.clone()), &mut session)
+                .commit(Some(anchor.clone()), &mut caret, &mut session)
                 .is_err()
         );
         session.advance_automatic();

@@ -3601,6 +3601,10 @@ Stable build `d11fece1` SHA-256 `61EEB5A8C035973A4EA6F21EED158EB7C7622062A59D944
 
 Locked stable `9da1f8fa` built in 51.57s at SHA-256 `4A43C05B7A7CC0632B417B0C926C3B769E039293EAF6CA75191B3E36E61DED2B`. The matched Windows replay opened both Reference browsers, searched `pop`, and inserted the exact example. GPUI also completed independent Pop Out, Dock and one-step Undo. The replay did not reproduce the first-paint fault. The stock requirement to place the caret before Insert and after each accepted insertion, child placement, collapse and density remain distinct criteria. [Paired captures](evidence/visual/calculation-pad/README.md#examples--reference-recheck)
 
+### Dependency Explorer and checked Pad caret
+
+Locked Windows fast-dev Nextest runs `fa367fa3-b935-420f-8534-86bfcfc7e4a8` and `50f757d0-ef8f-4445-83dd-107c94693128` each passed nine selected tests. The library run covered stock navigation, native-host API routing, pending selection and canonical snapshot identity. The GPUI launcher run covered cached UTF-8 source rows, stale navigation, manual evaluation without forced recalculation, dispatched caret actions, Reference insertion and stale host receipts. Independent review confirmed the dispatched-action gate and dialog check ordering. Paired native replay remains open. [Dependency Explorer criteria](gui/calculation-pad-dependencies.md)
+
 ## P0.14 paired Bookmarks Restore and stock Reset
 
 On stable `9da1f8fa`, both frontend modes staged the exact disposable Restore of `owned-stage-restore` without changing live Bookmarks. Next launch consumed each descriptor, preserved the same original bytes, installed exact snapshot bytes and kept Actions unchanged. Stock Reset on the same binary matched the earlier GPUI Reset behavior on the same Recovery source, including the empty store and byte-exact preservation. [Native captures and hashes](evidence/visual/data-health/README.md#paired-bookmarks-restore-and-stock-reset)
