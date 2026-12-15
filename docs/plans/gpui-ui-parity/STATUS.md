@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- Product checkpoint 59d3a3a5df126dae4a00294785163efec619b5f6 is on feat/gpui-ui-parity-gitlab, tracking origin/feat/gpui-ui-parity. GitLab verified the checkpoint on feat/gpui-ui-parity-gitlab. GitHub has no configured push destination or alias. Preserve the remote configuration.
+- Product checkpoint b264643aa3074d8d90c679c32ead38fea1d30318 is on feat/gpui-ui-parity-gitlab, tracking origin/feat/gpui-ui-parity. GitLab verified the checkpoint on feat/gpui-ui-parity-gitlab. GitHub has no configured push destination or alias. Preserve the remote configuration.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -16,7 +16,9 @@ P0.17 was committed as 59d3a3a5df126dae4a00294785163efec619b5f6 and verified on 
 
 P0.18 Mouse Gesture Settings now has an interactive Trail color swatch. [Focused Nextest and paired Windows replay](VALIDATION_LOG.md#p018-mouse-gesture-trail-color-swatch) verified 9/9 tests and matching translucent output after correcting hue retention. Both frontends saved `[124, 13, 13, 126]`. The [paired captures](evidence/visual/mouse-gesture-settings/README.md#p018-trail-color-popup) show differences in popup placement and indicator sizes.
 
-Next, continue P0.18 with editable channels, gamma/linear format selection and copy using an isolated clipboard. Confirm stock Additive behavior separately. P0.19 ordinary Jump is already Stage 3. Physical gesture release, hidden-launcher execution and the remaining G00–G26 acceptance gates stay open.
+P0.18 [editable Trail color channels](VALIDATION_LOG.md#p018-trail-color-numeric-channels) passed 11/11 focused tests after fixing Escape from a focused channel. Both frontends saved and reloaded `[251, 72, 0, 255]` after Linear alpha and U8 blue edits. GPUI retained the format through Pop Out. The format is editor-local in GPUI and style-wide in stock.
+
+Next, continue P0.18 with stock Additive behavior and verify Copy using an isolated clipboard. The embedded settings swatch, exact scrub deltas, compact layout, IME, visual parity, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
 
 Continue eligible work in user-priority order. Physical Explorer drop ingress, physical keypad and Num Lock, hardware F2, mixed-DPI behavior and other foreground scenarios require suitable Windows hardware or interaction. Clipboard Modify native replay needs an isolated clipboard. Safe root pinning needs a window-ordering design that preserves independent native tools. Keep affected acceptance criteria open while advancing independent work.
 

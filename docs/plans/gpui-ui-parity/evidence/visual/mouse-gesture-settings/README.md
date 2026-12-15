@@ -49,4 +49,15 @@ The December 15 Windows pair used the stable launcher at SHA-256 `3618C51256D28E
 | Translucent selection displaying `[123, 12, 12, 126]` | [Selection](egui/p018-trail-translucent.jpg) | [Selection](gpui/p018-trail-translucent.jpg) |
 | Reopened in the native settings host | [Pop Out](egui/p018-trail-native.jpg) | [Pop Out](gpui/p018-trail-native.jpg) |
 
-Both frontends persisted `[124, 13, 13, 126]`. GPUI shows the stored bytes as `#7C0D0D7E` beside the swatch. Popup vertical placement and indicator sizes differ. Editable channels, gamma/linear selection, clipboard copy and Additive remain open.
+Both frontends persisted `[124, 13, 13, 126]`. GPUI shows the stored bytes as `#7C0D0D7E` beside the swatch. Popup vertical placement and indicator sizes differ.
+
+## P018 Trail color numeric channels
+
+The December 15 Windows pair used the stable launcher at SHA-256 `EC974293E80F6C0966DC17BD7359CC9188F777CA30A680A20BD95C0528C9AAD6` with matching disposable settings and dark 1516 × 937 clients. The [validation receipt](../../../VALIDATION_LOG.md#p018-trail-color-numeric-channels) records the focused Escape correction, exact edits and native scrub.
+
+| State | Stock egui | GPUI |
+| --- | --- | --- |
+| Linear (F) channels for the translucent seed | [Linear](egui/p018-trail-channels-linear.jpg) | [Linear](gpui/p018-trail-channels-linear.jpg) |
+| Gamma byte (U8) channels | [U8](egui/p018-trail-channels-u8.jpg) | [U8](gpui/p018-trail-channels-u8.jpg) |
+
+Both frontends saved and reloaded `[251, 72, 0, 255]` after setting Linear alpha to 1 and U8 blue to 0. GPUI retains the format within this editor. Stock shares the format across styles. Copy, Additive, exact scrub deltas, compact layout, IME and full visual acceptance remain open.

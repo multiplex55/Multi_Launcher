@@ -1,9 +1,6 @@
 //! Gesture-specific authority and stock Color32 round trip for the shared popup.
 use super::*;
-use eframe::egui::{
-    Color32,
-    ecolor::{Hsva, HsvaGamma},
-};
+use eframe::egui::{Color32, ecolor::Hsva};
 
 // Stock reconstructs a Color32 from stored, premultiplied channels as if
 // they were straight on each frame. Hue and saturation survive only when
@@ -21,9 +18,7 @@ impl TrailColors {
             .map_or_else(|| Hsva::from(key), |(_, hsv)| *hsv)
     }
 
-    pub(super) fn picked(&mut self, hsv: HsvaGamma, alpha: u8) -> [u8; 4] {
-        let mut hsva = Hsva::from(hsv);
-        hsva.a = f32::from(alpha) / 255.;
+    pub(super) fn picked(&mut self, hsva: Hsva) -> [u8; 4] {
         let key = Color32::from(hsva);
         self.0.retain(|(color, _)| *color != key);
         self.0.push_front((key, hsva));
@@ -48,9 +43,27 @@ impl GestureSettingsEditor {
     }
 
     pub(super) fn remount_trail_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trail_channels = None;
         let mut picker = TrailPicker::new(window, cx);
         picker.hsv = self.trail_picker.hsv;
         self.trail_picker = picker;
+    }
+    pub(super) fn apply_trail_value(
+        &mut self,
+        hsva: Hsva,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = self.trail_colors.picked(hsva);
+        self.sync_trail_picker(next);
+        if self.fields.trail_color(cx) != Some(next) {
+            self.fields.set_trail_color(next, window, cx);
+            self.edit(Edit::TrailColor(next), window, cx);
+        }
+        if let Some(row) = &self.trail_channels {
+            row.refresh(self.trail_colors.project(next), window, cx);
+        }
+        cx.notify();
     }
 }
 
@@ -122,12 +135,22 @@ impl ColorPopupHost for GestureSettingsEditor {
             }
     }
 
-    fn apply_pick(&mut self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.trail_colors.picked(self.trail_picker.hsv, color[3]);
-        self.sync_trail_picker(next);
-        if self.fields.trail_color(cx) != Some(next) {
-            self.fields.set_trail_color(next, window, cx);
-            self.edit(Edit::TrailColor(next), window, cx);
-        }
+    fn popup_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_channels(self.trail_space, window, cx);
+    }
+
+    fn close_color_popup(&mut self, cx: &mut Context<Self>) {
+        self.trail_channels = None;
+        self.trail_picker.close(cx);
+    }
+
+    fn channel_row(&self, side: Pixels, _: [u8; 4], cx: &mut Context<Self>) -> AnyElement {
+        self.trail_channels
+            .as_ref()
+            .map_or_else(|| div().into_any_element(), |row| row.render(side, cx))
+    }
+
+    fn apply_pick(&mut self, _: [u8; 4], window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_trail_value(self.trail_picker.hsv.into(), window, cx);
     }
 }

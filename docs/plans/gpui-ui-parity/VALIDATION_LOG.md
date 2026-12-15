@@ -3938,3 +3938,22 @@ Stock verified Escape, Save/Reload, Pop Out, reopening the popup, Escape and Doc
 Both saves retained `mouse_gestures` and `emoji` in `enabled_plugins` with gesture activation still disabled. The GPUI gesture object retained only `enabled` and `trail_color`. Stock also serialized default gesture fields.
 
 The [six paired captures](evidence/visual/mouse-gesture-settings/README.md#p018-trail-color-popup) show remaining vertical placement and indicator-size differences. Editable channels, gamma/linear selection, clipboard copy with isolation, Additive behavior, physical gesture release, hidden-launcher execution and full acceptance remain open.
+
+## P018 Trail color numeric channels
+
+The first Nextest run `a0796271-6772-4b10-a6e4-1436779cd113` passed 11/11. Windows replay then showed Escape left the popup open with a channel focused by pointer or Tab. GPUI dispatches the Input Escape action before raw key callbacks. The reviewed correction captures that action at the current field, preserves IME composition handling and returns focus to the swatch.
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(gpui_frontend::gesture_settings::) | test(gpui_frontend::settings_color_picker::)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Final Nextest run `1dffc49e-383c-4793-8e80-50b140e472e8` passed 11/11 with 1562 skipped. Compilation took 25.55s and tests took 0.780s. The stable build took 50.55s. Both processes used `D:\Dev\rust\multi_launcher\target\fast-dev\multi_launcher.exe` at SHA-256 `EC974293E80F6C0966DC17BD7359CC9188F777CA30A680A20BD95C0528C9AAD6`.
+
+The final disposable pair under `target/mux-trail-channels-final-20261215-082558` used matching settings SHA-256 `8FB6A6C87B449536416150092F802832D4F7847B918D98A26440DEEBDC18053C`, gesture activation disabled and both Paste Sequences shortcuts null. Both dark clients measured 1516 × 937. Display scale was not recorded independently.
+
+Both frontends displayed Linear (F) RGBA `0.965 / 0.064 / 0.009 / 0.502` for the translucent seed. Selecting alpha and typing `1`, switching to U8, then selecting blue and typing `0` produced the same live draft. The first Escape from a focused channel closed only the popup and preserved the draft. Save and Reload yielded durable `[251, 72, 0, 255]` in both profiles, with GPUI hex `#FB4800FF`. See the [paired channel captures](evidence/visual/mouse-gesture-settings/README.md#p018-trail-color-numeric-channels).
+
+GPUI Enter settled alpha at `1.000` with the popup still open. Tab moved from blue to alpha and Escape dismissed the popup without changing Search. Switching only the format to F after Save left Save disabled. Pop Out retained F. A 20 px native blue scrub produced `0.060` and unsaved `#FB4845FF`. Reload restored `#FB4800FF` before Dock. Both owned processes exited 0.
+
+In a separate stock preflight after an earlier transparent edit, Additive persisted `[251, 72, 0, 0]`. The next render showed Normal and `[251, 72, 24, 0]`. Recheck this sequence with controlled color history before accepting Additive. Stock format selection is style-wide while GPUI retains it within the current gesture editor. Copy with an isolated clipboard, the embedded settings surface, exact scrub deltas, compact layout, IME, visual parity, physical gesture release and hidden-launcher execution remain open.

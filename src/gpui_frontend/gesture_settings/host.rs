@@ -300,7 +300,7 @@ impl GestureSettingsEditor {
             prepared: None,
             accepted_revision: None,
         });
-        self.trail_picker.close(cx);
+        self.close_color_popup(cx);
         self.rehosting = true;
         self.error = None;
         let root = self.root.clone();

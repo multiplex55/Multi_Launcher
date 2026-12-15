@@ -173,11 +173,11 @@ impl GestureSettingsEditor {
         {
             return;
         }
+        self.close_color_popup(cx);
         let Some(session) = &self.session else { return };
         self.picker_epoch = self.picker_epoch.wrapping_add(1);
         let epoch = self.picker_epoch;
         let mount = self.mount.clone();
-        self.trail_picker.close(cx);
         self.picker = Some(Picker {
             epoch,
             mount: mount.clone(),

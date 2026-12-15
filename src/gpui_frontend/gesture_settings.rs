@@ -15,6 +15,7 @@ pub(super) mod host;
 mod picker;
 mod session;
 mod trail_color;
+mod trail_channels;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::MouseGestureSettings;
@@ -122,6 +123,8 @@ pub(super) struct GestureSettingsEditor {
     error: Option<String>,
     trail_picker: TrailPicker,
     trail_colors: trail_color::TrailColors,
+    trail_channels: Option<trail_channels::Channels>,
+    trail_space: eframe::egui::style::NumericColorSpace,
     picker: Option<picker::Picker>,
     picker_epoch: u64,
 }
@@ -168,6 +171,8 @@ impl GestureSettingsEditor {
             error: None,
             trail_picker: TrailPicker::new(window, cx),
             trail_colors: trail_color::TrailColors::default(),
+            trail_channels: None,
+            trail_space: eframe::egui::style::NumericColorSpace::GammaByte,
             picker: None,
             picker_epoch: 0,
         }
@@ -201,7 +206,7 @@ impl GestureSettingsEditor {
 
     pub(super) fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         if value {
-            self.trail_picker.close(cx);
+            self.close_color_popup(cx);
         }
         self.rehosting = value;
         if !value {
@@ -244,7 +249,7 @@ impl GestureSettingsEditor {
 
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
         self.retire_picker(cx);
-        self.trail_picker.close(cx);
+        self.close_color_popup(cx);
         self.open = false;
         self.mount_owner.retire();
         self.transition = None;
@@ -441,7 +446,7 @@ impl GestureSettingsEditor {
         let popout = self.popout;
         let owner = self.owner.clone();
         if matches!(work, Work::Reload) {
-            self.trail_picker.close(cx);
+            self.close_color_popup(cx);
         }
         self.applying_live = matches!(work, Work::Live(..));
         self.busy = true;
@@ -633,10 +638,11 @@ impl Render for GestureSettingsEditor {
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.modifiers == Modifiers::default()
                     && event.keystroke.key == "escape"
-                    && view.trail_picker.focused_popup(window)
+                    && view.trail_picker.focused_popup(window, cx)
                     && view.color_popup_current(window, cx)
                 {
-                    view.trail_picker.close(cx);
+                    view.trail_picker.focus.focus(window, cx);
+                    view.close_color_popup(cx);
                     cx.stop_propagation();
                 } else if view.popout
                     && event.keystroke.modifiers == Modifiers::default()
@@ -970,7 +976,7 @@ impl FloatingSettings {
                                 && view.current_window(window)
                                 && !window.has_active_dialog(cx)
                             {
-                                view.trail_picker.close(cx);
+                                view.close_color_popup(cx);
                                 view.collapsed = !view.collapsed;
                                 view.collapse_focus.focus(window, cx);
                                 cx.notify();

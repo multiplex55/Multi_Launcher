@@ -1042,6 +1042,8 @@ fn choice<T: Copy + Eq + 'static, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::super::trail_color::{TrailColors, queue_edit};
+    use super::super::trail_channels::{channel_edit, channel_text};
+    use eframe::egui::style::NumericColorSpace::{GammaByte, Linear};
     use super::{Edit, MouseGestureSettings, NumericField, parse_color, parse_range};
     use eframe::egui::ecolor::{Hsva, HsvaGamma};
     use std::collections::VecDeque;
@@ -1055,10 +1057,10 @@ mod tests {
         let seed = [252, 72, 24, 128];
         let mut colors = TrailColors::default();
         assert_eq!(colors.project(seed).to_srgba_unmultiplied(), [251, 72, 24, 128]);
-        let red = HsvaGamma::from(Hsva::from_srgb([255, 0, 0]));
-        assert_eq!(colors.picked(red, 0), [0; 4]);
-        assert_eq!(colors.picked(red, 126), [126, 0, 0, 126]);
-        assert_eq!(colors.picked(red, 255), [255, 0, 0, 255]);
+        let red = Hsva::from_srgb([255, 0, 0]);
+        assert_eq!(colors.picked(Hsva { a: 0., ..red }), [0; 4]);
+        assert_eq!(colors.picked(Hsva { a: 126. / 255., ..red }), [126, 0, 0, 126]);
+        assert_eq!(colors.picked(red), [255, 0, 0, 255]);
         let mut settings = MouseGestureSettings::default();
         Edit::TrailColor(seed).apply(&mut settings);
         assert_eq!(settings.trail_color, seed);
@@ -1070,22 +1072,52 @@ mod tests {
         let seed = colors.project([252, 72, 24, 128]);
         // Stock native replay on 275 px controls: alpha x=1, then x=136,
         // followed by a saturation/value click at (272, 5).
-        let faint = colors.picked(seed.into(), 1);
+        let faint = colors.picked(Hsva { a: 1. / 275., ..seed });
         assert_eq!(faint, [1, 0, 0, 1]);
-        let black = colors.picked(colors.project(faint).into(), 126);
+        let black = colors.picked(Hsva { a: 136. / 275., ..colors.project(faint) });
         assert_eq!(black, [0, 0, 0, 126]);
         let mut plane = HsvaGamma::from(colors.project(black));
         plane.s = 272. / 275.;
         plane.v = 1. - 5. / 275.;
-        let picked = colors.picked(plane, 126);
+        let picked = colors.picked(plane.into());
         assert_eq!(picked, [124, 13, 13, 126]);
         assert_eq!(colors.project(picked).to_srgba_unmultiplied(), [123, 12, 12, 126]);
 
         let mut gray = HsvaGamma::from(colors.project([128, 128, 128, 255]));
         gray.h = 2. / 3.;
-        let unchanged = colors.picked(gray, 255);
+        let unchanged = colors.picked(gray.into());
         assert_eq!(unchanged, [128, 128, 128, 255]);
         assert_eq!(colors.project(unchanged).h, gray.h);
+    }
+
+    #[test]
+    fn trail_channels_clamp_ignore_noops_and_preserve_linear_alpha() {
+        let mut colors = TrailColors::default();
+        let seed = colors.project([252, 72, 24, 128]);
+        assert_eq!(channel_text(GammaByte, seed), ["251", "72", "24", "128"]);
+        assert_eq!(channel_text(Linear, seed), ["0.965", "0.064", "0.009", "0.502"]);
+        for bad in ["", "-", "NaN", "inf", "1.2.3"] {
+            assert!(channel_edit(Linear, seed, 0, bad).is_none());
+        }
+        assert!(channel_edit(GammaByte, seed, 0, "251").is_none());
+        assert!(channel_edit(Linear, seed, 3, "0.502").is_none());
+        assert_eq!(channel_edit(GammaByte, seed, 3, "999").unwrap().a, 1.);
+        assert_eq!(channel_edit(Linear, seed, 3, "-1").unwrap().a, 0.);
+        let linear = channel_edit(Linear, seed, 3, "0.333").unwrap();
+        assert_eq!(linear.a, 0.333);
+        assert_ne!(linear.a, 85. / 255.);
+        assert_eq!(colors.picked(linear), eframe::egui::Color32::from(linear).to_array());
+    }
+
+    #[test]
+    fn trail_linear_alpha_then_byte_blue_matches_stock_single_key_edits() {
+        let mut colors = TrailColors::default();
+        let seed = colors.project([252, 72, 24, 128]);
+        let opaque = colors.picked(channel_edit(Linear, seed, 3, "1").unwrap());
+        let projected = colors.project(opaque);
+        assert_eq!(channel_text(GammaByte, projected), ["251", "72", "24", "255"]);
+        let no_blue = channel_edit(GammaByte, projected, 2, "0").unwrap();
+        assert_eq!(colors.picked(no_blue), [251, 72, 0, 255]);
     }
 
     #[test]

@@ -23,15 +23,15 @@ impl Picker {
     ) -> Self {
         let focus = cx.focus_handle();
         let owner = focus.clone();
-        let blur = cx.on_blur(&focus, window, move |view, _, cx| {
+        let blur = cx.on_focus_out(&focus, window, move |view, _, _, cx| {
             if view.color_picker().focus == owner {
-                view.color_picker_mut().close(cx);
+                view.close_color_popup(cx);
             }
         });
         let owner = focus.clone();
         let activation = cx.observe_window_activation(window, move |view, window, cx| {
             if !window.is_window_active() && view.color_picker().focus == owner {
-                view.color_picker_mut().close(cx);
+                view.close_color_popup(cx);
             }
         });
         Self {
@@ -55,10 +55,10 @@ impl Picker {
         }
     }
 
-    pub(in crate::gpui_frontend) fn focused_popup(&self, window: &Window) -> bool {
+    pub(in crate::gpui_frontend) fn focused_popup(&self, window: &Window, cx: &App) -> bool {
         self.open
             && self.host == window.window_handle().window_id()
-            && self.focus.is_focused(window)
+            && self.focus.contains_focused(window, cx)
     }
 
     pub(in crate::gpui_frontend) fn sync(&mut self, color: [u8; 4]) {
@@ -95,6 +95,7 @@ fn edit(hsv: &mut HsvaGamma, mut color: [u8; 4], control: Control, x: f32, y: f3
         Control::Hue => hsv.h = x,
         Control::Alpha => {
             // Preserve unmultiplied bytes, including when alpha passes through zero.
+            hsv.a = x;
             color[3] = (255.0 * x).round() as u8;
             return color;
         }
@@ -176,6 +177,25 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
     fn color_popup_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool;
     fn apply_pick(&mut self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>);
 
+    fn popup_opened(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn close_color_popup(&mut self, cx: &mut Context<Self>) {
+        self.color_picker_mut().close(cx);
+    }
+
+    fn channel_row(
+        &self,
+        side: Pixels,
+        [r, g, b, a]: [u8; 4],
+        _: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .w(side)
+            .text_sm()
+            .child(format!("U8    R {r}    G {g}    B {b}    A {a}"))
+            .into_any_element()
+    }
+
     fn pick(
         &mut self,
         control: Control,
@@ -184,10 +204,7 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.color_picker().open
-            || !self.color_picker().focus.is_focused(window)
-            || !self.color_popup_current(window, cx)
-        {
+        if !self.color_picker().focused_popup(window, cx) || !self.color_popup_current(window, cx) {
             return;
         }
         let Some(color) = self.picker_color(cx) else {
@@ -253,9 +270,13 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
                     }
                     let picker = view.color_picker_mut();
                     picker.focus.focus(window, cx);
-                    picker.open = !picker.open;
-                    picker.generation = picker.generation.wrapping_add(1);
-                    picker.drag = None;
+                    if picker.open {
+                        view.close_color_popup(cx);
+                    } else {
+                        picker.open = true;
+                        picker.generation = picker.generation.wrapping_add(1);
+                        view.popup_opened(window, cx);
+                    }
                     cx.notify();
                     window.prevent_default();
                     cx.stop_propagation();
@@ -265,7 +286,6 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
             let side = (window.viewport_size().width - px(30.))
                 .min(window.viewport_size().height - px(183.))
                 .clamp(px(95.), px(275.));
-            let [r, g, b, a] = color;
             let owner = self.color_picker().focus.clone();
             let preview_owner = owner.clone();
             let view = cx.weak_entity();
@@ -281,24 +301,28 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().background)
-                .on_mouse_down_out(cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                    if view.color_picker().focus == owner
-                        && view.color_picker().generation == generation
-                        && !trigger.get().contains(&event.position)
-                    {
-                        view.color_picker_mut().close(cx);
-                    }
-                }))
+                .on_mouse_down_out(
+                    cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                        if view.color_picker().focus == owner
+                            && view.color_picker().generation == generation
+                            && !trigger.get().contains(&event.position)
+                        {
+                            if owner.contains_focused(window, cx)
+                                && !owner.is_focused(window)
+                                && view.color_popup_current(window, cx)
+                            {
+                                owner.focus(window, cx);
+                            }
+                            view.close_color_popup(cx);
+                        }
+                    }),
+                )
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
                 })
-                .child(
-                    div()
-                        .w(side)
-                        .text_sm()
-                        .child(format!("U8    R {r}    G {g}    B {b}    A {a}")),
-                )
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(self.channel_row(side, color, cx))
                 .child(
                     canvas(
                         |_, _, _| (),
@@ -372,7 +396,7 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
                     if view.color_picker().open
                         && view.color_picker().focus == owner
                         && view.color_picker().generation == generation
-                        && view.color_picker().focus.is_focused(window)
+                        && view.color_picker().focus.contains_focused(window, cx)
                         && view.color_popup_current(window, cx)
                     {
                         view.color_picker().focus.focus(window, cx);
