@@ -11872,6 +11872,10 @@ impl RootWindow {
         if self.settings_restart_dialog_active(window.window_handle().window_id()) {
             return false;
         }
+        if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).popup_composing(window, cx)) {
+            // Let the focused popup input handle composition cancellation.
+            return false;
+        }
         let Some(mount) = self.settings_editor.mount_identity() else { return false; };
         if self.settings_editor.is_current(mount)
             && self.settings_color_picker.clone().is_some_and(|view| {

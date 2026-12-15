@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The preceding Settings Search checkpoint `fc8a03957c72e3387dde587ab2aa7395b73b6aaa` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- The preceding Mouse Gestures Plugin Settings checkpoint `51021151b` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -14,9 +14,11 @@ P0.17 Timer and Alarm sound preview has focused implementation and paired Window
 
 P0.17 was committed as 59d3a3a5df126dae4a00294785163efec619b5f6 and verified on GitLab. The [P0.14 receipt](VALIDATION_LOG.md#p014-launcher-branding-and-text-case-membership) covers independent Launcher branding and Text Case membership.
 
+P0.14/G18 [Color Picker popup channels](VALIDATION_LOG.md#p014-color-picker-popup-channels) passed 20/20 focused tests. Both frontends saved `[255, 72, 0, 255]` and carried Linear format into attached and native Trail popups. GPUI also verified Discard. Screen Copy, Additive blending and stock translucent behavior remain open.
+
 P0.18 Mouse Gesture Settings now has an interactive Trail color swatch. [Focused Nextest and paired Windows replay](VALIDATION_LOG.md#p018-mouse-gesture-trail-color-swatch) verified 9/9 tests and matching translucent output after correcting hue retention. Both frontends saved `[124, 13, 13, 126]`. The [paired captures](evidence/visual/mouse-gesture-settings/README.md#p018-trail-color-popup) show differences in popup placement and indicator sizes.
 
-P0.18 [editable Trail color channels](VALIDATION_LOG.md#p018-trail-color-numeric-channels) passed 11/11 focused tests after fixing Escape from a focused channel. Both frontends saved and reloaded `[251, 72, 0, 255]` after Linear alpha and U8 blue edits. GPUI retained the format through Pop Out. The format is editor-local in GPUI and style-wide in stock.
+P0.18 [editable Trail color channels](VALIDATION_LOG.md#p018-trail-color-numeric-channels) passed 11/11 focused tests after fixing Escape from a focused channel. Both frontends saved and reloaded `[251, 72, 0, 255]` after Linear alpha and U8 blue edits. GPUI retained the format through Pop Out. The subsequent Color Picker work shares that format across both popups for the session.
 
 P0.18 [Additive blending](VALIDATION_LOG.md#p018-trail-color-additive-blending) passed 13/13 focused tests. Both frontends saved `[251, 72, 0, 0]` after selecting Additive on the opaque seed. Both retained Additive on black, hid the alpha field and slider, then restored them on Normal.
 
@@ -26,7 +28,7 @@ P0.18/G06 [Mouse Gesture Settings Search](VALIDATION_LOG.md#p018-mouse-gesture-s
 
 P0.18/G21 [Mouse Gestures Plugin Settings](VALIDATION_LOG.md#p018-mouse-gestures-plugin-settings-opener) passed 46/46 focused GPUI tests and 2/2 stock tests. Both Windows frontends opened the attached editor and reused an existing native editor from the Settings button while preserving the unsaved hotkey draft. Stock nests the section under Plugin Settings. GPUI shows it beside the other plugin sections.
 
-Continue independently actionable work in user-priority order. Cross-widget color cache and format sharing, exact scrub deltas, compact layout, IME, visual dimensions, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
+Continue independently actionable work in user-priority order. Cross-widget color cache sharing, exact scrub deltas, compact layout, IME, visual dimensions, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
 
 Continue eligible work in user-priority order. Physical Explorer drop ingress, physical keypad and Num Lock, hardware F2, mixed-DPI behavior and other foreground scenarios require suitable Windows hardware or interaction. Clipboard Modify native replay needs an isolated clipboard. Safe root pinning needs a window-ordering design that preserves independent native tools. Keep affected acceptance criteria open while advancing independent work.
 

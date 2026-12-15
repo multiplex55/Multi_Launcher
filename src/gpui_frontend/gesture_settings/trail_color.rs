@@ -1,5 +1,6 @@
 //! Gesture-specific authority and stock Color32 round trip for the shared popup.
 use super::*;
+use crate::gpui_frontend::settings_color_picker::popup::channels::{ChannelHost, numeric_space};
 use eframe::egui::{Color32, ecolor::Hsva};
 
 // Stock reconstructs a Color32 from stored, premultiplied channels as if
@@ -80,7 +81,7 @@ impl GestureSettingsEditor {
             // Retire captures and field identities before changing the row.
             self.trail_picker.invalidate_controls();
             self.trail_picker.focus.focus(window, cx);
-            self.open_channels(self.trail_space, window, cx);
+            self.open_channels(numeric_space(cx), window, cx);
         } else if let Some(row) = &self.trail_channels {
             row.refresh(self.trail_colors.project(next), window, cx);
         }
@@ -158,7 +159,7 @@ impl ColorPopupHost for GestureSettingsEditor {
     }
 
     fn popup_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_channels(self.trail_space, window, cx);
+        self.open_channels(numeric_space(cx), window, cx);
     }
 
     fn close_color_popup(&mut self, cx: &mut Context<Self>) {

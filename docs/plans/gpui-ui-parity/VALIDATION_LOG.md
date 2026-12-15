@@ -4029,3 +4029,20 @@ The locked stable launcher `target/fast-dev/multi_launcher.exe` had SHA-256 `50C
 In the [paired Windows replay](evidence/visual/mouse-gesture-settings/README.md#p018-mouse-gestures-plugin-settings-opener), the actual `Open Mouse Gesture Settings...` button opened the dedicated editor alongside attached Settings with recognition off. From native Settings, the same action raised the existing native editor without duplication (stock HWND `11341116`, GPUI HWND `7800678`). Both retained the unsaved `Ctrl+Alt+Shift+F10x` source draft. After Cancel both processes exited 0. Both saved profiles retained `Ctrl+Alt+Shift+F10`, Trail color `[252, 72, 24, 128]` and disabled gesture recognition.
 
 Stock retained the attached source scroll. Native stock Settings showed Hotkeys during handoff and returned to its previous scroll position when foreground again. A separate earlier stock replay opened the remembered native destination. Stock nests the disclosure under Plugin Settings. GPUI places it alongside the other plugin sections in Main Settings. Full visual and accessibility acceptance remain open.
+
+### P014 Color Picker popup channels
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(gpui_frontend::settings_color_picker::) | test(gpui_frontend::gesture_settings::)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest `9b482e1f-05cd-4af6-8926-5303907e1f38` passed 20/20. The focused cases cover U8 and Linear formatting, unchanged displayed precision, invalid input, individual straight-channel edits through zero alpha, stale row identities and the existing Trail signed-alpha and Copy behavior.
+
+The locked launcher `target/fast-dev/multi_launcher.exe` had SHA-256 `65A1BBFFA3B1A3F99FDAC44FA3A1E7E923BC3890CEC1815ADE6066B9189D812B`. The separate dark 1516 × 937 Windows profiles started from identical settings SHA-256 `0CC0072A9A677749C8CD6CB142F42D8DB31ECC2455B065DAEFEB4F05CC3A8946` with both Paste Sequences shortcuts unset and Screen Color Picker seeded to `[252, 72, 24, 255]`.
+
+In attached GPUI Settings, editing U8 Red to 255 and Linear Blue to 0 updated the outer sRGBA fields through the existing live preview path. Escape from a focused channel dismissed the popup. Save acknowledged the change. Linear Blue 1 then produced outer byte 255 and Discard restored 0. GPUI exited 0 and persisted `[255, 72, 0, 255]`.
+
+In stock Settings, Return committed U8 Red 255 and Linear Blue 0. Escape from focused Blue dismissed the popup. The main Settings Save wrote the same `[255, 72, 0, 255]` and the owned process exited 0.
+
+The [paired captures](evidence/visual/screen-color/README.md#p014-color-picker-popup-channels) show Linear format carried from Screen to the attached Trail popup and then to native Trail after Pop Out in each session. Stock Trail displayed `0.965, 0.064, 0.009, 0.502`. Both fixtures retained Trail `[252, 72, 24, 128]` and both Paste Sequences shortcuts stayed unset. The GPUI preference belongs to the application session. Independent review found no blocking issues. Screen Copy, Additive blending, stock translucent byte behavior, shared color cache, IME and full visual and accessibility acceptance remain open.

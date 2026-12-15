@@ -20,3 +20,15 @@ Artifact SHA-256 `39110FAC5049B807C79892373E7CB58AE3E7484890670B53162BAD3F7C1B55
 
 - Stock [Initial popup](egui/p115-pop-egui-initial.jpg) · [Matched opaque edit](egui/p115-pop-egui-opaque-edit.jpg) · [Native Settings](egui/p115-pop-egui-native.jpg) · [Opacity](egui/p115-pop-egui-alpha.jpg) · [Live Search after Cancel](egui/p115-pop-egui-live-after-cancel.jpg)
 - GPUI [Initial popup](gpui/p115-pop-gpui-initial.jpg) · [Matched opaque edit](gpui/p115-pop-gpui-opaque-edit.jpg) · [Native Settings](gpui/p115-pop-gpui-native.jpg) · [Opacity](gpui/p115-pop-gpui-alpha.jpg) · [Live Search after Cancel](gpui/p115-pop-gpui-live-after-cancel.jpg)
+
+## P014 Color Picker popup channels
+
+The [paired receipt](../../../VALIDATION_LOG.md#p014-color-picker-popup-channels) identifies the shared launcher and matched dark profiles. The `F` control denotes Linear values.
+
+| Popup | Stock egui | GPUI |
+| --- | --- | --- |
+| Screen Color Picker, Linear | [Stock](egui/p014-settings-channels-linear.jpg) | [GPUI](gpui/p014-settings-channels-linear.jpg) |
+| Attached Trail color | [Stock](egui/p014-settings-channels-shared-attached.jpg) | [GPUI](gpui/p014-settings-channels-shared-attached.jpg) |
+| Native Trail color after Pop Out | [Stock](egui/p014-settings-channels-shared-native.jpg) | [GPUI](gpui/p014-settings-channels-shared-native.jpg) |
+
+Both frontends carried Linear format from Screen to the attached and native Trail popups. The opaque Screen edits persisted `[255, 72, 0, 255]` in both profiles. GPUI also verified Discard after a subsequent edit. Screen Copy, Additive blending and translucent color differences remain open.

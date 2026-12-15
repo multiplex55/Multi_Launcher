@@ -1,6 +1,10 @@
 //! Normal blending controls. Only ecolor's value conversions are shared with
 //! the stock picker. GPUI owns all drawing, focus and pointer dispatch.
 use super::*;
+pub(in crate::gpui_frontend) mod channels;
+
+use channels::{ChannelHost, NumericChannels, numeric_space, parsed_change};
+use eframe::egui::style::NumericColorSpace;
 use eframe::egui::ecolor::{Hsva, HsvaGamma};
 use gpui::{AnchoredPositionMode, fill, linear_color_stop, linear_gradient, quad};
 use gpui_kit::component::ActiveTheme as _;
@@ -70,8 +74,10 @@ impl Picker {
     }
 }
 
-fn from_channels(previous: HsvaGamma, [r, g, b, _]: [u8; 4]) -> HsvaGamma {
+fn from_channels(previous: HsvaGamma, [r, g, b, a]: [u8; 4]) -> HsvaGamma {
+    // Screen Settings stores straight bytes, including RGB at zero alpha.
     let mut next = HsvaGamma::from(Hsva::from_srgb([r, g, b]));
+    next.a = f32::from(a) / 255.;
     // Neither gray nor black carries hue, and black loses saturation as well.
     if next.s == 0.0 {
         next.h = previous.h;
@@ -108,7 +114,56 @@ fn edit(hsv: &mut HsvaGamma, mut color: [u8; 4], control: Control, x: f32, y: f3
     color
 }
 
+fn screen_channel_edit(
+    mut color: [u8; 4],
+    hsv: Hsva,
+    space: NumericColorSpace,
+    index: usize,
+    text: &str,
+) -> Option<[u8; 4]> {
+    use eframe::egui::ecolor::{gamma_u8_from_linear_f32, linear_u8_from_linear_f32};
+    let value = parsed_change(space, hsv, index, text)?;
+    let byte = match space {
+        NumericColorSpace::GammaByte => value as u8,
+        NumericColorSpace::Linear if index == 3 => linear_u8_from_linear_f32(value),
+        NumericColorSpace::Linear => gamma_u8_from_linear_f32(value),
+    };
+    if color[index] == byte {
+        return None;
+    }
+    color[index] = byte;
+    Some(color)
+}
+
+impl ChannelHost for ColorPickerSettings {
+    const FORMAT_ID: &'static str = "settings-popup-color-space";
+    const CHANNEL_ID: &'static str = "settings-popup-color-channel";
+
+    fn numeric_channels(&self) -> Option<&NumericChannels> {
+        self.popup_channels.as_ref()
+    }
+
+    fn open_channels(&mut self, space: NumericColorSpace, window: &mut Window, cx: &mut Context<Self>) {
+        self.popup_channels = Some(NumericChannels::new(space, self.picker.hsv.into(), window, cx));
+        cx.notify();
+    }
+
+    fn edit_channel(&mut self, index: usize, space: NumericColorSpace, text: &str,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft else { return; };
+        if let Some(color) = screen_channel_edit(draft, self.picker.hsv.into(), space, index, text) {
+            self.picker.sync(color);
+            self.apply_pick(color, window, cx);
+        }
+    }
+}
+
 impl ColorPickerSettings {
+    pub(in crate::gpui_frontend) fn popup_composing(&self, window: &Window, cx: &App) -> bool {
+        self.picker.focused_popup(window, cx)
+            && self.popup_channels.as_ref().is_some_and(|row| row.composing(cx))
+    }
+
     pub(in crate::gpui_frontend) fn dismiss_popup(
         &mut self,
         window: &mut Window,
@@ -117,13 +172,14 @@ impl ColorPickerSettings {
         if !self.picker.open
             || !self.input_enabled()
             || self.picker.host != window.window_handle().window_id()
-            || !self.picker.focus.is_focused(window)
+            || !self.picker.focused_popup(window, cx)
             || !window.is_window_active()
             || window.has_active_dialog(cx)
         {
             return false;
         }
-        self.picker.close(cx);
+        self.picker.focus.focus(window, cx);
+        self.close_color_popup(cx);
         true
     }
 }
@@ -146,6 +202,25 @@ impl ColorPopupHost for ColorPickerSettings {
     }
     fn apply_pick(&mut self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>) {
         self.picker_changed(color, window, cx);
+        if let Some(row) = &self.popup_channels {
+            row.refresh(self.picker.hsv.into(), window, cx);
+        }
+    }
+
+    fn popup_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_channels(numeric_space(cx), window, cx);
+    }
+
+    fn close_color_popup(&mut self, cx: &mut Context<Self>) {
+        self.popup_channels = None;
+        self.picker.close(cx);
+    }
+
+    fn channel_row(&self, side: Pixels, _: [u8; 4], cx: &mut Context<Self>) -> AnyElement {
+        self.popup_channels.as_ref().map_or_else(
+            || div().into_any_element(),
+            |row| row.render(side, true, None, None, cx),
+        )
     }
 
     fn color_popup_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -156,6 +231,10 @@ impl ColorPopupHost for ColorPickerSettings {
             && self.root.upgrade().is_some_and(|root| {
                 let root = root.read(cx);
                 root.settings_editor.open
+                    && root.settings_editor.section_expanded(settings_editor::MainSection::ColorPicker)
+                    && !root.settings_editor.attached_collapsed()
+                    && !root.settings_host.transition_pending()
+                    && !root.settings_host.recovery_pending()
                     && !root.restart_admission.is_fenced()
                     && root.settings_interaction_current(window, cx)
                     && root
@@ -182,24 +261,9 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
     fn color_popup_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool;
     fn apply_pick(&mut self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>);
 
-    fn popup_opened(&mut self, _: &mut Window, _: &mut Context<Self>) {}
-
-    fn close_color_popup(&mut self, cx: &mut Context<Self>) {
-        self.color_picker_mut().close(cx);
-    }
-
-    fn channel_row(
-        &self,
-        side: Pixels,
-        [r, g, b, a]: [u8; 4],
-        _: &mut Context<Self>,
-    ) -> AnyElement {
-        div()
-            .w(side)
-            .text_sm()
-            .child(format!("U8    R {r}    G {g}    B {b}    A {a}"))
-            .into_any_element()
-    }
+    fn popup_opened(&mut self, window: &mut Window, cx: &mut Context<Self>);
+    fn close_color_popup(&mut self, cx: &mut Context<Self>);
+    fn channel_row(&self, side: Pixels, color: [u8; 4], cx: &mut Context<Self>) -> AnyElement;
 
     fn blending_row(&self, _: Pixels, _: &mut Context<Self>) -> AnyElement {
         Label::new("Normal").into_any_element()
@@ -604,7 +668,39 @@ fn paint_control(
 
 #[cfg(test)]
 mod tests {
-    use super::{Control, Hsva, HsvaGamma, edit, from_channels};
+    use super::{Control, Hsva, HsvaGamma, edit, from_channels, screen_channel_edit};
+    use super::channels::channel_text;
+    use eframe::egui::style::NumericColorSpace::{GammaByte, Linear};
+
+    #[test]
+    fn screen_popup_projects_stock_opaque_formats_without_mutating_displayed_precision() {
+        let seed = [252, 72, 24, 255];
+        let hsv = Hsva::from(from_channels(HsvaGamma::default(), seed));
+        assert_eq!(channel_text(GammaByte, hsv), ["252", "72", "24", "255"]);
+        let text = channel_text(Linear, hsv);
+        assert_eq!(text, ["0.973", "0.065", "0.009", "1.000"]);
+        for (index, value) in text.iter().enumerate() {
+            assert_eq!(screen_channel_edit(seed, hsv, Linear, index, value), None);
+        }
+        for value in ["", "NaN", "-inf", "12x"] {
+            assert_eq!(screen_channel_edit(seed, hsv, GammaByte, 0, value), None);
+        }
+        assert_eq!(screen_channel_edit(seed, hsv, GammaByte, 4, "4"), None);
+    }
+
+    #[test]
+    fn screen_popup_edits_only_the_selected_straight_channel_even_at_zero_alpha() {
+        let seed = [252, 72, 24, 128];
+        let hsv = Hsva::from(from_channels(HsvaGamma::default(), seed));
+        assert_eq!(channel_text(GammaByte, hsv), ["252", "72", "24", "128"]);
+        assert_eq!(screen_channel_edit(seed, hsv, GammaByte, 1, "300"), Some([252, 255, 24, 128]));
+        assert_eq!(screen_channel_edit(seed, hsv, Linear, 2, "0.5"), Some([252, 72, 188, 128]));
+        let clear = screen_channel_edit(seed, hsv, Linear, 3, "-1").unwrap();
+        assert_eq!(clear, [252, 72, 24, 0]);
+        let transparent = Hsva::from(from_channels(hsv.into(), clear));
+        assert_eq!(channel_text(GammaByte, transparent), ["252", "72", "24", "0"]);
+        assert_eq!(screen_channel_edit(clear, transparent, Linear, 3, "0.5"), Some(seed));
+    }
 
     #[test]
     fn translucent_srgba_round_trips_without_channel_premultiplication() {

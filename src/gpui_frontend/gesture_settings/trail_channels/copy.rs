@@ -66,12 +66,7 @@ impl GestureSettingsEditor {
         else {
             return;
         };
-        if row.copy.pending.is_some()
-            || row
-                .inputs
-                .iter()
-                .any(|input| input.read(cx).has_active_composition())
-        {
+        if row.copy.pending.is_some() || row.numeric.composing(cx) {
             return;
         }
         let focus = row.copy.focus.clone();
@@ -122,7 +117,7 @@ impl GestureSettingsEditor {
             }),
         });
         row.copy.error = None;
-        let space = row.space;
+        let space = row.numeric.space;
         let hsv = Hsva::from(self.trail_picker.hsv);
         let mount = self.mount.clone();
         let popout = self.popout;

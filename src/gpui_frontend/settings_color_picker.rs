@@ -44,6 +44,7 @@ pub(super) struct ColorPickerSettings {
     draft: Option<[u8; 4]>,
     channels: [Entity<InputState>; 4],
     picker: popup::Picker,
+    popup_channels: Option<popup::channels::NumericChannels>,
     channel_subscriptions: Vec<Subscription>,
     pending_channels: Option<[Entity<InputState>; 4]>,
     pending_channel_subscriptions: Option<Vec<Subscription>>,
@@ -79,6 +80,7 @@ impl ColorPickerSettings {
             draft: None,
             channels,
             picker,
+            popup_channels: None,
             channel_subscriptions,
             pending_channels: None,
             pending_channel_subscriptions: None,
@@ -152,6 +154,7 @@ impl ColorPickerSettings {
     }
 
     pub(super) fn retire(&mut self) {
+        self.popup_channels = None;
         self.owner.retire();
     }
 
@@ -160,7 +163,7 @@ impl ColorPickerSettings {
     }
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.picker.focus.is_focused(window)
+        self.picker.focus.contains_focused(window, cx)
             || self
                 .channels
                 .iter()
@@ -259,6 +262,7 @@ impl ColorPickerSettings {
             .take()
             .ok_or("Color Picker channel subscriptions were not staged.")?;
         self.channels = channels;
+        self.popup_channels = None;
         self.picker = picker;
         self.channel_subscriptions = subscriptions;
         self.pending_channels = None;

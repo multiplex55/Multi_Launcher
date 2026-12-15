@@ -129,7 +129,6 @@ pub(super) struct GestureSettingsEditor {
     trail_picker: TrailPicker,
     trail_colors: trail_color::TrailColors,
     trail_channels: Option<trail_channels::Channels>,
-    trail_space: eframe::egui::style::NumericColorSpace,
     picker: Option<picker::Picker>,
     picker_epoch: u64,
 }
@@ -178,7 +177,6 @@ impl GestureSettingsEditor {
             trail_picker: TrailPicker::new(window, cx),
             trail_colors: trail_color::TrailColors::default(),
             trail_channels: None,
-            trail_space: eframe::egui::style::NumericColorSpace::GammaByte,
             picker: None,
             picker_epoch: 0,
         }
