@@ -4380,3 +4380,33 @@ The [ten paired captures](evidence/visual/launcher/README.md#p002-saved-actions-
 **Pinned Commands.** B focused Jade in the attached Action chooser. Both open lists replaced Jade with Onyx on external publication. Fresh Return left the unresolved row unchanged. Reentering Jump showed A/B/C for the current list. No command ran and neither editor saved the Dashboard. Stock showed full paths where GPUI shortened them.
 
 Both processes exited 0. Settings, Dashboard and Favorites remained unchanged with SHA-256 `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224`, `1098EA17EA1274ED56577192BB0294DAA33B57A743AAF7D12502B4D247A9D29F` and `A5338D955B09046EC0B16F3A9625B7955C763AAE07DC722E474E6078745F932F` respectively.
+
+### P019 Dashboard Editor Todo Properties parent Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::|dashboard::checked_editor::tests::todo_properties_scope_edits_and_reset_to_the_exact_slot/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+First grouped Nextest run `91dbb240-f53e-45b3-be6f-fb9f15861d66` passed 42/42. The tests cover interleaving with two collapsed slots, the field order used for transfer, replaced inputs, scoped Reset, clipped and omitted suggestions, and held versus fresh keys. The [paired Windows replay](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-todo-properties-parent-jump-mode) used `target/fast-dev/multi_launcher.exe` with SHA-256 `A2E8E68901ED134D325801A14D81EA40D121B09F5450AB9287D908B0498E742D` in disposable profiles under `target/mux-dashboard-todo-properties-jump-20261215`. The first slot was Todo and the second was Timers.
+
+| Control | Native 982 × 752 | Attached, scrolled to Properties |
+| --- | --- | --- |
+| Dock or Pop Out | A Dock | A Pop Out |
+| Count | B | B |
+| Show progress bar | C | C |
+| Grid rows and columns | D and E | Out of view |
+| Status | F | D |
+| Minimum priority | H | E |
+| Sort | J | F |
+| Query override | K | G |
+| Query suggestions | N | H |
+| Reset | ZJ | I |
+
+Both modes matched these hints. Fresh numeric entry changed Count from 7 to 9 and Minimum priority from 2 to 3. C left progress unchecked until a fresh Space toggled it. The Status hint focused the trigger. Fresh Return opened the list. Sort and Suggestions each opened on a separate Return. Escape dismissed the open menus.
+
+Both editors retained `todo fixture-oldx` through Dock. In the attached editor, G focused Query override and a fresh `y` produced `todo fixture-oldxy`. Pop Out retained the value in both modes. GPUI also restored native query focus. Neither frontend ran a command or saved the Dashboard. Both processes exited 0. Dashboard SHA-256 `940828425AADF5462F6B372F91401623834FDF385E82E9EE89DF07207586D417` and Todo SHA-256 `A5338D955B09046EC0B16F3A9625B7955C763AAE07DC722E474E6078745F932F` were unchanged.
+
+**Badge follow-up.** The first GPUI native replay placed C, F, J and N at the right edge of the panel. The correction measures each standalone control at its own width. The coordinator repeated both full routes with SHA-256 `8CFBB88C3A2CD365C9C74EAC915BC6266463C9412C1EC4DE7A8C59FA512089A1` and replaced all 12 captures. The hints kept the same letters in both hosts. Each GPUI badge now overlays its control’s right edge. Stock places badges outside the controls. An accidentally opened stock Reset review during the attached run was canceled before the successful replay. No write occurred. Both final processes exited 0. The Dashboard and Todo files still matched the baseline hashes above. Pop Out changed the settings hash in both profiles from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. Final Nextest run `d2627e6f-547e-4c67-97a0-46351dc4479e` passed 42/42 with the same filter.
+
+The stock instruction banner and attached geometry differ. The generic GPUI Suggestions menu shows more rows than stock. Jump inside the three choosers remains separate work.

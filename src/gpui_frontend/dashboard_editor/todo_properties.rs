@@ -1,4 +1,5 @@
 use super::*;
+use super::jump::{TodoBindings, TodoControl};
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use gpui_kit::component::{Icon, IconName, Size};
 use std::cell::RefCell;
@@ -9,8 +10,8 @@ use multi_launcher::dashboard::widgets::{
 };
 
 pub(super) const QUERY: usize = 0;
-const COUNT: usize = 1;
-const PRIORITY: usize = 2;
+pub(super) const COUNT: usize = 1;
+pub(super) const PRIORITY: usize = 2;
 
 pub(super) struct Fields {
     pub(super) token: SlotToken,
@@ -72,7 +73,13 @@ impl Editor {
         todo_query_suggestions(&context)
     }
 
-    fn current_todo_query_field(&self) -> Option<&Fields> {
+    pub(super) fn todo_drag_active(&self) -> bool {
+        self.current_todo_query_field().is_some_and(|fields| {
+            fields.drags.iter().any(|drag| drag.borrow().is_some())
+        })
+    }
+
+    pub(super) fn current_todo_query_field(&self) -> Option<&Fields> {
         self.todo_fields.as_ref().filter(|fields| {
             self.selected == Some(fields.token) && self.mount_is_current(&fields.mount)
         })
@@ -327,11 +334,18 @@ impl Editor {
         let status = [(TodoStatusFilter::All, "All"), (TodoStatusFilter::Open, "Open"), (TodoStatusFilter::Done, "Done")];
         let sort = [(TodoSort::Priority, "Priority"), (TodoSort::Created, "Created order"), (TodoSort::Alphabetical, "Alphabetical")];
         let kind = |name| Label::new(name).id(name).text_sm();
+        let jump = self.todo_bindings(token, disabled);
         Some(panel
             .child(Label::new("List").id("todo-list-heading"))
             .child(div().flex().items_center().gap(px(6.)).child(kind("Show"))
-                .child(todo_number(fields, COUNT, "Todo item limit", config.count as f64, disabled, cx)).child(kind("todos")))
-            .child(Checkbox::new("todo-properties-progress").checked(show_progress)
+                .child(jump.todo_control(TodoControl::Count,
+                    todo_number(fields, COUNT, "Todo item limit", config.count as f64, disabled, cx), cx))
+                .child(kind("todos")))
+            .child(jump.todo_control(TodoControl::Progress,
+                Checkbox::new("todo-properties-progress").checked(show_progress)
+                .when_some(jump.todo_focus(TodoControl::Progress), |checkbox, focus| {
+                    checkbox.track_focus(focus).tab_stop(true).min_h(px(26.))
+                })
                 .disabled(disabled)
                 .accessibility_label("Show progress bar")
                 .child(
@@ -352,14 +366,15 @@ impl Editor {
                             view.apply_todo_property(token, &mount, TodoProperty::ShowProgress(state == CheckboxState::Checked), window, cx);
                         }
                     });
-                }))
-            .child(todo_property_menu(self, fields, "todo-properties-status", "Todo status",
+                }), cx))
+            .child(todo_property_menu(&jump, revision, fields, TodoControl::Status, "todo-properties-status", "Todo status",
                 status.iter().find(|(item, _)| *item == config.status).map_or("All", |(_, label)| *label).into(),
                 status.into_iter().map(|(value, label)| (label.into(), value == config.status, TodoProperty::Status(value))).collect(),
                 disabled, cx))
             .child(div().flex().items_center().gap(px(6.)).child(kind("Min priority"))
-                .child(todo_number(fields, PRIORITY, "Minimum priority", f64::from(config.min_priority), disabled, cx)))
-            .child(todo_property_menu(self, fields, "todo-properties-sort", "Todo sort order",
+                .child(jump.todo_control(TodoControl::Priority,
+                    todo_number(fields, PRIORITY, "Minimum priority", f64::from(config.min_priority), disabled, cx), cx)))
+            .child(todo_property_menu(&jump, revision, fields, TodoControl::Sort, "todo-properties-sort", "Todo sort order",
                 sort.iter().find(|(item, _)| *item == config.sort).map_or("Priority", |(_, label)| *label).into(),
                 sort.into_iter().map(|(value, label)| (label.into(), value == config.sort, TodoProperty::Sort(value))).collect(),
                 disabled, cx))
@@ -367,14 +382,16 @@ impl Editor {
                 .bg(appearance::to_hsla(colors.control_border)))
             .child(Label::new("Open action").id("todo-open-action-heading"))
             .child(div().flex().items_center().gap(px(6.)).child(kind("Query override"))
-                .child(div().w(px(280.)).min_w_0().child(Input::new(&fields.inputs[QUERY])
-                    .with_size(Size::Small).aria_label("Todo query override").readonly(disabled))))
-            .child(todo_property_menu(self, fields, "todo-properties-query", "Todo query suggestions",
+                .child(jump.todo_control(TodoControl::Query,
+                    div().w(px(280.)).min_w_0().child(Input::new(&fields.inputs[QUERY])
+                        .with_size(Size::Small).aria_label("Todo query override").readonly(disabled)), cx)))
+            .when(!suggestions.is_empty(), |panel| panel.child(todo_property_menu(
+                &jump, revision, fields, TodoControl::Suggestions, "todo-properties-query", "Todo query suggestions",
                 config.query.clone().unwrap_or_else(|| "Pick a todo query from your plugins".into()),
                 suggestions.into_iter().map(|suggestion| {
                     let selected = config.query.as_ref() == Some(&suggestion);
                     (suggestion.clone(), selected, TodoProperty::Query(suggestion))
-                }).collect(), disabled, cx))
+                }).collect(), disabled, cx)))
             .into_any_element())
     }
 }
@@ -472,8 +489,10 @@ fn todo_number(
 
 #[allow(clippy::too_many_arguments)]
 fn todo_property_menu(
-    editor: &Editor,
+    jump: &TodoBindings<'_>,
+    revision: u64,
     fields: &Fields,
+    role: TodoControl,
     id: &'static str,
     accessible_name: &'static str,
     label: String,
@@ -486,9 +505,10 @@ fn todo_property_menu(
         token: fields.token,
         mount: fields.mount.clone(),
         query: fields.inputs[QUERY].clone(),
-        revision: editor.revision,
+        revision,
     };
-    Button::new(id).small().w(px(100.)).h(px(28.)).px(px(6.))
+    let menu = Button::new(id).small().w(px(100.)).h(px(28.)).px(px(6.))
+        .when_some(jump.todo_focus(role), |button, focus| button.track_focus(focus).tab_stop(true))
         .disabled(disabled).accessibility_label(accessible_name)
         .child(
             div().flex().w_full().min_w_0().items_center().justify_between().gap(px(3.))
@@ -509,7 +529,8 @@ fn todo_property_menu(
                 }));
             }
             menu
-        }).into_any_element()
+        });
+    jump.todo_control(role, menu, cx)
 }
 
 #[derive(Clone)]

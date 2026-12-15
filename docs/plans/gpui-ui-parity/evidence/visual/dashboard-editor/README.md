@@ -199,3 +199,18 @@ Both attached panels show B/C, D/E and F/G for the three Choice and Remove pairs
 | Layout, native | [Stock Layout](egui/p019-jump-pinned-chooser-layout-native.jpg) | [GPUI Layout](gpui/p019-jump-pinned-chooser-layout-native.jpg) |
 
 The Action list has A Cedar, B Jade and C Linen. Layout shows A Grid and B List. Parent hints are suppressed. The stock banner, badge positions and attached dimensions differ. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-pinned-commands-chooser-jump-mode) records focus before selection, keyboard and pointer closure behavior, the watched Favorites replacement, the stock attached Escape result and the separate external Actions refresh gap.
+
+## P019 Dashboard Editor Todo Properties parent Jump Mode
+
+| State | Stock | GPUI |
+| --- | --- | --- |
+| Native hints | [Stock](egui/p019-jump-todo-properties-native.jpg) | [GPUI](gpui/p019-jump-todo-properties-native.jpg) |
+| Status focused | [Stock](egui/p019-jump-todo-properties-status-focus.jpg) | [GPUI](gpui/p019-jump-todo-properties-status-focus.jpg) |
+| Status open | [Stock](egui/p019-jump-todo-properties-status-open.jpg) | [GPUI](gpui/p019-jump-todo-properties-status-open.jpg) |
+| Edited query | [Stock](egui/p019-jump-todo-properties-query.jpg) | [GPUI](gpui/p019-jump-todo-properties-query.jpg) |
+| Docked hints, scrolled | [Stock](egui/p019-jump-todo-properties-docked.jpg) | [GPUI](gpui/p019-jump-todo-properties-docked.jpg) |
+| Pop Out after query edit | [Stock](egui/p019-jump-todo-properties-rehost.jpg) | [GPUI](gpui/p019-jump-todo-properties-rehost.jpg) |
+
+The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-todo-properties-parent-jump-mode) compares the full native panel with the attached panel scrolled to Properties. Status received F or D respectively. The focus and open views show the separate Return activation. The query and transfer views track edits through Dock and Pop Out. The stock instruction banner, attached dimensions and visible Suggestions row count differ.
+
+All 12 captures use the corrected executable with SHA-256 `8CFBB88C3A2CD365C9C74EAC915BC6266463C9412C1EC4DE7A8C59FA512089A1`. Progress and all three menu badges now sit beside their controls in both GPUI hosts. GPUI overlays the right edge while stock places badges outside.

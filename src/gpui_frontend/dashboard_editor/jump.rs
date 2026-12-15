@@ -3,7 +3,9 @@
 use super::*;
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 mod properties;
-pub(super) use properties::{PinnedControl, QuickBindings, QuickControl};
+pub(super) use properties::{
+    PinnedControl, QuickBindings, QuickControl, TodoBindings, TodoControl,
+};
 mod slots;
 pub(super) use slots::SlotControl;
 
@@ -182,6 +184,8 @@ impl Scope {
                 || editor.presentation.exit_draining()
                 || editor.preview_pointer.is_some()
                 || editor.placement_drag_active()
+                || editor.todo_drag_active()
+                || editor.todo_has_composition(cx)
                 || editor.timers_drag_active()
                 || editor.timers_count_composing(cx)
                 || editor.quick_tools_drag_active()
