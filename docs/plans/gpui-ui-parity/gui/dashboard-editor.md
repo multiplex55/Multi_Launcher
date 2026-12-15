@@ -84,3 +84,9 @@ The selected Quick Tools panel contributes Preferred columns, Visible rows, then
 The active slot, field generation, control epoch, ordered row IDs and input entities identify the current panel. Duplicate query text is allowed. Each row keeps its identity across moves. A hint focuses the existing input or button. Fresh input goes through the checked property listeners, including pending edits and composition guards. A successful removal or move to the list edge returns focus to the editor if the focused action disappears or becomes disabled.
 
 The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-quick-tools-properties-jump-mode) verified the exact native hint sequence, retained query editing across Pop Out, layout and row changes, and keyboard reentry after removal and both edge moves. The replay did not exercise Save. The separate Quick Tools defaults difference documented under [Warning recovery](#warning-recovery) remains open.
+
+## Count and toggle Jump Mode
+
+Recent Commands and Frequent Commands use a shared count renderer with a separate widget identity for each. Clipboard and Snippets uses the two retained inputs in Clipboard items and Snippets order. Jump measures the numeric control separately from its caption. The selected slot, widget, mount, input entities and revision must still match. Numeric dragging and active text composition block Jump. Invalid settings leave Reset available.
+
+The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-count-and-toggle-jump-mode) verified independent command counts and a pending Snippets edit retained across Pop Out. Show system snapshot received D in the scrolled attached panel and F with both grid fields visible. Selecting its hint only focused the checkbox. Fresh Space changed the setting through the existing checked listener. One immediate shortcut after programmatic GPUI selection required pointer refocus. Pinned Commands parent hints remain open.

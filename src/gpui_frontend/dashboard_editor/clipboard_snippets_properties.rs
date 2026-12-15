@@ -4,8 +4,8 @@ use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, numb
 use multi_launcher::dashboard::checked_editor::ClipboardSnippetsProperty as Property;
 use multi_launcher::dashboard::widgets::ClipboardSnippetsConfig;
 
-#[derive(Clone, Copy)]
-enum Count {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Count {
     Clipboard = 0,
     Snippets = 1,
 }
@@ -89,7 +89,7 @@ impl Editor {
         })
     }
 
-    fn current_clipboard_snippets_fields(&self) -> Option<&Fields> {
+    pub(super) fn current_clipboard_snippets_fields(&self) -> Option<&Fields> {
         self.clipboard_snippets_fields.as_ref().filter(|fields| {
             self.selected == Some(fields.token) && self.mount_is_current(&fields.mount)
         })
@@ -116,6 +116,12 @@ impl Editor {
                         })
                     })
             })
+    }
+
+    pub(super) fn clipboard_snippets_drag_active(&self) -> bool {
+        self.current_clipboard_snippets_fields().is_some_and(|fields| {
+            fields.drags.iter().any(|drag| drag.borrow().is_some())
+        })
     }
 
     pub(super) fn clipboard_snippets_composing(&self, cx: &App) -> bool {
@@ -457,9 +463,10 @@ impl Editor {
         Some(
             panel
                 .children(COUNTS.map(|count| {
-                    count_input(fields, count, count.value(&config), revision, disabled, cx)
+                    count_input(self, fields, count, count.value(&config), revision, disabled, cx)
                 }))
-                .child(
+                .child(self.jump_clipboard_system(
+                    token, disabled,
                     Checkbox::new("dashboard-clipboard-snippets-show-system")
                         .accessibility_label("Show system snapshot")
                         .checked(checked)
@@ -506,13 +513,15 @@ impl Editor {
                                 }
                             });
                         }),
-                )
+                    cx,
+                ))
                 .into_any_element(),
         )
     }
 }
 
 fn count_input(
+    editor: &Editor,
     fields: &Fields,
     count: Count,
     value: usize,
@@ -637,5 +646,9 @@ fn count_input(
         },
     );
     let (caption, name) = count.labels();
-    placement_fields::numeric_element(caption, name, &input, disabled, capture)
+    let field = placement_fields::numeric_input(name, &input, disabled, capture);
+    placement_fields::numeric_row(
+        caption,
+        editor.jump_clipboard_count(token, count, disabled, field.into_any_element(), cx),
+    )
 }

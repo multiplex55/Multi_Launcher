@@ -1,6 +1,8 @@
 //! Property renderers run during layout. Their weak draft lease registers only
 //! mounted controls in the same frame as the toolbar and token-ordered slots.
 use super::*;
+use clipboard_snippets_properties::Count as ClipboardCount;
+use recent_commands_properties::CountWidget;
 mod quick_tools;
 pub(in crate::gpui_frontend::dashboard_editor) use quick_tools::{QuickBindings, QuickControl};
 
@@ -8,18 +10,77 @@ pub(in crate::gpui_frontend::dashboard_editor) use quick_tools::{QuickBindings, 
 enum Property {
     Count,
     Recent,
+    Command(CountWidget),
+    Clipboard(ClipboardCount),
+    ShowSystem,
     Reset,
+}
+
+impl Property {
+    const ALL: [Self; 8] = [
+        Self::Count,
+        Self::Recent,
+        Self::Command(CountWidget::RecentCommands),
+        Self::Command(CountWidget::FrequentCommands),
+        Self::Clipboard(ClipboardCount::Clipboard),
+        Self::Clipboard(ClipboardCount::Snippets),
+        Self::ShowSystem,
+        Self::Reset,
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Counts<T> {
+    Timers(T),
+    Commands(CountWidget, T),
+    Clipboard([T; 2]),
+}
+
+impl<T> Counts<T> {
+    fn map<U>(self, map: impl Fn(T) -> U) -> Counts<U> {
+        match self {
+            Self::Timers(input) => Counts::Timers(map(input)),
+            Self::Commands(kind, input) => Counts::Commands(kind, map(input)),
+            Self::Clipboard(inputs) => Counts::Clipboard(inputs.map(map)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Owner {
     token: SlotToken,
     widget: String,
-    count: Option<EntityId>,
+    count: Option<Counts<EntityId>>,
     quick: Option<quick_tools_properties::JumpIdentity>,
 }
 
 impl Owner {
+    fn inputs<'a>(
+        editor: &'a Editor,
+        token: SlotToken,
+        widget: &str,
+    ) -> Option<Counts<&'a Entity<InputState>>> {
+        match widget {
+            "timers" if editor.timers_config(token)?.is_ok() => {
+                Some(Counts::Timers(&editor.current_timers_fields()?.input))
+            }
+            "recent_commands" | "frequent_commands" => {
+                let fields = editor.current_count_fields()?;
+                (fields.kind.widget_name() == widget)
+                    .then_some(Counts::Commands(fields.kind, &fields.input))
+            }
+            "clipboard_snippets" if editor.clipboard_snippets_config(token)?.is_ok() => {
+                Some(Counts::Clipboard(
+                    editor
+                        .current_clipboard_snippets_fields()?
+                        .inputs
+                        .each_ref(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn current(editor: &Editor) -> Option<Self> {
         let token = editor.selected?;
         let widget = {
@@ -32,17 +93,8 @@ impl Owner {
                 .widget
                 .clone()
         };
-        let count = if widget == "timers"
-            && editor
-                .timers_config(token)
-                .is_some_and(|config| config.is_ok())
-        {
-            editor
-                .current_timers_fields()
-                .map(|fields| fields.input.entity_id())
-        } else {
-            None
-        };
+        let count = Self::inputs(editor, token, &widget)
+            .map(|fields| fields.map(|input| input.entity_id()));
         let quick = (widget == "quick_tools")
             .then(|| editor.quick_tools_jump_identity())
             .flatten();
@@ -59,7 +111,19 @@ impl Owner {
             && !scope.blocked
             && !scope.unverified
             && scope.selected == Some(self.token)
-            && (property == Property::Reset || (self.widget == "timers" && self.count.is_some()))
+            && match (property, &self.count) {
+                (Property::Reset, _) => true,
+                (Property::Count | Property::Recent, Some(Counts::Timers(_))) => {
+                    self.widget == "timers"
+                }
+                (Property::Command(kind), Some(Counts::Commands(current, _))) => {
+                    kind == *current && self.widget == kind.widget_name()
+                }
+                (Property::Clipboard(_) | Property::ShowSystem, Some(Counts::Clipboard(_))) => {
+                    self.widget == "clipboard_snippets"
+                }
+                _ => false,
+            }
     }
 
     fn spec(&self, property: Property) -> (String, &'static str, TargetKind, u64) {
@@ -76,6 +140,39 @@ impl Owner {
                 "Show recent completions",
                 TargetKind::Checkbox,
                 2,
+            ),
+            Property::Command(kind) => {
+                let (path, label) = match kind {
+                    CountWidget::RecentCommands => {
+                        ("recent-commands/count", "Recent command count")
+                    }
+                    CountWidget::FrequentCommands => ("count", "Command count"),
+                };
+                (
+                    format!("slot/{token:?}/widget/{}/{path}", kind.widget_name()),
+                    label,
+                    TargetKind::Slider,
+                    1,
+                )
+            }
+            Property::Clipboard(count) => {
+                let (path, label, order) = match count {
+                    ClipboardCount::Clipboard => ("clipboard-count", "Clipboard item count", 1),
+                    ClipboardCount::Snippets => ("snippet-count", "Snippet count", 2),
+                };
+                (
+                    format!("slot/{token:?}/widget/clipboard_snippets/{path}"),
+                    label,
+                    TargetKind::Slider,
+                    order,
+                )
+            }
+            // Stock's third widget target ties Columns and follows its shorter semantic path.
+            Property::ShowSystem => (
+                format!("slot/{token:?}/widget/clipboard_snippets/show-system"),
+                "Show system snapshot",
+                TargetKind::Checkbox,
+                Control::Columns.order() + 1,
             ),
             Property::Reset => (
                 format!("slot/{token:?}/reset-settings"),
@@ -96,7 +193,7 @@ impl Owner {
         if frame.generation != core.generation || !frame.has_target(id) {
             return None;
         }
-        [Property::Count, Property::Recent, Property::Reset]
+        Property::ALL
             .into_iter()
             .find(|&property| self.allows(scope, property) && core.id(self.spec(property).0) == *id)
     }
@@ -104,8 +201,8 @@ impl Owner {
 
 pub(super) struct PropertyTargets {
     owner: Owner,
-    count: Option<FocusHandle>,
-    recent: FocusHandle,
+    count: Option<Counts<FocusHandle>>,
+    toggle: FocusHandle,
     quick: Option<quick_tools::Targets>,
     reset: FocusHandle,
     draft: std::rc::Weak<RefCell<JumpGeometryDraft>>,
@@ -114,11 +211,8 @@ pub(super) struct PropertyTargets {
 impl PropertyTargets {
     pub(super) fn new(editor: &Editor, cx: &mut Context<Editor>) -> Option<Self> {
         let owner = Owner::current(editor)?;
-        let count = owner.count.and_then(|_| {
-            editor
-                .current_timers_fields()
-                .map(|fields| fields.input.focus_handle(cx))
-        });
+        let count = Owner::inputs(editor, owner.token, &owner.widget)
+            .map(|fields| fields.map(|input| input.focus_handle(cx)));
         let quick = owner
             .quick
             .as_ref()
@@ -130,7 +224,7 @@ impl PropertyTargets {
             owner,
             count,
             quick,
-            recent: cx.focus_handle(),
+            toggle: cx.focus_handle(),
             reset: retained
                 .map(|p| p.reset.clone())
                 .unwrap_or_else(|| cx.focus_handle()),
@@ -161,16 +255,21 @@ impl PropertyTargets {
         {
             return Some(focus);
         }
-        match self.owner.selected(core, scope, frame, id)? {
-            Property::Count => self.count.clone(),
-            Property::Recent => Some(self.recent.clone()),
-            Property::Reset => Some(self.reset.clone()),
+        match (self.owner.selected(core, scope, frame, id)?, &self.count) {
+            (Property::Count, Some(Counts::Timers(input)))
+            | (Property::Command(_), Some(Counts::Commands(_, input))) => Some(input.clone()),
+            (Property::Clipboard(count), Some(Counts::Clipboard(inputs))) => {
+                Some(inputs[count as usize].clone())
+            }
+            (Property::Recent | Property::ShowSystem, _) => Some(self.toggle.clone()),
+            (Property::Reset, _) => Some(self.reset.clone()),
+            _ => None,
         }
     }
 
     pub(super) fn action_focused(&self, window: &Window) -> bool {
         self.reset.is_focused(window)
-            || self.recent.is_focused(window)
+            || self.toggle.is_focused(window)
             || self
                 .quick
                 .as_ref()
@@ -229,10 +328,58 @@ impl Editor {
         input: AnyElement,
         cx: &App,
     ) -> AnyElement {
-        let Some(targets) = self.property_target(token, "timers", Property::Count, disabled) else {
+        self.jump_numeric_property(token, "timers", Property::Count, disabled, input, cx)
+    }
+
+    pub(in crate::gpui_frontend::dashboard_editor) fn jump_command_count(
+        &self,
+        token: SlotToken,
+        kind: CountWidget,
+        disabled: bool,
+        input: AnyElement,
+        cx: &App,
+    ) -> AnyElement {
+        self.jump_numeric_property(
+            token,
+            kind.widget_name(),
+            Property::Command(kind),
+            disabled,
+            input,
+            cx,
+        )
+    }
+
+    pub(in crate::gpui_frontend::dashboard_editor) fn jump_clipboard_count(
+        &self,
+        token: SlotToken,
+        count: ClipboardCount,
+        disabled: bool,
+        input: AnyElement,
+        cx: &App,
+    ) -> AnyElement {
+        self.jump_numeric_property(
+            token,
+            "clipboard_snippets",
+            Property::Clipboard(count),
+            disabled,
+            input,
+            cx,
+        )
+    }
+
+    fn jump_numeric_property(
+        &self,
+        token: SlotToken,
+        widget: &str,
+        property: Property,
+        disabled: bool,
+        input: AnyElement,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(targets) = self.property_target(token, widget, property, disabled) else {
             return input;
         };
-        self.jump.wrap_property(targets, Property::Count, input, cx)
+        self.jump.wrap_property(targets, property, input, cx)
     }
 
     pub(in crate::gpui_frontend::dashboard_editor) fn jump_timer_recent(
@@ -242,20 +389,45 @@ impl Editor {
         checkbox: Checkbox,
         cx: &App,
     ) -> AnyElement {
-        let Some(targets) = self.property_target(token, "timers", Property::Recent, disabled)
-        else {
+        self.jump_property_toggle(token, "timers", Property::Recent, disabled, checkbox, cx)
+    }
+
+    pub(in crate::gpui_frontend::dashboard_editor) fn jump_clipboard_system(
+        &self,
+        token: SlotToken,
+        disabled: bool,
+        checkbox: Checkbox,
+        cx: &App,
+    ) -> AnyElement {
+        self.jump_property_toggle(
+            token,
+            "clipboard_snippets",
+            Property::ShowSystem,
+            disabled,
+            checkbox,
+            cx,
+        )
+    }
+
+    fn jump_property_toggle(
+        &self,
+        token: SlotToken,
+        widget: &str,
+        property: Property,
+        disabled: bool,
+        checkbox: Checkbox,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(targets) = self.property_target(token, widget, property, disabled) else {
             return checkbox.into_any_element();
         };
         let checkbox = checkbox
-            .track_focus(&targets.recent)
+            .track_focus(&targets.toggle)
             .tab_stop(true)
             .min_h(px(26.));
         div()
             .flex()
-            .child(
-                self.jump
-                    .wrap_property(targets, Property::Recent, checkbox, cx),
-            )
+            .child(self.jump.wrap_property(targets, property, checkbox, cx))
             .into_any_element()
     }
 }
@@ -288,8 +460,12 @@ impl ToolbarJump {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Scope, slots::tests::selected_pair, tests::mounted};
-    use super::{Owner, Property};
+    use super::super::{
+        Scope,
+        slots::tests::{collapsed_counts, selected_pair},
+        tests::mounted,
+    };
+    use super::{ClipboardCount, CountWidget, Counts, Owner, Property};
     use crate::gpui_frontend::{
         JumpGeometryDraft, JumpGeometryFrame, clipped_jump_geometry, scoped_jump::ScopedJump,
     };
@@ -307,13 +483,15 @@ mod tests {
         let mut draft = JumpGeometryDraft::new(core.generation);
         draft.targets = frame.targets;
         let viewport = Bounds::new(point(px(0.), px(0.)), size(px(160.), px(height)));
-        for (index, role) in [Property::Reset, Property::Count, Property::Recent]
-            .into_iter()
+        for (index, role) in std::iter::once(Property::Reset)
+            .chain(
+                Property::ALL
+                    .into_iter()
+                    .filter(|role| *role != Property::Reset),
+            )
+            .filter(|role| owner.allows(scope, *role))
             .enumerate()
         {
-            if !owner.allows(scope, role) {
-                continue;
-            }
             let (name, label, kind, order) = owner.spec(role);
             let bounds = Bounds::new(
                 point(px(0.), px(index as f32 * 32.)),
@@ -339,7 +517,7 @@ mod tests {
         let owner = Owner {
             token: scope.selected.unwrap(),
             widget: "timers".into(),
-            count: Some(EntityId::from(21)),
+            count: Some(Counts::Timers(EntityId::from(21))),
             quick: None,
         };
         let frame = with_properties(&core, scope, &owner, slots, 96.);
@@ -375,6 +553,150 @@ mod tests {
                     &id
                 ),
                 None
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_command_counts_follow_the_host_and_reject_another_panel_or_input() {
+        for (index, kind, other, path) in [
+            (
+                0,
+                CountWidget::RecentCommands,
+                CountWidget::FrequentCommands,
+                "recent-commands/count",
+            ),
+            (
+                1,
+                CountWidget::FrequentCommands,
+                CountWidget::RecentCommands,
+                "count",
+            ),
+        ] {
+            let mut core = mounted();
+            let (scope, slots) = collapsed_counts(&core, index);
+            let token = scope.selected.unwrap();
+            let owner = Owner {
+                token,
+                widget: kind.widget_name().into(),
+                count: Some(Counts::Commands(kind, EntityId::from(51))),
+                quick: None,
+            };
+            let frame = with_properties(&core, scope, &owner, slots.clone(), 64.);
+            assert!(core.controller.start(&frame));
+            let count = Property::Command(kind);
+            let name = format!("slot/{token:?}/widget/{}/{path}", kind.widget_name());
+            assert_eq!(owner.spec(count).0, name);
+            for (name, hint) in [
+                ("host/presentation".to_owned(), "A"),
+                (name, "B"),
+                ("grid/rows".to_owned(), "C"),
+                ("grid/columns".to_owned(), "D"),
+                (owner.spec(Property::Reset).0, "ZJ"),
+            ] {
+                assert_eq!(
+                    core.controller.hint_for(&core.id(name)).unwrap().as_str(),
+                    hint
+                );
+            }
+            let id = core.id(owner.spec(count).0);
+            assert_eq!(owner.selected(&core, scope, &frame, &id), Some(count));
+            assert!(!owner.allows(scope, Property::Command(other)));
+            assert!(!owner.allows(
+                Scope {
+                    blocked: true,
+                    ..scope
+                },
+                count
+            ));
+            assert!(!owner.allows(
+                Scope {
+                    unverified: true,
+                    ..scope
+                },
+                count
+            ));
+            assert_eq!(owner.selected(&mounted(), scope, &frame, &id), None);
+            assert_ne!(
+                owner,
+                Owner {
+                    count: Some(Counts::Commands(kind, EntityId::from(52))),
+                    ..owner.clone()
+                }
+            );
+            assert!(!with_properties(&core, scope, &owner, slots, 30.).has_target(&id));
+        }
+    }
+
+    #[test]
+    fn dashboard_clipboard_counts_precede_grid_and_show_system_follows_columns() {
+        let mut core = mounted();
+        let (scope, slots) = collapsed_counts(&core, 2);
+        let token = scope.selected.unwrap();
+        let owner = Owner {
+            token,
+            widget: "clipboard_snippets".into(),
+            count: Some(Counts::Clipboard([EntityId::from(61), EntityId::from(62)])),
+            quick: None,
+        };
+        let frame = with_properties(&core, scope, &owner, slots.clone(), 128.);
+        assert!(core.controller.start(&frame));
+        for (property, path, hint) in [
+            (
+                Property::Clipboard(ClipboardCount::Clipboard),
+                "clipboard-count",
+                "B",
+            ),
+            (
+                Property::Clipboard(ClipboardCount::Snippets),
+                "snippet-count",
+                "C",
+            ),
+            (Property::ShowSystem, "show-system", "F"),
+        ] {
+            let id = core.id(format!("slot/{token:?}/widget/clipboard_snippets/{path}"));
+            assert_eq!(core.controller.hint_for(&id).unwrap().as_str(), hint);
+            assert_eq!(owner.selected(&core, scope, &frame, &id), Some(property));
+            assert_eq!(owner.selected(&mounted(), scope, &frame, &id), None);
+            assert!(!owner.allows(
+                Scope {
+                    selected: None,
+                    ..scope
+                },
+                property
+            ));
+            assert!(!owner.allows(
+                Scope {
+                    unverified: true,
+                    ..scope
+                },
+                property
+            ));
+        }
+        for (name, hint) in [
+            ("grid/rows".to_owned(), "D"),
+            ("grid/columns".to_owned(), "E"),
+            (owner.spec(Property::Reset).0, "ZL"),
+        ] {
+            assert_eq!(
+                core.controller.hint_for(&core.id(name)).unwrap().as_str(),
+                hint
+            );
+        }
+        let clipped = with_properties(&core, scope, &owner, slots, 96.);
+        assert!(!clipped.has_target(&core.id(owner.spec(Property::ShowSystem).0)));
+        assert!(
+            clipped
+                .has_target(&core.id(owner.spec(Property::Clipboard(ClipboardCount::Snippets)).0))
+        );
+        for ids in [[61, 63], [63, 62], [62, 61]] {
+            let replacement = Counts::Clipboard(ids.map(|id| EntityId::from(id as u64)));
+            assert_ne!(
+                owner,
+                Owner {
+                    count: Some(replacement),
+                    ..owner.clone()
+                }
             );
         }
     }
@@ -420,7 +742,7 @@ mod tests {
             ));
         }
         let installed = Owner {
-            count: Some(EntityId::from(42)),
+            count: Some(Counts::Timers(EntityId::from(42))),
             ..owner.clone()
         };
         let frame = with_properties(&core, scope, &installed, slots, 35.);

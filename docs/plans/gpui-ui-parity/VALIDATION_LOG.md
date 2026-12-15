@@ -4290,3 +4290,26 @@ B and C remained the two layout fields. Add tool received ZI and Reset received 
 ZF focused Remove with all three rows still present. A fresh Return removed only the last row. With two rows, immediate Shift+Space then X focused Add tool and a fresh Return added a blank row. The first GPUI candidate required a pointer click to recover focus after removal. The final build returned focus to the editor when the focused button disappeared or became disabled. Keyboard-only reentry passed after removal and both edge moves.
 
 GPUI prompted to discard the dirty draft. Stock closed directly. Both processes exited 0. No query execution or Dashboard Save was observed. Both dashboard files retained SHA-256 `A766E59F336DD85802CDB9158C7423E916938F81DAF04F37EBAEA7E513C31363`. Only the Dashboard Editor presentation changed from docked to popout in settings, moving SHA-256 from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. Slot disclosure state is stored separately. The stock instruction banner, inside versus outside badge placement and compact arrow glyphs still differ.
+
+### P019 Dashboard Editor count and toggle Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest run `62c6aefd-052f-42e4-b75e-872e7715fb88` passed 34/34. The focused tests cover the three collapsed slot sections, exact command and Clipboard property hints, stale or swapped input identities, disabled and invalid fields, and clipping. The [paired Windows replay](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-count-and-toggle-jump-mode) used `target/fast-dev/multi_launcher.exe` with SHA-256 `155F54CA663D3DAAFAE525F296B2781FF673914C039A18D8D25FA559A4672004`.
+
+Both attached editors were scrolled until the grid fields were hidden. B targeted Clipboard items, C targeted Snippets and D targeted Show system snapshot. Fresh edits changed the counts separately from 3 to 5 and from 4 to 6. Pop Out retained both values, including the pending Snippets edit. The full native editors showed the following order with all three slot sections collapsed.
+
+| Selected panel | Dock | Property counts | Grid rows and columns | Show system snapshot | Reset |
+| --- | --- | --- | --- | --- | --- |
+| Clipboard and Snippets | A | B Clipboard items, C Snippets | D, E | F | ZL |
+| Recent Commands | A | B Count | C, D | — | ZJ |
+| Frequent Commands | A | B Count | C, D | — | ZJ |
+
+F alone focused Show system snapshot and left it unchecked. A fresh Space checked it in both frontends. Native edits independently changed Recent Commands from 6 to 8 and Frequent Commands from 7 to 9. Returning to Recent Commands showed 8. Returning to Clipboard and Snippets showed 5 and 6 with Show system snapshot checked. No clipboard operation was invoked.
+
+One GPUI programmatic selection through Windows UI Automation followed immediately by the Jump shortcut did not display hints. An attempted digit left the field unchanged. Restoring pointer focus after the view settled brought the hints back, and subsequent native selections and hints worked. Initial focus, the stock instruction banner, badge placement and dirty close behavior still differ.
+
+Both processes exited 0 without Dashboard Save. Both dashboard files retained SHA-256 `7990F20B6B5C94AA815BD33D2B5C82289DA8A593A10F0C13531B314BCB2542DD`. The Dashboard Editor presentation changed from docked to popout, moving settings SHA-256 from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`.

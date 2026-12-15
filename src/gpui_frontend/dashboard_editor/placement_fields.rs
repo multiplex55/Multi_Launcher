@@ -993,17 +993,7 @@ fn grid_numeric(
     numeric_row(caption, editor.jump.wrap(numeric_input(name, &input, disabled, capture), control, cx))
 }
 
-pub(super) fn numeric_element(
-    caption: &'static str,
-    name: &'static str,
-    input: &Entity<InputState>,
-    disabled: bool,
-    capture: impl IntoElement,
-) -> AnyElement {
-    numeric_row(caption, numeric_input(name, input, disabled, capture))
-}
-
-fn numeric_row(caption: &'static str, input: impl IntoElement) -> AnyElement {
+pub(super) fn numeric_row(caption: &'static str, input: impl IntoElement) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -1013,7 +1003,7 @@ fn numeric_row(caption: &'static str, input: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
-fn numeric_input(
+pub(super) fn numeric_input(
     name: &'static str,
     input: &Entity<InputState>,
     disabled: bool,

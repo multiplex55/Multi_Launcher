@@ -8,7 +8,7 @@ use std::cell::RefCell;
 pub(super) enum CountWidget { RecentCommands, FrequentCommands }
 
 impl CountWidget {
-    fn widget_name(self) -> &'static str {
+    pub(super) fn widget_name(self) -> &'static str {
         match self { Self::RecentCommands => "recent_commands", Self::FrequentCommands => "frequent_commands" }
     }
     fn label(self) -> &'static str {
@@ -79,12 +79,16 @@ impl Editor {
             .map(|config| (CountWidget::FrequentCommands, config.count))
     }
 
-    fn current_count_fields(&self) -> Option<&Fields> {
+    pub(super) fn current_count_fields(&self) -> Option<&Fields> {
         self.recent_commands_fields.as_ref().filter(|fields| {
             self.selected == Some(fields.token)
                 && self.mount_is_current(&fields.mount)
                 && self.selected_count(fields.token).is_some_and(|(kind, _)| kind == fields.kind)
         })
+    }
+
+    pub(super) fn command_count_drag_active(&self) -> bool {
+        self.current_count_fields().is_some_and(|fields| fields.drag.borrow().is_some())
     }
 
     pub(super) fn recent_commands_count_focus(&self, window: &Window, cx: &App) -> bool {
@@ -393,7 +397,9 @@ impl Editor {
                         .items_center()
                         .gap(px(6.))
                         .child(Label::new("Count").text_sm())
-                        .child(count_input(fields, kind, count, disabled, cx)),
+                        .child(self.jump_command_count(
+                            token, kind, disabled, count_input(fields, kind, count, disabled, cx), cx,
+                        )),
                 )
                 .into_any_element(),
         )

@@ -169,3 +169,14 @@ The review for `duplicate` exposes only A Remove and B Cancel. Stock places the 
 | Native, collapsed slot sections | [Stock native](egui/p019-jump-quick-tools-native.jpg) | [GPUI native](gpui/p019-jump-quick-tools-native.jpg) |
 
 Both native views show B and C for layout, F, O and Y for queries, ZI for Add tool and ZS for Reset. Disabled move arrows have no hint. The stock banner, compact arrow glyphs and inside versus outside badge placement differ. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-quick-tools-properties-jump-mode) records duplicate queries, the retained edit across Pop Out, checked row actions and immediate keyboard reentry after moving to either edge or removing the last row.
+
+## P019 Dashboard Editor count and toggle Jump Mode
+
+| Panel and host | Stock | GPUI |
+| --- | --- | --- |
+| Clipboard and Snippets, attached | [Stock Clipboard and Snippets, attached](egui/p019-jump-count-properties-clipboard-attached.jpg) | [GPUI Clipboard and Snippets, attached](gpui/p019-jump-count-properties-clipboard-attached.jpg) |
+| Clipboard and Snippets, native | [Stock Clipboard and Snippets, native](egui/p019-jump-count-properties-clipboard-native.jpg) | [GPUI Clipboard and Snippets, native](gpui/p019-jump-count-properties-clipboard-native.jpg) |
+| Recent Commands, native | [Stock Recent Commands, native](egui/p019-jump-count-properties-recent-native.jpg) | [GPUI Recent Commands, native](gpui/p019-jump-count-properties-recent-native.jpg) |
+| Frequent Commands, native | [Stock Frequent Commands, native](egui/p019-jump-count-properties-frequent-native.jpg) | [GPUI Frequent Commands, native](gpui/p019-jump-count-properties-frequent-native.jpg) |
+
+With the grid scrolled out of view, Show system snapshot receives D. It receives F in the full native editor, after the two count inputs and the two grid inputs. Recent and Frequent Commands each show B for Count. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-count-and-toggle-jump-mode) records independent edits, the pending Snippets value across Pop Out, focus before checkbox activation and one GPUI focus retry. The stock instruction banner and badge placement differ.

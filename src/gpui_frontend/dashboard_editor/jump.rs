@@ -186,6 +186,10 @@ impl Scope {
                 || editor.timers_count_composing(cx)
                 || editor.quick_tools_drag_active()
                 || editor.quick_tools_composing(cx)
+                || editor.command_count_drag_active()
+                || editor.recent_commands_count_composing(cx)
+                || editor.clipboard_snippets_drag_active()
+                || editor.clipboard_snippets_composing(cx)
                 || !current,
         }
     }

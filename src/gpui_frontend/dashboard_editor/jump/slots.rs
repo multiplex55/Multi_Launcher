@@ -371,6 +371,32 @@ pub(super) mod tests {
         (scope, rows, frame)
     }
 
+    pub(in super::super) fn collapsed_counts(
+        core: &ScopedJump,
+        selected: usize,
+    ) -> (Scope, JumpGeometryFrame) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(
+            &path,
+            br#"{"grid":{"rows":3,"cols":3},"slots":[
+                {"widget":"recent_commands","row":0,"col":0,"settings":{"count":6}},
+                {"widget":"frequent_commands","row":0,"col":1,"settings":{"count":7}},
+                {"widget":"clipboard_snippets","row":0,"col":2,"settings":{"clipboard_count":3,"snippet_count":4,"show_system":false}}
+            ]}"#,
+        ).unwrap();
+        let draft = DashboardDraft::load(&path).unwrap();
+        let scope = Scope {
+            selected: Some(draft.slots()[selected].token),
+            ..ready()
+        };
+        let mut rows = rows(&draft);
+        for row in rows.0.values_mut() {
+            row.expanded = false;
+        }
+        (scope, painted(core, scope, &rows, 2048.))
+    }
+
     pub(in super::super) fn selected_pair(
         core: &ScopedJump,
     ) -> (Scope, super::SlotToken, JumpGeometryFrame) {
