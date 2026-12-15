@@ -1,5 +1,6 @@
 //! Capture the current native rectangle into a workspace member's draft.
 use super::*;
+use multi_launcher::multi_manager::model::MmWindow;
 use multi_launcher::window_catalog::{WindowNativeIdentity, native_window_identity};
 
 pub(super) struct GeometryBinding {
@@ -7,25 +8,84 @@ pub(super) struct GeometryBinding {
     member: usize,
     revision: u64,
     native: WindowNativeIdentity,
+    // Capture alone proves an HWND, never placement authority. Preserve only
+    // a checked overlay from before this member's first geometry edit.
+    placement: Option<PlacementOverlay>,
+}
+
+impl GeometryBinding {
+    fn matches(&self, index: usize, member: usize, revision: u64) -> bool {
+        self.index == index && self.member == member && self.revision == revision
+    }
+
+    fn placement(&self, index: usize, member: usize, revision: u64, committed: &MmWorkspace) -> Option<&PlacementOverlay> {
+        let overlay = self.placement.as_ref()?;
+        (self.matches(index, member, revision)
+            && overlay_current(overlay, index, committed, revision)
+            && overlay.member_native(member) == Some(self.native)).then_some(overlay)
+    }
 }
 
 impl MultiManagerView {
+    fn member_placement_overlay(&self, index: usize, row: &MmWorkspace, member: usize) -> Option<&PlacementOverlay> {
+        if let Some(overlay) = select_overlay(&self.overlays, index, row, self.revision) {
+            return overlay.member_native(member).map(|_| overlay);
+        }
+        self.retained_geometry_overlay(index, member)
+    }
+
+    pub(super) fn retained_geometry_overlay(&self, index: usize, member: usize) -> Option<&PlacementOverlay> {
+        let committed = self.snapshot.as_ref()?.workspaces().get(index)?;
+        self.geometry_binding.as_ref()?.placement(index, member, self.revision, committed)
+    }
+
+    // Callers advance the draft revision immediately after staging. Other
+    // authoring commands invalidate the binding rather than rebasing it.
+    pub(super) fn stage_member_update(&mut self, index: usize, member: usize, updated: MmWindow) {
+        let row = &self.rows[index];
+        let previous = &row.windows[member];
+        let geometry_only = MmWindow {
+            home_rect: updated.home_rect, target_rect: updated.target_rect, ..previous.clone()
+        } == updated;
+        let next = self.geometry_binding(index, row, member).filter(|_| geometry_only).map(|native| {
+            let revision = self.revision.wrapping_add(1);
+            let placement = self.member_placement_overlay(index, row, member).map(|overlay| {
+                PlacementOverlay { revision, ..overlay.clone() }
+            });
+            GeometryBinding {
+                index, member, revision, native, placement,
+            }
+        });
+        if let Some(OverlaySource::Startup(plan, owner)) = next.as_ref()
+            .and_then(|binding| binding.placement.as_ref()).map(|overlay| &overlay.source)
+        {
+            owner.withdraw_catalog(plan);
+            self.overlay_revision = self.overlay_revision.wrapping_add(1);
+        } else {
+            self.retire_auto_reconnect();
+        }
+        self.overlays.clear();
+        self.geometry_binding = next;
+        self.rows[index].windows[member] = updated;
+    }
+
     fn geometry_binding(
         &self,
         index: usize,
         row: &MmWorkspace,
         member: usize,
     ) -> Option<WindowNativeIdentity> {
-        self.member_native(index, row, member).or_else(|| {
-            self.geometry_binding
-                .as_ref()
-                .filter(|binding| {
-                    binding.index == index
-                        && binding.member == member
-                        && binding.revision == self.revision
-                })
-                .map(|binding| binding.native)
-        })
+        // Reconnect can replace the HWND from an earlier immediate capture.
+        // Keep using that exact proof across subsequent edits and captures.
+        if let Some(binding) = self.geometry_binding.as_ref()
+            .filter(|binding| binding.matches(index, member, self.revision))
+        {
+            if binding.placement.is_some() {
+                return self.retained_geometry_overlay(index, member)?.member_native(member);
+            }
+            return Some(binding.native);
+        }
+        self.member_native(index, row, member)
     }
 
     #[inline(never)]
@@ -75,10 +135,10 @@ impl MultiManagerView {
         member: usize,
         cx: &mut Context<Self>,
     ) -> Div {
-        let overlay = select_overlay(&self.overlays, index, &row, self.revision);
+        let overlay = self.member_placement_overlay(index, &row, member);
         let entry = &row.windows[member];
         let available = !self.pending
-            && !self.dirty()
+            && self.workspace_ready && self.capture_slot.is_none()
             && !row.disabled
             && row.valid
             && !entry.disabled
@@ -97,6 +157,8 @@ impl MultiManagerView {
             let expected = row.clone();
             let mount = self.mount.clone();
             let revision = self.revision;
+            let attempt = self.attempt;
+            let overlay_revision = self.overlay_revision;
             actions = actions.child(
                 Button::new(SharedString::from(format!(
                     "mm-place-member-{index}-{member}-{label}"
@@ -110,10 +172,11 @@ impl MultiManagerView {
                 .small()
                 .disabled(!ready)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if mount.is_current()
+                    if ready && mount.is_current()
                         && mount.matches(&view.mount)
                         && !view.pending
-                        && !view.dirty()
+                        && view.workspace_ready && view.capture_slot.is_none()
+                        && view.attempt == attempt && view.overlay_revision == overlay_revision
                         && !view.editing()
                         && view.review.is_none()
                         && view.current(window, cx)
@@ -139,7 +202,7 @@ impl MultiManagerView {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let Some(overlay) = select_overlay(&self.overlays, index, row, self.revision) else {
+        let Some(overlay) = self.member_placement_overlay(index, row, member) else {
             return;
         };
         if overlay.member_native(member).is_none() {
@@ -163,12 +226,12 @@ impl MultiManagerView {
                 })
             }
         };
-        if let Some(receipt) = receipt {
+        if let Some(placement) = receipt.and_then(|receipt|
+            checked::MemberPlacement::from_draft(receipt, snapshot, index, row, member, destination))
+        {
             self.place_windows(
                 PlacementRequest::Member {
-                    receipt,
-                    member,
-                    destination,
+                    placement,
                     startup_owner,
                     restored_row,
                 },
@@ -229,21 +292,14 @@ impl MultiManagerView {
                     saved.target_rect
                 };
                 if old != Some(rect) {
-                    view.retire_auto_reconnect();
-                    view.overlays.clear();
-                    let entry = &mut view.rows[index].windows[member];
+                    let mut entry = saved.clone();
                     if home {
                         entry.home_rect = Some(rect);
                     } else {
                         entry.target_rect = Some(rect);
                     }
+                    view.stage_member_update(index, member, entry);
                     view.revision = view.revision.wrapping_add(1);
-                    view.geometry_binding = Some(GeometryBinding {
-                        index,
-                        member,
-                        revision: view.revision,
-                        native,
-                    });
                 }
                 let destination = if home { "Home" } else { "Target" };
                 view.message = Some(format!("Captured {destination} rectangle."));
@@ -251,5 +307,34 @@ impl MultiManagerView {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GeometryBinding, MmWindow, MmWorkspace, OverlaySource, PlacementOverlay, WindowNativeIdentity, checked};
+    use multi_launcher::window_catalog::{WindowSwitchIdentity, WindowTargetIdentity};
+
+    #[test]
+    fn member_placement_requires_exact_draft_revision_member_and_native_binding() {
+        let committed = MmWorkspace { windows: vec![MmWindow::default()], ..Default::default() };
+        let native = WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 };
+        let mut binding = GeometryBinding { index: 1, member: 0, revision: 4, native, placement: None };
+        assert!(binding.placement(1, 0, 4, &committed).is_none());
+        let identity = WindowSwitchIdentity { native, descriptor: WindowTargetIdentity {
+            hwnd: 42, pid: 7, executable: Some("editor.exe".into()), process_path: None, class_name: None,
+        }};
+        binding.placement = Some(PlacementOverlay {
+            index: 1, revision: 4, expected: committed.clone(),
+            source: OverlaySource::Reconnect(checked::ReconnectedWorkspace {
+                workspace: committed.clone(), identities: [(0, identity)].into_iter().collect(), summary: Default::default(),
+            }),
+        });
+        assert!(binding.placement(1, 0, 4, &committed).is_some());
+        assert!(binding.placement(1, 0, 5, &committed).is_none());
+        assert!(binding.placement(1, 1, 4, &committed).is_none());
+        assert!(binding.placement(0, 0, 4, &committed).is_none());
+        binding.native.tid += 1;
+        assert!(binding.placement(1, 0, 4, &committed).is_none());
     }
 }

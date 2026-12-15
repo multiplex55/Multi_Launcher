@@ -25,7 +25,7 @@ The Note checkpoint changes [stock save ownership](../../../src/gui/note_panel.r
 
 MUX resumed from GitLab SHA `47b94ab5d064744727787aa8765f07b74336a4f0` on the existing `feat/gpui-ui-parity-gitlab` checkout, which tracks `origin/feat/gpui-ui-parity`. The link-form checkpoint matched first-open attached placement and field dimensions, and corrected native GPUI Escape dismissal. Paired replay confirmed Unicode prefill, empty and synthetic URL insertion, and one Undo. Link New kept a byte-identical target after Undo in both frontends. [Paired evidence](evidence/visual/note-editor/README.md#mux-paired-attached-link-forms)
 
-GitLab accepted checkpoint `4fe10edd2` and both HTTPS and SSH readback confirmed `4fe10edd29756849aeac01d90fa7e91697532584` on `feat/gpui-ui-parity`. GitHub is absent from the configured push destinations and its independent readback still requires authentication.
+GitLab accepted checkpoint `61a89e87e` and both HTTPS and SSH readback confirmed `61a89e87e55968d04d39818d7d1aac07110b8511` on `feat/gpui-ui-parity`. GitHub is absent from the configured push destinations and its independent readback still requires authentication.
 
 The image-width checkpoint restored Width and Reset Jump targets, repaired the guarded Reset action, and verified native Reset, one Undo and Dock on MUX. Quick Notes GPUI keyboard dismissal and focus through Pop Out and Dock also passed. [Image and Quick Notes replay](VALIDATION_LOG.md#mux-g12-image-menu-and-quick-notes-baseline)
 
@@ -75,7 +75,9 @@ P0.07 GPUI Settings now exposes **Open Clipboard Modify** in attached and native
 
 P0.08 Snippet Editor now adds a tag on focused Enter. Paired Windows replay verified normalization, comma handling through Add tag, Save, reopen and Cancel. The two saves produced identical canonical files. [Snippet Editor tag replay](VALIDATION_LOG.md#mux-p008-snippet-editor-tag-enter)
 
-Continue P0.10 with unsaved Home and Target placement for one MultiManager member. Verify an exact captured window can preview the draft rectangle while the workspace and binding stores retain their saved bytes. P0.05 physical Explorer ingress remains open because the controller fences the drop destination to the Explorer window. P0.06 Omni sources have existing paired scope and the mixed watcher replay. Remaining G05 providers, physical keypad, foreground, broader Note Links and fuzzy and JSON Todo Links stay open. [User priorities](USER_PRIORITIES.md)
+P0.10 paired Windows replay verified that Move Home and Move Target preview Alpha’s unsaved rectangles, preserve Beta’s native geometry and leave both canonical files byte-identical. Reload restored the original draft values and checked Home restored the native width. Distinct saved binding label IDs fixed an accessibility crash when expanding a two-member workspace. [MultiManager replay](VALIDATION_LOG.md#mux-p010-unsaved-member-home-and-target)
+
+Continue P0.11 with shared Calculation Pad source reveal for Go to line, result Go to source and Dependency Explorer in attached and native hosts. The stock rehearsal restored the start of line 47 after scrolling both axes. P0.05 physical Explorer ingress, P0.12 physical keypad and Num Lock, P0.13 hardware F2 and mixed DPI, remaining G05 providers and other foreground scenarios stay open. Canonical root pinning also requires a window-ordering design that preserves independent native tools. [User priorities](USER_PRIORITIES.md)
 
 ## Local setup on MUX
 

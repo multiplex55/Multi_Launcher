@@ -1094,14 +1094,51 @@ impl crate::multi_manager::activation::DesktopOps for GuardedToggleDesktops<'_> 
     }
 }
 
-pub fn place_member_checked(
+/// A single placement can use a draft rectangle, never draft window identity.
+/// This request is consumed by the move and cannot be published as a binding.
+pub struct MemberPlacement {
     receipt: BindingRowReceipt,
     member: usize,
-    issuer: WindowNativeIdentity,
     destination: Destination,
+    rect: MmRect,
+}
+
+impl MemberPlacement {
+    pub fn from_draft(
+        receipt: BindingRowReceipt,
+        source: &CheckedWorkspaceSnapshot,
+        index: usize,
+        draft: &MmWorkspace,
+        member: usize,
+        destination: Destination,
+    ) -> Option<Self> {
+        if receipt.index != index || receipt.source.path() != source.path()
+            || receipt.source.source() != source.source() || !receipt.identities.contains_key(&member)
+        { return None; }
+        let committed = source.workspaces().get(index)?;
+        let saved = committed.windows.get(member)?;
+        let mut normalized = draft.clone();
+        let window = normalized.windows.get_mut(member)?;
+        let rect = match destination {
+            Destination::Home => window.home_rect,
+            Destination::Target => window.target_rect,
+        }?;
+        window.home_rect = saved.home_rect;
+        window.target_rect = saved.target_rect;
+        if &normalized != committed || committed.disabled || !committed.valid || saved.disabled
+            || rect.w <= 0 || rect.h <= 0
+        { return None; }
+        Some(Self { receipt, member, destination, rect })
+    }
+}
+
+pub fn place_member_checked(
+    placement: MemberPlacement,
+    issuer: WindowNativeIdentity,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
     backend: &mut impl PlacementBackend,
 ) -> PlacementReport {
+    let MemberPlacement { receipt, member, destination, rect } = placement;
     let fail = |message: &str| PlacementReport { error: Some(message.into()), ..Default::default() };
     let Some(window) = receipt.workspace.windows.get(member).filter(|window| !window.disabled) else {
         return fail("Workspace member is unavailable");
@@ -1114,8 +1151,13 @@ pub fn place_member_checked(
     }) || receipt.identities.iter().any(|(index, other)| *index != member && other.native.hwnd == identity.native.hwnd) {
         return fail("Workspace member receipt is stale or duplicated");
     }
+    let mut target = window.clone();
+    match destination {
+        Destination::Home => target.home_rect = Some(rect),
+        Destination::Target => target.target_rect = Some(rect),
+    }
     let workspace = MmWorkspace {
-        windows: vec![window.clone()],
+        windows: vec![target],
         home_rect: None,
         target_rect: None,
         ..receipt.workspace
@@ -2120,6 +2162,87 @@ mod tests {
             })
         }
     }
+    #[test]
+    fn member_placement_uses_only_the_selected_draft_rect_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspaces.json");
+        let mut row = workspace();
+        row.windows[0].home_rect = Some(MmRect { x: 1, y: 2, w: 300, h: 200 });
+        row.windows.push(MmWindow { captured_title: "Other".into(), ..Default::default() });
+        let bytes = serde_json::to_vec(&[row]).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let source = store::load_checked_workspaces(&path, || true).unwrap();
+        let mut draft = source.workspaces()[0].clone();
+        let receipt = BindingRowReceipt {
+            source: source.clone(), index: 0, workspace: draft.clone(),
+            identities: HashMap::from([(0, identity(10, 22)), (1, identity(11, 23))]),
+            restore_binding: None,
+        };
+        let home = MmRect { x: -500, y: 12, w: 400, h: 250 };
+        let target = MmRect { x: 600, y: 80, w: 500, h: 390 };
+        draft.windows[0].home_rect = Some(home);
+        draft.windows[0].target_rect = Some(target);
+        let issue = |draft: &MmWorkspace, member, destination|
+            MemberPlacement::from_draft(receipt.clone(), &source, 0, draft, member, destination);
+        let issuer = WindowNativeIdentity { hwnd: 1, pid: 1, tid: 1 };
+        for (destination, expected) in [(Destination::Home, home), (Destination::Target, target)] {
+            let mut backend = FakePlacement { foreground: issuer, moved: Vec::new(), unrelated_after_first: false,
+                cleanup_warning: false, foreign_target: false, change_target_at_activation: false };
+            let request = issue(&draft, 0, destination).unwrap();
+            let report = place_member_checked(request, issuer, Arc::new(|| true), &mut backend);
+            assert_eq!(report.moved, 1);
+            assert_eq!(backend.moved, [(10, expected)]);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        let mut changed = draft.clone();
+        changed.windows[1].home_rect = Some(home);
+        assert!(issue(&changed, 1, Destination::Home).is_none());
+        assert!(issue(&changed, 0, Destination::Home).is_none());
+        changed = draft.clone();
+        changed.windows[0].captured_title.push('!');
+        assert!(issue(&changed, 0, Destination::Home).is_none());
+        for invalid in [None, Some(MmRect { w: 0, ..home }), Some(MmRect { h: -1, ..home })] {
+            draft.windows[0].home_rect = invalid;
+            assert!(issue(&draft, 0, Destination::Home).is_none());
+        }
+    }
+
+    #[test]
+    fn member_placement_rechecks_draft_lease_and_both_durable_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspaces.json");
+        let binding_path = dir.path().join("bindings.json");
+        std::fs::write(&path, serde_json::to_vec(&[workspace()]).unwrap()).unwrap();
+        let bindings = serde_json::to_vec(&[saved_binding("one", 10)]).unwrap();
+        std::fs::write(&binding_path, &bindings).unwrap();
+        let source = store::load_checked_workspaces(&path, || true).unwrap();
+        let basis = load_checked_binding_source(&binding_path, || true).unwrap();
+        let observer = FakeRestore { rows: HashMap::from([(10, (candidate(10),
+            identity(10, std::process::id().wrapping_add(1).max(1))))]), replace: None };
+        let plan = restore_checked(&source, &binding_path, || true, &observer).unwrap();
+        let receipt = BindingRowReceipt::from_restore(&plan, &basis, 0).unwrap();
+        let mut draft = source.workspaces()[0].clone();
+        draft.windows[0].target_rect = Some(MmRect { x: 1, y: 2, w: 100, h: 80 });
+        let issue = || MemberPlacement::from_draft(receipt.clone(), &source, 0, &draft, 0, Destination::Target).unwrap();
+        let issuer = WindowNativeIdentity { hwnd: 1, pid: 1, tid: 1 };
+        let reject = |request, live| {
+            let mut backend = FakePlacement { foreground: issuer, moved: Vec::new(), unrelated_after_first: false,
+                cleanup_warning: false, foreign_target: false, change_target_at_activation: false };
+            let report = place_member_checked(request, issuer, Arc::new(move || live), &mut backend);
+            assert!(report.error.is_some());
+            assert!(backend.moved.is_empty());
+            assert_eq!(backend.foreground, issuer);
+        };
+        reject(issue(), false);
+        let request = issue();
+        std::fs::write(&binding_path, b"[]").unwrap();
+        reject(request, true);
+        std::fs::write(&binding_path, &bindings).unwrap();
+        let request = issue();
+        std::fs::write(&path, b"[]").unwrap();
+        reject(request, true);
+    }
+
     #[test]
     fn all_home_keeps_foreground_chain_and_rejects_duplicate_receipts() {
         let dir = tempfile::tempdir().unwrap();

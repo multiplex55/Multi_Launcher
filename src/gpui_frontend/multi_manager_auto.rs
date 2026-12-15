@@ -103,6 +103,16 @@ impl Owner {
         self.current.load(Ordering::Acquire)
     }
 
+    /// Once a geometry edit narrows a published startup plan to one member,
+    /// that proof still follows owner retirement. Do not offer the catalog
+    /// for bulk adoption again, even if the draft later returns to clean.
+    pub(super) fn withdraw_catalog(&self, issued: &Arc<ReconnectCatalogPlan>) {
+        let mut plan = self.plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if plan.as_ref().is_some_and(|current| Arc::ptr_eq(current, issued)) {
+            plan.take();
+        }
+    }
+
     pub fn error(&self) -> Option<String> {
         if !self.is_current() {
             return None;
@@ -135,6 +145,36 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_placement_withdraws_startup_catalog_without_extending_owner_lifetime() {
+        use multi_launcher::{multi_manager::win::EnumeratedWindow, window_catalog::WindowSwitchIdentity};
+        struct EmptyDesktop;
+        impl checked::ReconnectBackend for EmptyDesktop {
+            fn enumerate(&self) -> anyhow::Result<Vec<(EnumeratedWindow, WindowSwitchIdentity)>> {
+                Ok(Vec::new())
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspaces.json");
+        std::fs::write(&path, b"[]").unwrap();
+        let owner = Owner::default();
+        let catalog = || Arc::new(checked::reconnect_catalog_from_path_checked(
+            &path, || true, &EmptyDesktop,
+        ).unwrap());
+        let issued = catalog();
+        *owner.plan.lock().unwrap() = Some(issued.clone());
+        owner.withdraw_catalog(&catalog());
+        assert!(Arc::ptr_eq(&owner.plan().unwrap(), &issued));
+        owner.withdraw_catalog(&issued);
+        assert!(owner.plan().is_none());
+        assert!(owner.is_current());
+        drop(issued);
+        assert!(owner.plan().is_none());
+        owner.retire();
+        assert!(!owner.is_current());
+        owner.shutdown();
+    }
 
     #[test]
     fn startup_default_is_enabled_and_owner_runs_at_most_once() {

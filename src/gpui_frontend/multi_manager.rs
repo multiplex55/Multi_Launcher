@@ -26,9 +26,7 @@ struct PlacementOverlay {
 enum PlacementRequest {
     Single { overlay: PlacementOverlay, destination: checked::Destination },
     Member {
-        receipt: checked::BindingRowReceipt,
-        member: usize,
-        destination: checked::Destination,
+        placement: checked::MemberPlacement,
         startup_owner: Option<Arc<super::multi_manager_auto::Owner>>,
         restored_row: Option<usize>,
     },
@@ -427,6 +425,7 @@ impl CaptureTarget {
 
 impl MultiManagerView {
     fn retire_auto_reconnect(&mut self) {
+        self.geometry_binding = None;
         self.auto.retire();
         self.overlays.retain(|overlay| !matches!(&overlay.source, OverlaySource::Startup(_, _)));
         self.overlay_revision = self.overlay_revision.wrapping_add(1);
@@ -889,8 +888,8 @@ impl MultiManagerView {
                 effect_started: started,
             };
             let report = match request {
-                PlacementRequest::Member { receipt, member, destination, .. } => {
-                    checked::place_member_checked(receipt, member, issuer, destination, current, &mut backend)
+                PlacementRequest::Member { placement, .. } => {
+                    checked::place_member_checked(placement, issuer, current, &mut backend)
                 }
                 PlacementRequest::AllHome { rows, binding_source, .. } => checked::place_all_home_checked(&placement_snapshot, binding_source.as_ref(), &rows, issuer, current, &mut backend),
                 PlacementRequest::Single { overlay, destination } => match overlay.source {
@@ -921,6 +920,7 @@ impl MultiManagerView {
                 view.focus_guard = None;
                 view.activation_guard = None;
                 if report.error.is_some() && let Some(index) = restore_placement {
+                    view.geometry_binding = None;
                     view.overlays.retain(|item| {
                         item.index != index || !matches!(&item.source, OverlaySource::Restore(_))
                     });
@@ -1790,6 +1790,7 @@ impl MultiManagerView {
             return;
         }
         self.overlays.clear();
+        self.geometry_binding = None;
         self.binding_source = None;
         self.workspace_ready = false;
         self.pending = true;
@@ -2208,6 +2209,7 @@ impl MultiManagerView {
             return false;
         };
         self.overlays.clear();
+        self.geometry_binding = None;
         self.pending = true;
         self.member_autosave_pending = member_autosave;
         self.attempt = self.attempt.wrapping_add(1);
@@ -2823,9 +2825,7 @@ impl MultiManagerView {
             }
         };
         if self.rows[row].windows[member] != updated {
-            self.retire_auto_reconnect();
-            self.overlays.clear();
-            self.rows[row].windows[member] = updated;
+            self.stage_member_update(row, member, updated);
             self.workspace_edited(cx);
             if let Some(draft) = &mut self.member_edit {
                 draft.expected_row = self.rows[row].clone();
@@ -3416,10 +3416,9 @@ impl MultiManagerView {
                 {
                     return;
                 }
-                view.retire_auto_reconnect();
-                view.overlays.clear();
-                let entry = &mut view.rows[index].windows[member];
+                let mut entry = view.rows[index].windows[member].clone();
                 std::mem::swap(&mut entry.home_rect, &mut entry.target_rect);
+                view.stage_member_update(index, member, entry);
                 view.workspace_edited(cx);
                 cx.notify();
             }))
@@ -3643,12 +3642,13 @@ impl MultiManagerView {
                 });
                 for (window_index, entry) in row.windows.iter().enumerate() {
                     let border = cx.theme().border;
-                    let title = self.member_title(index, row, window_index, entry);
+                    let native = self.member_display_native(index, row, window_index);
+                    let title = self.member_title(native, entry);
                     let captured_title = (title != entry.fallback_title() && !entry.fallback_title().is_empty())
                         .then(|| Label::new(format!("Captured title: {}", entry.fallback_title())));
-                    let hwnd = self.member_native(index, row, window_index)
-                        .map_or(entry.hwnd, |native| native.hwnd);
-                    let status = overlay.and_then(|overlay| overlay.member_binding_status(window_index))
+                    let hwnd = native.map_or(entry.hwnd, |native| native.hwnd);
+                    let status = overlay.or_else(|| self.retained_geometry_overlay(index, window_index))
+                        .and_then(|overlay| overlay.member_binding_status(window_index))
                         .unwrap_or(entry.binding_status);
                     let member = div()
                         .id(SharedString::from(format!("mm-member-{window_index}")))
@@ -3705,7 +3705,7 @@ impl MultiManagerView {
                     body = body.child(member.child(capture).child(placement).child(authoring).children(confirmation));
                 }
                 if let Some(bindings) = self.binding_source.as_ref().and_then(|source| source.summary()) {
-                    for binding in bindings.iter().filter(|binding| {
+                    for (binding_index, binding) in bindings.iter().enumerate().filter(|(_, binding)| {
                         multi_launcher::multi_manager::bindings::workspace_index_for_snapshot(
                             &self.rows, binding,
                         ) == Some(index)
@@ -3713,14 +3713,16 @@ impl MultiManagerView {
                         body = body.child(Label::new(format!(
                             "Saved binding snapshot: {} window(s)",
                             binding.windows.len()
-                        )));
-                        for saved in &binding.windows {
+                        )).id(("mm-saved-binding", binding_index)));
+                        // Unlike the live member controls, saved labels are direct
+                        // siblings under the workspace card. Their call site is shared.
+                        for (saved_index, saved) in binding.windows.iter().enumerate() {
                             body = body.child(Label::new(format!(
                                 "{} · HWND {} · {}",
                                 saved.alias.as_deref().unwrap_or(&saved.captured_title),
                                 saved.hwnd,
                                 saved.executable.as_deref().unwrap_or("unknown executable")
-                            )));
+                            )).id(SharedString::from(format!("mm-saved-window-{binding_index}-{saved_index}"))));
                         }
                     }
                 }

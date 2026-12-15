@@ -29,14 +29,25 @@ impl MultiManagerView {
             .find(|id| id.hwnd == entry.hwnd)
     }
 
-    pub(super) fn member_title(
+    // A draft binding can supply display metadata without joining the bulk
+    // overlay inventory or granting capture and authoring authority.
+    pub(super) fn member_display_native(
         &self,
         index: usize,
         row: &MmWorkspace,
         member: usize,
+    ) -> Option<WindowNativeIdentity> {
+        self.retained_geometry_overlay(index, member)
+            .and_then(|overlay| overlay.member_native(member))
+            .or_else(|| self.member_native(index, row, member))
+    }
+
+    pub(super) fn member_title(
+        &self,
+        native: Option<WindowNativeIdentity>,
         entry: &MmWindow,
     ) -> String {
-        self.member_native(index, row, member)
+        native
             .and_then(|native| {
                 self.titles
                     .observed
@@ -69,7 +80,7 @@ impl MultiManagerView {
         let mut targets = HashMap::new();
         for (index, row) in self.rows.iter().enumerate() {
             for member in 0..row.windows.len() {
-                if let Some(native) = self.member_native(index, row, member) {
+                if let Some(native) = self.member_display_native(index, row, member) {
                     targets.insert(native.hwnd, native);
                 }
             }
