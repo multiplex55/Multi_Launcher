@@ -1122,13 +1122,13 @@ fn choice<T: Copy + Eq + 'static, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::super::trail_color::{TrailColors, change_blending, queue_edit};
-    use super::super::trail_channels::{channel_edit, channel_text, copy_values};
+    use super::super::trail_channels::{channel_edit, channel_text};
+    use crate::gpui_frontend::settings_color_picker::popup::copy::{copy_values, tests::ColorClipboard};
     use eframe::egui::style::NumericColorSpace::{GammaByte, Linear};
     use super::{Edit, MouseGestureSettings, NumericField, parse_color, parse_range};
     use eframe::egui::ecolor::{Hsva, HsvaGamma};
-    use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
+    use multi_launcher::clipboard_modify::clipboard::ClipboardError;
     use std::collections::VecDeque;
-    use std::sync::Mutex;
     use crate::gpui_frontend::{
         note_editor::number_drag::{NumberDrag, Precision},
         point, px,
@@ -1238,38 +1238,6 @@ mod tests {
         assert_eq!(linear.a, projected.a);
         assert_eq!(colors.picked(linear), [0, 0, 255, 0]);
         assert_eq!(change_blending(projected, false).unwrap().a, 0.375);
-    }
-
-    #[derive(Default)]
-    struct ColorClipboard {
-        written: Mutex<Vec<String>>,
-        fail: bool,
-    }
-
-    impl ClipboardBackend for ColorClipboard {
-        fn read_text(&self) -> Result<String, ClipboardError> {
-            panic!("copy must never read the clipboard");
-        }
-
-        fn write_text(&self, _: &str) -> Result<(), ClipboardError> {
-            panic!("copy must never use an unchecked write");
-        }
-
-        #[cfg(not(windows))]
-        fn write_text_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
-            self.write_text_acquired_if(text, current)
-        }
-
-        fn write_text_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
-            if !current() {
-                return Ok(false);
-            }
-            if self.fail {
-                return Err(ClipboardError::TimedOut);
-            }
-            self.written.lock().unwrap().push(text.to_owned());
-            Ok(true)
-        }
     }
 
     #[test]

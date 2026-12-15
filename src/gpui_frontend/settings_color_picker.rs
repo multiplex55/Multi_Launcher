@@ -200,6 +200,7 @@ impl ColorPickerSettings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<settings_host::InputControl> {
+        self.retire_popup_copy();
         let channel_text = self
             .channels
             .each_ref()
@@ -281,7 +282,14 @@ impl ColorPickerSettings {
         });
     }
 
+    fn retire_popup_copy(&mut self) {
+        if let Some(row) = &mut self.popup_channels {
+            row.retire_copy();
+        }
+    }
+
     fn set_color(&mut self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>) {
+        self.retire_popup_copy();
         self.channels.iter().enumerate().for_each(|(index, input)| {
             input.update(cx, |input, cx| {
                 input.set_value(color[index].to_string(), window, cx)
@@ -295,6 +303,7 @@ impl ColorPickerSettings {
             return;
         }
         let Some(color) = self.current_channels(cx) else {
+            self.retire_popup_copy();
             self.status = Some(INVALID_CHANNELS.into());
             cx.notify();
             return;
@@ -304,6 +313,7 @@ impl ColorPickerSettings {
             cx.notify();
             return;
         }
+        self.retire_popup_copy();
         self.draft = Some(color);
         self.picker.sync(color);
         self.apply_live_color(color, window, cx);
@@ -366,6 +376,7 @@ impl ColorPickerSettings {
         ) else {
             return;
         };
+        self.retire_popup_copy();
         self.attempt = attempt;
         let receiver = match workers.begin_scoped_preferences_read(path.clone()) {
             Ok(receiver) => receiver,
@@ -538,6 +549,7 @@ impl ColorPickerSettings {
                     return;
                 }
             };
+        self.retire_popup_copy();
         self.attempt = attempt;
         self.pending = Some(token.clone());
         self.channels.iter().for_each(|input| {

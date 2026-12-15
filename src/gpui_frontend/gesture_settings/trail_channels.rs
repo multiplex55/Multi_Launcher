@@ -1,5 +1,6 @@
 //! Trail-specific blending, signed-alpha projection and checked Copy.
 use super::*;
+#[cfg(test)]
 pub(super) use crate::gpui_frontend::settings_color_picker::popup::channels::channel_text;
 use crate::gpui_frontend::settings_color_picker::popup::channels::{
     ChannelHost, NumericChannels, parsed_change,
@@ -12,17 +13,6 @@ use gpui_kit::component::{
 };
 
 mod copy;
-
-pub(super) fn copy_values(
-    clipboard: &dyn multi_launcher::clipboard_modify::clipboard::ClipboardBackend,
-    space: NumericColorSpace,
-    hsv: Hsva,
-    current: &dyn Fn() -> bool,
-) -> Result<(), String> {
-    let channels = channel_text(space, hsv);
-    let count = if hsv.a < 0. { 3 } else { 4 };
-    external_launch::copy_if_current(clipboard, &channels[..count].join(", "), current)
-}
 
 pub(super) fn channel_edit(
     space: NumericColorSpace,
@@ -63,7 +53,6 @@ pub(super) fn channel_edit(
 
 pub(super) struct Channels {
     numeric: NumericChannels,
-    copy: copy::CopyAction,
 }
 
 impl ChannelHost for GestureSettingsEditor {
@@ -82,7 +71,6 @@ impl ChannelHost for GestureSettingsEditor {
     ) {
         self.trail_channels = Some(Channels {
             numeric: NumericChannels::new(space, self.trail_picker.hsv.into(), window, cx),
-            copy: copy::CopyAction::new(cx),
         });
         cx.notify();
     }
@@ -103,7 +91,7 @@ impl ChannelHost for GestureSettingsEditor {
 
 impl Channels {
     pub(super) fn retire_copy(&mut self) {
-        self.copy.retire();
+        self.numeric.retire_copy();
     }
 
     pub(super) fn refresh(&self, hsv: Hsva, window: &mut Window, cx: &mut App) {
@@ -155,8 +143,6 @@ impl Channels {
         alpha_visible: bool,
         cx: &mut Context<GestureSettingsEditor>,
     ) -> AnyElement {
-        let copy = self.copy.button(self.numeric.inputs[0].clone(), cx);
-        self.numeric
-            .render(side, alpha_visible, Some(copy), self.copy.error.clone(), cx)
+        self.numeric.render(side, alpha_visible, cx)
     }
 }

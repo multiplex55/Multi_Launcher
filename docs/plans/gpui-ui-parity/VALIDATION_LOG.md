@@ -4046,3 +4046,20 @@ In attached GPUI Settings, editing U8 Red to 255 and Linear Blue to 0 updated th
 In stock Settings, Return committed U8 Red 255 and Linear Blue 0. Escape from focused Blue dismissed the popup. The main Settings Save wrote the same `[255, 72, 0, 255]` and the owned process exited 0.
 
 The [paired captures](evidence/visual/screen-color/README.md#p014-color-picker-popup-channels) show Linear format carried from Screen to the attached Trail popup and then to native Trail after Pop Out in each session. Stock Trail displayed `0.965, 0.064, 0.009, 0.502`. Both fixtures retained Trail `[252, 72, 24, 128]` and both Paste Sequences shortcuts stayed unset. The GPUI preference belongs to the application session. Independent review found no blocking issues. Screen Copy, Additive blending, stock translucent byte behavior, shared color cache, IME and full visual and accessibility acceptance remain open.
+
+### P014 Color Picker popup Copy
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(gpui_frontend::settings_color_picker::) | test(gpui_frontend::gesture_settings::)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest `055837df-b30c-460d-91e8-76c6dd7ffe18` passed 22/22. A fake clipboard verified exact U8 and three-decimal Linear text for opaque, translucent and zero-alpha Screen colors. The opaque seed produced `255, 72, 0, 255` and `1.000, 0.065, 0.000, 1.000`. Tests reject reads and unchecked writes, retired mounts and a native Settings host replacement during clipboard acquisition. Existing signed-alpha Trail checks still passed.
+
+The locked stable launcher `target/fast-dev/multi_launcher.exe` had SHA-256 `6BCF4774E89C9D620E05342FA5D79EE8AF9FFE6AADEC99F89A95D154B68A69E1`. The matching disposable profiles started from settings SHA-256 `205AC5D984D52F2F9E97AAC595E8494C44A2BAC3933CB494A23E83C3E680D222`, Screen `[255, 72, 0, 255]` and both Paste Sequences shortcuts unset.
+
+The [GPUI captures](evidence/visual/screen-color/README.md#p014-color-picker-popup-copy) cover the compact attached host (402 × 252 outer) and native Settings (642 × 392 outer). Both exposed `Copy color values` between U8 and Red. Shift+Tab from Red showed the Copy focus ring. Escape dismissed the popup and GPUI exited 0.
+
+Stock used the same binary and outer sizes. Both stock popups showed Copy immediately after U8 and before Red. Escape dismissed the popup and stock exited 0. Stock kept the compact row horizontal while GPUI wrapped it. Stock keyboard focus order remains unverified.
+
+Neither native replay activated Copy or accessed the clipboard. Both profiles retained Screen `[255, 72, 0, 255]`, Trail `[252, 72, 24, 128]` and unset Paste Sequences shortcuts. Live publication requires an isolated clipboard.

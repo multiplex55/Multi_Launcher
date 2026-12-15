@@ -31,4 +31,15 @@ The [paired receipt](../../../VALIDATION_LOG.md#p014-color-picker-popup-channels
 | Attached Trail color | [Stock](egui/p014-settings-channels-shared-attached.jpg) | [GPUI](gpui/p014-settings-channels-shared-attached.jpg) |
 | Native Trail color after Pop Out | [Stock](egui/p014-settings-channels-shared-native.jpg) | [GPUI](gpui/p014-settings-channels-shared-native.jpg) |
 
-Both frontends carried Linear format from Screen to the attached and native Trail popups. The opaque Screen edits persisted `[255, 72, 0, 255]` in both profiles. GPUI also verified Discard after a subsequent edit. Screen Copy, Additive blending and translucent color differences remain open.
+Both frontends carried Linear format from Screen to the attached and native Trail popups. The opaque Screen edits persisted `[255, 72, 0, 255]` in both profiles. GPUI also verified Discard after a subsequent edit. Screen Additive blending and translucent color differences remain open.
+
+## P014 Color Picker popup Copy
+
+Both frontends displayed Copy between U8 and Red. In GPUI, Shift+Tab from Red focused Copy in both hosts. Stock keyboard focus order remains open. Escape dismissed both popups. The [validation receipt](../../../VALIDATION_LOG.md#p014-color-picker-popup-copy) distinguishes native focus checks from fake-backend output tests.
+
+| Settings presentation and outer size | Stock egui | GPUI |
+| --- | --- | --- |
+| Compact attached, 402 × 252 | [Horizontal row](egui/p014-settings-channels-copy.jpg) | [Wrapped row](gpui/p014-settings-channels-copy.jpg) |
+| Native, 642 × 392 | [Copy glyph](egui/p014-settings-channels-copy-native.jpg) | [Copy focus](gpui/p014-settings-channels-copy-native.jpg) |
+
+The live clipboard was untouched. Compact layout, stock focus order and live publication remain open.

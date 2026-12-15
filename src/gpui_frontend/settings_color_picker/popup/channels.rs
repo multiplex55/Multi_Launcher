@@ -1,4 +1,5 @@
 //! Transient numeric inputs shared by the two GPUI color popups.
+use super::copy::{CopyAction, CopyHost};
 use super::*;
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use eframe::egui::style::NumericColorSpace::{self, GammaByte, Linear};
@@ -94,7 +95,8 @@ pub(in crate::gpui_frontend) trait ChannelHost: ColorPopupHost {
 }
 
 pub(in crate::gpui_frontend) struct NumericChannels {
-    pub(in crate::gpui_frontend) space: NumericColorSpace,
+    pub(super) copy: CopyAction,
+    pub(super) space: NumericColorSpace,
     pub(in crate::gpui_frontend) inputs: [Entity<InputState>; 4],
     drags: [Rc<RefCell<Option<NumberDrag>>>; 4],
     _subscriptions: Vec<Subscription>,
@@ -144,11 +146,16 @@ impl NumericChannels {
             })
             .collect();
         Self {
+            copy: CopyAction::new(cx),
             space,
             inputs,
             drags: std::array::from_fn(|_| Rc::default()),
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(in crate::gpui_frontend) fn retire_copy(&mut self) {
+        self.copy.retire();
     }
 
     pub(in crate::gpui_frontend) fn composing(&self, cx: &App) -> bool {
@@ -166,12 +173,10 @@ impl NumericChannels {
         }
     }
 
-    pub(in crate::gpui_frontend) fn render<T: ChannelHost>(
+    pub(in crate::gpui_frontend) fn render<T: CopyHost>(
         &self,
         side: Pixels,
         alpha_visible: bool,
-        extra: Option<AnyElement>,
-        error: Option<String>,
         cx: &mut Context<T>,
     ) -> AnyElement {
         let token = self.inputs[0].clone();
@@ -207,9 +212,9 @@ impl NumericChannels {
             .flex_wrap()
             .gap(px(3.))
             .child(toggle)
-            .children(extra)
+            .child(self.copy.button(self.inputs[0].clone(), cx))
             .children((0..if alpha_visible { 4 } else { 3 }).map(|index| self.field(index, cx)))
-            .when_some(error, |row, error| {
+            .when_some(self.copy.error.clone(), |row, error| {
                 row.child(div().w_full().text_xs().child(error))
             })
             .into_any_element()

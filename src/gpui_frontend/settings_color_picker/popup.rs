@@ -2,6 +2,7 @@
 //! the stock picker. GPUI owns all drawing, focus and pointer dispatch.
 use super::*;
 pub(in crate::gpui_frontend) mod channels;
+pub(in crate::gpui_frontend) mod copy;
 
 use channels::{ChannelHost, NumericChannels, numeric_space, parsed_change};
 use eframe::egui::style::NumericColorSpace;
@@ -201,6 +202,7 @@ impl ColorPopupHost for ColorPickerSettings {
         self.input_enabled()
     }
     fn apply_pick(&mut self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>) {
+        self.retire_popup_copy();
         self.picker_changed(color, window, cx);
         if let Some(row) = &self.popup_channels {
             row.refresh(self.picker.hsv.into(), window, cx);
@@ -219,7 +221,7 @@ impl ColorPopupHost for ColorPickerSettings {
     fn channel_row(&self, side: Pixels, _: [u8; 4], cx: &mut Context<Self>) -> AnyElement {
         self.popup_channels.as_ref().map_or_else(
             || div().into_any_element(),
-            |row| row.render(side, true, None, None, cx),
+            |row| row.render(side, true, cx),
         )
     }
 
