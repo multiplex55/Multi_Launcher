@@ -796,6 +796,73 @@ enum SourceRevealReceipt {
     },
 }
 
+#[derive(Clone)]
+struct SourceAlignment {
+    basis: EvaluationBasis,
+    mount: utility_mount::MountReceipt,
+    visibility_revision: u64,
+    presentation_epoch: u64,
+    editor: EntityId,
+    selection: std::ops::Range<usize>,
+}
+
+fn source_alignment_current(view: &CalculationPadView, request: &SourceAlignment, window: &mut Window, cx: &mut Context<CalculationPadView>) -> bool {
+    request.mount.is_current() && request.mount.matches(&view.mount)
+        && view.visibility.request_revision.load(Ordering::Acquire) == request.visibility_revision
+        && view.presentation_epoch == request.presentation_epoch
+        && view.editor.entity_id() == request.editor
+        && view.editor.focus_handle(cx).is_focused(window)
+        && view.navigation_current(request.basis, window, cx)
+        && view.editor.read(cx).selected_range() == request.selection
+}
+
+fn schedule_source_alignment(pad: WeakEntity<CalculationPadView>, request: SourceAlignment, window: &mut Window) {
+    window.on_next_frame(move |window, cx| {
+        let redraw = pad.update(cx, |view, cx| {
+            if !source_alignment_current(view, &request, window, cx) { return false; }
+            // Next-frame callbacks run before draw. Request a draw, then measure on a later frame.
+            cx.notify();
+            true
+        }).unwrap_or(false);
+        if redraw { align_source_after_layout(pad, request, 3, window); }
+    });
+}
+
+fn source_alignment_offset(
+    offset: Point<Pixels>,
+    viewport: Bounds<Pixels>,
+    caret: Bounds<Pixels>,
+) -> Point<Pixels> {
+    gpui::point(
+        // Navigation always targets the physical line start. The input's
+        // unscrolled origin already includes its current gutter and padding.
+        px(0.0),
+        (offset.y + viewport.center().y - caret.center().y).min(px(0.0)),
+    )
+}
+
+fn align_source_after_layout(
+    pad: WeakEntity<CalculationPadView>,
+    request: SourceAlignment,
+    retries: u8,
+    window: &mut Window,
+) {
+    window.on_next_frame(move |window, cx| {
+        let retry = pad.update(cx, |view, cx| {
+            if !source_alignment_current(view, &request, window, cx) { return false; }
+            let start = request.selection.start;
+            let editor = view.editor.read(cx);
+            let geometry = editor.range_to_bounds(&(start..start))
+                .map(|caret| source_alignment_offset(editor.scroll_offset(), editor.input_bounds(), caret));
+            if let Some(offset) = geometry {
+                view.editor.update(cx, |editor, cx| editor.set_scroll_offset(offset, cx));
+                false
+            } else { true }
+        }).unwrap_or(false);
+        if retry && retries > 0 { align_source_after_layout(pad, request, retries - 1, window); }
+    });
+}
+
 fn document_receipt_current(session: Option<&CalculationPadSession>, basis: Option<EvaluationBasis>, pending: Option<calculation_pad::PendingTransition>, revision: u64, expected_revision: u64) -> bool {
     session.is_some_and(|session| session.evaluation_basis() == basis && session.pending_transition() == pending)
         && revision == expected_revision
@@ -1636,7 +1703,8 @@ impl CalculationPadView {
         self.floating_body_scroll.clone()
     }
 
-    fn reveal_floating_source(&self) {
+    fn reveal_source_in_host_body(&self) {
+        // Both the attached frame and native host track this same scroll handle.
         self.floating_body_scroll.scroll_to_top_of_item(0);
     }
 
@@ -3424,6 +3492,7 @@ impl CalculationPadView {
                 ..
             } => (mount.clone(), *visibility_revision),
         };
+        let Some(authority) = self.host_authority_receipt() else { return; };
         let root = self.root.clone();
         let entity = cx.entity_id();
         let view = cx.entity().downgrade();
@@ -3435,15 +3504,19 @@ impl CalculationPadView {
             let root_is_current = {
                 let root = root_entity.read(cx);
                 root.root_visibility.request_revision.load(Ordering::Acquire) == revision
-                    && root.root_window.is_some_and(|root| root.window_id() == host)
-                    && root.floating_workspace_host_is_current()
-                    && root.floating_workspace.is_mounted(
-                        floating_workspace::CALCULATION_PAD_WINDOW,
-                        floating_mount,
-                    )
+                    && authority.host == host
                     && root.calculation_pad_view.as_ref().is_some_and(|view| {
                         view.entity_id() == entity
                     })
+                    && match authority.presentation {
+                        calculation_pad_host::Presentation::Attached =>
+                            root.root_window.is_some_and(|root| root.window_id() == host)
+                                && root.floating_workspace_host_is_current()
+                                && root.floating_workspace.is_mounted(floating_workspace::CALCULATION_PAD_WINDOW, floating_mount),
+                        calculation_pad_host::Presentation::Popout => authority.host_receipt.as_ref().is_some_and(|receipt| {
+                            root.calculation_pad_native_host.current(receipt, host).is_some_and(|native| native.native == authority.native)
+                        }),
+                    }
             };
             if !root_is_current || !mount.is_current() || !window.is_window_active()
                 || !focused.is_focused(window)
@@ -3499,17 +3572,19 @@ impl CalculationPadView {
                     && view.floating_mount_identity() == floating_mount
                     && view.visibility.request_revision.load(Ordering::Acquire) == revision
                     && view.current(window, cx)
+                    && view.host_authority_is_current(&authority, window, cx)
                     && source_receipt_current
                     && focused.is_focused(window)
                     && window.is_window_active()
                     && {
-                        view.reveal_floating_source();
+                        view.reveal_source_in_host_body();
                         true
                     }
             }).unwrap_or(false);
             if !source_revealed {
                 return;
             }
+            if authority.presentation != calculation_pad_host::Presentation::Attached { return; }
             let _ = root_entity.update(cx, |root, cx| {
                 if root.root_visibility.request_revision.load(Ordering::Acquire) == revision
                     && root.root_window.is_some_and(|root| root.window_id() == host)
@@ -4676,8 +4751,7 @@ impl CalculationPadView {
         if session.displayed_evaluation().is_none_or(|evaluation| evaluation.basis != basis) { return; }
         let Some(location) = session.resolve_dependency_line(basis.document, basis.incarnation, line) else { return; };
         let offset = location.source_range.start;
-        self.set_source_selection(offset..offset, cx);
-        self.editor.focus_handle(cx).focus(window, cx);
+        self.select_navigation_source(basis, offset..offset, window, cx);
         self.reveal_source(
             SourceRevealReceipt::Result {
                 basis,
@@ -5005,6 +5079,23 @@ impl CalculationPadView {
         }
         self.editor.update(cx, |editor, cx| editor.set_selected_range(range, cx));
         self.publish_source_caret(cx);
+    }
+
+    fn select_navigation_source(&mut self, basis: EvaluationBasis, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_source_selection(range.clone(), cx);
+        self.editor.focus_handle(cx).focus(window, cx);
+        let start = range.start;
+        self.editor.update(cx, |editor, cx| editor.reveal_range_centered(start..start, cx));
+        let request = SourceAlignment {
+            basis,
+            mount: self.mount.clone(),
+            visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+            presentation_epoch: self.presentation_epoch,
+            editor: self.editor.entity_id(),
+            selection: range,
+        };
+        // The input publishes caret geometry during layout, including the fold projection.
+        schedule_source_alignment(cx.entity().downgrade(), request, window);
     }
 
     fn set_editor_from_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6191,6 +6282,12 @@ impl Render for CalculationPadView {
                 }
             }))
             .capture_action(cx.listener(|view, action: &gpui_kit::base::input::Enter, window, cx| {
+                // Action dispatch supplies the actual host window. A retained
+                // view's subscribe_in window can still be its previous host.
+                if view.handle_goto_enter(action, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if !action.secondary
                     && view.prepare_source_fold_edit(folds::BoundaryEdit::Enter, window, cx)
                 {
@@ -6788,6 +6885,18 @@ mod tests {
         transition_format_allowed, transition_work_is_clear, typed_delimiter_edit,
         TypedCharacterEdit,
     };
+
+    #[test]
+    fn source_navigation_resets_horizontal_scroll_and_centers_vertical_scroll() {
+        use gpui_kit::{Bounds, point, px};
+        let viewport = Bounds::from_corners(point(px(40.), px(100.)), point(px(440.), px(400.)));
+        let caret = Bounds::from_corners(point(px(150.), px(330.)), point(px(150.), px(350.)));
+        assert_eq!(super::source_alignment_offset(point(px(-200.), px(-400.)), viewport, caret),
+            point(px(0.), px(-490.)));
+        let at_start = Bounds::from_corners(point(px(50.), px(100.)), point(px(50.), px(120.)));
+        assert_eq!(super::source_alignment_offset(point(px(0.), px(0.)), viewport, at_start),
+            point(px(0.), px(0.)));
+    }
 
     #[test]
     fn typed_delimiter_adapter_preserves_replacement_and_caret_proposals() {

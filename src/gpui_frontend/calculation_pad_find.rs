@@ -47,6 +47,10 @@ fn goto_submit_authorized(pad_focus: bool, goto_input_focus: bool, require_input
     (pad_focus || goto_input_focus) && (!require_input_focus || goto_input_focus)
 }
 
+fn goto_enter_is_owned(open: bool, focused: bool, secondary: bool, shift: bool, composing: bool) -> bool {
+    open && focused && !secondary && !shift && !composing
+}
+
 fn schedule_goto_focus_after_paint(
     pad: WeakEntity<CalculationPadView>,
     basis: EvaluationBasis,
@@ -163,14 +167,8 @@ impl FindOwner {
         let query = cx.new(|cx| InputState::new(window, cx));
         let replacement = cx.new(|cx| InputState::new(window, cx));
         let goto_input = cx.new(|cx| InputState::new(window, cx));
-        let goto_subscription = cx.subscribe_in(&goto_input, window, |view: &mut CalculationPadView, _, event: &InputEvent, window, cx| {
-            match event {
-                InputEvent::Change => { view.find.goto_error = None; cx.notify(); }
-                InputEvent::PressEnter { secondary: false, shift: false } => {
-                    if let Some(receipt) = view.find.goto_painted.clone() { view.submit_goto(&receipt, true, window, cx); }
-                }
-                _ => {}
-            }
+        let goto_subscription = cx.subscribe(&goto_input, |view: &mut CalculationPadView, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) { view.find.goto_error = None; cx.notify(); }
         });
         let query_subscription = cx.subscribe(
             &query,
@@ -260,24 +258,12 @@ impl FindOwner {
                 }
             },
         );
-        let goto_subscription = cx.subscribe_in(
+        let goto_subscription = cx.subscribe(
             &goto_input,
-            window,
-            |view: &mut CalculationPadView, _, event: &InputEvent, window, cx| {
-                match event {
-                    InputEvent::Change => {
-                        view.find.goto_error = None;
-                        cx.notify();
-                    }
-                    InputEvent::PressEnter {
-                        secondary: false,
-                        shift: false,
-                    } => {
-                        if let Some(receipt) = view.find.goto_painted.clone() {
-                            view.submit_goto(&receipt, true, window, cx);
-                        }
-                    }
-                    _ => {}
+            |view: &mut CalculationPadView, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    view.find.goto_error = None;
+                    cx.notify();
                 }
             },
         );
@@ -376,6 +362,25 @@ impl CalculationPadView {
         true
     }
 
+    pub(super) fn handle_goto_enter(
+        &mut self,
+        action: &gpui_kit::base::input::Enter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let focused = self.find.goto_input.focus_handle(cx).is_focused(window);
+        let composing = focused && self.find.goto_input.update(cx, |input, cx| {
+            input.marked_text_range(window, cx).is_some()
+        });
+        if !goto_enter_is_owned(self.find.open && self.find.goto, focused, action.secondary, action.shift, composing) {
+            return false;
+        }
+        if let Some(receipt) = self.find.goto_painted.clone() {
+            self.submit_goto(&receipt, true, window, cx);
+        }
+        true
+    }
+
     fn submit_goto(&mut self, receipt: &GotoReceipt, require_input_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !goto_paint_current(self.find.open, self.find.goto, self.find.epoch, receipt.epoch, self.find.basis, receipt.basis)
             || !self.current(window, cx)
@@ -395,8 +400,7 @@ impl CalculationPadView {
             .and_then(|source| goto_range(source, &text));
         if let Some(range) = range {
             self.find.goto_error = None;
-            self.set_source_selection(range.start..range.start, cx);
-            self.editor.focus_handle(cx).focus(window, cx);
+            self.select_navigation_source(receipt.basis, range.start..range.start, window, cx);
             self.reveal_goto_source(
                 receipt.basis,
                 receipt.mount.clone(),
@@ -791,11 +795,21 @@ fn goto_range(source: &str, input: &str) -> Option<std::ops::Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{basis_current, goto_submit_authorized, mode_current, replacement_for};
+    use super::{basis_current, goto_enter_is_owned, goto_submit_authorized, mode_current, replacement_for};
     use multi_launcher::{
         calculation_pad::{CalculationPadSession, FindReplace},
         platform::app_data::AppDataRoot,
     };
+
+    #[test]
+    fn goto_enter_only_owns_focused_unmodified_non_composing_input() {
+        assert!(goto_enter_is_owned(true, true, false, false, false));
+        assert!(!goto_enter_is_owned(false, true, false, false, false));
+        assert!(!goto_enter_is_owned(true, false, false, false, false));
+        assert!(!goto_enter_is_owned(true, true, true, false, false));
+        assert!(!goto_enter_is_owned(true, true, false, true, false));
+        assert!(!goto_enter_is_owned(true, true, false, false, true));
+    }
 
     #[test]
     fn goto_accepts_trimmed_one_based_physical_lines_only() {

@@ -19,13 +19,13 @@ The Note checkpoint changes [stock save ownership](../../../src/gui/note_panel.r
 ## Outstanding discrepancies
 
 - G12 has paired attached and compact link-form evidence, including publication failure and cancellation. Close-icon, input fill and shadow differences remain. The Note overwrite backup supports manual restoration after interruption. Automatic recovery and native stale-review behavior in Plain Links remain open. Formal G12 acceptance is pending.
-- G15 retains horizontal source reveal and programmatic caret parity, fine visual treatment and protected Copy. G13 retains the remaining stock Settings controls and presentation. G06 retains broader recovery coverage. Physical keypad, some foreground and monitor/DPI scenarios still need real Windows evidence. The [parity matrix](PARITY_MATRIX.md) records additional G00–G26 gaps.
+- G15 retains compact native sizing, broader programmatic caret and IME coverage, fine visual treatment and protected Copy. G13 retains the remaining stock Settings controls and presentation. G06 retains broader recovery coverage. Physical keypad, some foreground and monitor/DPI scenarios still need real Windows evidence. The [parity matrix](PARITY_MATRIX.md) records additional G00–G26 gaps.
 
 ## Exact next implementation batch
 
 MUX resumed from GitLab SHA `47b94ab5d064744727787aa8765f07b74336a4f0` on the existing `feat/gpui-ui-parity-gitlab` checkout, which tracks `origin/feat/gpui-ui-parity`. The link-form checkpoint matched first-open attached placement and field dimensions, and corrected native GPUI Escape dismissal. Paired replay confirmed Unicode prefill, empty and synthetic URL insertion, and one Undo. Link New kept a byte-identical target after Undo in both frontends. [Paired evidence](evidence/visual/note-editor/README.md#mux-paired-attached-link-forms)
 
-GitLab accepted checkpoint `61a89e87e` and both HTTPS and SSH readback confirmed `61a89e87e55968d04d39818d7d1aac07110b8511` on `feat/gpui-ui-parity`. GitHub is absent from the configured push destinations and its independent readback still requires authentication.
+GitLab accepted checkpoint `ea41ef10c` and both HTTPS and SSH readback confirmed `ea41ef10c35b13c1859560734d7e2739fe412bfd` on `feat/gpui-ui-parity`. GitHub is absent from the configured push destinations and its independent readback still requires authentication.
 
 The image-width checkpoint restored Width and Reset Jump targets, repaired the guarded Reset action, and verified native Reset, one Undo and Dock on MUX. Quick Notes GPUI keyboard dismissal and focus through Pop Out and Dock also passed. [Image and Quick Notes replay](VALIDATION_LOG.md#mux-g12-image-menu-and-quick-notes-baseline)
 
@@ -77,7 +77,9 @@ P0.08 Snippet Editor now adds a tag on focused Enter. Paired Windows replay veri
 
 P0.10 paired Windows replay verified that Move Home and Move Target preview Alpha’s unsaved rectangles, preserve Beta’s native geometry and leave both canonical files byte-identical. Reload restored the original draft values and checked Home restored the native width. Distinct saved binding label IDs fixed an accessibility crash when expanding a two-member workspace. [MultiManager replay](VALIDATION_LOG.md#mux-p010-unsaved-member-home-and-target)
 
-Continue P0.11 with shared Calculation Pad source reveal for Go to line, result Go to source and Dependency Explorer in attached and native hosts. The stock rehearsal restored the start of line 47 after scrolling both axes. P0.05 physical Explorer ingress, P0.12 physical keypad and Num Lock, P0.13 hardware F2 and mixed DPI, remaining G05 providers and other foreground scenarios stay open. Canonical root pinning also requires a window-ordering design that preserves independent native tools. [User priorities](USER_PRIORITIES.md)
+P0.11 now reveals the physical source start and centers the destination for Go to line, result Go to source and Dependency Explorer in attached and native hosts. Paired Windows verified result and Go to line navigation after scrolling both axes. GPUI also selected the exact upstream line in the native Explorer handoff. Compact native sizing and broader visual and IME coverage remain open. [Source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation)
+
+Continue with the user-directed standalone execution-efficiency policy pass, then P0.14 grouped Launcher branding and Text Case settings. P0.05 physical Explorer ingress, P0.12 physical keypad and Num Lock, P0.13 hardware F2 and mixed DPI, remaining G05 providers and other foreground scenarios stay open. Canonical root pinning also requires a window-ordering design that preserves independent native tools. [User priorities](USER_PRIORITIES.md)
 
 ## Local setup on MUX
 

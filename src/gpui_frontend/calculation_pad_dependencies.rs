@@ -278,11 +278,8 @@ impl CalculationPadView {
             return false;
         };
         self.attached_collapsed = false;
-        self.set_source_selection(selection.clone(), cx);
-        self.editor.focus_handle(cx).focus(window, cx);
-        self.editor
-            .update(cx, |editor, cx| editor.reveal_range_centered(selection, cx));
-        self.reveal_floating_source();
+        self.select_navigation_source(basis, selection, window, cx);
+        self.reveal_source_in_host_body();
         cx.notify();
         true
     }
@@ -786,7 +783,7 @@ impl Explorer {
             return false;
         }
         let floating = pad.read(cx).floating_mount_identity();
-        let outer = match authority.presentation {
+        match authority.presentation {
             calculation_pad_host::Presentation::Attached => {
                 if state.root_window != Some(window.window_handle())
                     || !state
@@ -795,7 +792,6 @@ impl Explorer {
                 {
                     return false;
                 }
-                None
             }
             calculation_pad_host::Presentation::Popout => {
                 let Some(receipt) = authority.host_receipt.as_ref() else {
@@ -810,15 +806,12 @@ impl Explorer {
                 if host.native != authority.native {
                     return false;
                 }
-                Some(host.view.read(cx).body_scroll.clone())
             }
-        };
+        }
         if !pad.update(cx, |pad, cx| pad.deliver_dependency(jump, window, cx)) {
             return false;
         }
-        if let Some(outer) = outer {
-            outer.scroll_to_top_of_item(0);
-        } else {
+        if authority.presentation == calculation_pad_host::Presentation::Attached {
             root.update(cx, |root, cx| {
                 root.raise_calculation_pad_window(authority.host, floating, window, cx)
             });
