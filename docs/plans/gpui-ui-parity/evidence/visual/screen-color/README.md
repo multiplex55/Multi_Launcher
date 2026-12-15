@@ -55,3 +55,15 @@ The [validation receipt](../../../VALIDATION_LOG.md#p014-color-picker-normal-pop
 | Refreshed Search after Save | [#5d1b09](egui/p014-settings-alpha-reloaded.jpg) | [#5d1b09](gpui/p014-settings-alpha-reloaded.jpg) |
 
 Stock used native main Settings Save and GPUI used scoped Save. Both files retained `[153, 44, 15, 155]`. Reapplying those bytes as unmultiplied RGBA produced RGB `[93, 27, 9]` in the provider. Exact pointer scrubbing and shared cache behavior remain open.
+
+## P014 Color Picker Additive blending
+
+The [validation receipt](../../../VALIDATION_LOG.md#p014-color-picker-additive-blending) records the launcher, fixtures and exact saved bytes. Starting from `[255, 72, 0, 255]`, the first Additive selection displayed transparent black in Normal mode while live Search retained the colored RGB. The native popup then used opaque black to show the difference between the two modes.
+
+| Stage | Stock egui | GPUI |
+| --- | --- | --- |
+| First Additive selection | [Normal, transparent black](egui/p014-settings-additive-cold.jpg) | [Normal, transparent black](gpui/p014-settings-additive-cold.jpg) |
+| Live Search | [#ff4800](egui/p014-settings-additive-live.jpg) | [#ff4800](gpui/p014-settings-additive-live.jpg) |
+| Refreshed Search after Save | [#000000](egui/p014-settings-additive-reloaded.jpg) | [#000000](gpui/p014-settings-additive-reloaded.jpg) |
+| Additive on opaque black | [RGB only](egui/p014-settings-additive-black.jpg) | [RGB only](gpui/p014-settings-additive-black.jpg) |
+| Return to Normal | [Alpha 255 and opacity](egui/p014-settings-additive-normal.jpg) | [Alpha 255 and opacity](gpui/p014-settings-additive-normal.jpg) |

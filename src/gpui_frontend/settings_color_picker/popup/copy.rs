@@ -232,9 +232,7 @@ impl CopyHost for ColorPickerSettings {
         let visibility = state.root_visibility.clone();
         let revision = receipt.visibility_revision();
         let visible = visibility.visible.load(Ordering::Acquire);
-        let hsv = Hsva::from(self.picker.hsv);
-        if hsv.a < 0.
-            || self.current_channels(cx) != self.draft
+        if self.current_channels(cx) != self.draft
             || self
                 .draft
                 .is_none_or(|bytes| self.picker.hsv != HsvaGamma::from(self.colors.project(bytes)))
@@ -265,7 +263,10 @@ impl CopyHost for ColorPickerSettings {
 
 #[cfg(test)]
 pub(in crate::gpui_frontend) mod tests {
-    use super::super::projection::PopupColors;
+    use super::super::{
+        channels::channel_edit,
+        projection::{PopupColors, change_blending},
+    };
     use super::{Hsva, copy_values};
     use eframe::egui::style::NumericColorSpace::{GammaByte, Linear};
     use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
@@ -334,6 +335,41 @@ pub(in crate::gpui_frontend) mod tests {
                 "0.965, 0.064, 0.009, 0.502",
                 "252, 72, 24, 0",
                 "0.973, 0.065, 0.009, 0.000",
+            ]
+        );
+    }
+
+    #[test]
+    fn screen_copy_uses_rgb_only_while_the_black_cache_key_retains_additive() {
+        let clipboard = ColorClipboard::default();
+        let mut colors = PopupColors::default();
+        let black = colors.project([0, 0, 0, 255]);
+        let bytes = colors
+            .select(change_blending(black, true).unwrap())
+            .to_array();
+        assert_eq!(bytes, [0; 4]);
+        let signed = colors.project(bytes);
+        assert_eq!(signed.a, -1.);
+        assert!(channel_edit(GammaByte, signed, 3, "255").is_none());
+        assert!(channel_edit(Linear, signed, 3, "1").is_none());
+        for space in [GammaByte, Linear] {
+            copy_values(&clipboard, space, signed, &|| true).unwrap();
+        }
+        let restored = colors
+            .select(change_blending(signed, false).unwrap())
+            .to_array();
+        assert_eq!(restored, [0, 0, 0, 255]);
+        copy_values(&clipboard, GammaByte, colors.project(restored), &|| true).unwrap();
+        let cold = PopupColors::default().project(bytes);
+        assert_eq!(cold.a, 0.);
+        copy_values(&clipboard, GammaByte, cold, &|| true).unwrap();
+        assert_eq!(
+            clipboard.written.lock().unwrap().as_slice(),
+            [
+                "0, 0, 0",
+                "0.000, 0.000, 0.000",
+                "0, 0, 0, 255",
+                "0, 0, 0, 0"
             ]
         );
     }

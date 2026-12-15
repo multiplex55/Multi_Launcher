@@ -1,4 +1,4 @@
-//! Normal blending controls. Only ecolor's value conversions are shared with
+//! Normal and additive controls. Only ecolor's value conversions are shared with
 //! the stock picker. GPUI owns all drawing, focus and pointer dispatch.
 use super::*;
 pub(in crate::gpui_frontend) mod channels;
@@ -94,6 +94,11 @@ fn edit(hsv: &mut HsvaGamma, control: Control, x: f32, y: f32) {
 impl ChannelHost for ColorPickerSettings {
     const FORMAT_ID: &'static str = "settings-popup-color-space";
     const CHANNEL_ID: &'static str = "settings-popup-color-channel";
+    const BLEND_IDS: [&'static str; 3] = [
+        "settings-color-blending",
+        "settings-blend-normal",
+        "settings-blend-additive",
+    ];
 
     fn numeric_channels(&self) -> Option<&NumericChannels> {
         self.popup_channels.as_ref()
@@ -178,11 +183,10 @@ impl ColorPopupHost for ColorPickerSettings {
         self.input_enabled()
     }
     fn apply_pick(&mut self, value: Hsva, window: &mut Window, cx: &mut Context<Self>) {
+        let had_alpha = self.alpha_visible();
         let color = self.colors.select(value);
         self.picker_changed(color, window, cx);
-        if let Some(row) = &self.popup_channels {
-            row.refresh(self.picker.hsv.into(), window, cx);
-        }
+        self.refresh_after_pick(had_alpha, self.picker.hsv.into(), window, cx);
     }
 
     fn popup_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -192,13 +196,6 @@ impl ColorPopupHost for ColorPickerSettings {
     fn close_color_popup(&mut self, cx: &mut Context<Self>) {
         self.popup_channels = None;
         self.picker.close(cx);
-    }
-
-    fn channel_row(&self, side: Pixels, _: [u8; 4], cx: &mut Context<Self>) -> AnyElement {
-        self.popup_channels.as_ref().map_or_else(
-            || div().into_any_element(),
-            |row| row.render(side, true, cx),
-        )
     }
 
     fn color_popup_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -232,7 +229,6 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
 {
     const SWATCH_ID: &'static str;
     const SWATCH_LABEL: &'static str;
-    const SHOW_RGB_AT_ZERO_ALPHA: bool = false;
 
     fn color_picker(&self) -> &Picker;
     fn color_picker_mut(&mut self) -> &mut Picker;
@@ -243,14 +239,9 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
 
     fn popup_opened(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn close_color_popup(&mut self, cx: &mut Context<Self>);
-    fn channel_row(&self, side: Pixels, color: [u8; 4], cx: &mut Context<Self>) -> AnyElement;
-
-    fn blending_row(&self, _: Pixels, _: &mut Context<Self>) -> AnyElement {
-        Label::new("Normal").into_any_element()
-    }
 
     fn alpha_visible(&self) -> bool {
-        true
+        self.color_picker().hsv.a >= 0.
     }
 
     fn pick(
@@ -281,7 +272,10 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
         cx.notify();
     }
 
-    fn swatch(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn swatch(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement
+    where
+        Self: copy::CopyHost,
+    {
         let color = self.picker_color(cx).unwrap_or(DEFAULT_COLOR);
         let enabled = self.picker_enabled(cx);
         let open = enabled && self.color_picker().open;
@@ -307,9 +301,7 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
             .child(
                 canvas(
                     move |rect, _, _| measured.set(rect.dilate(px(1.))),
-                    move |bounds, _, window, _| {
-                        paint_swatch(bounds, color, Self::SHOW_RGB_AT_ZERO_ALPHA, window)
-                    },
+                    move |bounds, _, window, _| paint_swatch(bounds, color, window),
                 )
                 .size_full(),
             );
@@ -380,19 +372,25 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
                     cx.stop_propagation();
                 })
                 .on_click(|_, _, cx| cx.stop_propagation())
-                .child(self.channel_row(side, color, cx))
+                .children(
+                    self.numeric_channels()
+                        .map(|row| row.render(side, self.alpha_visible(), cx)),
+                )
                 .child(
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
-                            paint_swatch(bounds, color, Self::SHOW_RGB_AT_ZERO_ALPHA, window);
+                            paint_swatch(bounds, color, window);
                             track_drag(window, view.clone(), preview_owner.clone(), generation);
                         },
                     )
                     .w(side)
                     .h(px(28.)),
                 )
-                .child(self.blending_row(side, cx))
+                .children(
+                    self.numeric_channels()
+                        .map(|row| row.blending_row(side, !self.alpha_visible(), cx)),
+                )
                 .child(self.control(Control::Plane, side, color, cx))
                 .child(self.control(Control::Hue, side, color, cx))
                 .when(self.alpha_visible(), |panel| {
@@ -526,12 +524,7 @@ fn checkers(rect: Bounds<Pixels>, window: &mut Window) {
     }
 }
 
-fn paint_swatch(
-    rect: Bounds<Pixels>,
-    color: [u8; 4],
-    show_rgb_at_zero_alpha: bool,
-    window: &mut Window,
-) {
+fn paint_swatch(rect: Bounds<Pixels>, color: [u8; 4], window: &mut Window) {
     let [r, g, b, a] = color;
     if a != 255 {
         checkers(rect, window);
@@ -539,7 +532,7 @@ fn paint_swatch(
     if a != 0 {
         window.paint_quad(fill(rect, rgba(u32::from_be_bytes(color))));
     }
-    if a != 255 && (a != 0 || show_rgb_at_zero_alpha) {
+    if a != 255 {
         let right = Bounds::new(
             point(rect.center().x, rect.top()),
             size(rect.size.width / 2., rect.size.height),

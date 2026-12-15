@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The preceding Color Picker popup Copy checkpoint `ee9a63861` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- The preceding Color Picker Normal alpha checkpoint `431a16d62` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -18,7 +18,9 @@ P0.14/G18 [Color Picker popup channels](VALIDATION_LOG.md#p014-color-picker-popu
 
 P0.14/G18 [Color Picker popup Copy](VALIDATION_LOG.md#p014-color-picker-popup-copy) passed 22/22 focused tests, including checked fake-backend writes. Both Windows frontends showed Copy in attached and native Settings. GPUI verified Shift+Tab focus in each. Its compact row wrapped while stock stayed horizontal. Stock focus order and live publication remain open.
 
-P0.14/G18 [Normal popup alpha](VALIDATION_LOG.md#p014-color-picker-normal-popup-alpha) passed 29/29 focused tests. Both Windows frontends showed `#992c0f` live after a single Alpha edit and `#5d1b09` after Save reloaded the stored bytes. Screen Additive, exact pointer scrubbing and shared cache behavior remain open.
+P0.14/G18 [Normal popup alpha](VALIDATION_LOG.md#p014-color-picker-normal-popup-alpha) passed 29/29 focused tests. Both Windows frontends showed `#992c0f` live after a single Alpha edit and `#5d1b09` after Save reloaded the stored bytes.
+
+P0.14/G18 [Screen Additive blending](VALIDATION_LOG.md#p014-color-picker-additive-blending) passed 27/27 focused tests. Both Windows frontends showed `#ff4800` live and `#000000` after saving `[255, 72, 0, 0]`. Additive on opaque black hid the alpha controls and Normal restored them. Exact pointer scrubbing and shared cache behavior remain open.
 
 P0.18 Mouse Gesture Settings now has an interactive Trail color swatch. [Focused Nextest and paired Windows replay](VALIDATION_LOG.md#p018-mouse-gesture-trail-color-swatch) verified 9/9 tests and matching translucent output after correcting hue retention. Both frontends saved `[124, 13, 13, 126]`. The [paired captures](evidence/visual/mouse-gesture-settings/README.md#p018-trail-color-popup) show differences in popup placement and indicator sizes.
 

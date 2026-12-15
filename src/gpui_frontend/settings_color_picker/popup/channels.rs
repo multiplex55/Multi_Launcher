@@ -3,7 +3,10 @@ use super::copy::{CopyAction, CopyHost};
 use super::*;
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use eframe::egui::style::NumericColorSpace::{self, GammaByte, Linear};
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::{
+    Sizable as _,
+    radio::{Radio, RadioGroup},
+};
 use std::{cell::RefCell, rc::Rc};
 
 // egui updates all styles on the shared UI context. This preference likewise
@@ -96,6 +99,7 @@ fn owns_channel<T: PartialEq>(
 pub(in crate::gpui_frontend) trait ChannelHost: ColorPopupHost {
     const FORMAT_ID: &'static str;
     const CHANNEL_ID: &'static str;
+    const BLEND_IDS: [&'static str; 3];
     fn numeric_channels(&self) -> Option<&NumericChannels>;
     fn open_channels(
         &mut self,
@@ -111,6 +115,24 @@ pub(in crate::gpui_frontend) trait ChannelHost: ColorPopupHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     );
+
+    fn refresh_after_pick(
+        &mut self,
+        had_alpha: bool,
+        projected: Hsva,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if had_alpha != self.alpha_visible() {
+            // Even RGB edits can change the sign on reprojection. Retire
+            // outstanding captures and inputs before changing the row.
+            self.color_picker_mut().invalidate_controls();
+            self.color_picker().focus.focus(window, cx);
+            self.open_channels(numeric_space(cx), window, cx);
+        } else if let Some(row) = self.numeric_channels() {
+            row.refresh(projected, window, cx);
+        }
+    }
 
     fn channel_current(
         &self,
@@ -205,7 +227,44 @@ impl NumericChannels {
         }
     }
 
-    pub(in crate::gpui_frontend) fn render<T: CopyHost>(
+    pub(super) fn blending_row<T: ChannelHost>(
+        &self,
+        side: Pixels,
+        additive: bool,
+        cx: &mut Context<T>,
+    ) -> AnyElement {
+        let token = self.inputs[0].clone();
+        let [group_id, normal_id, additive_id] = T::BLEND_IDS;
+        let group = RadioGroup::horizontal(group_id)
+            .selected_index(Some(usize::from(additive)))
+            .child(Radio::new(normal_id).small().label("Normal"))
+            .child(Radio::new(additive_id).small().label("Additive"))
+            .on_change(cx.listener(move |view, selected: &usize, window, cx| {
+                if !view.channel_current(0, &token, window, cx)
+                    || view.numeric_channels().is_none_or(|row| row.composing(cx))
+                {
+                    return;
+                }
+                if let Some(value) =
+                    projection::change_blending(view.color_picker().hsv.into(), *selected == 1)
+                {
+                    view.color_picker().focus.focus(window, cx);
+                    view.apply_pick(value, window, cx);
+                }
+                cx.stop_propagation();
+            }));
+        div()
+            .w(side)
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_sm()
+            .child("Blending:")
+            .child(group)
+            .into_any_element()
+    }
+
+    pub(super) fn render<T: CopyHost>(
         &self,
         side: Pixels,
         alpha_visible: bool,

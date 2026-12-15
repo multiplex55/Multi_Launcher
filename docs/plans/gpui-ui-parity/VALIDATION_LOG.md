@@ -4079,4 +4079,21 @@ GPUI replaced just the first digit of U8 Alpha, changing 255 to 155. The popup a
 
 Stock used the same launcher and single-digit Alpha edit. Its popup showed `[153, 44, 15, 155]`. Live Search showed `#992c0f` before native main Settings Save and `#5d1b09` after an explicit refresh. Stock exited 0. Both files retained Screen `[153, 44, 15, 155]`, Trail `[252, 72, 24, 128]` and unset Paste Sequences shortcuts. Neither replay activated the clipboard.
 
-The [captures](evidence/visual/screen-color/README.md#p014-color-picker-normal-popup-alpha) cover a single numeric edit. Entering several digits applies intermediate colors, each reconstructed from the prior output. Exact pointer scrubbing, cross-editor cache behavior and Screen Additive blending remain open.
+The [captures](evidence/visual/screen-color/README.md#p014-color-picker-normal-popup-alpha) cover a single numeric edit. Entering several digits applies intermediate colors, each reconstructed from the prior output. Exact pointer scrubbing and cross-editor cache behavior remain open.
+
+### P014 Color Picker Additive blending
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(gpui_frontend::settings_color_picker::) | test(gpui_frontend::gesture_settings::) | test(gpui_frontend::color_pick::settings_color_change_updates_the_installed_provider_for_bare_color_queries)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest `cb6c4e07-3027-4bef-a83d-8d21b8cb7e32` passed 27/27. Tests cover live additive RGB, reload from raw zero-alpha bytes, transparent black with and without a cached signed selection, hidden alpha refusal and existing Trail behavior. A fake clipboard checked RGB-only U8 and Linear Copy while Additive was active and RGBA after Normal.
+
+The 1m00s build produced `target/fast-dev/multi_launcher.exe` with SHA-256 `A791DB19E11F92D821867EFB616C062D7CA3C5B4D0B24AFBD1627C36A9221F91`. Separate disposable directories used matching settings SHA-256 `56BD9FB06DC135049750B9259942B86617F62C613A8B0EC64F82E4A8D26142DE`, dark 1516 × 937 clients, Screen `[255, 72, 0, 255]` and both Paste Sequences shortcuts unset.
+
+In attached GPUI Settings, choosing Additive immediately showed Normal with `[0, 0, 0, 0]` in the popup. The outer Alpha field was 0 and live `color` Search showed `#ff4800`. Native scoped Save persisted `[255, 72, 0, 0]`. Refreshed Search showed `#000000`. Reopening the native popup and entering Alpha 255 produced opaque black. Additive then retained RGB alone and hid the opacity slider. Normal restored Alpha 255 and the slider. Discard restored the saved raw bytes. GPUI exited 0.
+
+Stock used the same binary. The first Additive selection likewise returned to Normal transparent black while live Search showed `#ff4800`. After native main Settings Save, an explicit Search refresh showed `#000000`. With black at Alpha 255, Additive hid both alpha controls and Normal restored them at 255. Stock cancelled those later edits and exited 0. Both files retained Screen `[255, 72, 0, 0]`, Trail `[252, 72, 24, 128]` and unset Paste Sequences shortcuts. Neither replay activated the clipboard.
+
+The [captures](evidence/visual/screen-color/README.md#p014-color-picker-additive-blending) distinguish the first toggle from the opaque black case. Shared cache behavior, exact pointer scrubbing and live clipboard publication remain open.

@@ -5,8 +5,8 @@ use crate::gpui_frontend::settings_color_picker::popup::copy::{CopyHost, CopySou
 impl CopyHost for GestureSettingsEditor {
     const COPY_ID: &'static str = "trail-color-copy";
 
-    fn numeric_channels_mut(&mut self) -> Option<&mut NumericChannels> {
-        self.trail_channels.as_mut().map(|row| &mut row.numeric)
+    fn numeric_channels_mut(&mut self) -> Option<&mut Channels> {
+        self.trail_channels.as_mut()
     }
 
     fn copy_source(

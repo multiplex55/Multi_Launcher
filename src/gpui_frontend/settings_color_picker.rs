@@ -686,7 +686,10 @@ mod tests {
     use super::{
         ColorPickerPlugin, ColorPreview, ScopedSetting, ScopedSettingValue,
         ScopedSettingsAcknowledgement, acknowledgement_matches,
-        popup::{channels::channel_edit, projection::PopupColors},
+        popup::{
+            channels::channel_edit,
+            projection::{PopupColors, change_blending},
+        },
     };
     use eframe::egui::{ecolor::HsvaGamma, style::NumericColorSpace::GammaByte};
     use multi_launcher::plugin::Plugin as _;
@@ -714,6 +717,36 @@ mod tests {
             serde_json::json!([93, 27, 9, 155])
         );
         assert_eq!(plugin.search("color"), plugin.search("color #5d1b09"));
+    }
+
+    #[test]
+    fn additive_preview_keeps_output_rgb_but_zero_alpha_storage_reloads_as_black() {
+        let mut colors = PopupColors::default();
+        let mut plugin = ColorPickerPlugin::default();
+        let seed = colors.project([255, 72, 0, 255]);
+        let selected = colors.select(change_blending(seed, true).unwrap());
+        let bytes = selected.to_array();
+        assert_eq!(bytes, [255, 72, 0, 0]);
+        ColorPreview::Popup(selected).apply(&mut plugin);
+        assert_eq!(plugin.search("color"), plugin.search("color #ff4800"));
+
+        // The output is a different key from the transparent black color
+        // reconstructed for the next frame. Neither stores a blending flag.
+        let next = colors.project(bytes);
+        assert_eq!(next.to_srgba_unmultiplied(), [0; 4]);
+        assert_eq!(next.a, 0.);
+        assert!(change_blending(next, true).is_none());
+        assert_eq!(PopupColors::default().project(bytes), next);
+        let ack = ScopedSettingsAcknowledgement {
+            values: vec![(
+                ScopedSetting::ColorPickerColor,
+                ScopedSettingValue::Color(bytes),
+            )],
+            persisted: true,
+        };
+        assert!(acknowledgement_matches(bytes, Some(bytes), &ack));
+        ColorPreview::Stored(bytes).apply(&mut plugin);
+        assert_eq!(plugin.search("color"), plugin.search("color #000000"));
     }
 
     #[test]
