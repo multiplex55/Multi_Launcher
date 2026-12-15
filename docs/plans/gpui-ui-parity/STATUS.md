@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The preceding policy checkpoint `36c08c5d25f0db15835d24ba6e79c047476095cb` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- The preceding Settings Search checkpoint `fc8a03957c72e3387dde587ab2aa7395b73b6aaa` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -24,7 +24,9 @@ P0.18 [Trail color Copy](VALIDATION_LOG.md#p018-trail-color-copy) passed 15/15 f
 
 P0.18/G06 [Mouse Gesture Settings Search](VALIDATION_LOG.md#p018-mouse-gesture-settings-search) maps 14 stock controls. Focused Nextest passed 37/37. Paired Windows checks covered attached swatch and Ignore focus, native wheel and recognition controls, and retained dirty Settings. GPUI expands a collapsed destination automatically. Stock required manual expansion.
 
-Continue independently actionable work in user-priority order. Cross-widget color cache and format sharing, the separate embedded settings swatch, exact scrub deltas, compact layout, IME, visual dimensions, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
+P0.18/G21 [Mouse Gestures Plugin Settings](VALIDATION_LOG.md#p018-mouse-gestures-plugin-settings-opener) passed 46/46 focused GPUI tests and 2/2 stock tests. Both Windows frontends opened the attached editor and reused an existing native editor from the Settings button while preserving the unsaved hotkey draft. Stock nests the section under Plugin Settings. GPUI shows it beside the other plugin sections.
+
+Continue independently actionable work in user-priority order. Cross-widget color cache and format sharing, exact scrub deltas, compact layout, IME, visual dimensions, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
 
 Continue eligible work in user-priority order. Physical Explorer drop ingress, physical keypad and Num Lock, hardware F2, mixed-DPI behavior and other foreground scenarios require suitable Windows hardware or interaction. Clipboard Modify native replay needs an isolated clipboard. Safe root pinning needs a window-ordering design that preserves independent native tools. Keep affected acceptance criteria open while advancing independent work.
 

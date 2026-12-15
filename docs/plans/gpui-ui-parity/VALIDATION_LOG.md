@@ -4008,3 +4008,24 @@ Both Windows frontends used that binary in separate disposable working directori
 Both frontends focused the closed wheel cycling trigger and reused the same native gesture editor from native Settings for Recognition interval `40`. Stock wheel focus was observed in the launcher composite and is less clear in the isolated native capture. Both owned processes exited 0. Both disposable settings files retained the saved launcher hotkey `Ctrl+Alt+Shift+F10`, the original Trail color and disabled gesture recognition.
 
 UI Automation focus announcements, IME, broader visual acceptance, physical gesture input, the embedded Plugin Editor and live clipboard publication remain open.
+
+### P018 Mouse Gestures Plugin Settings opener
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(gpui_frontend::settings_editor::) | test(gpui_frontend::settings_navigation::) | test(gpui_frontend::gesture_settings::)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+The first test build used a production-only provider constructor. Switching to the isolated provider fixture fixed compilation. Nextest `792d3a00-68ac-47ca-b171-22fba6b7231c` passed 46/46 GPUI tests. New cases cover installed and enabled membership, section order and stale disclosure, collapse, rehost and retirement checks.
+
+The two stock tests named by MOUSE-GESTURE-PLUGIN-01 passed 2/2 in Nextest `1a0c0951-345c-414a-b7f2-1956f81b4acc`.
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --lib -E 'test(settings_search_cross_owner_gesture_interval_focuses_with_jump_on_and_off) | test(jump_mode_mouse_gesture_settings_focus_save_close_and_reopen_preserve_live_semantics)'
+```
+
+The locked stable launcher `target/fast-dev/multi_launcher.exe` had SHA-256 `50C96295F846FEFFE72B62310E664A880E06F83D0ED5FAE602DFAE712CB53A85`. The separate docked test profiles started from identical settings SHA-256 `2A1FFC1D799C74732EF41BBC414BE72FE4A2D63B7DFEE0E6BADCF71B3F2DBE57`.
+
+In the [paired Windows replay](evidence/visual/mouse-gesture-settings/README.md#p018-mouse-gestures-plugin-settings-opener), the actual `Open Mouse Gesture Settings...` button opened the dedicated editor alongside attached Settings with recognition off. From native Settings, the same action raised the existing native editor without duplication (stock HWND `11341116`, GPUI HWND `7800678`). Both retained the unsaved `Ctrl+Alt+Shift+F10x` source draft. After Cancel both processes exited 0. Both saved profiles retained `Ctrl+Alt+Shift+F10`, Trail color `[252, 72, 24, 128]` and disabled gesture recognition.
+
+Stock retained the attached source scroll. Native stock Settings showed Hotkeys during handoff and returned to its previous scroll position when foreground again. A separate earlier stock replay opened the remembered native destination. Stock nests the disclosure under Plugin Settings. GPUI places it alongside the other plugin sections in Main Settings. Full visual and accessibility acceptance remain open.

@@ -224,11 +224,16 @@ pub(super) enum MainSection {
     Screenshot,
     ColorPicker,
     Calculator,
+    MouseGestures,
     Notes,
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 10] = [Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults, Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker, Self::Calculator, Self::Notes];
+    pub(super) const ORDER: [Self; 11] = [
+        Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults,
+        Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker,
+        Self::Calculator, Self::MouseGestures, Self::Notes,
+    ];
 
     fn index(self) -> usize {
         self as usize
@@ -245,6 +250,7 @@ impl MainSection {
             Self::Screenshot => "Screenshot",
             Self::ColorPicker => "Color Picker",
             Self::Calculator => "Calculator",
+            Self::MouseGestures => "mouse_gestures settings",
             Self::Notes => "Notes",
         }
     }
@@ -257,7 +263,8 @@ impl MainSection {
             Self::LauncherWindow => Stock::LauncherWindow,
             Self::SearchResults => Stock::SearchResults,
             Self::ActionsFeedback => Stock::ActionsFeedback,
-            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Notes => Stock::Plugins,
+            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator
+            | Self::MouseGestures | Self::Notes => Stock::Plugins,
         }.default_open()
     }
 
@@ -459,6 +466,65 @@ impl SettingsEditorState {
     }
 }
 
+fn gesture_section_present<'a>(
+    installed: impl Iterator<Item = &'a dyn multi_launcher::plugin::Plugin>,
+    enabled: Option<&HashSet<String>>,
+) -> bool {
+    const NAME: &str = "mouse_gestures";
+    enabled.is_none_or(|names| names.contains(NAME))
+        && installed.into_iter().any(|plugin| plugin.name() == NAME)
+}
+
+/// A plain Open action belongs to the rendered Settings disclosure. It has
+/// neither a search query nor a gesture control to reveal.
+#[derive(Clone)]
+pub(super) struct GestureSectionOrigin {
+    pub(super) shell: SettingsShellReceipt,
+    mount: floating_workspace::MountIdentity,
+    disclosure: u64,
+    visibility: u64,
+    owner: std::sync::Weak<multi_launcher::plugins::mouse_gestures::GpuiGestureOwner>,
+}
+
+impl GestureSectionOrigin {
+    pub(super) fn current(&self, root: &RootWindow) -> bool {
+        !root.restart_admission.is_fenced()
+            && !root.settings_host.transition_pending()
+            && !root.settings_host.recovery_pending()
+            && root.root_visibility.is_current(self.visibility, true)
+            && root.settings_editor.gesture_disclosure_current(self.mount, &self.shell, self.disclosure)
+            && root.settings_section_present(MainSection::MouseGestures)
+            && root.gesture_owner.as_ref().is_some_and(|owner| self.owner.ptr_eq(&Arc::downgrade(owner)))
+            && match self.shell.presentation {
+                SettingsPresentation::Attached => {
+                    root.native_window == Some(self.shell.native)
+                        && root.root_window.is_some_and(|host| host.window_id() == self.shell.window)
+                        && root.floating_workspace.is_mounted(FLOATING_KEY, self.mount)
+                        && json_utility::native_host_current(
+                            &root.root_visibility, self.visibility, Some(self.shell.native), false,
+                        )
+                }
+                SettingsPresentation::Popout => {
+                    root.settings_host.native_host_current(&self.shell, self.shell.window)
+                        && checked_hash_popup_visible(self.shell.native)
+                }
+            }
+    }
+}
+
+impl SettingsEditorState {
+    fn gesture_disclosure_current(
+        &self, mount: floating_workspace::MountIdentity, shell: &SettingsShellReceipt, disclosure: u64,
+    ) -> bool {
+        self.is_current(mount)
+            && shell.is_current(self)
+            && self.host.matches(shell)
+            && !self.attached_collapsed()
+            && self.disclosure_revision() == disclosure
+            && self.section_expanded(MainSection::MouseGestures)
+    }
+}
+
 impl RootWindow {
     pub(super) fn settings_section_present(&self, section: MainSection) -> bool {
         match section {
@@ -469,6 +535,9 @@ impl RootWindow {
             MainSection::Screenshot => self.settings_screenshot.is_some(),
             MainSection::ColorPicker => self.settings_color_picker.is_some(),
             MainSection::Calculator => self.settings_calculator.is_some(),
+            MainSection::MouseGestures => gesture_section_present(
+                self.search_catalog.providers.plugins(), self.enabled_plugins.as_ref(),
+            ),
             MainSection::Notes => self.settings_actions.is_some(),
         }
     }
@@ -689,7 +758,20 @@ impl RootWindow {
         let visible = !transitioning;
         let section_focus = self.settings_editor.section_focus
             .get_or_insert_with(|| std::array::from_fn(|_| cx.focus_handle())).clone();
+        let gestures = (visible && self.settings_section_present(MainSection::MouseGestures)).then(|| {
+            let origin = self.gesture_owner.as_ref().and_then(|owner| {
+                Some(GestureSectionOrigin {
+                    shell: self.settings_editor.shell_receipt()?,
+                    mount,
+                    disclosure: self.settings_editor.disclosure_revision(),
+                    visibility: self.root_visibility.request_revision.load(Ordering::Acquire),
+                    owner: Arc::downgrade(owner),
+                })
+            });
+            GestureSection { root: cx.weak_entity(), origin, small_text_size: metrics.small_text_size }
+        });
         Some(SettingsEditorPanel {
+            gestures,
             root: cx.entity().downgrade(),
             mount,
             navigation: visible.then(|| self.settings_navigation.clone()).flatten(),
@@ -759,7 +841,38 @@ pub(super) fn contains_focus(
 }
 
 #[derive(IntoElement)]
+struct GestureSection {
+    root: WeakEntity<RootWindow>,
+    origin: Option<GestureSectionOrigin>,
+    small_text_size: f32,
+}
+
+impl RenderOnce for GestureSection {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div().flex().flex_col().items_start()
+            .child(Label::new("Mouse gesture settings are managed in a dedicated dialog."))
+            .child(div().mt(px(6.)).child(
+                Button::new("settings-open-gesture-settings")
+                    .small()
+                    .label("Open Mouse Gesture Settings...")
+                    .disabled(self.origin.is_none())
+                    .on_click(move |_, window, app| {
+                        let (Some(root), Some(origin)) = (self.root.upgrade(), self.origin.clone()) else {
+                            return;
+                        };
+                        settings_navigation::GestureOpenRequest::Section(origin).dispatch(&root, window, app);
+                    }),
+            ))
+            .child(div().mt(px(4.)).child(
+                Label::new("Tip: you can also open this window via `mg settings`.")
+                    .text_size(px(self.small_text_size)),
+            ))
+    }
+}
+
+#[derive(IntoElement)]
 pub(super) struct SettingsEditorPanel {
+    gestures: Option<GestureSection>,
     pub root: WeakEntity<RootWindow>,
     pub mount: floating_workspace::MountIdentity,
     pub navigation: Option<Entity<settings_navigation::SettingsNavigation>>,
@@ -885,6 +998,7 @@ impl RenderOnce for SettingsEditorPanel {
             self.screenshot.map(IntoElement::into_any_element),
             self.color_picker.map(IntoElement::into_any_element),
             self.calculator.map(IntoElement::into_any_element),
+            self.gestures.map(IntoElement::into_any_element),
             notes,
         ];
         let sections: Vec<_> = MainSection::ORDER.into_iter().zip(bodies).filter_map(|(section, body)| {
@@ -1621,6 +1735,47 @@ mod tests {
     use super::{MainSection, SettingsEditorState, SettingsPresentation, default_size};
     use crate::gpui_frontend::{AppliedWindowSize, ForegroundIdentity, NativeWindow, utility_mount};
     use gpui_kit::{EntityId, WindowId};
+
+    #[test]
+    fn gesture_section_projects_installed_membership_independently_of_runtime_recognition() {
+        use super::{InstalledLauncherProviders, gesture_section_present};
+        use std::collections::HashSet;
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let enabled = HashSet::from(["mouse_gestures".to_owned()]);
+        assert!(gesture_section_present(providers.plugins(), None));
+        assert!(gesture_section_present(providers.plugins(), Some(&enabled)));
+        assert!(!gesture_section_present(providers.plugins(), Some(&HashSet::new())));
+        assert!(!gesture_section_present(providers.plugins().filter(|p| p.name() != "mouse_gestures"), Some(&enabled)));
+        assert!(!MainSection::MouseGestures.default_open());
+        let without = |section| section != MainSection::MouseGestures;
+        assert_eq!(MainSection::MouseGestures.scroll_item(without), None);
+        assert_eq!(MainSection::MouseGestures.scroll_item(|_| true), MainSection::Notes.scroll_item(without));
+        assert_eq!(MainSection::Notes.scroll_item(|_| true), Some(12));
+    }
+
+    #[test]
+    fn gesture_section_rejects_collapsed_reopened_and_rehosted_settings_sources() {
+        let mut state = SettingsEditorState::default();
+        let native = NativeWindow { identity: ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 } };
+        let mount = state.attach(WindowId::from(1), native);
+        let shell = state.shell_receipt().unwrap();
+        state.reveal_section(MainSection::MouseGestures);
+        let issued = state.disclosure_revision();
+        assert!(state.gesture_disclosure_current(mount, &shell, issued));
+        state.set_attached_collapsed(true);
+        assert!(!state.gesture_disclosure_current(mount, &shell, issued));
+        state.set_attached_collapsed(false);
+        state.disclosure.set(MainSection::MouseGestures, false);
+        state.reveal_section(MainSection::MouseGestures);
+        assert!(!state.gesture_disclosure_current(mount, &shell, issued));
+        let reopened = state.disclosure_revision();
+        assert!(state.gesture_disclosure_current(mount, &shell, reopened));
+        let popup = state.replace_host(WindowId::from(2), native, SettingsPresentation::Popout).unwrap();
+        assert!(!state.gesture_disclosure_current(mount, &shell, reopened));
+        assert!(state.gesture_disclosure_current(mount, &popup, reopened));
+        state.retire();
+        assert!(!state.gesture_disclosure_current(mount, &popup, reopened));
+    }
 
     #[test]
     fn playback_scroll_uses_the_current_host_viewport_origin() {

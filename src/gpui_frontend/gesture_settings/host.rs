@@ -29,7 +29,7 @@ pub(super) struct Transition {
     focus: FocusTarget,
     prepared: Option<Destination>,
     accepted_revision: Option<u64>,
-    pub(super) navigation: Option<GestureRequest>,
+    pub(super) navigation: Option<GestureOpenRequest>,
 }
 
 struct Destination {
@@ -393,6 +393,7 @@ impl GestureSettingsEditor {
         self.transition.as_ref().is_some_and(|active| {
             let source = &active.source;
             self.prepared_current(active)
+                && active.navigation.as_ref().is_none_or(|request| request.section_current(root))
                 && !modal
                 && !source.popout
                 && source.window == window.window_handle().window_id()
@@ -412,6 +413,7 @@ impl GestureSettingsEditor {
         self.transition.as_ref().is_some_and(|active| {
             let source = &active.source;
             self.prepared_current(active)
+                && active.navigation.as_ref().is_none_or(|request| request.section_current(root))
                 && active.popout
                 && !source.popout
                 && self.tracked_host(root, source.window, source.native, false)
@@ -615,7 +617,7 @@ impl GestureSettingsEditor {
         let destination = active.prepared.take().ok_or(SUPERSEDED)?;
         let focus = active.focus;
         let inputs = destination.inputs.commit(cx)?;
-        let navigation = active.navigation.take();
+        let navigation = active.navigation.take().and_then(GestureOpenRequest::into_navigation);
         self.replace_host(
             destination.mount,
             self.host,
@@ -818,7 +820,7 @@ impl RootWindow {
 
     pub(super) fn reveal_gesture_settings_popup(
         &mut self,
-        request: Option<GestureRequest>,
+        request: Option<GestureOpenRequest>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -898,7 +900,7 @@ impl RootWindow {
                     && !window.has_active_dialog(cx)
                 {
                     editor.focus_host(window, cx);
-                    editor.accept_navigation(request, None, window, cx);
+                    editor.accept_navigation(request.and_then(GestureOpenRequest::into_navigation), None, window, cx);
                     editor.start(window, cx);
                 }
             });

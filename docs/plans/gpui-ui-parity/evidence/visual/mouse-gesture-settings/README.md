@@ -91,3 +91,14 @@ The [December 15 paired replay](../../../VALIDATION_LOG.md#p018-mouse-gesture-se
 | `recognition interval` → native Settings to the existing native editor, value 40 | [Stock](egui/p018-trail-settings-search-native-number.jpg) | [GPUI](gpui/p018-trail-settings-search-native-number.jpg) |
 
 GPUI expanded a collapsed destination automatically. Stock required manual expansion. The GPUI wheel focus ring is visible here. Stock showed the ring in the launcher composite, which the isolated native capture may omit. These images document selected focus states. UI Automation announcements and full visual acceptance remain open.
+
+## P018 Mouse Gestures Plugin Settings opener
+
+The [paired receipt](../../../VALIDATION_LOG.md#p018-mouse-gestures-plugin-settings-opener) identifies the stable executable and docked fixtures. Stock nests `mouse_gestures settings` under Plugin Settings. GPUI uses a peer disclosure before Notes, consistent with the other plugin sections in its Main Settings panel.
+
+| Dedicated editor | Stock egui | GPUI |
+| --- | --- | --- |
+| Attached | [Stock](egui/p018-trail-plugin-opener-attached.jpg) | [GPUI](gpui/p018-trail-plugin-opener-attached.jpg) |
+| Native | [Stock](egui/p018-trail-plugin-opener-native.jpg) | [GPUI](gpui/p018-trail-plugin-opener-native.jpg) |
+
+The native windows overlap. The stock image shows the retained Settings draft and part of the raised editor. The GPUI capture favors the destination editor. Stock Settings showed Hotkeys during handoff and restored its previous scroll position on regaining the foreground. The attached stock source kept its scroll position.

@@ -578,27 +578,7 @@ fn navigate(
             let request = GestureRequest {
                 target, receipt, frame_mount, issued, epoch, serial, expected_query,
             };
-            let Some(launcher) = state.root_window else { return; };
-            let origin = window.window_handle().window_id();
-            if checked_native_window(window).ok().flatten() != Some(request.receipt.shell_receipt().native) {
-                return;
-            }
-            if launcher.window_id() == origin {
-                root_entity.update(app, |root, cx| root.open_gesture_settings_exact(request, window, cx));
-            } else {
-                let _ = update_kit_window_content(launcher, &root_entity, app, |root, window, cx| {
-                    let Some(native) = root.native_window else { return; };
-                    if request.current(root, cx)
-                        && root.settings_shell_host_current(request.receipt.shell_receipt(), origin, cx)
-                        && current_foreground_identity() == Some(request.receipt.shell_receipt().native.identity)
-                        && checked_native_window(window).ok().flatten() == Some(native)
-                        && !window.has_active_dialog(cx)
-                        && activate_native_window(native).is_ok()
-                    {
-                        request.after_activation(root, native, window, cx, 2);
-                    }
-                });
-            }
+            GestureOpenRequest::Search(request).dispatch(&root_entity, window, app);
             return;
         }
         SearchTarget::Main(target) => target,
@@ -678,6 +658,77 @@ impl GestureRequest {
             }
     }
 
+}
+
+pub(super) enum GestureOpenRequest {
+    Search(GestureRequest),
+    Section(settings_editor::GestureSectionOrigin),
+}
+
+impl GestureOpenRequest {
+    pub(super) fn into_navigation(self) -> Option<GestureRequest> {
+        match self {
+            Self::Search(request) => Some(request),
+            Self::Section(_) => None,
+        }
+    }
+
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        match self {
+            Self::Search(request) => request.current(root, cx),
+            Self::Section(origin) => origin.current(root),
+        }
+    }
+
+    pub(super) fn section_current(&self, root: &RootWindow) -> bool {
+        match self {
+            Self::Search(_) => true,
+            Self::Section(origin) => origin.current(root),
+        }
+    }
+
+    fn shell(&self) -> &settings_editor::SettingsShellReceipt {
+        match self {
+            Self::Search(request) => request.receipt.shell_receipt(),
+            Self::Section(origin) => &origin.shell,
+        }
+    }
+
+    pub(super) fn dispatch(self, entity: &Entity<RootWindow>, window: &mut Window, app: &mut App) {
+        if !window.is_window_active() || window.has_active_dialog(app) {
+            return;
+        }
+        let state = entity.read(app);
+        let Some(launcher) = state.root_window else { return; };
+        let origin = window.window_handle().window_id();
+        let shell = self.shell();
+        if !self.current(state, app)
+            || !state.settings_interaction_current(window, app)
+            || !state.settings_shell_host_current(shell, origin, app)
+            || checked_native_window(window).ok().flatten() != Some(shell.native)
+            || current_foreground_identity() != Some(shell.native.identity)
+        {
+            return;
+        }
+        if launcher.window_id() == origin {
+            entity.update(app, |root, cx| root.open_gesture_settings_from_settings(self, window, cx));
+        } else {
+            let _ = update_kit_window_content(launcher, entity, app, |root, window, cx| {
+                let Some(native) = root.native_window else { return; };
+                if self.current(root, cx)
+                    && root.settings_shell_host_current(self.shell(), origin, cx)
+                    && current_foreground_identity() == Some(self.shell().native.identity)
+                    && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                    && checked_native_window(window).ok().flatten() == Some(native)
+                    && !window.has_active_dialog(cx)
+                    && activate_native_window(native).is_ok()
+                {
+                    self.after_activation(root, native, window, cx, 2);
+                }
+            });
+        }
+    }
+
     fn after_activation(
         self, root: &mut RootWindow, native: NativeWindow, window: &mut Window,
         cx: &mut Context<RootWindow>, retries: u8,
@@ -692,7 +743,7 @@ impl GestureRequest {
             return;
         }
         if window.is_window_active() {
-            root.open_gesture_settings_exact(self, window, cx);
+            root.open_gesture_settings_from_settings(self, window, cx);
         } else if retries > 0 {
             let root = cx.weak_entity();
             window.on_next_frame(move |window, app| {
@@ -783,6 +834,8 @@ impl NavigationDelivery {
                 MainSection::ColorPicker => root.settings_color_picker.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
+                // The dedicated gesture editor receives navigation before inline delivery.
+                MainSection::MouseGestures => false,
                 MainSection::Calculator => root.settings_calculator.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(window, cx))
                 }),
@@ -831,6 +884,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::Screenshot) => root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::ColorPicker) => root.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Calculator) => root.settings_calculator.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::MouseGestures) => false,
     }
 }
 

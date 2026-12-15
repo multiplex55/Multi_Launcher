@@ -14,7 +14,7 @@ mod fields;
 pub(super) mod host;
 mod navigation;
 pub(super) use navigation::GestureTarget;
-use settings_navigation::GestureRequest;
+use settings_navigation::{GestureOpenRequest, GestureRequest};
 
 mod picker;
 mod session;
@@ -716,12 +716,12 @@ impl Render for GestureSettingsEditor {
 enum GestureOrigin {
     Search,
     Menu,
-    Settings(GestureRequest),
+    Settings(GestureOpenRequest),
 }
 
 impl RootWindow {
-    pub(super) fn open_gesture_settings_exact(
-        &mut self, request: GestureRequest, window: &mut Window, cx: &mut Context<Self>,
+    pub(super) fn open_gesture_settings_from_settings(
+        &mut self, request: GestureOpenRequest, window: &mut Window, cx: &mut Context<Self>,
     ) {
         self.open_gesture_settings_for_origin(GestureOrigin::Settings(request), window, cx);
     }
@@ -814,7 +814,9 @@ impl RootWindow {
                 let view = view.clone();
                 self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
                 if self.floating_workspace.focused_window() == Some(FLOATING_KEY) {
-                    view.update(cx, |editor, cx| editor.accept_navigation(request, Some(self), window, cx));
+                    view.update(cx, |editor, cx| {
+                        editor.accept_navigation(request.and_then(GestureOpenRequest::into_navigation), Some(self), window, cx);
+                    });
                     cx.notify();
                 }
                 return;
@@ -884,7 +886,7 @@ impl RootWindow {
                     }
                 } else {
                     if !prefers_popup {
-                        view.accept_navigation(request, None, window, cx);
+                        view.accept_navigation(request.and_then(GestureOpenRequest::into_navigation), None, window, cx);
                     }
                     view.start(window, cx);
                 }
