@@ -2464,13 +2464,14 @@ impl QuickNotesView {
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             let item = move |label: SharedString, action: BrowseNoteAction| {
                 let clicked = clicked.clone();
-                PopupMenuItem::new(label).on_click(move |_, _, _| {
+                super::note_editor::context_menu_item(label).on_click(move |_, _, _| {
                     *clicked.borrow_mut() = Some(action.clone());
                 })
             };
             let todo_item = item.clone();
             let remove = item("Remove Note".into(), BrowseNoteAction::Remove);
-            let mut menu = menu.action_context(menu_focus_context)
+            let mut menu = super::note_editor::fit_context_menu(menu, window)
+                .action_context(menu_focus_context)
                 .item(item("Open".into(), BrowseNoteAction::Open))
                 .item(item("Edit".into(), BrowseNoteAction::Edit))
                 .item(item("Open externally".into(), BrowseNoteAction::OpenExternally))
@@ -2559,7 +2560,7 @@ impl QuickNotesView {
         let popup_context = return_focus.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             menu.action_context(popup_context)
-                .item(PopupMenuItem::new("Insert timestamp").on_click(move |_, _, _| {
+                .item(super::note_editor::context_menu_item("Insert timestamp").on_click(move |_, _, _| {
                     *clicked.borrow_mut() = true;
                 }))
         });
@@ -2649,7 +2650,7 @@ impl QuickNotesView {
             return None;
         }
         Some(deferred(anchored().position(open.position).snap_to_window_with_margin(px(8.0))
-            .anchor(Anchor::TopLeft).child(open.menu.clone()))
+            .anchor(Anchor::TopLeft).child(super::note_editor::context_menu_rows(open.menu.clone())))
             .with_priority(gpui_kit::base::POPUP_PRIORITY).into_any_element())
     }
 

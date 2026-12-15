@@ -80,6 +80,35 @@ fn toolbar_button(id: impl Into<gpui_kit::ElementId>) -> Button {
     Button::new(id).h(px(28.0)).px(px(7.0)).flex_shrink_0()
 }
 
+// Stock action rows are 32px apart at the default scale. Kit supplies the
+// 2px gap, selection, disabled styling, activation and dismissal. Give the
+// custom content a label role so the enclosing MenuItem keeps its name.
+pub(super) fn context_menu_item(label: impl Into<SharedString>) -> PopupMenuItem {
+    let label = label.into();
+    PopupMenuItem::element(move |_, _| {
+        div()
+            .id("note-menu-action-label")
+            .role(Role::Label)
+            .aria_value(label.clone())
+            .flex()
+            .items_center()
+            .min_h(gpui::rems(1.875))
+            .line_height(gpui::relative(1.25))
+            .child(label.clone())
+    })
+}
+
+pub(super) fn context_menu_rows(menu: Entity<PopupMenu>) -> Div {
+    // Submenu triggers retain Kit's own arrow, anchor and keyboard behavior.
+    // Their height follows the inherited text line above Kit's minimum.
+    div().line_height(gpui::rems(1.875)).child(menu)
+}
+
+pub(super) fn fit_context_menu(menu: PopupMenu, window: &Window) -> PopupMenu {
+    let height = (window.viewport_size().height - px(16.)).max(px(40.));
+    menu.max_h(height).scrollable(true)
+}
+
 fn toolbar_separator(cx: &App) -> Div {
     div().w(px(1.0)).h(px(20.0)).flex_shrink_0().bg(cx.theme().border)
 }
@@ -2735,7 +2764,7 @@ impl NoteEditor {
             let menu = if matches!(origin, MarkdownMenuOrigin::Source) { menu.min_w(px(108.0)).max_w(px(114.0)) } else { menu };
             let item = move |label: &'static str, insertion: MarkdownInsertion| {
                 let picked = picked.clone();
-                PopupMenuItem::new(label).on_click(move |_, _, _| {
+                context_menu_item(label).on_click(move |_, _, _| {
                     picked.set(Some(insertion.clone()));
                 })
             };
@@ -2756,7 +2785,8 @@ impl NoteEditor {
                     .item(item("Italic Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Emphasis)))
                     .item(item("Strikethrough Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strike)))
                     .item(item("Inline Code", MarkdownInsertion::Inline(MarkdownInlineFormat::Code)))
-                    .submenu("Block snippet", window, cx, move |menu, _, _| {
+                    .submenu("Block snippet", window, cx, move |menu, window, _| {
+                        let menu = fit_context_menu(menu, window);
                         let block = |label, snippet| blocks(label, MarkdownInsertion::Block(snippet));
                         menu.item(block("Heading 1", MarkdownBlockSnippet::Heading { level: 1 }))
                             .item(block("Heading 2", MarkdownBlockSnippet::Heading { level: 2 }))
@@ -2768,7 +2798,8 @@ impl NoteEditor {
                             .item(block("Code fence", MarkdownBlockSnippet::CodeFence { language: "text".into() }))
                             .item(block("Wiki link", MarkdownBlockSnippet::WikiLink))
                     })
-                    .submenu("Table", window, cx, move |menu, _, _| {
+                    .submenu("Table", window, cx, move |menu, window, _| {
+                        let menu = fit_context_menu(menu, window);
                         use TableEditOperation::*;
                         let table_item = |label, operation| tables(label, MarkdownInsertion::Table(operation));
                         let menu = menu
@@ -2799,7 +2830,9 @@ impl NoteEditor {
                     let image_menu = root_menu.clone();
                     let image_focus = tag_return_focus.clone();
                     let link_focus = tag_return_focus.clone();
-                    menu.submenu("Markdown", window, cx, authoring_items)
+                    menu.submenu("Markdown", window, cx, move |menu, window, cx| {
+                        authoring_items(fit_context_menu(menu, window), window, cx)
+                    })
                         .separator()
                         .submenu("Insert link", window, cx, move |menu, window, cx| {
                             tags::add_reference_picker(menu, link_menu.clone(), note_link_action.clone(),
@@ -2811,13 +2844,13 @@ impl NoteEditor {
                                 image_focus.clone(), image_query.clone(),
                                 tags::ReferenceCatalog::Images, window, cx)
                         })
-                        .submenu("Link todo", window, cx, move |menu, _, _| {
+                        .submenu("Link todo", window, cx, move |menu, window, _| {
                             load_todos_or_last_good(TODO_FILE).into_iter().take(12).fold(
-                                menu.label("Select existing todo"),
+                                fit_context_menu(menu, window).label("Select existing todo"),
                                 |menu, todo| {
                                     let label = format!("@todo:{} {}", todo.note_reference_id(), todo.text);
                                     let action = todo_action.clone();
-                                    menu.item(PopupMenuItem::new(label).on_click(move |_, _, _| {
+                                    menu.item(context_menu_item(label).on_click(move |_, _, _| {
                                         action.set(Some(MarkdownInsertion::LinkTodo(todo.clone())));
                                     }))
                                 },
@@ -3080,8 +3113,13 @@ impl NoteEditor {
             self.markdown_menu = None;
             return None;
         }
+        let popup = if menu.preview_image.is_some() {
+            menu.menu.clone().into_any_element()
+        } else {
+            context_menu_rows(menu.menu.clone()).into_any_element()
+        };
         Some(deferred(anchored().position(menu.position).snap_to_window_with_margin(px(8.0))
-            .anchor(Anchor::TopLeft).child(menu.menu.clone()))
+            .anchor(Anchor::TopLeft).child(popup))
             .with_priority(gpui_kit::base::POPUP_PRIORITY).into_any_element())
     }
 
