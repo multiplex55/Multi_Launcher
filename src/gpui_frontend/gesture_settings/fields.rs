@@ -1,6 +1,7 @@
 //! Compact controls for the dedicated gesture settings body.
 use super::super::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use super::super::*;
+use super::{GestureTarget, navigation::Measure};
 use gpui_kit::component::{
     Sizable as _, Size,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -221,7 +222,33 @@ impl NumericInteraction {
 }
 
 #[derive(Clone)]
+struct Controls {
+    enabled: FocusHandle,
+    debug: FocusHandle,
+    trail: FocusHandle,
+    hint: FocusHandle,
+    wheel: FocusHandle,
+    cancel: FocusHandle,
+    no_match: FocusHandle,
+}
+
+impl Controls {
+    fn new(cx: &App) -> Self {
+        Self {
+            enabled: cx.focus_handle(),
+            debug: cx.focus_handle(),
+            trail: cx.focus_handle(),
+            hint: cx.focus_handle(),
+            wheel: cx.focus_handle(),
+            cancel: cx.focus_handle(),
+            no_match: cx.focus_handle(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Fields {
+    controls: Controls,
     color: Entity<InputState>,
     width: Entity<InputState>,
     trail_interval: Entity<InputState>,
@@ -245,6 +272,7 @@ impl Fields {
         ] = field_values(settings)
             .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)));
         Self {
+            controls: Controls::new(cx),
             color,
             width,
             trail_interval,
@@ -254,6 +282,26 @@ impl Fields {
             ignore,
             numerics: NumericField::ALL
                 .map(|field| NumericInteraction::new(field.current(settings))),
+        }
+    }
+
+    pub(super) fn target_focus(&self, target: GestureTarget, swatch: &FocusHandle, cx: &App) -> FocusHandle {
+        use GestureTarget::*;
+        match target {
+            Enabled => self.controls.enabled.clone(),
+            DebugLogging => self.controls.debug.clone(),
+            ShowTrail => self.controls.trail.clone(),
+            TrailColor => swatch.clone(),
+            TrailWidth => self.width.focus_handle(cx),
+            TrailInterval => self.trail_interval.focus_handle(cx),
+            RecognitionInterval => self.recognition_interval.focus_handle(cx),
+            ShowHint => self.controls.hint.clone(),
+            HintOffsetX => self.hint_x.focus_handle(cx),
+            HintOffsetY => self.hint_y.focus_handle(cx),
+            WheelCycleGate => self.controls.wheel.clone(),
+            CancelBehavior => self.controls.cancel.clone(),
+            NoMatchBehavior => self.controls.no_match.clone(),
+            IgnoreWindowTitles => self.ignore.focus_handle(cx),
         }
     }
 
@@ -280,11 +328,13 @@ impl Fields {
             hint_y,
             ignore,
         ]: [Entity<InputState>; 7],
+        cx: &App,
     ) {
         for control in &self.numerics {
             control.drag.borrow_mut().take();
         }
         *self = Self {
+            controls: Controls::new(cx),
             color,
             width,
             trail_interval,
@@ -453,6 +503,7 @@ impl Fields {
         on_edit: EditHandler,
         open_picker: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         trail_swatch: AnyElement,
+        measure: Option<Measure>,
     ) -> impl IntoElement {
         DeferredFields {
             fields: self.clone(),
@@ -461,6 +512,7 @@ impl Fields {
             text_disabled,
             on_edit,
             open_picker: Rc::new(open_picker),
+            measure,
             trail_swatch,
         }
     }
@@ -474,13 +526,20 @@ impl Fields {
         on_edit: EditHandler,
         open_picker: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         trail_swatch: AnyElement,
+        measure: Option<Measure>,
         cx: &App,
     ) -> AnyElement {
         let chrome = appearance::current(cx);
         let palette = chrome.palette;
         let border = appearance::to_hsla(palette.control_border);
-        let checkbox =
-            |id, label, checked, edit| check(id, label, checked, disabled, edit, &on_edit, palette);
+        let measured = |target, row: Div| match &measure {
+            Some(measure) => measure.observe(target, row),
+            None => row,
+        };
+        let checkbox = |target, id, focus, label, checked, edit| {
+            let control = check(id, focus, label, checked, disabled, edit, &on_edit, palette);
+            measured(target, div().flex().flex_col().child(control))
+        };
 
         div()
             .flex()
@@ -489,26 +548,32 @@ impl Fields {
             .w_full()
             .text_size(px(chrome.metrics.body_text_size * (13.0 / 14.0)))
             .child(checkbox(
+                GestureTarget::Enabled,
                 "gesture-settings-enabled",
+                &self.controls.enabled,
                 "Enable mouse gestures",
                 settings.enabled,
                 Edit::Enabled,
             ))
             .child(checkbox(
+                GestureTarget::DebugLogging,
                 "gesture-settings-debug",
+                &self.controls.debug,
                 "Enable debug logging",
                 settings.debug_logging,
                 Edit::DebugLogging,
             ))
             .child(rule(border))
             .child(checkbox(
+                GestureTarget::ShowTrail,
                 "gesture-settings-trail",
+                &self.controls.trail,
                 "Show trail overlay",
                 settings.show_trail,
                 Edit::ShowTrail,
             ))
             .child(
-                row("Trail color")
+                measured(GestureTarget::TrailColor, row("Trail color"))
                     .child(trail_swatch)
                     .child(input(
                         &self.color,
@@ -517,7 +582,7 @@ impl Fields {
                         text_disabled,
                     )),
             )
-            .child(numeric_row("Trail width").child(numeric_input(
+            .child(measured(GestureTarget::TrailWidth, numeric_row("Trail width")).child(numeric_input(
                 NumericField::Width,
                 &self.width,
                 &self.numerics[0],
@@ -530,7 +595,7 @@ impl Fields {
                 .text_size(px(chrome.metrics.heading_text_size * (17.0 / 18.0)))
                 .line_height(px(18.0)))
             .child(
-                numeric_row("Trail refresh interval (ms)").child(numeric_input(
+                measured(GestureTarget::TrailInterval, numeric_row("Trail refresh interval (ms)")).child(numeric_input(
                     NumericField::TrailInterval,
                     &self.trail_interval,
                     &self.numerics[1],
@@ -540,7 +605,7 @@ impl Fields {
                 )),
             )
             .child(
-                numeric_row("Recognition interval (ms)").child(numeric_input(
+                measured(GestureTarget::RecognitionInterval, numeric_row("Recognition interval (ms)")).child(numeric_input(
                     NumericField::RecognitionInterval,
                     &self.recognition_interval,
                     &self.numerics[2],
@@ -557,13 +622,15 @@ impl Fields {
             )
             .child(rule(border))
             .child(checkbox(
+                GestureTarget::ShowHint,
                 "gesture-settings-hint",
+                &self.controls.hint,
                 "Show hint overlay",
                 settings.show_hint,
                 Edit::ShowHint,
             ))
             .child(
-                row("Hint offset (x, y)")
+                measured(GestureTarget::HintOffsetX, row("Hint offset (x, y)"))
                     .child(input(
                         &self.hint_x,
                         "Horizontal hint offset, −200 to 200",
@@ -577,8 +644,9 @@ impl Fields {
                         text_disabled,
                     )),
             )
-            .child(row("Wheel cycling").child(choice(
+            .child(measured(GestureTarget::WheelCycleGate, row("Wheel cycling")).child(choice(
                 "gesture-settings-wheel",
+                &self.controls.wheel,
                 settings.wheel_cycle_gate,
                 disabled,
                 [
@@ -589,8 +657,9 @@ impl Fields {
                 &on_edit,
             )))
             .child(rule(border))
-            .child(row("Cancel behavior").child(choice(
+            .child(measured(GestureTarget::CancelBehavior, row("Cancel behavior")).child(choice(
                 "gesture-settings-cancel",
+                &self.controls.cancel,
                 settings.cancel_behavior,
                 disabled,
                 [
@@ -600,8 +669,9 @@ impl Fields {
                 Edit::Cancel,
                 &on_edit,
             )))
-            .child(row("No-match behavior").child(choice(
+            .child(measured(GestureTarget::NoMatchBehavior, row("No-match behavior")).child(choice(
                 "gesture-settings-no-match",
+                &self.controls.no_match,
                 settings.no_match_behavior,
                 disabled,
                 [
@@ -621,7 +691,7 @@ impl Fields {
                     .child("Fallback runs when a gesture does not match."),
             )
             .child(rule(border))
-            .child(self.render_ignored(settings, disabled, text_disabled, on_edit))
+            .child(self.render_ignored(settings, disabled, text_disabled, on_edit, measure.clone()))
             .child(
                 div().child(
                     Button::new("gesture-settings-select-window")
@@ -641,6 +711,7 @@ impl Fields {
         disabled: bool,
         text_disabled: bool,
         on_edit: EditHandler,
+        measure: Option<Measure>,
     ) -> AnyElement {
         let add_input = self.ignore.clone();
         let on_add = on_edit.clone();
@@ -669,6 +740,9 @@ impl Fields {
                     .gap_2()
                     .child(
                         div()
+                            .when_some(measure, |scope, measure| {
+                                scope.on_children_prepainted(move |bounds, _, _| measure.record_ignore(&bounds))
+                            })
                             .id("gesture-settings-ignore-input-scope")
                             .accessibility_id("gesture-settings-ignore-input-scope")
                             .flex_1()
@@ -703,6 +777,7 @@ struct DeferredFields {
     text_disabled: bool,
     on_edit: EditHandler,
     trail_swatch: AnyElement,
+    measure: Option<Measure>,
     open_picker: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
 }
 
@@ -715,6 +790,7 @@ impl RenderOnce for DeferredFields {
             self.on_edit,
             move |event, window, app| (self.open_picker)(event, window, app),
             self.trail_swatch,
+            self.measure,
             cx,
         )
     }
@@ -966,6 +1042,7 @@ fn input(
 
 fn check(
     id: &'static str,
+    focus: &FocusHandle,
     label: &'static str,
     checked: bool,
     disabled: bool,
@@ -975,6 +1052,7 @@ fn check(
 ) -> impl IntoElement {
     let on_edit = on_edit.clone();
     Checkbox::new(id)
+        .track_focus(focus)
         .accessibility_label(label)
         .checked(checked)
         .disabled(disabled)
@@ -1009,6 +1087,7 @@ fn check(
 
 fn choice<T: Copy + Eq + 'static, const N: usize>(
     id: &'static str,
+    focus: &FocusHandle,
     current: T,
     disabled: bool,
     options: [(T, &'static str); N],
@@ -1022,6 +1101,7 @@ fn choice<T: Copy + Eq + 'static, const N: usize>(
     let on_edit = on_edit.clone();
     div().id(id).accessibility_id(id).child(
         Button::new(id)
+            .track_focus(focus)
             .label(caption)
             .with_size(Size::Small)
             .disabled(disabled)

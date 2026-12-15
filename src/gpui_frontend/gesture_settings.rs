@@ -12,6 +12,10 @@ use std::{collections::VecDeque, rc::Rc};
 
 mod fields;
 pub(super) mod host;
+mod navigation;
+pub(super) use navigation::GestureTarget;
+use settings_navigation::GestureRequest;
+
 mod picker;
 mod session;
 mod trail_color;
@@ -107,6 +111,7 @@ pub(super) struct GestureSettingsEditor {
     transition_generation: u64,
     transition: Option<host::Transition>,
     transfer_focus: Option<host::FocusTarget>,
+    navigation: Option<navigation::Pending>,
     fields: Fields,
     subscriptions: Vec<Subscription>,
     session: Option<Session>,
@@ -155,6 +160,7 @@ impl GestureSettingsEditor {
             transition_generation: 0,
             transition: None,
             transfer_focus: None,
+            navigation: None,
             fields,
             subscriptions,
             session: None,
@@ -241,7 +247,7 @@ impl GestureSettingsEditor {
         self.host = host;
         self.native = native;
         self.subscriptions.clear();
-        self.fields.replace_inputs(inputs);
+        self.fields.replace_inputs(inputs, cx);
         self.remount_trail_picker(window, cx);
         self.subscriptions = self.fields.subscribe(window, cx, Self::edit);
         cx.notify();
@@ -250,6 +256,7 @@ impl GestureSettingsEditor {
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
         self.retire_picker(cx);
         self.close_color_popup(cx);
+        self.navigation = None;
         self.open = false;
         self.mount_owner.retire();
         self.transition = None;
@@ -551,6 +558,7 @@ impl GestureSettingsEditor {
                 self.message = Some("Mouse Gesture Settings saved.".into());
             }
             Err(error) => {
+                self.navigation = None;
                 self.queued_edits.clear();
                 self.error = Some(error);
             }
@@ -562,6 +570,7 @@ impl GestureSettingsEditor {
 
 impl Render for GestureSettingsEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let measure = self.prepare_navigation(window, cx);
         let shown = self.session.as_ref().map(Session::shown);
         if self.sync_fields
             && self.current_window(window)
@@ -689,6 +698,7 @@ impl Render for GestureSettingsEditor {
                             on_edit,
                             open_picker,
                             self.swatch(window, cx),
+                            measure,
                         ))
                     }),
             )
@@ -703,9 +713,21 @@ impl Render for GestureSettingsEditor {
     }
 }
 
+enum GestureOrigin {
+    Search,
+    Menu,
+    Settings(GestureRequest),
+}
+
 impl RootWindow {
+    pub(super) fn open_gesture_settings_exact(
+        &mut self, request: GestureRequest, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.open_gesture_settings_for_origin(GestureOrigin::Settings(request), window, cx);
+    }
+
     pub(super) fn open_gesture_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_gesture_settings_for_origin(SettingsOpenOrigin::Search, window, cx);
+        self.open_gesture_settings_for_origin(GestureOrigin::Search, window, cx);
     }
 
     pub(super) fn open_gesture_settings_from_menu(
@@ -713,20 +735,21 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_gesture_settings_for_origin(SettingsOpenOrigin::Menu, window, cx);
+        self.open_gesture_settings_for_origin(GestureOrigin::Menu, window, cx);
     }
 
     fn open_gesture_settings_for_origin(
         &mut self,
-        origin: SettingsOpenOrigin,
+        origin: GestureOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let origin_current = match origin {
-            SettingsOpenOrigin::Search => {
+        let origin_current = match &origin {
+            GestureOrigin::Search => {
                 self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             }
-            SettingsOpenOrigin::Menu => self.settings_menu_open,
+            GestureOrigin::Menu => self.settings_menu_open,
+            GestureOrigin::Settings(request) => request.current(self, cx),
         };
         if self.restart_admission.is_fenced()
             || !window.is_window_active()
@@ -746,9 +769,14 @@ impl RootWindow {
             cx.notify();
             return;
         };
-        if origin == SettingsOpenOrigin::Menu {
-            self.root_menu_action_routed_focus = true;
-        }
+        let request = match origin {
+            GestureOrigin::Settings(request) => Some(request),
+            GestureOrigin::Menu => {
+                self.root_menu_action_routed_focus = true;
+                None
+            }
+            GestureOrigin::Search => None,
+        };
         if let Some(view) = &self.gesture_settings {
             let state = view.read(cx);
             if state.open() {
@@ -768,16 +796,27 @@ impl RootWindow {
                     });
                     return;
                 }
+                if state.rehosting || state.picker.is_some() {
+                    return;
+                }
                 if state.popout() {
                     if self.gesture_settings_popup.is_some() {
-                        self.reveal_gesture_settings_popup(window, cx);
+                        self.reveal_gesture_settings_popup(request, window, cx);
                     } else {
                         self.recover_gesture_settings_popup(cx);
                     }
                     return;
                 }
                 let mount = state.floating_mount();
+                if !state.current_window(window) || !self.floating_workspace.is_mounted(FLOATING_KEY, mount) {
+                    return;
+                }
+                let view = view.clone();
                 self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+                if self.floating_workspace.focused_window() == Some(FLOATING_KEY) {
+                    view.update(cx, |editor, cx| editor.accept_navigation(request, Some(self), window, cx));
+                    cx.notify();
+                }
                 return;
             }
         }
@@ -792,7 +831,13 @@ impl RootWindow {
             cx.new(|cx| GestureSettingsEditor::new(root, owner, host, Some(native), window, cx));
         let mount = view.read(cx).floating_mount();
         self.gesture_settings = Some(view.clone());
-        self.floating_workspace.mount(FLOATING_KEY, mount);
+        if request.is_some() {
+            self.floating_workspace.mount_client_beside(
+                FLOATING_KEY, mount, settings_editor::FLOATING_KEY, FLOATING_DEFAULT_SIZE,
+            );
+        } else {
+            self.floating_workspace.mount(FLOATING_KEY, mount);
+        }
         self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
         let key = multi_launcher::settings::UtilityToolKey::parse(host::KEY).ok();
         let prefers_popup = key.is_some_and(|key| {
@@ -813,7 +858,34 @@ impl RootWindow {
         let view = view.downgrade();
         window.defer(cx, move |window, app| {
             let _ = view.update(app, |view, cx| {
-                if !prefers_popup || !view.request_rehost(true, window, cx) {
+                if !view.floating_mount_is_current(mount) || !view.current_window(window) {
+                    return;
+                }
+                let Some(root) = view.root.upgrade() else { return; };
+                let root = root.read(cx);
+                if root.gesture_settings.as_ref().is_none_or(|editor| editor.entity_id() != cx.entity_id())
+                    || !root.floating_workspace.is_mounted(FLOATING_KEY, mount)
+                {
+                    return;
+                }
+                if request.as_ref().is_some_and(|request| {
+                    !request.current(root, cx)
+                        || root.floating_workspace.focused_window() != Some(FLOATING_KEY)
+                        || current_foreground_identity() != Some(native.identity)
+                }) {
+                    // The form was already mounted. Finish loading it without
+                    // reviving a stale navigation or moving it to another host.
+                    view.start(window, cx);
+                    return;
+                }
+                if prefers_popup && view.request_rehost(true, window, cx) {
+                    if let Some(transition) = &mut view.transition {
+                        transition.navigation = request;
+                    }
+                } else {
+                    if !prefers_popup {
+                        view.accept_navigation(request, None, window, cx);
+                    }
                     view.start(window, cx);
                 }
             });
@@ -977,6 +1049,7 @@ impl FloatingSettings {
                                 && !window.has_active_dialog(cx)
                             {
                                 view.close_color_popup(cx);
+                                view.navigation = None;
                                 view.collapsed = !view.collapsed;
                                 view.collapse_focus.focus(window, cx);
                                 cx.notify();

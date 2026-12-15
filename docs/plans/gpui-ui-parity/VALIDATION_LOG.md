@@ -3993,3 +3993,18 @@ The stable build took 1m 13s. Both Windows processes used `D:\Dev\rust\multi_lau
 Both [paired captures](evidence/visual/mouse-gesture-settings/README.md#p018-trail-color-copy) show Copy beside the format toggle. Windows UI Automation exposed the GPUI label `Copy color values`. Shift+Tab from Red moved the visible focus ring to Copy. Escape there dismissed the popup. In stock, Tab after a pointer format toggle reached File. Keyboard equivalence remains open.
 
 Neither frontend activated Copy or accessed the production clipboard in this replay. Both settings files retained `[252, 72, 24, 128]` and both owned processes exited 0. Verify live publication with an isolated clipboard. The embedded settings swatch, physical gesture release, hidden-launcher execution and full acceptance remain open.
+
+### P018 Mouse Gesture Settings Search
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(gpui_frontend::gesture_settings::) | test(gpui_frontend::settings_navigation::)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+An initial test compile recursively expanded the GPUI test macro. Explicit imports fixed it. The production build then exposed a test-only workspace focus helper. Using the production focused-window lookup resolved that failure. Final Nextest `ada9fc5a-2205-4def-9d39-9825dc28ec09` passed 37/37, including the 14 exact catalog mappings, stale navigation and measured reveal. The locked stable launcher `target/fast-dev/multi_launcher.exe` had SHA-256 `ED0ACF1E2F54B0B42A29CECD63DF6A3D7D1D89F75B5E9A9F0A7731053134DC2C`.
+
+Both Windows frontends used that binary in separate disposable working directories with dark 1516 × 937 clients, Trail color `[252, 72, 24, 128]`, Mouse Gestures installed with runtime recognition disabled, and both Paste Sequences shortcuts unset. The [paired captures](evidence/visual/mouse-gesture-settings/README.md#p018-mouse-gesture-settings-search) cover four controls. Both kept the unsaved `Ctrl+Alt+Shift+F10x` Settings draft. Search focused the attached Trail color swatch without opening it. GPUI Space then opened the picker and Escape dismissed it. Both expanded forms scrolled to the ignored-title input. GPUI directed `x` only to that input and the test character was removed. GPUI expanded a collapsed destination automatically, while stock required manual expansion.
+
+Both frontends focused the closed wheel cycling trigger and reused the same native gesture editor from native Settings for Recognition interval `40`. Stock wheel focus was observed in the launcher composite and is less clear in the isolated native capture. Both owned processes exited 0. Both disposable settings files retained the saved launcher hotkey `Ctrl+Alt+Shift+F10`, the original Trail color and disabled gesture recognition.
+
+UI Automation focus announcements, IME, broader visual acceptance, physical gesture input, the embedded Plugin Editor and live clipboard publication remain open.

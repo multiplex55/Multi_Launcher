@@ -29,6 +29,7 @@ pub(super) struct Transition {
     focus: FocusTarget,
     prepared: Option<Destination>,
     accepted_revision: Option<u64>,
+    pub(super) navigation: Option<GestureRequest>,
 }
 
 struct Destination {
@@ -286,6 +287,7 @@ impl GestureSettingsEditor {
         let focus = self.capture_transfer_focus(window, cx);
         let mount = self.mount.clone();
         self.transition_generation = self.transition_generation.wrapping_add(1).max(1);
+        self.navigation = None;
         self.transition = Some(Transition {
             ticket: self.transition_generation,
             source: Source {
@@ -299,6 +301,7 @@ impl GestureSettingsEditor {
             focus,
             prepared: None,
             accepted_revision: None,
+            navigation: None,
         });
         self.close_color_popup(cx);
         self.rehosting = true;
@@ -612,6 +615,7 @@ impl GestureSettingsEditor {
         let destination = active.prepared.take().ok_or(SUPERSEDED)?;
         let focus = active.focus;
         let inputs = destination.inputs.commit(cx)?;
+        let navigation = active.navigation.take();
         self.replace_host(
             destination.mount,
             self.host,
@@ -621,6 +625,7 @@ impl GestureSettingsEditor {
             cx,
         );
         self.scroll = destination.scroll;
+        self.navigation = navigation.map(|request| navigation::Pending::new(request, self.mount()));
         self.transfer_focus = Some(focus);
         self.transition = None;
         Ok(())
@@ -813,6 +818,7 @@ impl RootWindow {
 
     pub(super) fn reveal_gesture_settings_popup(
         &mut self,
+        request: Option<GestureRequest>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -853,6 +859,8 @@ impl RootWindow {
             let target_current = |root: &RootWindow, cx: &App| {
                 let editor = view.read(cx);
                 !root.restart_admission.is_fenced()
+                    && request.as_ref().is_none_or(|request| request.current(root, cx))
+                    && editor.picker.is_none()
                     && root
                         .gesture_settings
                         .as_ref()
@@ -890,6 +898,7 @@ impl RootWindow {
                     && !window.has_active_dialog(cx)
                 {
                     editor.focus_host(window, cx);
+                    editor.accept_navigation(request, None, window, cx);
                     editor.start(window, cx);
                 }
             });

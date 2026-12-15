@@ -1,6 +1,7 @@
 //! Scoped transient Settings search and navigation to mounted controls.
 use super::*;
 use settings_editor::MainSection;
+use gesture_settings::GestureTarget;
 use multi_launcher::settings_editor::catalog::{BuiltinPluginEditorControl, SettingsCatalog, ids};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -11,6 +12,7 @@ enum SearchTarget {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Target {
+    Gesture(GestureTarget),
     DashboardEditor,
     LauncherHotkey,
     PasteSequences,
@@ -67,6 +69,20 @@ pub(super) enum Target {
 impl Target {
     fn from_id(id: &str) -> Option<Self> {
         Some(match id {
+            "mouse_gestures.enabled" => Self::Gesture(GestureTarget::Enabled),
+            "mouse_gestures.debug_logging" => Self::Gesture(GestureTarget::DebugLogging),
+            "mouse_gestures.show_trail" => Self::Gesture(GestureTarget::ShowTrail),
+            "mouse_gestures.trail_color" => Self::Gesture(GestureTarget::TrailColor),
+            "mouse_gestures.trail_width" => Self::Gesture(GestureTarget::TrailWidth),
+            "mouse_gestures.trail_interval" => Self::Gesture(GestureTarget::TrailInterval),
+            "mouse_gestures.recognition_interval" => Self::Gesture(GestureTarget::RecognitionInterval),
+            "mouse_gestures.show_hint" => Self::Gesture(GestureTarget::ShowHint),
+            "mouse_gestures.hint_offset_x" => Self::Gesture(GestureTarget::HintOffsetX),
+            "mouse_gestures.hint_offset_y" => Self::Gesture(GestureTarget::HintOffsetY),
+            "mouse_gestures.wheel_cycle_gate" => Self::Gesture(GestureTarget::WheelCycleGate),
+            "mouse_gestures.cancel_behavior" => Self::Gesture(GestureTarget::CancelBehavior),
+            "mouse_gestures.no_match_behavior" => Self::Gesture(GestureTarget::NoMatchBehavior),
+            "mouse_gestures.ignore_window_titles" => Self::Gesture(GestureTarget::IgnoreWindowTitles),
             ids::DASHBOARD_CUSTOMIZE => Self::DashboardEditor,
             ids::HOTKEY_LAUNCHER => Self::LauncherHotkey,
             ids::SECTION_PASTE_SEQUENCES => Self::PasteSequences,
@@ -137,7 +153,7 @@ impl Target {
 
     pub(super) fn main_section(self) -> Option<MainSection> {
         match self {
-            Self::DashboardEditor => None,
+            Self::DashboardEditor | Self::Gesture(_) => None,
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
@@ -558,6 +574,33 @@ fn navigate(
         return;
     }
     let target = match target {
+        SearchTarget::Main(Target::Gesture(target)) => {
+            let request = GestureRequest {
+                target, receipt, frame_mount, issued, epoch, serial, expected_query,
+            };
+            let Some(launcher) = state.root_window else { return; };
+            let origin = window.window_handle().window_id();
+            if checked_native_window(window).ok().flatten() != Some(request.receipt.shell_receipt().native) {
+                return;
+            }
+            if launcher.window_id() == origin {
+                root_entity.update(app, |root, cx| root.open_gesture_settings_exact(request, window, cx));
+            } else {
+                let _ = update_kit_window_content(launcher, &root_entity, app, |root, window, cx| {
+                    let Some(native) = root.native_window else { return; };
+                    if request.current(root, cx)
+                        && root.settings_shell_host_current(request.receipt.shell_receipt(), origin, cx)
+                        && current_foreground_identity() == Some(request.receipt.shell_receipt().native.identity)
+                        && checked_native_window(window).ok().flatten() == Some(native)
+                        && !window.has_active_dialog(cx)
+                        && activate_native_window(native).is_ok()
+                    {
+                        request.after_activation(root, native, window, cx, 2);
+                    }
+                });
+            }
+            return;
+        }
         SearchTarget::Main(target) => target,
         SearchTarget::Plugin(target) => {
             let origin = window.window_handle().window_id();
@@ -595,6 +638,69 @@ fn navigate(
     });
     let delivery = NavigationDelivery { root, weak, receipt, frame_mount, issued, epoch, serial, expected_query, target, focus, section, revision };
     window.on_next_frame(move |window, app| delivery.deliver(2, window, app));
+}
+
+/// After handoff the destination owns the foreground. The initiating host must
+/// still be mounted and visible, with the same query and most recent request.
+pub(super) struct GestureRequest {
+    pub(super) target: GestureTarget,
+    receipt: settings_editor::SettingsOperationReceipt,
+    frame_mount: floating_workspace::MountIdentity,
+    issued: utility_mount::MountReceipt,
+    epoch: u64,
+    serial: u64,
+    expected_query: String,
+}
+
+impl GestureRequest {
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        let Some(nav) = root.settings_navigation.as_ref() else { return false; };
+        let state = nav.read(cx);
+        let shell = self.receipt.shell_receipt();
+        !root.restart_admission.is_fenced()
+            && root.gesture_owner.is_some()
+            && !root.settings_host.transition_pending()
+            && root.settings_editor.is_current(self.frame_mount)
+            && root.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(shell))
+            && root.settings_operation_session_current(&self.receipt, nav.entity_id(), &state.mount, self.epoch)
+            && root.root_visibility.is_current(self.receipt.visibility_revision(), true)
+            && state.delivery_serial.is_current(self.serial)
+            && navigation_receipt_current(
+                &self.issued, &state.mount, self.epoch, state.query_epoch,
+                &self.expected_query, state.input.read(cx).value().as_str(),
+            )
+            && match shell.presentation {
+                settings_editor::SettingsPresentation::Attached =>
+                    root.settings_shell_host_current(shell, shell.window, cx),
+                settings_editor::SettingsPresentation::Popout =>
+                    root.settings_host.native_host_current(shell, shell.window)
+                        && checked_hash_popup_visible(shell.native),
+            }
+    }
+
+    fn after_activation(
+        self, root: &mut RootWindow, native: NativeWindow, window: &mut Window,
+        cx: &mut Context<RootWindow>, retries: u8,
+    ) {
+        if !self.current(root, cx)
+            || root.native_window != Some(native)
+            || root.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native)
+            || current_foreground_identity() != Some(native.identity)
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        if window.is_window_active() {
+            root.open_gesture_settings_exact(self, window, cx);
+        } else if retries > 0 {
+            let root = cx.weak_entity();
+            window.on_next_frame(move |window, app| {
+                let _ = root.update(app, |root, cx| self.after_activation(root, native, window, cx, retries - 1));
+            });
+            window.refresh();
+        }
+    }
 }
 
 struct NavigationDelivery {
@@ -713,6 +819,9 @@ impl RootWindow {
 }
 
 fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
+    if matches!(target, Target::Gesture(_)) {
+        return root.gesture_owner.is_some();
+    }
     match target.main_section() {
         None => root.settings_dashboard_action_available(cx),
         Some(MainSection::Hotkeys) => root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).can_focus()),
@@ -1037,6 +1146,37 @@ mod tests {
         );
         assert_eq!(Target::from_id("search.grid_rows"), None);
         assert_eq!(Target::from_id("plugins.toggle_sections"), None);
+    }
+
+    #[test]
+    fn real_catalog_routes_only_exact_gesture_controls() {
+        use super::GestureTarget::*;
+        let catalog = SettingsCatalog::default();
+        let rows = catalog.search("mouse gesture");
+        for (id, target) in [
+            ("mouse_gestures.enabled", Enabled),
+            ("mouse_gestures.debug_logging", DebugLogging),
+            ("mouse_gestures.show_trail", ShowTrail),
+            ("mouse_gestures.trail_color", TrailColor),
+            ("mouse_gestures.trail_width", TrailWidth),
+            ("mouse_gestures.trail_interval", TrailInterval),
+            ("mouse_gestures.recognition_interval", RecognitionInterval),
+            ("mouse_gestures.show_hint", ShowHint),
+            ("mouse_gestures.hint_offset_x", HintOffsetX),
+            ("mouse_gestures.hint_offset_y", HintOffsetY),
+            ("mouse_gestures.wheel_cycle_gate", WheelCycleGate),
+            ("mouse_gestures.cancel_behavior", CancelBehavior),
+            ("mouse_gestures.no_match_behavior", NoMatchBehavior),
+            ("mouse_gestures.ignore_window_titles", IgnoreWindowTitles),
+        ] {
+            assert!(rows.iter().any(|entry| entry.id.as_str() == id), "{id}");
+            assert_eq!(Target::from_id(id), Some(Target::Gesture(target)));
+            assert_eq!(Target::Gesture(target).main_section(), None);
+        }
+        for id in ["mouse_gestures", "mouse_gestures.practice_mode", "mouse_gestures.trail_width.value",
+            "mouse_gestures.ignore_window_titles.secret", "plugin.mouse_gestures.enabled"] {
+            assert_eq!(Target::from_id(id), None);
+        }
     }
 
     #[test]

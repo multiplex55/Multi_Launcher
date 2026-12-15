@@ -78,3 +78,16 @@ Both saves retained `[251, 72, 0, 0]` from the opaque seed. On black, switching 
 The December 15 Windows pair used stable launcher SHA-256 `0051C5A609B5F33396885D5DE0721EB4C8E8BEE8DF4B4A5FBF5E60F91726CB98` with matching disposable settings and dark 1516 × 937 clients. Both [stock egui](egui/p018-trail-copy.jpg) and [GPUI](gpui/p018-trail-copy.jpg) show the Copy glyph beside the format toggle.
 
 GPUI exposed `Copy color values` to Windows UI Automation. Shift+Tab from Red focused Copy, and Escape dismissed the popup. Stock Tab after a pointer toggle reached File. The [validation receipt](../../../VALIDATION_LOG.md#p018-trail-color-copy) separates fake clipboard output tests from the Windows visibility and focus checks. Copy was never activated during native replay. Live publication and keyboard equivalence remain open.
+
+## P018 Mouse Gesture Settings Search
+
+The [December 15 paired replay](../../../VALIDATION_LOG.md#p018-mouse-gesture-settings-search) used the same locked launcher and separate disposable profiles on dark 1516 × 937 clients. Both retained the unsaved main Settings draft.
+
+| Search and destination | Stock egui | GPUI |
+| --- | --- | --- |
+| `trail color` → attached swatch, picker closed | [Stock](egui/p018-trail-settings-search-swatch.jpg) | [GPUI](gpui/p018-trail-settings-search-swatch.jpg) |
+| `ignored window` → expanded form, ignored-title input | [Stock](egui/p018-trail-settings-search-ignore.jpg) | [GPUI](gpui/p018-trail-settings-search-ignore.jpg) |
+| `wheel cycle gate` → closed native trigger | [Stock](egui/p018-trail-settings-search-native-menu.jpg) | [GPUI](gpui/p018-trail-settings-search-native-menu.jpg) |
+| `recognition interval` → native Settings to the existing native editor, value 40 | [Stock](egui/p018-trail-settings-search-native-number.jpg) | [GPUI](gpui/p018-trail-settings-search-native-number.jpg) |
+
+GPUI expanded a collapsed destination automatically. Stock required manual expansion. The GPUI wheel focus ring is visible here. Stock showed the ring in the launcher composite, which the isolated native capture may omit. These images document selected focus states. UI Automation announcements and full visual acceptance remain open.

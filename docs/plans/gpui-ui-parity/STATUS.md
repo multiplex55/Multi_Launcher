@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- Product checkpoint 7ef26dbb72f94f3d256ea4f6f1640d37e67c5d3a is on feat/gpui-ui-parity-gitlab, tracking origin/feat/gpui-ui-parity. GitLab verified the checkpoint on feat/gpui-ui-parity-gitlab. GitHub has no configured push destination or alias. Preserve the remote configuration.
+- The preceding policy checkpoint `36c08c5d25f0db15835d24ba6e79c047476095cb` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -21,6 +21,8 @@ P0.18 [editable Trail color channels](VALIDATION_LOG.md#p018-trail-color-numeric
 P0.18 [Additive blending](VALIDATION_LOG.md#p018-trail-color-additive-blending) passed 13/13 focused tests. Both frontends saved `[251, 72, 0, 0]` after selecting Additive on the opaque seed. Both retained Additive on black, hid the alpha field and slider, then restored them on Normal.
 
 P0.18 [Trail color Copy](VALIDATION_LOG.md#p018-trail-color-copy) passed 15/15 focused tests, including fake clipboard checks for exact output, cancellation and errors. Both Windows popups displayed Copy. GPUI verified keyboard focus and Escape. Live publication remains open for an isolated clipboard.
+
+P0.18/G06 [Mouse Gesture Settings Search](VALIDATION_LOG.md#p018-mouse-gesture-settings-search) maps 14 stock controls. Focused Nextest passed 37/37. Paired Windows checks covered attached swatch and Ignore focus, native wheel and recognition controls, and retained dirty Settings. GPUI expands a collapsed destination automatically. Stock required manual expansion.
 
 Continue independently actionable work in user-priority order. Cross-widget color cache and format sharing, the separate embedded settings swatch, exact scrub deltas, compact layout, IME, visual dimensions, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
 
