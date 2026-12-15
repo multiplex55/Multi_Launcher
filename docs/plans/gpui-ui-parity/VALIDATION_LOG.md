@@ -3619,7 +3619,11 @@ Locked fast-dev launcher Nextest `c77f0e95-8cec-4739-8838-d47bee782178` passed a
 
 ### Note Save Conflict and Plain Links native findings
 
-Paired `b7bfa29d` Cancel preserved the exact unindexed `alpha.MD` and draft. GPUI Save as New published `alpha-1.md` and the stock route replaced the original via lowercase `alpha.md`. GPUI explicit Overwrite used a separate disposable fixture and wrote the exact reviewed candidate. A subsequent unsaved Plain Links run confirmed the one-URL report, unchanged Cancel, exact Convert and one-step Undo. Discard kept the saved file's bytes. [Native captures and hashes](evidence/visual/note-editor/README.md#paired-save-conflict-and-gpui-plain-links)
+Paired `b7bfa29d` Cancel preserved the exact unindexed `alpha.MD` and draft. GPUI Save as New published `alpha-1.md` and the stock route replaced the original via lowercase `alpha.md`. GPUI explicit Overwrite used a separate disposable fixture and wrote the exact reviewed candidate. The matched Plain Links runs showed the same one-URL report, unchanged Cancel, exact Convert and one-step Undo. Discard kept the saved file's bytes in both modes. [Native captures and hashes](evidence/visual/note-editor/README.md#paired-save-conflict-and-plain-links)
+
+Locked Windows fast-dev library Nextest `22c8ae79-b041-408e-87d3-415939baf872` passed all 20 selected Notes tests. Both stock Save as New handlers now use the shared no-clobber writer. The regression drives the real button in attached and retained test hosts, preserves exact case-variant bytes and verifies fresh `alpha-1.md` content, identity and accepted pending close. Independent source review confirmed that committed cache warnings adopt the new note, and a prepublication failure retains the draft and prompt.
+
+GPUI native Link New kept `Café fixture` across Pop Out and Dock, created `cafe-fixture.md` and replaced the selected word with `[[cafe-fixture]]`. One Undo restored the parent while retaining the created file. The Insert Link form carried the selected text and entered synthetic URL into a native popup, replaced the selection, and restored the previous source on one Undo. The parent note remained byte-identical. Both replays used `b7bfa29d`; paired form visuals and remaining cancellation cases stay open. [Native evidence](evidence/visual/note-editor/README.md#gpui-link-new-and-insert-link-native-transfers)
 
 ## P0.14 paired Bookmarks Restore and stock Reset
 

@@ -310,14 +310,21 @@ The retained Quick Notes and Note Editor were exercised against egui with dispos
 
 The corrections above were verified in grouped locked candidates and selected earlier behavior was rerun under the corrected Windows Nextest runner. The scoped daily-driver comparison is recorded here. Full G12 acceptance remains open under the original goal.
 
-## Paired Save Conflict and GPUI Plain Links
+## Paired Save Conflict and Plain Links
 
 The stable `b7bfa29d` launcher with SHA-256 `DA30411DC3500F86B9F06191255EB59FC01F306FA7055B70817EFD09E1BF0314` ran both 1516 × 937 profiles with distinct `ML_NOTES_DIR` fixture directories. Both showed the three conflict choices for `note new alpha` with an unindexed case-variant `alpha.MD`. Cancel preserved the draft and left the original as the only note, at SHA-256 `F564EF0D701DC382FDF65B360B59776F3F78A929F7099058314689723C0A72E7`.
 
 GPUI Save as New kept the original and created `alpha-1.md`, with the candidate SHA-256 `5F311A22F283B8791F7B0740412FEBC7EBC01044F27EEE06BAFF76C356648FFD`. Stock Save as New left only lowercase `alpha.md` with the same candidate bytes, replacing the original. A separate GPUI explicit Overwrite correctly replaced its disposable original and left the candidate at the requested identity. At matched size, GPUI displayed a wider prompt and rendered its title as body text. Stock used a separate title bar.
 
-In the GPUI Overwrite fixture, Plain Links reported one synthetic URL and zero directories, files, protected candidates or skipped paths. Cancel retained the URL, Convert replaced it with `[example](https://example.test/alpha)`, and one Undo restored the plain URL. Discard closed the unsaved draft. No URL was opened.
+In separate stock and GPUI sessions starting from the same saved bytes, Plain Links reported one synthetic URL and zero directories, files, protected candidates or skipped paths. Cancel retained the URL, Convert replaced it with `[example](https://example.test/alpha)`, and one Undo restored the plain URL. Discard closed the unsaved draft without changing the saved file SHA-256 in either run. Stock centered the review and used a separate title bar while GPUI placed a wider review near the top of the window. No URL was opened.
 
 - [Stock Note exists](g12-note-conflict-egui-da30411d.jpg)
 - [GPUI Note exists](g12-note-conflict-gpui-da30411d.jpg)
+- [Stock Convert Plain Links](g12-note-plain-links-egui-da30411d.jpg)
 - [GPUI Convert Plain Links](g12-note-plain-links-gpui-da30411d.jpg)
+
+### GPUI Link New and Insert Link native transfers
+
+The same `b7bfa29d` executable used the saved disposable Note and selected `Disposable`. Ctrl+. → Insert link → Link new opened a blank name. Pop Out and Dock preserved `Café fixture`; Link created `cafe-fixture.md` and replaced the exact selection with `[[cafe-fixture]]`. One Undo restored the parent source and kept the created target file.
+
+Markdown → Insert Link prefilled `Disposable` and a blank URL. After entering `https://example.test/insert`, Pop Out retained both values. Insert from the native host wrote `[Disposable](https://example.test/insert)` over the captured selection. One Undo restored the original source, and the parent file retained SHA-256 `5F311A22F283B8791F7B0740412FEBC7EBC01044F27EEE06BAFF76C356648FFD`. The synthetic URL was never opened. Matched stock form presentation and remaining cancellation cases stay open.

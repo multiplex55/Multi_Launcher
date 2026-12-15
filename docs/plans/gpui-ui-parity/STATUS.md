@@ -3,6 +3,7 @@
 ## Current checkpoint
 
 - Branch: `feat/gpui-ui-parity`
+- Stock Note Save as New no-clobber checkpoint `2ef5f846334b865d1ff7e021a331ef9cdbbdd3bf` was verified on GitLab. The locked Windows library run `22c8ae79-b041-408e-87d3-415939baf872` passed all 20 selected tests. The corrected native replay follows this build.
 - Explorer presentation and shared collapse anchor `b7bfa29d11a75e7d027ffb2acc16b55aefa43594` were verified on GitLab. The paired stable launcher SHA-256 was `DA30411DC3500F86B9F06191255EB59FC01F306FA7055B70817EFD09E1BF0314`.
 - Clipboard confirmation auto-reveal `301da0ee5167d5b68b9145ccbc0045cd606854a2` was verified on GitLab. The paired recheck launcher used SHA-256 `9919123017F5F35A7039360211940816BBF6491227CC9AF81A278F3E70BC2E28`.
 - Reference placement and controls `0ab7cc5096d54809befd4e8fc54425d3b1d80bd9` and Dependency full-line selection `962f806da3dea34df45ef23a5120250939844d23` were verified on GitLab. The combined launcher run `6eaf2863-b288-45e8-8fb6-73b7bc426496` passed all ten selected tests.
@@ -21,7 +22,7 @@ G13/P0.07 Clipboard Modify Settings [paired native replay](VALIDATION_LOG.md#cli
 
 G12/P0.09 Notes Settings and G05/P0.12 Search key ownership passed grouped focused checks. Ordinary Left and Right in an empty Grid reach the input caret, while populated Grid boundaries and physical keypad navigation remain owned by Search.
 
-G12/P0.09 [Note conflict replay](evidence/visual/note-editor/README.md#paired-save-conflict-and-gpui-plain-links) found that stock Save as New replaced an unindexed case-variant target. GPUI preserved the original and created a fresh suffixed note. Both modes preserved the draft and original on Cancel. GPUI also verified explicit Overwrite and unsaved Plain Links confirmation, conversion and Undo. The stock no-clobber correction is in scoped verification.
+G12/P0.09 [Note conflict replay](evidence/visual/note-editor/README.md#paired-save-conflict-and-plain-links) found that stock Save as New replaced an unindexed case-variant target. GPUI preserved the original and created a fresh suffixed note. Both modes preserved the draft and original on Cancel and verified unsaved Plain Links confirmation, conversion and Undo. GPUI also verified explicit Overwrite, plus native Insert Link and Link New with exact source Undo and continued target availability. The stock correction passed focused tests. Both prompt title and placement differences are the next GPUI presentation package.
 
 G06/P0.14 now has [paired Bookmarks Restore and Reset outcomes](evidence/visual/data-health/README.md#paired-bookmarks-restore-and-stock-reset). Both modes preserved original bytes and unrelated Actions. The scoped functional checkpoint is complete, with broader Recovery and visual criteria open.
 
