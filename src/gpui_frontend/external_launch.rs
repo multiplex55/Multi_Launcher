@@ -2596,16 +2596,20 @@ impl RootWindow {
         cx: &gpui_kit::App,
     ) -> bool {
         let contexts = window.context_stack();
-        let blocked = self.action_sheet.is_some()
+        let blocked = self.root_menu_or_dialog_open(&contexts)
+            || super::context_stack_has_primary(&contexts, "PopupMenu");
+        let current = window.focused(cx);
+        presentation_owner_matches(origin, current.as_ref(), blocked)
+    }
+
+    pub(super) fn root_menu_or_dialog_open(&self, contexts: &[super::KeyContext]) -> bool {
+        self.action_sheet.is_some()
             || self.context_favorite_popup.is_some()
             || self.file_menu_open
             || self.settings_menu_open
             || self.help_menu_open
-            || super::context_stack_has_primary(&contexts, "PopupMenu")
-            || super::context_stack_has_primary(&contexts, "AlertDialog")
-            || super::context_stack_has_primary(&contexts, "Dialog");
-        let current = window.focused(cx);
-        presentation_owner_matches(origin, current.as_ref(), blocked)
+            || super::context_stack_has_primary(contexts, "AlertDialog")
+            || super::context_stack_has_primary(contexts, "Dialog")
     }
 
     pub(super) fn start_external_launch(

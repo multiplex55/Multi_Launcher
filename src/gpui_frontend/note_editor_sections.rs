@@ -297,7 +297,7 @@ impl NoteEditor {
         self.sections.applied_mask = AppliedMask::from_projection(receipt, hidden, applied);
         if changed {
             self.link_revision.fetch_add(1, Ordering::AcqRel);
-            if self.markdown_menu.as_ref().is_some_and(|menu| menu.preview_image) {
+            if self.markdown_menu.as_ref().is_some_and(|menu| menu.preview_image.is_some()) {
                 self.markdown_menu = None;
             }
             self.clear_find_preview(cx);

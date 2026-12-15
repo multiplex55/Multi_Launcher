@@ -994,7 +994,7 @@ struct MarkdownMenu {
     position: Point<Pixels>,
     menu: Entity<PopupMenu>,
     mount: utility_mount::MountReceipt,
-    preview_image: bool,
+    preview_image: Option<image_upload::ImageMenuJump>,
     _dismiss: Subscription,
     _input: Option<(Subscription, Subscription)>,
     _drag_activation: Option<Subscription>,
@@ -2565,7 +2565,7 @@ impl NoteEditor {
             };
             self.mode = mode;
             self.link_revision.fetch_add(1, Ordering::AcqRel);
-            if self.markdown_menu.as_ref().is_some_and(|menu| menu.preview_image) {
+            if self.markdown_menu.as_ref().is_some_and(|menu| menu.preview_image.is_some()) {
                 self.markdown_menu = None;
             }
             Some(disappearing_focus)
@@ -2963,7 +2963,7 @@ impl NoteEditor {
                 });
             });
         });
-        self.markdown_menu = Some(MarkdownMenu { position, menu: menu.clone(), mount, preview_image: false, _dismiss: dismiss, _input: None, _drag_activation: None });
+        self.markdown_menu = Some(MarkdownMenu { position, menu: menu.clone(), mount, preview_image: None, _dismiss: dismiss, _input: None, _drag_activation: None });
         menu.focus_handle(cx).focus(window, cx);
         cx.notify();
         true
@@ -3030,7 +3030,11 @@ impl NoteEditor {
     #[inline(never)]
     fn render_markdown_menu(&mut self) -> Option<AnyElement> {
         let menu = self.markdown_menu.as_ref()?;
-        let available = if menu.preview_image { self.preview_image_menu_available() } else { self.markdown_menu_available() };
+        let available = if let Some(image) = &menu.preview_image {
+            image.presentation == self.presentation_epoch && self.preview_image_menu_available()
+        } else {
+            self.markdown_menu_available()
+        };
         if !available || !menu.mount.matches(&self.mount) || !menu.mount.is_current() {
             self.markdown_menu = None;
             return None;
@@ -3063,6 +3067,14 @@ impl NoteEditor {
         true
     }
     fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.host_current(window, cx)
+            && self.root.upgrade().is_some_and(|root| {
+                root.read(cx)
+                    .external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            })
+    }
+
+    fn host_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.open
             && self.mount.is_current()
             && !self.transition_pending
@@ -3083,10 +3095,6 @@ impl NoteEditor {
                             *issued == receipt && live.load(Ordering::Acquire)
                         })
                     })
-            })
-            && self.root.upgrade().is_some_and(|root| {
-                root.read(cx)
-                    .external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             })
     }
     fn open_preview_link(&mut self, href: &str, revision: u64, presentation: u64, source_slug: &str, source_path: &std::path::Path, mount: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) {

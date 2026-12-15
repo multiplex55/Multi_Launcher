@@ -167,7 +167,8 @@ pub(super) fn dispatch(
         return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
             .unwrap_or(false);
     }
-    root.update(app, |root, cx| {
+    let mut image_menu = None;
+    let handled = root.update(app, |root, cx| {
         if root.root_window.is_some_and(|owner| owner.window_id() == window.window_handle().window_id())
             && root.retire_dashboard_pinned_jump()
         {
@@ -187,6 +188,7 @@ pub(super) fn dispatch(
             return view.update(cx, |view, cx| view.handle_review_jump(receipt, window, cx));
         }
         if popup {
+            image_menu = root.note_editors.focused_image_menu(window, cx);
             return false;
         }
         if image {
@@ -236,7 +238,11 @@ pub(super) fn dispatch(
         }
         false
     })
-    .unwrap_or(false)
+    .unwrap_or(false);
+    // NoteEditor::current revalidates the root owner outside its update.
+    handled || image_menu.is_some_and(|editor| {
+        editor.update(app, |view, cx| view.handle_image_menu_jump(receipt, window, cx))
+    })
 }
 pub(super) fn consume_owned_held(
     controller: &mut JumpModeController,

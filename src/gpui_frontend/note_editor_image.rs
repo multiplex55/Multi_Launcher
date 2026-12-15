@@ -1484,7 +1484,10 @@ mod tests {
         assert_eq!(bounded.update(point(px(10.0), px(0.0)), true, false, 1.0), Some(4096.0));
         assert_eq!(bounded.update(point(px(20.0), px(0.0)), true, false, 1.0), None);
         assert_eq!(bounded.update(point(px(5.0), px(0.0)), true, false, 1.0), None);
-        assert_eq!(bounded.update(point(px(0.0), px(0.0)), true, false, 1.0), Some(4094.0));
+        // At scale 1, egui smart aim prefers 4095 in the inclusive range
+        // 4093..=4095. The precise drag value still returns to its origin.
+        assert_eq!(bounded.update(point(px(0.0), px(0.0)), true, false, 1.0), Some(4095.0));
+        assert_eq!(bounded.0.sampled_values(), (4094.0, 4095.0));
     }
 
     #[test]
@@ -1495,6 +1498,41 @@ mod tests {
         assert_eq!(edited_image_width(""), None);
         assert_eq!(edited_image_width("-"), None);
         assert_eq!(edited_image_width("NaN"), None);
+    }
+
+    #[test]
+    fn image_menu_hints_resolve_width_then_reset_only_in_the_original_popup() {
+        use super::{IMAGE_MENU_SURFACE, ImageMenuControl, TargetKind, TargetMetadata, scoped_jump};
+        use multi_launcher::launcher::jump_mode::{HintMap, HintSession, MatchOutcome};
+
+        let generation = 17;
+        let targets = [ImageMenuControl::Reset, ImageMenuControl::Width].map(|control| {
+            let (name, label, kind) = control.metadata();
+            let id = scoped_jump::target_id(IMAGE_MENU_SURFACE, generation, name);
+            TargetMetadata::new(id, label, kind, control as u64)
+        });
+        assert_eq!(ImageMenuControl::Width.metadata().2, TargetKind::Slider);
+        assert_eq!(ImageMenuControl::Reset.metadata().2, TargetKind::Button);
+        let map = HintMap::assign(targets).unwrap();
+        for (hint, control) in [('A', ImageMenuControl::Width), ('B', ImageMenuControl::Reset)] {
+            let MatchOutcome::Completed(id) = HintSession::new(map.clone()).push_char(hint) else {
+                panic!("expected image menu hint {hint}");
+            };
+            assert_eq!(ImageMenuControl::from_target(&id, generation), Some(control));
+            assert_eq!(ImageMenuControl::from_target(&id, generation + 1), None);
+        }
+        let foreign = scoped_jump::target_id("note-image-viewer", generation, "reset");
+        assert_eq!(ImageMenuControl::from_target(&foreign, generation), None);
+    }
+
+    #[test]
+    fn image_menu_reset_rejects_a_replaced_source_and_changes_only_the_selected_image() {
+        let image = "![Fixture](assets/fixture.png|180)";
+        let source = format!("{image}\n{image}");
+        let target = ImageSizeTarget::at_source(source.clone().into(), image.len() + 1..source.len()).unwrap();
+        let reset = target.edit(None).unwrap();
+        assert!(reset.apply(&source.replace("180", "240")).is_err());
+        assert_eq!(reset.apply(&source).unwrap().source, format!("{image}\n![Fixture](assets/fixture.png)"));
     }
 
     #[test]
@@ -1704,7 +1742,156 @@ impl StagedImage {
     }
 }
 
+const IMAGE_MENU_SURFACE: &str = "note-preview-image-size";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImageMenuControl {
+    Width,
+    Reset,
+}
+
+impl ImageMenuControl {
+    fn metadata(self) -> (&'static str, &'static str, TargetKind) {
+        match self {
+            Self::Width => ("width", "Image width", TargetKind::Slider),
+            Self::Reset => ("reset", "Reset size", TargetKind::Button),
+        }
+    }
+
+    fn from_target(id: &TargetId, generation: u64) -> Option<Self> {
+        [Self::Width, Self::Reset].into_iter().find(|control| {
+            *id == scoped_jump::target_id(IMAGE_MENU_SURFACE, generation, control.metadata().0)
+        })
+    }
+}
+
+pub(super) struct ImageMenuJump {
+    jump: scoped_jump::ScopedJump,
+    draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+    pub(super) presentation: u64,
+    popup: FocusHandle,
+    anchor: FocusHandle,
+    anchor_revision: u64,
+    width: FocusHandle,
+    reset: FocusHandle,
+    target: Rc<RefCell<ImageSizeTarget>>,
+}
+
+impl Owner {
+    pub(in crate::gpui_frontend) fn focused_image_menu(
+        &self, window: &Window, cx: &App,
+    ) -> Option<Entity<NoteEditor>> {
+        self.editors.values().find(|editor| {
+            let view = editor.read(cx);
+            view.host.window_id() == window.window_handle().window_id()
+                && view.markdown_menu.as_ref().and_then(|menu| menu.preview_image.as_ref())
+                    .is_some_and(|image| image.popup.contains_focused(window, cx))
+        }).cloned()
+    }
+}
+
 impl NoteEditor {
+    // A generic external action must reject PopupMenu. Only this exact popup can
+    // edit its captured image while it owns focus in the current editor host.
+    fn image_menu_current(
+        &self, expected: Option<gpui_kit::EntityId>, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(menu) = self.markdown_menu.as_ref() else { return false };
+        let Some(image) = menu.preview_image.as_ref() else { return false };
+        Some(menu.menu.entity_id()) == expected
+            && menu.mount.matches(&self.mount)
+            && image.presentation == self.presentation_epoch
+            && image.popup.contains_focused(window, cx)
+            && self.preview_image_menu_available()
+            && self.host_current(window, cx)
+            && self.root.upgrade().is_some_and(|root| {
+                !root.read(cx).root_menu_or_dialog_open(&window.context_stack())
+            })
+    }
+
+    fn image_menu_row(
+        &mut self, generation: u64, control: ImageMenuControl, row: AnyElement, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(image) = self.markdown_menu.as_mut().and_then(|menu| menu.preview_image.as_mut())
+            .filter(|image| image.jump.generation == generation) else { return row };
+        // Kit renders the two retained rows in menu order. Start a new draft
+        // for every Width render and publish only after both rows are laid out.
+        if control == ImageMenuControl::Width {
+            image.draft = image.jump.begin();
+        }
+        let (name, label, kind) = control.metadata();
+        let row = image.jump.wrap(row, name.into(), label, kind, control as u64, image.draft.clone(), cx);
+        if control == ImageMenuControl::Reset && let Some(draft) = image.draft.take() {
+            let publisher = image.jump.publish(draft, cx, move |view, frame, window, cx, changed| {
+                let Some(image) = view.markdown_menu.as_mut().and_then(|menu| menu.preview_image.as_mut())
+                    .filter(|image| image.jump.generation == generation) else { return };
+                let controller = &mut image.jump.controller;
+                let repaint = if view.host.window_id() != window.window_handle().window_id()
+                    || view.presentation_epoch != image.presentation
+                    || !image.popup.contains_focused(window, cx)
+                {
+                    controller.retire()
+                } else {
+                    controller.reconcile_frame(Some(frame))
+                        || (changed && controller.is_active() && frame.matches_active_session)
+                };
+                if repaint { cx.notify(); }
+            });
+            return div().relative().child(row).child(publisher).into_any_element();
+        }
+        row
+    }
+
+    pub(in crate::gpui_frontend) fn handle_image_menu_jump(
+        &mut self, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let id = self.markdown_menu.as_ref().map(|menu| menu.menu.entity_id());
+        if !self.image_menu_current(id, window, cx)
+            || !scoped_jump::host_matches(self.native, self.host.window_id() == window.window_handle().window_id(),
+                self.presentation == note_editor_host::Presentation::Popout
+                    || self.visibility.visible.load(Ordering::Acquire), window.is_window_active(), receipt)
+        {
+            return false;
+        }
+        let Some(image) = self.markdown_menu.as_mut().and_then(|menu| menu.preview_image.as_mut()) else { return false };
+        let jump = &mut image.jump;
+        if jump.controller.should_process_key_down(receipt) {
+            let frame = jump.frame.borrow();
+            let retired = jump.controller.reconcile_frame(frame.as_ref());
+            let outcome = jump.controller.process_key_down(receipt, frame.as_ref(), jump.generation);
+            if let Some(id) = outcome.selected_target
+                && frame.as_ref().is_some_and(|frame| frame.has_target(&id))
+                && let Some(control) = ImageMenuControl::from_target(&id, jump.generation)
+            {
+                match control {
+                    ImageMenuControl::Width => image.width.focus(window, cx),
+                    ImageMenuControl::Reset => image.reset.focus(window, cx),
+                }
+            }
+            if retired || outcome.repaint { cx.notify(); }
+            if outcome.consumed { return true; }
+        }
+        if receipt.modifiers != Modifiers::default() { return false; }
+        let reset = matches!(receipt.virtual_key, 0x0D | 0x20) && image.reset.is_focused(window);
+        if !reset && receipt.virtual_key != 0x1B { return false; }
+        if receipt.held { return true; }
+        // Replacing image Markdown reparses its node and retires its focus handle.
+        // Only an unchanged Escape can safely return to the original image.
+        let anchor = if !reset && image.anchor_revision == self.link_revision.load(Ordering::Acquire) {
+            image.anchor.clone()
+        } else {
+            self.preview.read(cx).focus_handle().clone()
+        };
+        let target = image.target.clone();
+        if reset {
+            self.apply_preview_image_size(&mut target.borrow_mut(), None, window, cx);
+        }
+        self.markdown_menu = None;
+        anchor.focus(window, cx);
+        cx.notify();
+        true
+    }
+
     pub(super) fn open_preview_image(
         &mut self,
         span: Range<usize>,
@@ -1834,7 +2021,9 @@ impl NoteEditor {
         let target = Rc::new(RefCell::new(target));
         let owner = cx.weak_entity();
         let mount = self.mount.clone();
-        let action_mount = mount.clone();
+        let Some(root) = self.root.upgrade() else { return false };
+        let jump = scoped_jump::ScopedJump::new(IMAGE_MENU_SURFACE, root.read(cx).search_jump_mode.fresh());
+        let generation = jump.generation;
         let presentation = self.presentation_epoch;
         let menu_id = Rc::new(Cell::new(None::<gpui_kit::EntityId>));
         let popup_focus = Rc::new(RefCell::new(None::<FocusHandle>));
@@ -1844,14 +2033,7 @@ impl NoteEditor {
         let apply = Rc::new(move |width, window: &mut Window, app: &mut App| -> bool {
             apply_owner.update(app, |view, cx| {
                 let expected_menu = action_menu_id.get();
-                if !view.preview_image_menu_available()
-                    || !action_mount.matches(&view.mount)
-                    || view.presentation_epoch != presentation
-                    || !view.markdown_menu.as_ref().is_some_and(|menu| {
-                        menu.preview_image && Some(menu.menu.entity_id()) == expected_menu
-                    })
-                    || !view.current(window, cx)
-                {
+                if !view.image_menu_current(expected_menu, window, cx) {
                     return false;
                 }
                 view.apply_preview_image_size(&mut apply_target.borrow_mut(), width, window, cx)
@@ -1860,10 +2042,8 @@ impl NoteEditor {
         });
         let width_apply = apply.clone();
         let enter_owner = owner.clone();
-        let enter_mount = mount.clone();
         let enter_menu_id = menu_id.clone();
         let enter_focus = popup_focus.clone();
-        let enter_presentation = presentation;
         let input_subscription = window.subscribe(&width_input, cx,
             move |input, event: &InputEvent, window, app| {
                 if matches!(event, InputEvent::Focus) {
@@ -1885,13 +2065,7 @@ impl NoteEditor {
                 if is_enter {
                     let expected_menu = enter_menu_id.get();
                     let still_current = enter_owner.update(app, |view, cx| {
-                        view.preview_image_menu_available()
-                            && enter_mount.matches(&view.mount)
-                            && view.presentation_epoch == enter_presentation
-                            && view.markdown_menu.as_ref().is_some_and(|menu| {
-                                menu.preview_image && Some(menu.menu.entity_id()) == expected_menu
-                            })
-                            && view.current(window, cx)
+                        view.image_menu_current(expected_menu, window, cx)
                     }).unwrap_or(false);
                     if still_current
                         && let Some(focus) = enter_focus.borrow().as_ref()
@@ -1924,28 +2098,36 @@ impl NoteEditor {
             });
         let drag = Rc::new(RefCell::new(None::<ImageWidthDrag>));
         let activation_drag = drag.clone();
-        let drag_activation = cx.observe_window_activation(window, move |_, window, _| {
+        let drag_activation = cx.observe_window_activation(window, move |view, window, cx| {
             if !window.is_window_active() {
                 activation_drag.borrow_mut().take();
+                if let Some(image) = view.markdown_menu.as_mut().and_then(|menu| menu.preview_image.as_mut())
+                    && image.jump.generation == generation && image.jump.controller.retire()
+                {
+                    cx.notify();
+                }
             }
         });
         let popup_owner = owner.clone();
-        let popup_mount = mount.clone();
         let popup_menu_id = menu_id.clone();
         let popup_target = target.clone();
         let popup_input = width_input.clone();
         let popup_apply = apply.clone();
         let reset_apply = apply.clone();
+        let preview_focus = self.preview.read(cx).focus_handle().clone();
+        let reset = cx.focus_handle();
+        let reset_focus = reset.clone();
+        let reset_owner = owner.clone();
         let popup = PopupMenu::build(window, cx, move |menu, _, _| {
-            menu.action_context(focus)
-                .item(PopupMenuItem::element(move |_, _| {
+            // Kit restores this handle after pointer Reset unless the user
+            // already moved focus outside the menu. Image nodes are transient.
+            menu.action_context(preview_focus)
+                .item(PopupMenuItem::element(move |_, app| {
                     let start_drag = drag.clone();
                     let start_owner = popup_owner.clone();
                     let start_input = popup_input.clone();
                     let start_target = popup_target.clone();
-                    let start_mount = popup_mount.clone();
                     let start_menu_id = popup_menu_id.clone();
-                    let start_presentation = presentation;
 
                     let move_drag = drag.clone();
                     let move_apply = popup_apply.clone();
@@ -1953,9 +2135,7 @@ impl NoteEditor {
                     let release_drag = drag.clone();
                     let release_input = popup_input.clone();
                     let release_owner = popup_owner.clone();
-                    let release_mount = popup_mount.clone();
                     let release_menu_id = popup_menu_id.clone();
-                    let release_presentation = presentation;
                     let pointer_capture = super::number_drag::number_drag_area(
                         move |event, window, app| {
                             if start_input.read(app).focus_handle(app).is_focused(window) {
@@ -1963,14 +2143,7 @@ impl NoteEditor {
                             }
                             let expected_menu = start_menu_id.get();
                             let did_start = start_owner.update(app, |view, cx| {
-                                if !view.preview_image_menu_available()
-                                    || !start_mount.matches(&view.mount)
-                                    || view.presentation_epoch != start_presentation
-                                    || !view.markdown_menu.as_ref().is_some_and(|menu| {
-                                        menu.preview_image && Some(menu.menu.entity_id()) == expected_menu
-                                    })
-                                    || !view.current(window, cx)
-                                {
+                                if !view.image_menu_current(expected_menu, window, cx) {
                                     return false;
                                 }
                                 let width = start_target.borrow().width.unwrap_or(initial_width);
@@ -2003,15 +2176,7 @@ impl NoteEditor {
                             if clicked {
                                 let expected_menu = release_menu_id.get();
                                 let _ = release_owner.update(app, |view, cx| {
-                                    if !view.preview_image_menu_available()
-                                        || !release_mount.matches(&view.mount)
-                                        || view.presentation_epoch != release_presentation
-                                        || !view.markdown_menu.as_ref().is_some_and(|menu| {
-                                            menu.preview_image
-                                                && Some(menu.menu.entity_id()) == expected_menu
-                                        })
-                                        || !view.current(window, cx)
-                                    {
+                                    if !view.image_menu_current(expected_menu, window, cx) {
                                         return;
                                     }
                                     release_input.update(cx, |input, cx| {
@@ -2026,13 +2191,29 @@ impl NoteEditor {
                         .accessibility_label("Image width")
                         .stepper(false)
                         .w(px(94.0));
-                    div()
+                    let row = div()
                         .relative()
                         .cursor_col_resize()
                         .child(width)
-                        .child(pointer_capture)
+                        .child(pointer_capture);
+                    popup_owner.update(app, |view, cx| {
+                        view.image_menu_row(generation, ImageMenuControl::Width, row.into_any_element(), cx)
+                    }).unwrap_or_else(|_| div().into_any_element())
                 }).disabled(true))
-                .item(PopupMenuItem::new("Reset size").on_click(move |_, window, cx| {
+                .item(PopupMenuItem::element(move |_, app| {
+                    let theme = appearance::current(app);
+                    let color = appearance::to_hsla(theme.palette.focus);
+                    let row = div().id("note-image-reset").track_focus(&reset_focus)
+                        .flex().items_center()
+                        .min_h(px(jump_mode::jump_badge_height(theme.metrics)))
+                        .pr(px(jump_mode::jump_badge_width(1, theme.metrics) + 4.0))
+                        .border_1().border_color(gpui::transparent_black())
+                        .focus(move |style| style.border_color(color))
+                        .child("Reset size");
+                    reset_owner.update(app, |view, cx| {
+                        view.image_menu_row(generation, ImageMenuControl::Reset, row.into_any_element(), cx)
+                    }).unwrap_or_else(|_| div().into_any_element())
+                }).on_click(move |_, window, cx| {
                     reset_apply(None, window, cx);
                 }))
         });
@@ -2048,7 +2229,12 @@ impl NoteEditor {
             });
         });
         self.markdown_menu = Some(MarkdownMenu {
-            position, menu: popup.clone(), mount, preview_image: true, _dismiss: dismiss,
+            position, menu: popup.clone(), mount, _dismiss: dismiss,
+            preview_image: Some(ImageMenuJump {
+                jump, draft: None, presentation, popup: popup.focus_handle(cx), anchor: focus,
+                anchor_revision: self.link_revision.load(Ordering::Acquire),
+                width: width_input.focus_handle(cx), reset, target,
+            }),
             _input: Some((input_subscription, step_subscription)),
             _drag_activation: Some(drag_activation),
         });
