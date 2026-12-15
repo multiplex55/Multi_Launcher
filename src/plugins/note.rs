@@ -803,6 +803,13 @@ pub fn extract_alias(content: &str) -> Option<String> {
     extract_aliases(content).into_iter().next()
 }
 
+/// An explicit alias edit changes the primary alias used by persistence.
+/// Retain the original content and path for the checked write's disk comparison.
+pub fn sync_edited_aliases(note: &mut Note, draft: &str) {
+    note.aliases = extract_aliases(draft);
+    note.alias = note.aliases.first().cloned();
+}
+
 pub fn extract_aliases(content: &str) -> Vec<String> {
     let mut aliases = Vec::new();
     for line in content.lines().skip(1).take_while(|l| !l.trim().is_empty()) {
@@ -6606,6 +6613,40 @@ Body",
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Alpha\nAlias: old\n\nplain body");
         assert_eq!(saved.alias.as_deref(), Some("old"));
         assert!(write_quick_note_if(QuickNoteDraft::Editor { original: &original, content: "later" }, || true).is_err());
+    }
+
+    #[test]
+    fn checked_full_editor_alias_edit_persists_the_new_primary_and_preserves_legacy_bytes() {
+        use crate::notes_markdown::alias_metadata::{
+            add_alias_metadata, remove_alias_metadata, rename_alias_metadata,
+        };
+
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let dir = tempfile::tempdir().unwrap();
+        let _env = NotesDirEnvGuard::set(dir.path());
+        let path = dir.path().join("parity-anchor.md");
+        let source = "# Parity Anchor\nAlias: Cedar Alias\nAliases: Cedar Alias, Café Renamed, MUX witness\n\nBody";
+        let expected = "# Parity Anchor\nAlias: Café Renamed\nAliases: Café Renamed, MUX witness, Cedar Jump Witness\n\nBody";
+        let legacy = "# Parity Anchor\nAlias: Cedar Alias\n\nBody\n";
+        for (before, edited, after) in [
+            (source, rename_alias_metadata(source, "Cedar Alias", "Cedar Jump Witness"), expected),
+            (legacy, add_alias_metadata(legacy, "CEDAR ALIAS"), legacy),
+            (legacy, remove_alias_metadata(legacy, "Cedar Alias"), "# Parity Anchor\n\nBody\n"),
+        ] {
+            std::fs::write(&path, before).unwrap();
+            let mut original = read_note_exact_if("parity-anchor", Some(&path), || true).unwrap().unwrap();
+            sync_edited_aliases(&mut original, &edited);
+            assert_eq!(original.content, before);
+            let written = write_quick_note_if(
+                QuickNoteDraft::Editor { original: &original, content: &edited }, || true,
+            ).unwrap();
+            let saved = match written {
+                QuickNoteWrite::Published(note) | QuickNoteWrite::Committed { note, .. } => note,
+            };
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+            assert_eq!(saved.aliases, extract_aliases(after));
+            assert_eq!(saved.alias, extract_alias(after));
+        }
     }
 
     #[test]

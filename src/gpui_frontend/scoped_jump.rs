@@ -290,7 +290,7 @@ pub(super) fn dispatch(
             } else if note_close {
                 view.handle_close_decision_jump(receipt, window, cx)
             } else {
-                view.handle_backlink_jump(receipt, window, cx)
+                view.handle_details_jump(receipt, window, cx)
             }
         })
     })

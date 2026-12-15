@@ -10,7 +10,7 @@ use multi_launcher::{
 use std::time::Instant;
 
 const PAGE_SIZE: usize = 12;
-const JUMP_SURFACE: &str = "note-backlinks";
+use super::details::JUMP_SURFACE;
 const EDIT_DEBOUNCE: Duration = Duration::from_millis(250);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -169,22 +169,6 @@ impl RowControls {
     }
 }
 
-struct BacklinkJump {
-    scope: scoped_jump::ScopedJump,
-    details: details::DetailsReceipt,
-    mount: utility_mount::MountReceipt,
-    view_revision: u64,
-}
-
-impl BacklinkJump {
-    fn matches(&self, view: &NoteEditor) -> bool {
-        self.details == view.details_receipt()
-            && self.view_revision == view.backlinks.view_revision
-            && self.mount.matches(&view.mount)
-            && self.mount.is_current()
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Basis {
     source_revision: u64,
@@ -242,13 +226,12 @@ impl AvailableTargets {
 pub(super) struct Backlinks {
     tab: Tab,
     page: usize,
-    view_revision: u64,
+    pub(super) view_revision: u64,
     request: Option<Request>,
     task: Option<Task<()>>,
     projection: Option<Projection>,
     controls: Option<[FocusHandle; 5]>,
     row_controls: Vec<RowControls>,
-    jump: Option<BacklinkJump>,
 }
 
 fn maximum_page(row_count: usize) -> usize {
@@ -283,14 +266,12 @@ impl Backlinks {
     }
 
     fn select(&mut self, tab: Tab) {
-        self.jump = None;
         self.tab = tab;
         self.page = 0;
         self.view_revision = self.view_revision.wrapping_add(1);
     }
 
     fn set_page(&mut self, page: usize) {
-        self.jump = None;
         self.page = page.min(maximum_page(self.rows().len()));
         self.view_revision = self.view_revision.wrapping_add(1);
     }
@@ -660,18 +641,8 @@ impl NoteEditor {
         self.details.is_visible() && self.settings.backlinks_enabled
     }
 
-    fn backlink_jump_available(&self, window: &Window, cx: &App) -> bool {
-        self.open && self.backlinks_visible() && !self.attached_collapsed
-            && !self.pending && !self.transition_pending && !self.admission.is_fenced()
-            && self.decision.is_none() && self.markdown_menu.is_none()
-            && self.host.window_id() == window.window_handle().window_id()
-            && window.is_window_active() && !window.has_active_prompt()
-            && self.focus.contains_focused(window, cx)
-    }
-
-    pub(super) fn sync_backlink_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_backlink_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.backlinks_visible() {
-            self.backlinks.jump = None;
             self.backlinks.controls = None;
             self.backlinks.row_controls.clear();
             return;
@@ -702,65 +673,20 @@ impl NoteEditor {
                 handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             }).collect();
         }
-        if !self.backlink_jump_available(window, cx) || window.has_active_dialog(cx) {
-            self.backlinks.jump = None;
-            return;
-        }
-        if self.backlinks.jump.as_ref().is_some_and(|jump| jump.matches(self)) {
-            return;
-        }
-        let Some(root) = self.root.upgrade() else { return };
-        self.backlinks.jump = Some(BacklinkJump {
-            scope: scoped_jump::ScopedJump::new(JUMP_SURFACE, root.read(cx).search_jump_mode.fresh()),
-            details: self.details_receipt(),
-            mount: self.mount.clone(),
-            view_revision: self.backlinks.view_revision,
-        });
     }
 
-    pub(in crate::gpui_frontend) fn handle_backlink_jump(
-        &mut self, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(issued) = &self.backlinks.jump else { return false };
-        if !issued.scope.controller.should_process_key_down(receipt)
-            || !issued.matches(self) || !self.backlink_jump_available(window, cx)
-            || !self.details_link_source_current(issued.details, &issued.mount, window, cx)
-            || !scoped_jump::host_matches(
-                self.native, self.host.window_id() == window.window_handle().window_id(),
-                self.presentation == note_editor_host::Presentation::Popout
-                    || (self.visibility.active.load(Ordering::Acquire) && self.visibility.visible.load(Ordering::Acquire)),
-                window.is_window_active(), receipt,
-            )
+    pub(super) fn focus_backlink_target(
+        &self, id: &TargetId, generation: u64, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if let Some(control) = Control::from_target(id, generation)
+            && let Some(handles) = &self.backlinks.controls
         {
-            return false;
+            handles[control.index()].focus(window, cx);
+        } else if let Some((row, action)) = self.backlinks.row_controls.iter().find_map(|row| {
+            RowAction::from_target(id, generation, row.receipt.row).map(|action| (row, action))
+        }) && self.backlink_row_matches(&row.receipt, cx) {
+            row.handles[action as usize].focus(window, cx);
         }
-        let Some(jump) = &mut self.backlinks.jump else { return false };
-        let scope = &mut jump.scope;
-        let frame = scope.frame.borrow();
-        let retired = scope.controller.reconcile_frame(frame.as_ref());
-        if !scope.controller.owns_key(receipt.virtual_key)
-            && frame.as_ref().is_none_or(|frame| frame.targets.is_empty())
-        {
-            if retired { cx.notify(); }
-            return false;
-        }
-        let outcome = scope.controller.process_key_down(receipt, frame.as_ref(), scope.generation);
-        let generation = scope.generation;
-        let selected = outcome.selected_target.filter(|id| frame.as_ref().is_some_and(|frame| frame.has_target(id)));
-        drop(frame);
-        if let Some(id) = selected {
-            if let Some(control) = Control::from_target(&id, generation)
-                && let Some(handles) = &self.backlinks.controls
-            {
-                handles[control.index()].focus(window, cx);
-            } else if let Some((row, action)) = self.backlinks.row_controls.iter().find_map(|row| {
-                RowAction::from_target(&id, generation, row.receipt.row).map(|action| (row, action))
-            }) && self.backlink_row_matches(&row.receipt, cx) {
-                row.handles[action as usize].focus(window, cx);
-            }
-        }
-        if retired || outcome.repaint { cx.notify(); }
-        outcome.consumed
     }
 
     fn available_backlink_targets(&self, cx: &App) -> AvailableTargets {
@@ -837,39 +763,23 @@ impl NoteEditor {
     }
 
     #[inline(never)]
-    pub(super) fn render_backlinks(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_backlinks(
+        &self, frame: &details::DetailsFrame, cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.backlinks_visible() {
             return None;
         }
         let details = self.details_receipt();
         let mount = self.mount.clone();
         let view_revision = self.backlinks.view_revision;
-        let jump = self.backlinks.jump.as_ref();
-        let draft = jump.and_then(|jump| jump.scope.begin());
-        let publisher = jump.zip(draft.clone()).map(|(jump, draft)| {
-            let generation = jump.scope.generation;
-            jump.scope.publish(draft, cx, move |view, frame, window, cx, changed| {
-                let current = view.backlink_jump_available(window, cx)
-                    && view.backlinks.jump.as_ref().is_some_and(|issued| issued.matches(view));
-                let Some(jump) = &mut view.backlinks.jump else { return };
-                if jump.scope.generation != generation { return; }
-                let controller = &mut jump.scope.controller;
-                let repaint = if !current {
-                    controller.retire()
-                } else {
-                    controller.reconcile_frame(Some(frame))
-                        || (changed && controller.is_active() && frame.matches_active_session)
-                };
-                if repaint { cx.notify(); }
-            })
-        });
+        let jump = frame.backlink_scope();
         let wrap = |mut button: Button, control: Control, enabled: bool| {
             if let Some(handles) = &self.backlinks.controls {
                 button = button.track_focus(&handles[control.index()]);
             }
-            if enabled && let Some(jump) = jump {
+            if enabled && let Some((scope, draft, base)) = &jump {
                 let (name, label) = control.metadata();
-                jump.scope.wrap_button_above(button, name, label, control.order(), draft.clone(), cx)
+                scope.wrap_button_above(button, name, label, base + control.order(), Some(draft.clone()), cx)
             } else {
                 button.into_any_element()
             }
@@ -915,7 +825,6 @@ impl NoteEditor {
             return Some(
                 section
                     .child(div().text_xs().child("No backlinks in this category."))
-                    .children(publisher)
                     .into_any_element(),
             );
         }
@@ -929,13 +838,13 @@ impl NoteEditor {
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.open_backlink(receipt.clone(), window, cx)
                     }));
-                if !disabled && let Some(jump) = jump {
+                if !disabled && let Some((scope, draft, base)) = &jump {
                     let label = match action {
                         RowAction::Title => format!("Backlink {}", row.title),
                         RowAction::Open => format!("Open backlink {}", row.title),
                     };
-                    jump.scope.wrap_button_above(
-                        button, &action.name(index), &label, action.order(index), draft.clone(), cx,
+                    scope.wrap_button_above(
+                        button, &action.name(index), &label, base + action.order(index), Some(draft.clone()), cx,
                     )
                 } else {
                     button.into_any_element()
@@ -1011,7 +920,7 @@ impl NoteEditor {
             }
             section = section.child(controls);
         }
-        Some(section.children(publisher).into_any_element())
+        Some(section.into_any_element())
     }
 }
 

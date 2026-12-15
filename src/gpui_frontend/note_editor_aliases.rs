@@ -1,4 +1,5 @@
 use super::*;
+use super::details::{AliasRole, DetailsFrame};
 use gpui_kit::base::input::{InputTransferReceipt, ValidatedInputTransfer};
 use gpui_kit::component::notification::{Notification, NotificationDelivery};
 use multi_launcher::notes_markdown::alias_metadata::{
@@ -67,7 +68,11 @@ impl Aliases {
         result
     }
 
-    fn sync(&mut self, aliases: &[String], window: &mut Window, cx: &mut Context<NoteEditor>) {
+    pub(super) fn field_ids(&self) -> impl Iterator<Item = gpui::EntityId> + '_ {
+        self.fields.iter().map(|(_, input)| input.entity_id())
+    }
+
+    pub(super) fn sync(&mut self, aliases: &[String], window: &mut Window, cx: &mut Context<NoteEditor>) {
         if self
             .fields
             .iter()
@@ -228,14 +233,13 @@ impl NoteEditor {
 
     #[inline(never)]
     pub(super) fn render_details_aliases(
-        &mut self,
-        window: &mut Window,
+        &self,
+        frame: &mut DetailsFrame,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.aliases_visible() {
             return None;
         }
-        self.aliases.sync(&self.note.aliases, window, cx);
         let mut rows = div()
             .id("note-details-aliases")
             .flex()
@@ -281,7 +285,9 @@ impl NoteEditor {
                 .p_1()
                 .child(Label::new(alias.clone()).max_w_full())
                 .child(div().max_w_full().text_xs().child(metadata.clone()))
-                .child(remove.flex_shrink_0())
+                .child(frame.alias_button(
+                    remove.flex_shrink_0(), input, AliasRole::Remove, &format!("Remove alias {alias}"), cx,
+                ))
                 .child(
                     div()
                         .flex()
@@ -289,19 +295,23 @@ impl NoteEditor {
                         .gap_1()
                         .w(px(ALIAS_RENAME_ROW_WIDTH))
                         .max_w_full()
-                        .child(
+                        .child(frame.alias_input(
                             Input::new(input)
                                 .small()
                                 .flex_1()
                                 .min_w(px(72.))
                                 .readonly(disabled)
                                 .aria_label(format!("Rename alias {alias}")),
-                        )
-                        .child(rename.flex_shrink_0()),
+                            input, AliasRole::RenameInput, &format!("Rename alias {alias}"), cx,
+                        ))
+                        .child(frame.alias_button(
+                            rename.flex_shrink_0(), input, AliasRole::Rename, &format!("Apply alias rename {alias}"), cx,
+                        )),
                 );
             rows = rows.child(group);
         }
         let add = self.alias_button(0, "Add", AliasAction::Add, disabled, cx);
+        let input = &self.aliases.fields[0].1;
         let add_row = div()
             .flex()
             .flex_wrap()
@@ -315,15 +325,18 @@ impl NoteEditor {
                     .gap_1()
                     .w(px(326.))
                     .max_w_full()
-                    .child(
-                        Input::new(&self.aliases.fields[0].1)
+                    .child(frame.alias_input(
+                        Input::new(input)
                             .small()
                             .flex_1()
                             .min_w(px(72.))
                             .readonly(disabled)
                             .aria_label("New alias"),
-                    )
-                    .child(add.flex_shrink_0()),
+                        input, AliasRole::NewInput, "New alias", cx,
+                    ))
+                    .child(frame.alias_button(
+                        add.flex_shrink_0(), input, AliasRole::Add, "Add alias", cx,
+                    )),
             );
         Some(
             div()
@@ -421,6 +434,9 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Keep the explicit edit with its retained draft, including conflict
+        // retries. The checked writer still compares the original disk bytes.
+        note::sync_edited_aliases(&mut self.note, &edit.content);
         if edit.content != edit.original.as_ref() {
             self.body.update(cx, |body, cx| {
                 body.replace_all(edit.content.clone(), window, cx)

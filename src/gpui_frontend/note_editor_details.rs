@@ -5,7 +5,147 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use multi_launcher::settings::{ScopedSetting, ScopedSettingChange, ScopedSettingValue};
 use std::collections::VecDeque;
 
+pub(super) const JUMP_SURFACE: &str = "note-details";
+
+struct DetailsJump {
+    scope: scoped_jump::ScopedJump,
+    details: DetailsReceipt,
+    mount: utility_mount::MountReceipt,
+    view_revision: u64,
+    slug: String,
+    aliases: Vec<gpui::EntityId>,
+}
+
+impl DetailsJump {
+    fn matches(&self, view: &NoteEditor) -> bool {
+        self.details == view.details_receipt()
+            && self.view_revision == view.backlinks.view_revision
+            && self.slug == view.note.slug
+            && self.aliases.iter().copied().eq(view.aliases.field_ids())
+            && self.mount.matches(&view.mount)
+            && self.mount.is_current()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum AliasRole {
+    Remove,
+    RenameInput,
+    Rename,
+    NewInput,
+    Add,
+}
+
+#[derive(Debug, Eq, Hash, PartialEq)]
+enum DetailControl {
+    Tag(usize, String),
+    TagsMore,
+    Alias(gpui::EntityId, AliasRole),
+    Link(usize, DetailLink),
+    LinksMore,
+}
+
+impl DetailControl {
+    fn name(&self) -> String {
+        match self {
+            Self::Tag(index, _) => format!("tag/{index}"),
+            Self::TagsMore => "tags/more".into(),
+            Self::Alias(field, role) => format!("alias/{field}/{role:?}"),
+            Self::Link(index, _) => format!("link/{index}"),
+            Self::LinksMore => "links/more".into(),
+        }
+    }
+
+    fn matches(&self, target: &TargetId, generation: u64) -> bool {
+        *target == scoped_jump::target_id(JUMP_SURFACE, generation, self.name())
+    }
+
+    fn kind(&self) -> TargetKind {
+        match self {
+            Self::Alias(_, AliasRole::RenameInput | AliasRole::NewInput) => TargetKind::TextEntry,
+            _ => TargetKind::Button,
+        }
+    }
+}
+
+// Each section appends to one traversal. Keep matching buttons focused across
+// repaints, but never transfer a handle to a different tag, link or alias.
+pub(super) struct DetailsFrame<'a> {
+    jump: Option<&'a DetailsJump>,
+    draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+    previous: HashMap<DetailControl, FocusHandle>,
+    controls: HashMap<DetailControl, FocusHandle>,
+}
+
+impl DetailsFrame<'_> {
+    pub(super) fn backlink_scope(&self) -> Option<(&scoped_jump::ScopedJump, Rc<RefCell<JumpGeometryDraft>>, u64)> {
+        Some((&self.jump?.scope, self.draft.clone()?, self.controls.len() as u64))
+    }
+
+    fn button(&mut self, button: Button, control: DetailControl, label: &str, cx: &App) -> AnyElement {
+        let focus = self.previous.remove(&control).unwrap_or_else(|| cx.focus_handle().tab_stop(true));
+        let button = button.track_focus(&focus);
+        self.wrap(button, control, label, focus, cx)
+    }
+
+    pub(super) fn alias_button(
+        &mut self, button: Button, input: &Entity<InputState>, role: AliasRole, label: &str, cx: &App,
+    ) -> AnyElement {
+        self.button(button, DetailControl::Alias(input.entity_id(), role), label, cx)
+    }
+
+    pub(super) fn alias_input(
+        &mut self, field: impl IntoElement, input: &Entity<InputState>, role: AliasRole, label: &str, cx: &App,
+    ) -> AnyElement {
+        let control = DetailControl::Alias(input.entity_id(), role);
+        self.previous.remove(&control);
+        self.wrap(field, control, label, input.focus_handle(cx), cx)
+    }
+
+    fn wrap(
+        &mut self, element: impl IntoElement, control: DetailControl, label: &str, focus: FocusHandle, cx: &App,
+    ) -> AnyElement {
+        let name = control.name();
+        let kind = control.kind();
+        let compact = matches!(control, DetailControl::Tag(..) | DetailControl::Link(..));
+        let order = self.controls.len() as u64;
+        self.controls.insert(control, focus);
+        let theme = appearance::current(cx);
+        // Link-style buttons have no padding and can be shorter than a hint.
+        // Keep the same centered row and real button hitbox across focus changes.
+        let body = div().id(format!("{JUMP_SURFACE}-jump-{name}")).relative()
+            .when(compact, |body| {
+                body.flex().items_center().justify_center()
+                    .min_h(px(jump_mode::jump_badge_height(theme.metrics)))
+                    .min_w(px(jump_mode::jump_badge_width(1, theme.metrics)))
+            })
+            .when(kind == TargetKind::TextEntry, |body| body.flex().flex_1().min_w(px(72.)))
+            .child(element);
+        let (Some(jump), Some(draft)) = (self.jump, self.draft.clone()) else {
+            return body.into_any_element();
+        };
+        let scope = &jump.scope;
+        let id = scope.id(name);
+        let badge = jump_hint_badge(
+            scope.controller.hint_for(&id), &id, scope.generation, scope.frame.clone(),
+            theme.palette, theme.metrics,
+        );
+        JumpGeometryElement::observe(
+            body.children(badge), TargetMetadata::new(id, label, kind, order),
+            move |target, _, _| {
+                if let Some(target) = target
+                    && jump_mode::bounds_are_contained_by(&target.bounds, &target.visible_bounds)
+                {
+                    draft.borrow_mut().targets.push(target);
+                }
+            },
+        ).into_any_element()
+    }
+}
+
 pub(super) struct Details {
+    jump: Option<DetailsJump>,
+    controls: HashMap<DetailControl, FocusHandle>,
     visible: bool,
     more_limit: usize,
     expanded: bool,
@@ -21,6 +161,8 @@ pub(super) struct Details {
 impl Details {
     pub(super) fn new(visible: bool, more_limit: usize) -> Self {
         Self {
+            jump: None,
+            controls: HashMap::new(),
             visible,
             more_limit,
             expanded: false,
@@ -32,6 +174,10 @@ impl Details {
             scroll: ScrollHandle::new(),
             attached_height: Rc::new(std::cell::Cell::new(px(0.0))),
         }
+    }
+
+    pub(super) fn control_focused(&self, window: &Window) -> bool {
+        self.controls.values().any(|handle| handle.is_focused(window))
     }
 
     pub(super) fn is_visible(&self) -> bool {
@@ -63,7 +209,7 @@ impl Details {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum DetailLink {
     Wiki(String),
     Web { label: String, url: String },
@@ -206,6 +352,77 @@ fn tag_search_destination_current(
 }
 
 impl NoteEditor {
+    fn details_jump_available(&self, window: &Window, cx: &App) -> bool {
+        self.open && self.details.is_visible() && !self.attached_collapsed
+            && !self.pending && !self.transition_pending && !self.admission.is_fenced()
+            && self.decision.is_none() && self.markdown_menu.is_none()
+            && self.host.window_id() == window.window_handle().window_id()
+            && window.is_window_active() && !window.has_active_prompt()
+            && self.focus.contains_focused(window, cx)
+    }
+
+    fn take_details_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<DetailsJump> {
+        let previous = self.details.jump.take();
+        if !self.details_jump_available(window, cx) || window.has_active_dialog(cx) {
+            return None;
+        }
+        if let Some(jump) = previous.filter(|jump| jump.matches(self)) {
+            return Some(jump);
+        }
+        let root = self.root.upgrade()?;
+        Some(DetailsJump {
+            scope: scoped_jump::ScopedJump::new(JUMP_SURFACE, root.read(cx).search_jump_mode.fresh()),
+            details: self.details_receipt(),
+            mount: self.mount.clone(),
+            view_revision: self.backlinks.view_revision,
+            slug: self.note.slug.clone(),
+            aliases: self.aliases.field_ids().collect(),
+        })
+    }
+
+    pub(in crate::gpui_frontend) fn handle_details_jump(
+        &mut self, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(issued) = &self.details.jump else { return false };
+        if !issued.scope.controller.should_process_key_down(receipt)
+            || !issued.matches(self) || !self.details_jump_available(window, cx)
+            || !self.details_link_source_current(issued.details, &issued.mount, window, cx)
+            || !scoped_jump::host_matches(
+                self.native, self.host.window_id() == window.window_handle().window_id(),
+                self.presentation == note_editor_host::Presentation::Popout
+                    || (self.visibility.active.load(Ordering::Acquire) && self.visibility.visible.load(Ordering::Acquire)),
+                window.is_window_active(), receipt,
+            )
+        {
+            return false;
+        }
+        let Some(jump) = &mut self.details.jump else { return false };
+        let scope = &mut jump.scope;
+        let frame = scope.frame.borrow();
+        let retired = scope.controller.reconcile_frame(frame.as_ref());
+        if !scope.controller.owns_key(receipt.virtual_key)
+            && frame.as_ref().is_none_or(|frame| frame.targets.is_empty())
+        {
+            if retired { cx.notify(); }
+            return false;
+        }
+        let outcome = scope.controller.process_key_down(receipt, frame.as_ref(), scope.generation);
+        let generation = scope.generation;
+        let selected = outcome.selected_target.filter(|id| frame.as_ref().is_some_and(|frame| frame.has_target(id)));
+        drop(frame);
+        if let Some(id) = selected {
+            if let Some((_, handle)) = self.details.controls.iter().find(|(control, _)| {
+                control.matches(&id, generation)
+            }) {
+                handle.focus(window, cx);
+            } else {
+                self.focus_backlink_target(&id, generation, window, cx);
+            }
+        }
+        if retired || outcome.repaint { cx.notify(); }
+        outcome.consumed
+    }
+
     pub(super) fn details_pane_is_visible(&self) -> bool {
         self.details.visible
             && (self.backlinks_visible()
@@ -240,16 +457,51 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.sync_backlink_controls(window, cx);
         if !self.details.visible {
+            self.details.jump = None;
+            self.details.controls.clear();
             return None;
         }
-        let tags = self.render_details_tags(cx);
-        let aliases = self.render_details_aliases(window, cx);
-        let links = self.render_details_links(cx);
-        let sections = [tags, aliases, links, self.render_backlinks(cx)];
+        if self.aliases_visible() {
+            self.aliases.sync(&self.note.aliases, window, cx);
+        }
+        let jump = self.take_details_jump(window, cx);
+        let mut frame = DetailsFrame {
+            jump: jump.as_ref(),
+            draft: jump.as_ref().and_then(|jump| jump.scope.begin()),
+            previous: std::mem::take(&mut self.details.controls),
+            controls: HashMap::new(),
+        };
+        let tags = self.render_details_tags(&mut frame, cx);
+        let aliases = self.render_details_aliases(&mut frame, cx);
+        let links = self.render_details_links(&mut frame, cx);
+        let sections = [tags, aliases, links, self.render_backlinks(&frame, cx)];
         if sections.iter().all(Option::is_none) {
             return None;
         }
+        if frame.previous.values().any(|handle| handle.is_focused(window)) {
+            self.details_focus.focus(window, cx);
+        }
+        self.details.controls = frame.controls;
+        let publisher = jump.as_ref().zip(frame.draft).map(|(jump, draft)| {
+            let generation = jump.scope.generation;
+            jump.scope.publish(draft, cx, move |view, frame, window, cx, changed| {
+                let current = view.details_jump_available(window, cx)
+                    && view.details.jump.as_ref().is_some_and(|issued| issued.matches(view));
+                let Some(jump) = &mut view.details.jump else { return };
+                if jump.scope.generation != generation { return; }
+                let controller = &mut jump.scope.controller;
+                let repaint = if !current {
+                    controller.retire()
+                } else {
+                    controller.reconcile_frame(Some(frame))
+                        || (changed && controller.is_active() && frame.matches_active_session)
+                };
+                if repaint { cx.notify(); }
+            })
+        });
+        self.details.jump = jump;
 
         let scroll = self.details.scroll.clone();
         let measure_attached = self.presentation == note_editor_host::Presentation::Docked;
@@ -298,6 +550,7 @@ impl NoteEditor {
                         .relative()
                         .gap_2()
                         .children(sections.into_iter().flatten())
+                        .children(publisher)
                         .when(measure_attached, |this| {
                             this.child(canvas(
                                 move |bounds, window, cx| {
@@ -391,7 +644,9 @@ impl NoteEditor {
     }
 
     #[inline(never)]
-    pub(super) fn render_details_tags(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_details_tags(
+        &mut self, frame: &mut DetailsFrame, cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.details.visible {
             return None;
         }
@@ -410,10 +665,12 @@ impl NoteEditor {
             .items_center()
             .gap_1()
             .child(Label::new("Tags:"));
-        for tag in tags.iter().take(limit) {
+        for (index, tag) in tags.iter().take(limit).enumerate() {
+            let control = DetailControl::Tag(index, tag.clone());
+            let jump_label = format!("Filter tag {tag}");
             let mount = self.mount.clone();
             let tag = tag.clone();
-            strip = strip.child(
+            strip = strip.child(frame.button(
                 Button::new(SharedString::from(format!("note-details-tag-{tag}")))
                     .label(format!("#{tag}"))
                     .small()
@@ -439,11 +696,12 @@ impl NoteEditor {
                             }
                         });
                     })),
-            );
+                control, &jump_label, cx,
+            ));
         }
         if let Some(label) = more_label {
             let mount = self.mount.clone();
-            strip = strip.child(
+            strip = strip.child(frame.button(
                 Button::new("note-details-tags-more")
                     .label(label)
                     .small()
@@ -458,13 +716,16 @@ impl NoteEditor {
                         view.details.revision = view.details.revision.wrapping_add(1);
                         cx.notify();
                     })),
-            );
+                DetailControl::TagsMore, "Show more or fewer tags", cx,
+            ));
         }
         Some(strip.into_any_element())
     }
 
     #[inline(never)]
-    pub(super) fn render_details_links(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_details_links(
+        &mut self, frame: &mut DetailsFrame, cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.details.visible {
             return None;
         }
@@ -507,6 +768,11 @@ impl NoteEditor {
                 }
                 DetailLink::Web { label, .. } => (label.clone(), None),
             };
+            let control = DetailControl::Link(index, link.clone());
+            let jump_label = match link {
+                DetailLink::Wiki(raw) => format!("Open note {raw}"),
+                DetailLink::Web { label, .. } => format!("Open link {label}"),
+            };
             let link = link.clone();
             let mount = self.mount.clone();
             let button = Button::new(SharedString::from(format!("note-details-link-{index}")));
@@ -516,7 +782,7 @@ impl NoteEditor {
                     .child(div().text_color(appearance::to_hsla(color)).child(label)),
                 None => button.label(label),
             };
-            strip = strip.child(
+            strip = strip.child(frame.button(
                 button
                     .small()
                     .link()
@@ -531,11 +797,12 @@ impl NoteEditor {
                             view.open_details_link(&link, receipt, &mount, window, cx);
                         }
                     })),
-            );
+                control, &jump_label, cx,
+            ));
         }
         if let Some(label) = more_label {
             let mount = self.mount.clone();
-            strip = strip.child(
+            strip = strip.child(frame.button(
                 Button::new("note-details-links-more")
                     .label(label)
                     .small()
@@ -547,7 +814,8 @@ impl NoteEditor {
                             cx.notify();
                         }
                     })),
-            );
+                DetailControl::LinksMore, "Show more or fewer links", cx,
+            ));
         }
         Some(strip.into_any_element())
     }
@@ -713,6 +981,37 @@ mod tests {
         Settings,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn note_details_jump_keeps_alias_fields_and_link_occurrences_distinct() {
+        use super::{AliasRole, DetailControl, JUMP_SURFACE, TargetKind, scoped_jump};
+
+        let alias = 17_u64.into();
+        let add = 18_u64.into();
+        let wiki = DetailLink::Wiki("missing".into());
+        let controls = [
+            DetailControl::Tag(0, "more".into()),
+            DetailControl::TagsMore,
+            DetailControl::Alias(alias, AliasRole::Remove),
+            DetailControl::Alias(alias, AliasRole::RenameInput),
+            DetailControl::Alias(alias, AliasRole::Rename),
+            DetailControl::Alias(add, AliasRole::NewInput),
+            DetailControl::Alias(add, AliasRole::Add),
+            DetailControl::Link(0, wiki.clone()),
+            DetailControl::Link(1, wiki),
+            DetailControl::LinksMore,
+        ];
+        for (index, control) in controls.iter().enumerate() {
+            let id = scoped_jump::target_id(JUMP_SURFACE, 42, control.name());
+            assert_eq!(controls.iter().filter(|item| item.matches(&id, 42)).count(), 1);
+            assert!(!control.matches(&id, 43));
+            assert_eq!(control.kind() == TargetKind::TextEntry, matches!(index, 3 | 5));
+        }
+        let rename = scoped_jump::target_id(JUMP_SURFACE, 42, controls[3].name());
+        assert!(!DetailControl::Alias(add, AliasRole::RenameInput).matches(&rename, 42));
+        // Replacing a link at the same position must also replace its focus handle.
+        assert_ne!(controls[7], DetailControl::Link(0, DetailLink::Wiki("other".into())));
+    }
 
     #[test]
     fn note_details_tags_follow_current_draft_and_stock_threshold() {

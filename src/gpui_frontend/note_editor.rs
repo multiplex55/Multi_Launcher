@@ -1751,7 +1751,8 @@ impl NoteEditor {
         else if let Some(index) = self.outline.focused_input(window, cx) { Some(EditorFocus::OutlineInput(index)) }
         else if self.outline.owns_focus(window, cx) { Some(EditorFocus::OutlinePane) }
         else if let Some(index) = self.aliases.focused_input(window, cx) { Some(EditorFocus::AliasInput(index)) }
-        else if (self.details_focus.is_focused(window) || self.backlinks.control_focused(window))
+        else if (self.details_focus.is_focused(window) || self.details.control_focused(window)
+            || self.backlinks.control_focused(window))
             && self.details_pane_is_visible() { Some(EditorFocus::DetailsPane) }
         else if self.preview.read(cx).focus_handle().is_focused(window) { Some(EditorFocus::Preview) }
         else if self.resize_focus.is_focused(window) { Some(EditorFocus::Resize) }
@@ -4871,7 +4872,6 @@ impl Render for NoteEditor {
                 }),
             );
         panel = self.render_header(panel, floating_suffix, window, cx);
-        self.sync_backlink_jump(window, cx);
         panel = panel.children(self.render_details(window, cx));
         let mut content = div()
             .flex()
