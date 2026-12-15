@@ -4351,6 +4351,32 @@ Both native Layout choosers showed A Grid and B List. A moved focus with List st
 
 With Quartz selected and focused in the third row’s Action chooser, the fixture replaced Quartz with Onyx in `fav.json`. Both frontends kept the chooser open and displayed the now unresolved `fav:Quartz` value. After Onyx appeared, fresh Return was inert. Reentering Jump and pressing B followed by Return selected Onyx. GPUI also cleared the old Jade focus when Quartz was added.
 
-A separate preliminary replacement of `actions.json` refreshed stock while GPUI retained its published in-memory actions. Return before a GPUI refresh selected the previously focused Jade. GPUI has no corresponding external Actions file watcher in this path. The test restored the Actions fixture. This source difference remains open.
+A separate preliminary replacement of `actions.json` refreshed stock while GPUI retained its published in-memory actions. Return before a GPUI refresh selected the previously focused Jade. The test restored the Actions fixture. The later [Saved Actions watch replay](#p002-saved-actions-watch) covers this missed refresh.
 
 No pinned action ran and neither editor saved the Dashboard. Both processes exited 0. Both final Dashboard files matched SHA-256 `1098EA17EA1274ED56577192BB0294DAA33B57A743AAF7D12502B4D247A9D29F` and both final Actions files matched `3FE00D8ADED415290D82446EF089187E09ACE70CD42B58C1644DAFD4576A907F`. The externally edited Favorites files returned to `[]` with SHA-256 `A5338D955B09046EC0B16F3A9625B7955C763AAE07DC722E474E6078745F932F`. Only the docked-to-popout preference changed settings from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. Disclosure state is stored separately. The stock instruction banner, badge placement and attached dimensions remain visual differences.
+
+### P002 Saved Actions watch
+
+P0.02/P0.14 and G06 cover the shared saved catalog. This checkpoint also verifies its Search and Pinned Commands consumers. The initial compile exposed private start and resume methods across GPUI modules. Both now have parent-module visibility.
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/gpui_frontend::(saved_actions_watch|add_action)::|actions::tests::watched_snapshot|indexed_and_saved_identical_rows_keep_origin|canonical_saved_revision_changes_when_only_hidden_row_changes|saved_action_projection_changes_only_for_supported_ordered_records/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Broader Nextest run `c780796b-7cd9-44f3-98af-e9a8891fbb09` passed **20/22**. Two assertions in untouched code failed. Source inspection identified stale assumptions. No separate baseline executable was rerun.
+
+- `gpui_frontend::add_action::tests::app_editor_collapse_preserves_requested_geometry` fed a 36 px collapsed rectangle back to a presentation helper and expected 600 px. The live renderer refits the retained request through the workspace on every frame.
+- `gpui_frontend::tests::saved_action_projection_changes_only_for_supported_ordered_records` classified `https://example.com` as unsupported. The current saved Search projection admits valid HTTP and HTTPS actions.
+
+Scoped run `e872f8a5-ffa8-41d0-a5b0-45873f3d6b5d` excluded those two names from the filter and passed **20/20**. The tests cover typed read outcomes, stale reads, a busy transaction, a local save notification arriving before UI completion, exact edit targets, canonical rows and the indexed tail. The timing interleavings have automated coverage. Windows exercised ordinary local Save.
+
+The [ten paired captures](evidence/visual/launcher/README.md#p002-saved-actions-watch) used `target/fast-dev/multi_launcher.exe` with SHA-256 `09027CF6FC67E68CC30650FDAFF2B1C7CE920AAE6F43CBE5611E154F70907433` in `target/mux-actions-catalog-watch-20261215/{egui,gpui}`.
+
+**Search.** An atomic replacement changed Jade to Onyx without retyping the query. Both frontends retained the last usable results through malformed and missing files. Valid `[]` cleared the saved results and restoring the fixture repopulated them. GPUI displayed a diagnostic and cleared it when valid, unchanged rows returned. Stock showed no corresponding banner.
+
+**Edit App.** In both frontends, Search for `app spruce app fixture` followed by Ctrl+Enter and Edit App opened the saved record. The unsaved Description `local draft witness` and Args `--original` remained visible after an external replacement supplied `External edit witness` and `--external` (SHA-256 `B4A0821393A4D9A380351AE9922FB399E1A32819D7C000B93A4A8726F210094A`). GPUI disabled Save. Stock accepted the click and refused the stale write. After GPUI Refresh and a fresh edit in each frontend, saving `local saved witness` retained `--external`, immediately updated Search and the editor, and produced identical SHA-256 `CD249C1F46B768330099F3EDFCCF8C811DADF46D3E1C4D2F8A47A5C6F5F7169C`.
+
+**Pinned Commands.** B focused Jade in the attached Action chooser. Both open lists replaced Jade with Onyx on external publication. Fresh Return left the unresolved row unchanged. Reentering Jump showed A/B/C for the current list. No command ran and neither editor saved the Dashboard. Stock showed full paths where GPUI shortened them.
+
+Both processes exited 0. Settings, Dashboard and Favorites remained unchanged with SHA-256 `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224`, `1098EA17EA1274ED56577192BB0294DAA33B57A743AAF7D12502B4D247A9D29F` and `A5338D955B09046EC0B16F3A9625B7955C763AAE07DC722E474E6078745F932F` respectively.

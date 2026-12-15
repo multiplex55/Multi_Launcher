@@ -25,3 +25,7 @@ Run one focused `fast-dev` Nextest batch with the standard stack wrapper and one
 The owned `g06-add-app-candidate` profile started with both Paste Sequence shortcuts disabled, seven PageFixture Actions at `49F5F420FF8B16DE91046A065AC33756AE4707002DCC878175888F4545542CFD`, and the inert Path fixture `Owned Add App Target.exe` at `93ACD85887AE3A694354F167738655DFAA4B5F32F87E6FDC7A42B1614DA37861`. The separate `g06-add-app-nextest` workspace remap has the manifest and standard stack wrapper.
 
 The 10 focused tests and the corrected Windows replay verified the first Add scope. The owned profile retains the exact eight-row Actions acknowledgement, with the original seven rows and one new action. Explicit egui read it from the same store. Both processes retired and the owned file lock released. The saved custom catalog and checked editing packet follows. [Native evidence](../VALIDATION_LOG.md#g06-first-native-add-app) · [Custom catalog handoff](actions-editor.md#saved-custom-catalog-and-checked-editing-packet)
+
+## Edit App during an external update
+
+The [paired Saved Actions replay](../VALIDATION_LOG.md#p002-saved-actions-watch) opened Edit App through Ctrl+Enter on a saved Search result. Both forms retained the draft description and original arguments after the on-disk record changed. GPUI disabled Save on that stale draft. Stock refused the attempted write. Reopening the current row and saving a new description preserved `--external` in both files.

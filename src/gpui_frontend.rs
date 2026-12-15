@@ -10,6 +10,7 @@ mod external_drop;
 mod bookmark_authoring;
 mod activity;
 mod add_action;
+mod saved_actions_watch;
 mod appearance;
 mod external_launch;
 mod history_search;
@@ -2847,6 +2848,7 @@ struct RootWindow {
     enabled_plugins: Option<HashSet<String>>,
     enabled_capabilities: Option<HashMap<String, Vec<String>>>,
     search_catalog: LauncherSearchCatalog,
+    saved_actions_watch: saved_actions_watch::Watch,
     launcher_results: LauncherSearchResults,
     calculator_search: calculator_search::SearchOwner,
     indexed_applications: indexed_applications::Owner,
@@ -18834,7 +18836,7 @@ impl Render for RootWindow {
             .text_color(appearance::to_hsla(palette.primary_text))
             .text_size(px(metrics.body_text_size))
             .line_height(px(metrics.line_height))
-            .children(self.launcher_search_error.as_ref().map(|error| {
+            .children(self.launcher_search_error.as_ref().or(self.saved_actions_watch.diagnostic()).map(|error| {
                 inset_dashboard_search_status(
                     Label::new(error.clone())
                         .w_full()
@@ -22319,6 +22321,7 @@ pub(crate) fn run_foundation_window(
                 enabled_plugins: enabled_plugins.clone(),
                 enabled_capabilities: enabled_capabilities.clone(),
                 search_catalog: search_catalog_for_root,
+                saved_actions_watch: Default::default(),
                 launcher_results: initial_launcher_results,
                 calculator_search: calculator_search::SearchOwner::default(),
                 indexed_applications: indexed_applications::Owner::default(),
@@ -22684,6 +22687,7 @@ pub(crate) fn run_foundation_window(
                 })
             });
             appearance_subscription_sink.borrow_mut().push(sheet_subscription);
+            root.update(cx, |root, cx| root.start_saved_actions_watch(cx));
             *network_driver.borrow_mut() = Some(root.update(cx, |root, cx| root.start_network_watch(cx)));
             *layout_driver.borrow_mut() = Some(root.update(cx, |root, cx| root.start_layout_watch(cx)));
             root.update(cx, |root, cx| { root.start_sysinfo_watch(cx); root.start_omni_watch(cx); root.rebuild_omni_catalog(cx); root.start_application_index(cx); root.start_notes_owner(cx); root.start_todo_wake(cx); root.start_calendar_wake(cx); root.start_dashboard_wake(dashboard_wake_for_root.clone(), cx); });

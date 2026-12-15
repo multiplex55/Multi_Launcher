@@ -291,6 +291,21 @@ enum DraftMode {
     },
 }
 
+impl DraftMode {
+    fn stale_after_catalog_change(&self, rows: &[CatalogAction], version: u64) -> bool {
+        match self {
+            Self::Add => false,
+            Self::Edit(target) => !target.is_current(rows),
+            Self::Repair {
+                selected: multi_launcher::target_repair::SelectedTarget::Action {
+                    actions_version, index, original, ..
+                }, ..
+            } => *actions_version != version || rows.get(*index) != Some(original),
+            Self::Repair { .. } => false,
+        }
+    }
+}
+
 fn repair_draft_matches(
     mode: &DraftMode,
     selected: &multi_launcher::target_repair::SelectedTarget,
@@ -376,22 +391,14 @@ fn repair_catalog_snapshot(
 pub(super) fn load_canonical_app_catalog(
     root: &std::path::Path,
 ) -> Result<(u64, CatalogSnapshot), String> {
-    let path = root.join(ACTIONS_FILE);
-    for _ in 0..3 {
-        let before = multi_launcher::actions::actions_version();
-        let loaded = multi_launcher::actions::load_actions_typed(&path)
-            .map_err(|error| format!("Could not refresh repaired app catalog: {error}"))?;
-        let rows = match loaded {
-            multi_launcher::common::persistence::LoadState::Missing
-            | multi_launcher::common::persistence::LoadState::Empty => Vec::new(),
-            multi_launcher::common::persistence::LoadState::Loaded(rows) => rows,
-        };
-        let after = multi_launcher::actions::actions_version();
-        if before == after {
-            return Ok((after, CatalogSnapshot::at_version(rows, after)));
-        }
-    }
-    Err("Actions changed while the repaired catalog was being read; refresh before continuing.".into())
+    let (version, loaded) = multi_launcher::actions::read_actions_snapshot(root.join(ACTIONS_FILE))
+        .map_err(|error| format!("Could not refresh repaired app catalog: {error}"))?;
+    let rows = match loaded {
+        multi_launcher::common::persistence::LoadState::Missing
+        | multi_launcher::common::persistence::LoadState::Empty => Vec::new(),
+        multi_launcher::common::persistence::LoadState::Loaded(rows) => rows,
+    };
+    Ok((version, CatalogSnapshot::at_version(rows, version)))
 }
 
 fn repair_usage_keys(
@@ -774,6 +781,21 @@ impl AppEditorState {
         self.reset_catalog_list();
     }
 
+    pub(super) fn adopt_watched_actions(&mut self, rows: &[CatalogAction], version: u64) {
+        if !self.open {
+            return;
+        }
+        self.reads.invalidate();
+        let stale = self.draft.as_ref().is_some_and(|draft| {
+            draft.mode.stale_after_catalog_change(rows, version)
+        });
+        self.publish_catalog_at_version(rows.to_vec(), version);
+        if stale {
+            self.catalog_stale = true;
+            self.status = Some("App selection is stale. Cancel or refresh and select it again.".into());
+        }
+    }
+
     fn publish_catalog_at_version(&mut self, rows: Vec<CatalogAction>, actions_version: u64) {
         if self.catalog_stale {
             self.status = None;
@@ -935,6 +957,7 @@ impl RootWindow {
                 let _ = root.update(cx, |root, cx| {
                     if !root.app_editor.sheet_lease.as_ref().is_some_and(|current| Arc::ptr_eq(current, &lease)) { return; }
                     root.app_editor.sheet_lease = None;
+                    root.resume_saved_actions_watch();
                     let valid = lease.load(Ordering::Acquire)
                         && root.context_favorite_serial == receipt.serial
                         && root.context_favorite_is_live(&receipt, window, cx)
@@ -961,6 +984,7 @@ impl RootWindow {
                 let _ = fallback.update(cx, |root, cx| {
                     if root.app_editor.sheet_lease.as_ref().is_some_and(|current| Arc::ptr_eq(current, &fallback_lease)) {
                         root.app_editor.sheet_lease = None;
+                        root.resume_saved_actions_watch();
                         cx.notify();
                     }
                 });
@@ -1511,6 +1535,7 @@ impl RootWindow {
             let mut result = Some(selected);
             let updated = host.update(cx, |_, window, app| { let _ = root.update(app, |root, cx| {
                 if !root.app_editor.picker.finish(attempt) { return; }
+                root.resume_saved_actions_watch();
                 root.app_editor.picker_lease = None; root.app_editor.picker_guard = None;
                 #[cfg(windows)]
                 if result.as_ref().is_some_and(Option::is_none) { root.pane_escape_latched = true; }
@@ -1552,6 +1577,7 @@ impl RootWindow {
             }); });
             if updated.is_err() { let _ = root.update(cx, |root, cx| {
                 if root.app_editor.picker.finish(attempt) {
+                    root.resume_saved_actions_watch();
                     root.app_editor.picker_lease = None; root.app_editor.picker_guard = None;
                     if root.restart_status.as_deref() == Some(APP_PICKER_STATUS) { root.restart_status = None; }
                     cx.notify();
@@ -1755,6 +1781,7 @@ impl RootWindow {
         };
         let Some(usage_gate) = self.external_launch.begin_usage_repair() else {
             self.app_editor.finish_repair_operation(write);
+            self.resume_saved_actions_watch();
             self.app_editor.status = Some(
                 "Wait for the current launcher action to finish before repairing this target."
                     .into(),
@@ -1840,6 +1867,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         let operation_current = self.app_editor.finish_repair_operation(receipt.write);
+        self.resume_saved_actions_watch();
         let form_current = self.app_editor.is_current_repair_form(
             receipt.form_key,
             receipt.form_mount,
@@ -2046,6 +2074,7 @@ impl RootWindow {
                         });
                     let verified_folders = result.as_ref().ok().map(|snapshot| snapshot.verified_folders.clone());
                     if root.app_editor.finish_write(receipt, result) {
+                        root.resume_saved_actions_watch();
                         if let Some(verified_folders) = verified_folders {
                             root.publish_app_editor_search_actions(verified_folders, window, cx);
                         }
@@ -3554,6 +3583,30 @@ mod tests {
         assert_eq!(super::indexed_match_ordinals(&rows, &catalog_filter("TWO.TXT")), [1]);
         assert!(super::indexed_match_ordinals(&rows, &catalog_filter(" notes ")).is_empty());
         assert!(super::indexed_match_ordinals(&rows, &catalog_filter("secret")).is_empty());
+    }
+
+    #[test]
+    fn watched_catalog_preserves_add_and_fences_changed_edit_and_repair_drafts() {
+        let original = CatalogAction {
+            label: "same".into(), desc: "test".into(), action: "row".into(), args: None,
+        };
+        let rows = [original.clone(), original.clone()];
+        let target = multi_launcher::actions::custom_action_row_target(&rows, 0).unwrap();
+        let edit = DraftMode::Edit(target);
+        assert!(!DraftMode::Add.stale_after_catalog_change(&[], 3));
+        assert!(!edit.stale_after_catalog_change(&rows, 3));
+        assert!(edit.stale_after_catalog_change(&rows[..1], 3));
+        assert!(edit.stale_after_catalog_change(&[], 3));
+        let repair = DraftMode::Repair {
+            selected: multi_launcher::target_repair::SelectedTarget::Action {
+                original, index: 0, actions_version: 3,
+                allowed_kind: multi_launcher::target_repair::ActionTargetKind::FileOrFolder,
+            },
+            replacement_kind: multi_launcher::target_repair::FilesystemTargetKind::File,
+            token: 8,
+        };
+        assert!(!repair.stale_after_catalog_change(&rows, 3));
+        assert!(repair.stale_after_catalog_change(&rows, 4));
     }
 
     #[test]

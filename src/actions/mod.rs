@@ -88,7 +88,7 @@ pub fn custom_action_row_target(actions: &[Action], index: usize) -> Option<Cust
 }
 
 impl CustomActionRowTarget {
-    fn is_current(&self, actions: &[Action]) -> bool {
+    pub fn is_current(&self, actions: &[Action]) -> bool {
         actions.get(self.index) == Some(&self.original)
             && actions
                 .iter()
@@ -298,6 +298,33 @@ pub fn load_actions_typed(
     load_actions_typed_unfenced(path)
 }
 
+/// Read one saved catalog and its local commit version under the same
+/// transaction. The caller performs any filesystem projection after return.
+pub fn read_actions_snapshot(
+    path: impl AsRef<Path>,
+) -> Result<(u64, LoadState<Vec<Action>>), PersistenceError> {
+    let path = path.as_ref();
+    let _permit = crate::common::repair_watch::require_persisted_read(path)?;
+    let _transaction = transaction_guard();
+    let rows = load_actions_typed_unfenced(path)?;
+    Ok((actions_version(), rows))
+}
+
+/// Claim an externally changed snapshot without blocking the UI behind a
+/// writer. A missed claim requires a fresh read once the writer has finished.
+pub fn try_publish_actions_version(observed: u64) -> Option<u64> {
+    let _transaction = match ACTIONS_TRANSACTION.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let next = observed.wrapping_add(1);
+    ACTIONS_VERSION
+        .compare_exchange(observed, next, Ordering::SeqCst, Ordering::SeqCst)
+        .ok()
+        .map(|_| next)
+}
+
 pub fn load_actions(path: &str) -> anyhow::Result<Vec<Action>> {
     let _permit = crate::common::repair_watch::require_path_read(Path::new(path))?;
     load_effective(path).map_err(Into::into)
@@ -393,6 +420,26 @@ mod tests {
             action: format!("{label}:action"),
             args: Some(format!("{label} args")),
         }
+    }
+
+    #[test]
+    fn watched_snapshot_rejects_a_newer_local_commit_and_a_busy_writer() {
+        let _serial = TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("actions.json");
+        let file = path.to_str().unwrap();
+        save_actions(file, &[action("before")]).unwrap();
+        let (observed, state) = read_actions_snapshot(&path).unwrap();
+        assert!(matches!(state, LoadState::Loaded(rows) if rows == [action("before")]));
+        {
+            let _writer = transaction_guard();
+            assert_eq!(try_publish_actions_version(observed), None);
+        }
+        save_actions(file, &[action("after")]).unwrap();
+        assert_eq!(try_publish_actions_version(observed), None);
+        let (current, _) = read_actions_snapshot(&path).unwrap();
+        assert_eq!(try_publish_actions_version(current), Some(current.wrapping_add(1)));
+        assert_eq!(try_publish_actions_version(current), None);
     }
 
     #[test]
