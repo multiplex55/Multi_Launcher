@@ -8298,11 +8298,12 @@ impl RootWindow {
                 calculation_pad::dependencies::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, calculation_pad::dependencies::DEFAULT_SIZE),
             )),
-            floating_workspace::FloatingWindowKey::CalculationReference => Some((
+            floating_workspace::FloatingWindowKey::CalculationReference if self.reference_can_resize(cx) => Some((
                 calculation_pad::reference::MIN_SIZE,
                 calculation_pad::reference::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, calculation_pad::reference::DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::CalculationReference => None,
             floating_workspace::FloatingWindowKey::NotePrint(_) => Some((
                 note_editor::note_print::MIN_SIZE,
                 note_editor::FLOATING_MAX_SIZE,

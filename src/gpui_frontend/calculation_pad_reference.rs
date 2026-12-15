@@ -12,6 +12,10 @@ use multi_launcher::calculation_pad::{
 
 const KEY: FloatingWindowKey = FloatingWindowKey::CalculationReference;
 const TITLE: &str = "Calculation Pad Examples & Reference";
+const COMPACT_TITLE: PreferredWindowSize = PreferredWindowSize {
+    width: 390.,
+    height: ATTACHED_TITLE_HEIGHT,
+};
 const CHANGED: &str = "The Pad changed. Choose the insertion point again.";
 pub(in crate::gpui_frontend) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 620.,
@@ -248,6 +252,7 @@ pub(super) struct Companion {
     incarnation: DocumentIncarnation,
     open: bool,
     native: bool,
+    attached_collapsed: bool,
     host: AnyWindowHandle,
     identity: Option<NativeWindow>,
     epoch: u64,
@@ -311,6 +316,7 @@ impl Companion {
             incarnation,
             open: false,
             native: false,
+            attached_collapsed: false,
             host: window.window_handle(),
             identity: None,
             epoch: 0,
@@ -358,6 +364,7 @@ impl Companion {
                 window,
                 move |view, input, event: &InputEvent, window, cx| {
                     if !view.open
+                        || (!view.native && view.attached_collapsed)
                         || view.epoch != epoch
                         || view.pending.is_some()
                         || view.review.is_some()
@@ -478,6 +485,7 @@ impl Companion {
                 .as_ref()
                 .is_some_and(|view| view.entity_id() == cx.entity_id())
         }) || !self.open
+            || (!self.native && self.attached_collapsed)
             || self.pending.is_some()
             || ticket.epoch != self.epoch
             || ticket.revision != self.revision
@@ -1034,7 +1042,11 @@ fn column() -> gpui::Div {
 // Kit's default Label ID is the call site. Helpers and repeated rows must
 // supply identities explicitly, including when several results have equal text.
 fn text(id: impl Into<ElementId>, value: impl Into<SharedString>) -> impl IntoElement {
-    Label::new(value).id(id).whitespace_normal().min_w_0()
+    Label::new(value)
+        .id(id)
+        .whitespace_normal()
+        .min_w_0()
+        .line_height(px(16.))
 }
 fn code(id: impl Into<ElementId>, value: &'static str) -> impl IntoElement {
     div().font_family("Consolas").child(text(id, value))
@@ -1056,9 +1068,11 @@ impl Render for Companion {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .p_2()
-            .track_focus(&self.focus)
+            .text_size(px(14.))
+            .line_height(px(16.))
+            .when(self.native, |body| body.track_focus(&self.focus))
             .key_context("CalculationReference")
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
@@ -1090,6 +1104,7 @@ impl Render for Companion {
             let ticket = ticket.clone();
             Button::new(SharedString::from(id))
                 .small()
+                .compact()
                 .label(label.to_owned())
                 .disabled(
                     self.pending.is_some()
@@ -1116,7 +1131,7 @@ impl Render for Companion {
                 .track_scroll(handle)
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_1()
         };
         if let Some(message) = &self.feedback {
             body = body.child(text("reference-feedback", message.clone()));
@@ -1167,10 +1182,12 @@ impl Render for Companion {
         let mut tabs = row()
             .child(
                 button("examples".into(), "Grouped Examples", Command::Mode(false))
+                    .when(self.browser.api, |button| button.ghost())
                     .selected(!self.browser.api),
             )
             .child(
                 button("api".into(), "API Reference", Command::Mode(true))
+                    .when(!self.browser.api, |button| button.ghost())
                     .selected(self.browser.api),
             );
         if self.browser.api {
@@ -1179,18 +1196,31 @@ impl Render for Companion {
         body = body.child(tabs);
         if !self.browser.api {
             let query = self.examples.read(cx).value();
-            body = body.child(
-                row()
-                    .child(text("examples-search-heading", "Search"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(80.))
-                            .child(Input::new(&self.examples).aria_label("Search examples")),
-                    )
-                    .child(button("clear".into(), "Clear", Command::Clear))
-                    .child(host()),
-            );
+            body = body
+                .child(
+                    row()
+                        .child(text("examples-search-heading", "Search"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .max_w(gpui::relative(0.72))
+                                .min_w(px(80.))
+                                .child(
+                                    Input::new(&self.examples)
+                                        .small()
+                                        .aria_label("Search examples"),
+                                ),
+                        )
+                        .child(button("clear".into(), "Clear", Command::Clear)),
+                )
+                .child(row().child(host()))
+                .child(
+                    div()
+                        .my(px(3.))
+                        .h(px(1.))
+                        .flex_shrink_0()
+                        .bg(cx.theme().border),
+                );
             let mut list = scroll(&self.browser.examples_scroll);
             let mut found = false;
             for (index, group) in EXAMPLE_GROUPS.iter().enumerate() {
@@ -1204,12 +1234,16 @@ impl Render for Companion {
                     continue;
                 }
                 found = true;
-                if query.trim().is_empty() {
+                let grouped = query.trim().is_empty();
+                if grouped {
                     let collapsed = self.browser.collapsed.contains(&index);
+                    let label = format!("{} {}", if collapsed { "▶" } else { "▼" }, group.title);
                     list = list.child(
                         row().child(
-                            button(format!("group-{index}"), group.title, Command::Group(index))
-                                .selected(!collapsed),
+                            button(format!("group-{index}"), &label, Command::Group(index))
+                                .accessibility_label(group.title)
+                                .ghost()
+                                .px(px(4.)),
                         ),
                     );
                     if collapsed {
@@ -1218,29 +1252,45 @@ impl Render for Companion {
                 } else {
                     list = list.child(text(("examples-group", index), group.title));
                 }
+                let mut cards = column().items_start().when(grouped, |cards| {
+                    cards
+                        .ml(px(9.))
+                        .pl(px(8.))
+                        .border_l_1()
+                        .border_color(cx.theme().border)
+                });
                 for (item, example) in examples {
                     let [title, source, expected, explanation] = example_label_ids(index, item);
-                    list = list.child(
+                    cards = cards.child(
                         column()
-                            .p_2()
+                            .self_start()
+                            .max_w_full()
+                            .p(px(6.))
                             .border_1()
                             .border_color(cx.theme().border)
-                            .rounded_md()
-                            .child(row().child(text(title, example.title)).child(button(
-                                format!("copy-{index}-{item}"),
-                                "Copy example",
-                                Command::Copy(example.source),
-                            )))
+                            .rounded(px(4.))
+                            .child(
+                                row().child(text(title, example.title)).child(
+                                    button(
+                                        format!("copy-{index}-{item}"),
+                                        "Copy example",
+                                        Command::Copy(example.source),
+                                    )
+                                    .h(px(22.)),
+                                ),
+                            )
                             .child(code(source, example.source))
                             .child(text(expected, format!("→ {}", example.result_text())))
                             .child(
                                 Label::new(example.explanation)
                                     .id(explanation)
                                     .whitespace_normal()
+                                    .line_height(px(16.))
                                     .text_color(cx.theme().muted_foreground),
                             ),
                     );
                 }
+                list = list.child(cards);
             }
             if !found {
                 list = list
@@ -1265,7 +1315,12 @@ impl Render for Companion {
                 ));
             }
             let mut detail = scroll(handle)
-                .child(text("api-name", id.name()))
+                .child(
+                    Label::new(id.name())
+                        .id("api-name")
+                        .text_size(px(17.))
+                        .line_height(px(20.)),
+                )
                 .child(text("api-category", entry.category.label()))
                 .child(code("api-signature", entry.signature()))
                 .child(text("api-summary", entry.summary));
@@ -1279,6 +1334,7 @@ impl Render for Companion {
             {
                 detail = detail.child(
                     column()
+                        .mt_1()
                         .child(text(("api-section", index), title))
                         .child(text(("api-description", index), description)),
                 );
@@ -1309,6 +1365,13 @@ impl Render for Companion {
                     }
                 }
             }
+            detail = detail.child(
+                div()
+                    .my(px(2.))
+                    .h(px(1.))
+                    .flex_shrink_0()
+                    .bg(cx.theme().border),
+            );
             for (index, example) in std::iter::once(&entry.example)
                 .chain(entry.variants)
                 .enumerate()
@@ -1343,10 +1406,13 @@ impl Render for Companion {
                 );
             }
             if ticket.anchor.is_none() {
-                detail = detail.child(text(
-                    "api-caret-hint",
-                    "Place the caret in the Pad source to enable insertion.",
-                ));
+                detail = detail.child(
+                    Label::new("Place the caret in the Pad source to enable insertion.")
+                        .id("api-caret-hint")
+                        .whitespace_normal()
+                        .line_height(px(16.))
+                        .text_color(cx.theme().muted_foreground),
+                );
             }
             if !entry.related.is_empty() {
                 let mut related = row();
@@ -1366,10 +1432,11 @@ impl Render for Companion {
         body = body.child(
             row()
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(80.))
-                        .child(Input::new(&self.api).aria_label("Search API reference")),
+                    div().flex_1().min_w(px(80.)).child(
+                        Input::new(&self.api)
+                            .small()
+                            .aria_label("Search API reference"),
+                    ),
                 )
                 .child(button("clear-api".into(), "Clear search", Command::Clear)),
         );
@@ -1466,7 +1533,9 @@ impl RootWindow {
     ) -> bool {
         self.reference_view(cx).is_some_and(|view| {
             let state = view.read(cx);
-            state.attached().is_some() && state.resize_focus.is_focused(window)
+            state.attached().is_some()
+                && !state.attached_collapsed
+                && state.resize_focus.is_focused(window)
         })
     }
     pub(in crate::gpui_frontend) fn focus_reference(
@@ -1477,7 +1546,7 @@ impl RootWindow {
     ) {
         if let Some(view) = self.reference_view(cx) {
             let state = view.read(cx);
-            let focus = if resize {
+            let focus = if resize && !state.attached_collapsed {
                 state.resize_focus.clone()
             } else {
                 state.focus.clone()
@@ -1527,6 +1596,50 @@ impl RootWindow {
     }
 }
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn reference_can_resize(&self, cx: &App) -> bool {
+        self.reference_view(cx).is_some_and(|view| {
+            let state = view.read(cx);
+            state.attached().is_some() && !state.attached_collapsed
+        })
+    }
+
+    fn toggle_reference_title(
+        &mut self,
+        mount: MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.floating_workspace_mount_is_current(KEY, mount, cx)
+            || !self.floating_workspace_host_is_current()
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let Some(view) = self.reference_view(cx) else {
+            return;
+        };
+        let state = view.read(cx);
+        if state.host != window.window_handle()
+            || state.pending.is_some()
+            || state.api.read(cx).has_active_composition()
+            || state.examples.read(cx).has_active_composition()
+        {
+            return;
+        }
+        if let Some(capture) = self.floating_workspace.active_capture()
+            && capture.payload.window == KEY
+        {
+            self.floating_workspace.finish_capture(capture.payload);
+        }
+        self.floating_workspace.raise(KEY);
+        view.update(cx, |state, cx| {
+            state.attached_collapsed = !state.attached_collapsed;
+            state.focus.focus(window, cx);
+            state.changed(cx);
+        });
+        cx.notify();
+    }
+
     pub(in crate::gpui_frontend) fn render_reference(
         &mut self,
         window: &Window,
@@ -1539,88 +1652,144 @@ impl RootWindow {
         let mount = state.attached()?;
         let key = KEY;
         let id = view.entity_id();
+        let collapsed = state.attached_collapsed;
+        let focus = state.focus.clone();
         let resize_focus = state.resize_focus.clone();
         let focused = state.focus.contains_focused(window, cx) || resize_focus.is_focused(window);
-        let viewport = self
-            .root_body_viewport
-            .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
-        let preferred = self.floating_workspace.preferred_size(key, DEFAULT_SIZE);
+        let collapse_disabled = state.pending.is_some()
+            || state.api.read(cx).has_active_composition()
+            || state.examples.read(cx).has_active_composition();
         let fitted = self
             .floating_workspace
-            .fitted_rect(key, preferred, viewport)?;
+            .fit_client_window_with_compact_title(
+                key,
+                DEFAULT_SIZE,
+                collapsed.then_some(COMPACT_TITLE),
+            )?;
         let movement = self
             .floating_workspace
             .reserve_capture(key, mount, PointerKind::Move)?;
-        let resizing = self
-            .floating_workspace
-            .reserve_capture(key, mount, PointerKind::Resize)?;
         let title = div()
             .id(("calculation-reference-title", id))
             .flex()
             .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .h_full()
             .items_center()
             .justify_center()
             .child(
-                Label::new("Calculation Pad Examples & Reference")
+                Label::new(TITLE)
                     .id("calculation-reference-title-label")
                     .text_size(px(metrics.heading_text_size)),
             );
         let title = div()
             .flex()
             .flex_shrink_0()
-            .h(px(36.))
+            .h(px(ATTACHED_TITLE_HEIGHT))
             .items_center()
-            .px_2()
+            .w_full()
+            .px(px(metrics.panel_padding))
+            .bg(appearance::to_hsla(if focused {
+                palette.control_active_fill
+            } else {
+                palette.panel_surface
+            }))
+            .text_color(appearance::to_hsla(palette.primary_text))
+            .child(
+                Button::new(("calculation-reference-collapse", id))
+                    .label(if collapsed { "▶" } else { "▼" })
+                    .accessibility_label(if collapsed {
+                        "Expand Calculation Pad Examples & Reference"
+                    } else {
+                        "Collapse Calculation Pad Examples & Reference"
+                    })
+                    .small()
+                    .ghost()
+                    .w(px(28.))
+                    .px_0()
+                    .disabled(collapse_disabled)
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        root.toggle_reference_title(mount, window, cx);
+                    })),
+            )
             .child(floating_workspace::pointer_region(
-                title, movement, fitted, cx,
+                title,
+                movement,
+                if collapsed {
+                    fitted.drag_visible_size()
+                } else {
+                    fitted
+                },
+                cx,
             ))
             .child(
                 Button::new(("calculation-reference-close-title", id))
                     .label("×")
                     .accessibility_label("Close Calculation Pad Examples & Reference")
+                    .small()
+                    .ghost()
+                    .w(px(28.))
+                    .px_0()
                     .tab_stop(false)
                     .on_click(cx.listener(move |root, _, _, cx| {
                         if root.reference_mount(cx) == Some(mount)
                             && let Some(view) = root.reference_view(cx)
                         {
                             view.update(cx, |view, cx| view.close(cx));
-                            root.floating_workspace.retire(key);
+                            root.floating_workspace.unmount(key);
                             cx.notify();
                         }
                     })),
             );
-        let grip = div()
-            .id(("calculation-reference-resize", id))
-            .absolute()
-            .bottom_0()
-            .right_0()
-            .size(px(20.))
-            .cursor(CursorStyle::ResizeUpLeftDownRight)
-            .track_focus(&resize_focus)
-            .tab_index(0)
-            .role(Role::Button)
-            .aria_label("Resize Calculation Pad Examples & Reference")
-            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.modifiers == Modifiers::default()
-                    && root.resize_floating_workspace_by_key(
-                        key,
-                        mount,
-                        event.keystroke.key.as_str(),
-                        window,
-                        cx,
-                    )
-                {
-                    cx.stop_propagation();
-                }
-            }))
-            .child(Label::new("↘").id("calculation-reference-resize-label"));
+        let mut content = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden();
+        if !collapsed {
+            let resizing =
+                self.floating_workspace
+                    .reserve_capture(key, mount, PointerKind::Resize)?;
+            let grip = div()
+                .id(("calculation-reference-resize", id))
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .size(px(20.))
+                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                .track_focus(&resize_focus)
+                .tab_index(0)
+                .role(Role::Button)
+                .aria_label("Resize Calculation Pad Examples & Reference")
+                .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.modifiers == Modifiers::default()
+                        && root.resize_floating_workspace_by_key(
+                            key,
+                            mount,
+                            event.keystroke.key.as_str(),
+                            window,
+                            cx,
+                        )
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(Label::new("↘").id("calculation-reference-resize-label"));
+            content = content
+                .child(view)
+                .child(floating_workspace::pointer_region(
+                    grip, resizing, fitted, cx,
+                ));
+        }
         Some(
             floating_workspace::floating_frame(
                 SharedString::from(format!("calculation-reference-viewer-{id}")),
-                "Calculation Pad Examples & Reference",
-                fitted,
-                appearance::to_hsla(palette.panel_surface),
+                TITLE,
+                fitted.relative_to(self.root_scroll.bounds().origin),
+                appearance::to_hsla(palette.window_surface),
                 appearance::to_hsla(if focused {
                     palette.focus
                 } else {
@@ -1628,17 +1797,23 @@ impl RootWindow {
                 }),
                 metrics.corner_radius,
                 title,
-                div()
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .min_w(px(0.))
-                    .child(view)
-                    .child(floating_workspace::pointer_region(
-                        grip, resizing, fitted, cx,
-                    )),
+                content,
             )
+            .track_focus(&focus)
+            .when(collapsed, |frame| {
+                frame.on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape"
+                        && event.keystroke.modifiers == Modifiers::default()
+                        && !event.is_held
+                        && root.reference_mount(cx) == Some(mount)
+                        && root.reference_owns_focus(window, cx)
+                        && let Some(view) = root.reference_view(cx)
+                    {
+                        view.update(cx, |view, cx| view.close(cx));
+                        cx.stop_propagation();
+                    }
+                }))
+            })
             .capture_any_mouse_down(
                 cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)),
             )

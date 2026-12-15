@@ -255,6 +255,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::MkMacroStepSearch
                 | FloatingWindowKey::MkMacroRecordingReview
                 | FloatingWindowKey::CalculationPad
+                | FloatingWindowKey::CalculationReference
                 | FloatingWindowKey::Settings
                 | FloatingWindowKey::PluginEditor
                 | FloatingWindowKey::MouseGestureSettings
@@ -1325,6 +1326,40 @@ mod tests {
         let resized = workspace.fit_content_sized_client_window(key, expanded, None).unwrap().fitted;
         assert_eq!((resized.width, resized.height), (680.0, 520.0));
         assert_eq!(workspace.preferred_size(key, default), manual);
+    }
+
+    #[test]
+    fn pad_reference_automatic_client_fit_retains_drag_and_resize_across_collapse_and_remount() {
+        let viewport = AppliedWindowSize { width: 1514.0, height: 906.0 };
+        let mut workspace = FloatingWorkspace::default();
+        workspace.set_client_viewport(viewport);
+        workspace.mount(CALCULATION_PAD_WINDOW, mount(1));
+        let pad = workspace.fit_client_window(
+            CALCULATION_PAD_WINDOW, PreferredWindowSize { width: 900.0, height: 650.0 }, None,
+        ).unwrap();
+        let key = FloatingWindowKey::CalculationReference;
+        let expanded = PreferredWindowSize { width: 620.0, height: 540.0 };
+        let title = PreferredWindowSize { width: 390.0, height: 42.0 };
+        workspace.mount(key, mount(2));
+        let first = workspace.fit_client_window(key, expanded, None).unwrap();
+        assert_eq!(first.fitted.x + first.fitted.width, viewport.width);
+        assert_eq!(first.fitted.y, pad.fitted.y);
+        assert_eq!(first.fitted.width, expanded.width);
+        let resized = PreferredWindowSize { width: 680.0, height: 580.0 };
+        workspace.set_preferred_size(key, resized);
+        let compact = workspace.fit_client_window_with_compact_title(key, expanded, Some(title)).unwrap();
+        assert_eq!((compact.fitted.width, compact.fitted.height), (title.width, title.height));
+        assert_eq!((compact.requested.width, compact.requested.height), (resized.width, resized.height));
+        let drag = workspace.reserve_capture(key, mount(2), PointerKind::Move).unwrap();
+        assert!(workspace.begin_capture(drag, 950.0, 22.0, compact.drag_visible_size()));
+        assert!(workspace.update_move(drag, 550.0, 122.0, viewport));
+        let moved = workspace.fit_client_window_with_compact_title(key, expanded, Some(title)).unwrap();
+        assert_eq!((moved.fitted.x, moved.fitted.y), (compact.fitted.x - 400.0, compact.fitted.y + 100.0));
+        workspace.unmount(key);
+        assert!(!workspace.capture_is_current(drag));
+        workspace.mount(key, mount(3));
+        let reopened = workspace.fit_client_window(key, expanded, None).unwrap();
+        assert_eq!(reopened.fitted, moved.requested);
     }
 
     #[test]
