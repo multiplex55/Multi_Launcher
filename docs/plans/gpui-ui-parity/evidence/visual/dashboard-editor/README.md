@@ -214,3 +214,19 @@ The Action list has A Cedar, B Jade and C Linen. Layout shows A Grid and B List.
 The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-todo-properties-parent-jump-mode) compares the full native panel with the attached panel scrolled to Properties. Status received F or D respectively. The focus and open views show the separate Return activation. The query and transfer views track edits through Dock and Pop Out. The stock instruction banner, attached dimensions and visible Suggestions row count differ.
 
 All 12 captures use the corrected executable with SHA-256 `8CFBB88C3A2CD365C9C74EAC915BC6266463C9412C1EC4DE7A8C59FA512089A1`. Progress and all three menu badges now sit beside their controls in both GPUI hosts. GPUI overlays the right edge while stock places badges outside.
+
+## P019 Dashboard Editor Todo chooser Jump Mode
+
+| State | Stock | GPUI |
+| --- | --- | --- |
+| Native Suggestions | [Stock](egui/p019-jump-todo-chooser-suggestions.jpg) | [GPUI](gpui/p019-jump-todo-chooser-suggestions.jpg) |
+| Suggestion focused | [Stock](egui/p019-jump-todo-chooser-suggestion-focus.jpg) | [GPUI](gpui/p019-jump-todo-chooser-suggestion-focus.jpg) |
+| After Space | [Stock](egui/p019-jump-todo-chooser-suggestion-space.jpg) | [GPUI](gpui/p019-jump-todo-chooser-suggestion-space.jpg) |
+| After pointer selection | [Stock](egui/p019-jump-todo-chooser-suggestion-pointer.jpg) | [GPUI](gpui/p019-jump-todo-chooser-suggestion-pointer.jpg) |
+| Sort hints | [Stock](egui/p019-jump-todo-chooser-sort.jpg) | [GPUI](gpui/p019-jump-todo-chooser-sort.jpg) |
+| Sort after Return | [Stock](egui/p019-jump-todo-chooser-sort-return.jpg) | [GPUI](gpui/p019-jump-todo-chooser-sort-return.jpg) |
+| Status hints | [Stock](egui/p019-jump-todo-chooser-status.jpg) | [GPUI](gpui/p019-jump-todo-chooser-status.jpg) |
+| Attached Suggestions | [Stock](egui/p019-jump-todo-chooser-attached.jpg) | [GPUI](gpui/p019-jump-todo-chooser-attached.jpg) |
+| Scrolled Suggestions | [Stock](egui/p019-jump-todo-chooser-scrolled.jpg) | [GPUI](gpui/p019-jump-todo-chooser-scrolled.jpg) |
+
+All 18 captures use SHA-256 `1B7494A5892EF3D4EEB429C316AB1942826447D6855E62790D1F4EBE3A918C6B`. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-todo-chooser-jump-mode) shows Suggestions above the native trigger and below the attached trigger. Both scrolled lists show six hints. Stock spans `todo rm` through `todo edit`, while GPUI spans `todo pset` through `todo export`. GPUI is wider. Badge styling and the stock instruction banner differ.

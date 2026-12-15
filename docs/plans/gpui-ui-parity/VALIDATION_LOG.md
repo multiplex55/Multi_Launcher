@@ -4409,4 +4409,31 @@ Both editors retained `todo fixture-oldx` through Dock. In the attached editor, 
 
 **Badge follow-up.** The first GPUI native replay placed C, F, J and N at the right edge of the panel. The correction measures each standalone control at its own width. The coordinator repeated both full routes with SHA-256 `8CFBB88C3A2CD365C9C74EAC915BC6266463C9412C1EC4DE7A8C59FA512089A1` and replaced all 12 captures. The hints kept the same letters in both hosts. Each GPUI badge now overlays its control’s right edge. Stock places badges outside the controls. An accidentally opened stock Reset review during the attached run was canceled before the successful replay. No write occurred. Both final processes exited 0. The Dashboard and Todo files still matched the baseline hashes above. Pop Out changed the settings hash in both profiles from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. Final Nextest run `d2627e6f-547e-4c67-97a0-46351dc4479e` passed 42/42 with the same filter.
 
-The stock instruction banner and attached geometry differ. The generic GPUI Suggestions menu shows more rows than stock. Jump inside the three choosers remains separate work.
+The stock instruction banner and attached geometry differ. The original generic GPUI Suggestions menu showed more rows than stock. The [Todo chooser replay](#p019-dashboard-editor-todo-chooser-jump-mode) covers the follow-up.
+
+### P019 Dashboard Editor Todo chooser Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::|dashboard::checked_editor::tests::todo_properties_scope_edits_and_reset_to_the_exact_slot/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Initial Nextest run `c48eb6f6-1a81-4cf9-88f2-54f99a0fc0f2` passed 45/45. Final run `e45fa4f6-1f7b-47bf-8a5e-21a83feaa704` passed 46/46 after adding a side-selection regression. The tests cover typed choices, exact suggestion order, changed options, clipped rows, reopening, held keys and fresh activation.
+
+**Calibration.** Stock used the preceding `8CFBB88C…` executable. Initial GPUI verification used SHA-256 `0B9BFF7FA5DAB069B39A2C8683A607A6FE25B751776648CD27BBD1634872C868`. Both gave the open chooser exclusive hints.
+
+| Chooser | Initial visible hints |
+| --- | --- |
+| Status | A All, B Open, C Done |
+| Sort | A Priority, B Created order, C Alphabetical |
+| Query suggestions | A `todo`, B `todo add`, C `todo list`, D `todo rm`, E `todo clear`, F `todo pset` |
+
+The native Suggestions hint D focused `todo rm` without changing the query. Fresh Space changed Query override and kept the chooser open. Clicking `todo add` applied it and closed the list. C and a separate Return chose Alphabetical in Sort. A and a separate Space selected All in Status. Both lists stayed open on keyboard selection. Escape removed active hints and a second Escape dismissed the chooser. In the attached GPUI editor, H and Return opened Suggestions. C and Return updated the input to `todo list` and kept the list open. Scrolling exposed six later hints.
+
+The initial native GPUI Suggestions list spanned approximately y=541–744 and covered its trigger. The correction compares available space on each side with the bounded list height, padding, border, gap and window margin. It prefers below when the list fits. Kit also accounts for client frame insets, so the estimate may differ near an exact fit.
+
+**Final paired replay.** The [18 paired captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-todo-chooser-jump-mode) use the corrected `target/fast-dev/multi_launcher.exe` with SHA-256 `1B7494A5892EF3D4EEB429C316AB1942826447D6855E62790D1F4EBE3A918C6B`. Both 982 × 752 native editors placed Suggestions above the trigger. The GPUI list occupied y=380–582 above a trigger starting at y=586. Stock occupied y=391–604 above y=605. Both attached lists opened below. GPUI was wider, and the stock instruction banner and badge styling differed.
+
+Both frontends preserved `todo fixture-oldx` after typing `x` into Query override and opening Suggestions. Stock first opened by pointer, then reopened by keyboard for hints. Both matched the native A–F hints and the focus, Space, pointer, Return and two-stage Escape results above. The attached H, Return, C, Return sequence selected `todo list` and left both lists open. The same nominal wheel step exposed six hints in each list but different ranges, from `todo rm` through `todo edit` in stock and `todo pset` through `todo export` in GPUI. A stock Reset review opened accidentally during scroll setup and was canceled without writing.
+
+After reentering Jump in the scrolled attached list, two Escapes closed the stock editor as well as the chooser. Settings remained open. GPUI closed only the chooser and carried `todo list` through Pop Out. Both processes exited 0. No command ran and neither editor saved the Dashboard. The Dashboard and Todo files retained SHA-256 `940828425AADF5462F6B372F91401623834FDF385E82E9EE89DF07207586D417` and `A5338D955B09046EC0B16F3A9625B7955C763AAE07DC722E474E6078745F932F` respectively. Both started popped out with settings SHA-256 `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. GPUI returned to that preference. Stock finished docked with `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224`.

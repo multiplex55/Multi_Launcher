@@ -3,7 +3,9 @@ use super::jump::{TodoBindings, TodoControl};
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use gpui_kit::component::{Icon, IconName, Size};
 use std::cell::RefCell;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+mod chooser;
+pub(super) use chooser::TodoChooser;
+use chooser::{Choices, MenuHandles};
 use multi_launcher::dashboard::checked_editor::TodoProperty;
 use multi_launcher::dashboard::widgets::{
     TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetSettingsContext, todo_query_suggestions,
@@ -17,6 +19,7 @@ pub(super) struct Fields {
     pub(super) token: SlotToken,
     pub(super) mount: utility_mount::MountReceipt,
     pub(super) inputs: Vec<Entity<InputState>>,
+    menus: [MenuHandles; 3],
     drags: [Rc<RefCell<Option<NumberDrag>>>; 2],
     _subscriptions: Vec<Subscription>,
 }
@@ -215,6 +218,7 @@ impl Editor {
         }).collect();
         self.todo_fields = Some(Fields {
             token, mount, inputs, drags: Default::default(), _subscriptions: subscriptions,
+            menus: std::array::from_fn(|_| MenuHandles::new(cx)),
         });
     }
 
@@ -331,8 +335,6 @@ impl Editor {
         let weak = cx.weak_entity();
         let show_progress = config.show_progress;
         let suggestions = self.todo_suggestions(cx);
-        let status = [(TodoStatusFilter::All, "All"), (TodoStatusFilter::Open, "Open"), (TodoStatusFilter::Done, "Done")];
-        let sort = [(TodoSort::Priority, "Priority"), (TodoSort::Created, "Created order"), (TodoSort::Alphabetical, "Alphabetical")];
         let kind = |name| Label::new(name).id(name).text_sm();
         let jump = self.todo_bindings(token, disabled);
         Some(panel
@@ -367,17 +369,11 @@ impl Editor {
                         }
                     });
                 }), cx))
-            .child(todo_property_menu(&jump, revision, fields, TodoControl::Status, "todo-properties-status", "Todo status",
-                status.iter().find(|(item, _)| *item == config.status).map_or("All", |(_, label)| *label).into(),
-                status.into_iter().map(|(value, label)| (label.into(), value == config.status, TodoProperty::Status(value))).collect(),
-                disabled, cx))
+            .child(self.todo_property_menu(&jump, fields, Choices::Status, &config, disabled, cx))
             .child(div().flex().items_center().gap(px(6.)).child(kind("Min priority"))
                 .child(jump.todo_control(TodoControl::Priority,
                     todo_number(fields, PRIORITY, "Minimum priority", f64::from(config.min_priority), disabled, cx), cx)))
-            .child(todo_property_menu(&jump, revision, fields, TodoControl::Sort, "todo-properties-sort", "Todo sort order",
-                sort.iter().find(|(item, _)| *item == config.sort).map_or("Priority", |(_, label)| *label).into(),
-                sort.into_iter().map(|(value, label)| (label.into(), value == config.sort, TodoProperty::Sort(value))).collect(),
-                disabled, cx))
+            .child(self.todo_property_menu(&jump, fields, Choices::Sort, &config, disabled, cx))
             .child(div().w_full().h(px(1.)).flex_shrink_0()
                 .bg(appearance::to_hsla(colors.control_border)))
             .child(Label::new("Open action").id("todo-open-action-heading"))
@@ -385,13 +381,8 @@ impl Editor {
                 .child(jump.todo_control(TodoControl::Query,
                     div().w(px(280.)).min_w_0().child(Input::new(&fields.inputs[QUERY])
                         .with_size(Size::Small).aria_label("Todo query override").readonly(disabled)), cx)))
-            .when(!suggestions.is_empty(), |panel| panel.child(todo_property_menu(
-                &jump, revision, fields, TodoControl::Suggestions, "todo-properties-query", "Todo query suggestions",
-                config.query.clone().unwrap_or_else(|| "Pick a todo query from your plugins".into()),
-                suggestions.into_iter().map(|suggestion| {
-                    let selected = config.query.as_ref() == Some(&suggestion);
-                    (suggestion.clone(), selected, TodoProperty::Query(suggestion))
-                }).collect(), disabled, cx)))
+            .when(!suggestions.is_empty(), |panel| panel.child(self.todo_property_menu(
+                &jump, fields, Choices::Suggestions(suggestions.into()), &config, disabled, cx)))
             .into_any_element())
     }
 }
@@ -485,121 +476,4 @@ fn todo_number(
             .text_align(gpui::TextAlign::Center).readonly(disabled),
         px(28.),
     )).child(capture).into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn todo_property_menu(
-    jump: &TodoBindings<'_>,
-    revision: u64,
-    fields: &Fields,
-    role: TodoControl,
-    id: &'static str,
-    accessible_name: &'static str,
-    label: String,
-    options: Vec<(String, bool, TodoProperty)>,
-    disabled: bool,
-    cx: &mut Context<Editor>,
-) -> AnyElement {
-    let receipt = PropertyMenuReceipt {
-        editor: cx.weak_entity(),
-        token: fields.token,
-        mount: fields.mount.clone(),
-        query: fields.inputs[QUERY].clone(),
-        revision,
-    };
-    let menu = Button::new(id).small().w(px(100.)).h(px(28.)).px(px(6.))
-        .when_some(jump.todo_focus(role), |button, focus| button.track_focus(focus).tab_stop(true))
-        .disabled(disabled).accessibility_label(accessible_name)
-        .child(
-            div().flex().w_full().min_w_0().items_center().justify_between().gap(px(3.))
-                .child(Label::new(label).id(format!("{id}-caption")).text_sm().min_w_0().truncate())
-                .child(div().flex_shrink_0().child(Icon::new(IconName::ChevronDown).size_3())),
-        )
-        .dropdown_menu(move |mut menu, _, _| {
-            for (label, checked, property) in &options {
-                let property = property.clone();
-                let receipt = receipt.clone();
-                menu = menu.item(PopupMenuItem::new(label.clone()).checked(*checked).on_click(move |_, window, cx| {
-                    let receipt = receipt.clone();
-                    let property = property.clone();
-                    let menu_focus = window.focused(cx);
-                    window.on_next_frame(move |window, app| {
-                        receipt.deliver(property, menu_focus, 2, window, app);
-                    });
-                }));
-            }
-            menu
-        });
-    jump.todo_control(role, menu, cx)
-}
-
-#[derive(Clone)]
-struct PropertyMenuReceipt {
-    editor: WeakEntity<Editor>,
-    token: SlotToken,
-    mount: utility_mount::MountReceipt,
-    query: Entity<InputState>,
-    revision: u64,
-}
-
-impl PropertyMenuReceipt {
-    fn deliver(
-        self,
-        property: TodoProperty,
-        menu_focus: Option<FocusHandle>,
-        retries: u8,
-        window: &mut Window,
-        app: &mut App,
-    ) {
-        let mut property = Some(property);
-        let waiting = self.editor.update(app, |view, cx| {
-            if view.revision != self.revision || view.selected != Some(self.token)
-                || view.busy || view.unverified || view.rehosting || !window.is_window_active()
-                || !view.mount_is_current(&self.mount)
-                || !view.todo_fields.as_ref().is_some_and(|fields| {
-                    fields.token == self.token && fields.mount.matches(&self.mount)
-                        && fields.inputs.get(QUERY) == Some(&self.query)
-                })
-                || !view.host_authority(cx).is_some_and(|host| host.owns(view, window))
-                || window.has_active_dialog(cx)
-            {
-                return false;
-            }
-            let contexts = window.context_stack();
-            if context_stack_has_primary(&contexts, "PopupMenu") {
-                return menu_focus.is_some() && window.focused(cx) == menu_focus;
-            }
-            if context_stack_has_primary(&contexts, "Dialog")
-                || context_stack_has_primary(&contexts, "AlertDialog")
-            {
-                return false;
-            }
-            if window.focused(cx).is_none()
-                && view.root.upgrade().is_some_and(|root| {
-                    let root = root.read(cx);
-                    !root.file_menu_open && !root.settings_menu_open && !root.help_menu_open
-                        && root.context_favorite_popup.is_none() && root.action_sheet.is_none()
-                })
-            {
-                view.focus_host(window, cx);
-            }
-            if let Some(property) = property.take() {
-                let query = match &property {
-                    TodoProperty::Query(query) => Some(query.clone()),
-                    _ => None,
-                };
-                if view.apply_todo_property(self.token, &self.mount, property, window, cx)
-                    && let Some(query) = query
-                {
-                    self.query.update(cx, |input, cx| input.set_value(query, window, cx));
-                }
-            }
-            false
-        }).unwrap_or(false);
-        if waiting && retries > 0 && let Some(property) = property {
-            window.on_next_frame(move |window, app| {
-                self.deliver(property, menu_focus, retries - 1, window, app);
-            });
-        }
-    }
 }

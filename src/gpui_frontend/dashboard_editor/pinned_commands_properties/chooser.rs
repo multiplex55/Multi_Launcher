@@ -255,6 +255,7 @@ impl Editor {
             || !popup.is_focused(window)
             || self.slot_chooser.is_some()
             || self.pinned_chooser.is_some()
+            || self.todo_chooser.is_some()
         {
             return;
         }

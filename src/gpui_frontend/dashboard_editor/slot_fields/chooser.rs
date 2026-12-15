@@ -197,6 +197,7 @@ impl Editor {
             || !self.focus.contains(&receipt.trigger, window)
             || self.slot_chooser.is_some()
             || self.pinned_chooser.is_some()
+            || self.todo_chooser.is_some()
         {
             return;
         }
