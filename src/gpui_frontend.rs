@@ -475,7 +475,38 @@ fn notes_provider_row_is_current(
             })
 }
 
+fn cached_unused_note_assets_current(
+    commands: &[Action],
+    action: &Action,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    enabled.is_none_or(|set| set.contains("notes"))
+        && multi_launcher::settings::provider_search_capability_enabled(capabilities, "notes")
+        && unused_note_assets::action("notes unused").as_ref() == Some(action)
+        && commands.contains(action)
+}
+
+fn note_owner_settings(
+    provider_settings: Option<&serde_json::Value>,
+    note_settings: &multi_launcher::settings::NoteSettings,
+) -> serde_json::Value {
+    multi_launcher::plugins::note::note_plugin_settings_with_backlinks(
+        provider_settings, note_settings.backlinks_enabled, note_settings.aliases_enabled, note_settings.templates_enabled,
+    )
+}
+
 impl LauncherSearchCatalog {
+    fn refresh_commands(
+        &mut self,
+        enabled: Option<&HashSet<String>>,
+        capabilities: Option<&HashMap<String, Vec<String>>>,
+    ) {
+        self.commands = self.providers.cached_commands_for_search(enabled, capabilities);
+        self.command_cached_entries = self.commands.iter().map(CachedSearchEntry::from_action).collect();
+        self.completion_index = multi_launcher::completion::build_index(&self.commands, &self.actions[..self.saved_count]);
+    }
+
     fn new(
         startup: LauncherSearchStartup,
         enabled_plugins: Option<&HashSet<String>>,
@@ -493,6 +524,7 @@ impl LauncherSearchCatalog {
         if let Some(settings) = startup.color_picker_settings.as_ref() {
             multi_launcher::plugin::Plugin::apply_settings(&mut providers.color_picker, settings);
         }
+        providers.configure_note_features(&startup.note_settings);
         providers.omni.configure(startup.omni_settings.as_ref());
         // Installed command labels and completion fallbacks follow plugin
         // enablement. Search capability gates provider rows at query time.
@@ -516,6 +548,7 @@ impl LauncherSearchCatalog {
             .map(CachedSearchEntry::from_action)
             .collect();
         let completion_index = multi_launcher::completion::build_index(&commands, &actions);
+        let note_provider_settings = Some(note_owner_settings(startup.note_provider_settings.as_ref(), &startup.note_settings));
         Self {
             providers,
             branding: startup.branding,
@@ -526,7 +559,7 @@ impl LauncherSearchCatalog {
             note_show_details: startup.note_show_details,
             note_more_limit: startup.note_more_limit,
             note_panel_default_size: startup.note_panel_default_size,
-            note_provider_settings: startup.note_provider_settings,
+            note_provider_settings,
             note_save_on_close: startup.note_save_on_close,
             note_always_overwrite: startup.note_always_overwrite,
             note_confirm_discard: startup.note_confirm_discard,
@@ -12026,9 +12059,7 @@ impl RootWindow {
         self.dismiss_revoked_cold_preparation(cx);
         self.revalidate_note_remove_provider();
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
-        self.search_catalog.commands = self.search_catalog.providers.cached_commands(effective.as_deref());
-        self.search_catalog.command_cached_entries = self.search_catalog.commands.iter().map(CachedSearchEntry::from_action).collect();
-        self.search_catalog.completion_index = multi_launcher::completion::build_index(&self.search_catalog.commands, &self.search_catalog.actions[..self.search_catalog.saved_count]);
+        self.search_catalog.refresh_commands(effective.as_deref(), self.enabled_capabilities.as_ref());
         let query = self.query.read(cx).value().to_string();
         self.search_completion.reset_for_query(&self.search_catalog, &query);
         self.refresh_launcher_results_with_viewport(query, false, cx);
@@ -14224,6 +14255,15 @@ impl RootWindow {
                 } else {
                     self.open_multi_manager(window, cx);
                 }
+            }
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::CachedCommand) && result.action.action == "note:unused_assets" {
+            if cached_unused_note_assets_current(
+                &self.search_catalog.commands, &result.action,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            ) && let Some(native) = self.native_window {
+                self.open_unused_note_assets(native, self.query.focus_handle(cx), None, false, window, cx);
             }
             return;
         }
@@ -21684,6 +21724,9 @@ pub(crate) fn run_foundation_window(
     let calendar_slot = Arc::new(Mutex::new(None));
     let mut launcher_search_catalog =
         LauncherSearchCatalog::new(search_startup, enabled_plugins.as_ref());
+    if !multi_launcher::settings::provider_search_capability_enabled(enabled_capabilities.as_ref(), "notes") {
+        launcher_search_catalog.refresh_commands(enabled_plugins.as_ref(), enabled_capabilities.as_ref());
+    }
     let sysinfo_for_quit = launcher_search_catalog.providers.sysinfo.shutdown_handle();
     launcher_search_catalog.providers.network.configure(startup_settings.net_unit, startup_settings.plugin_settings.get("network"));
     let network_for_quit = launcher_search_catalog.providers.network.shutdown_handle();
@@ -29837,8 +29880,16 @@ mod tests {
         );
         assert_eq!(
             multi_launcher::completion::suggestions(&catalog.completion_index, "h", 5),
+            vec!["hash", "help", "hi", "hotfolder"],
+            "the full catalog includes the other enabled commands with the same prefix"
+        );
+
+        let hash_only = HashSet::from(["hash_generator".to_owned()]);
+        let hash_catalog = completion_catalog(Vec::new(), true, Some(&hash_only));
+        assert_eq!(
+            multi_launcher::completion::suggestions(&hash_catalog.completion_index, "h", 5),
             vec!["hash"],
-            "the enabled Hash command label remains in the completion index"
+            "the enabled Hash command remains available on its own"
         );
 
         let disabled = HashSet::new();

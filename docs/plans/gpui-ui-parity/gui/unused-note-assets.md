@@ -13,3 +13,5 @@ Select `unused_note_assets_tab_reveals_the_current_offscreen_row`, `accepted_del
 The GPUI Browse route has a compile-checked modal inventory and checked deletion. See the [first route checkpoint](../VALIDATION_LOG.md#g12-quick-notes-unused-assets-first-gpui-route) for outstanding host and replay criteria.
 
 The GPUI Search aliases and Browse button now share the inventory and checked removal route. [Search checkpoint](../VALIDATION_LOG.md#unused-assets-shared-search-route)
+
+Paired Windows Search for `unused` opened the empty inventory through the cached `notes unused` result. GPUI reached the same utility through its existing checked owner. The attached opening position still differs. This fixture exercised no deletion. [Cached route replay](../VALIDATION_LOG.md#mux-g05-notes-completion-and-guidance)

@@ -299,12 +299,14 @@ pub(super) fn bare_notes_query(query: &str) -> bool {
 fn installed_note_root_query(row: &Action) -> bool {
     row.args.is_none() && matches!(row.action.as_str(),
         "query:note search " | "query:note list" | "query:note templates" |
-        "query:note new " | "query:note add " | "query:note open " |
-        "query:note today" | "query:note rm ")
+        "query:note template list" | "query:note new " | "query:note add " |
+        "query:note create " | "query:note alias " | "query:note aliases" |
+        "query:note open " | "query:note today" | "query:note rm ")
 }
 
 #[derive(Default)]
 pub(super) struct QuickNotesBare {
+    features: multi_launcher::plugins::note::NotePluginSettings,
     owner: Arc<std::sync::Mutex<Option<Arc<multi_launcher::plugins::note::NotePlugin>>>>,
     snapshots: Arc<NoteSnapshots>,
     projected: std::sync::Mutex<Option<(String, u64, std::collections::HashMap<String, Vec<(Action, Arc<multi_launcher::plugins::note::Note>)>>)>>,
@@ -327,7 +329,7 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
             // Keep the command list navigable while the watcher starts. Its wake
             // reprojects the query with the installed plugin's optional features.
             let mut rows = self.owner.lock().ok().and_then(|owner| owner.clone()).map_or_else(
-                || multi_launcher::plugins::note::note_root_actions(false, false),
+                || multi_launcher::plugins::note::note_root_actions(self.features.backlinks_enabled, self.features.templates_enabled),
                 |plugin| plugin.search(query),
             );
             rows.retain(|row| installed_note_root_query(row)
@@ -338,6 +340,19 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
             rows
         } else {
             let command = query.trim().split_whitespace().nth(1).unwrap_or("").to_ascii_lowercase();
+            // Stock treats an unfinished command as guidance. Bind the exact
+            // canonical rows to this raw query before allowing Query Set.
+            if query.split_whitespace().count() == 2 && !matches!(command.as_str(),
+                "new" | "list" | "open" | "search" | "rm" | "templates" | "template" | "today")
+            {
+                let rows: Vec<Action> = multi_launcher::plugins::note::note_suggestions_for_query_prefix(
+                    &command, self.features.backlinks_enabled, self.features.aliases_enabled, self.features.templates_enabled,
+                ).into_iter().filter(installed_note_root_query).collect();
+                if let Ok(mut slot) = self.note_queries_projected.lock() {
+                    *slot = Some((query.to_owned(), rows.clone()));
+                }
+                return rows;
+            }
             let bare_new = command == "new" && query.split_whitespace().count() == 2;
             if bare_new || matches!(command.as_str(), "templates" | "template") {
                 let rows = self.owner.lock().ok().and_then(|owner| owner.clone())
@@ -419,10 +434,12 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
         }
     }
     fn commands(&self) -> Vec<Action> {
-        vec![
-            multi_launcher::plugins::note::quick_notes_command(),
-            multi_launcher::plugins::note::note_remove_command_action(),
-        ]
+        multi_launcher::plugins::note::note_command_suggestions(
+            self.features.backlinks_enabled, self.features.aliases_enabled, self.features.templates_enabled,
+        ).into_iter().filter(|row| installed_note_root_query(row)
+            || *row == multi_launcher::plugins::note::quick_notes_command()
+            || super::unused_note_assets::action("notes unused").as_ref() == Some(row)
+        ).collect()
     }
 }
 
@@ -819,6 +836,11 @@ impl Drop for InstalledLauncherProviders {
 }
 
 impl InstalledLauncherProviders {
+    pub(super) fn configure_note_features(&mut self, settings: &multi_launcher::settings::NoteSettings) {
+        self.quick_notes.features.backlinks_enabled = settings.backlinks_enabled;
+        self.quick_notes.features.aliases_enabled = settings.aliases_enabled;
+        self.quick_notes.features.templates_enabled = settings.templates_enabled;
+    }
     pub(super) fn apply_calculator_save_on_enter(&mut self, enabled: bool) {
         self.calculator.apply_save_on_enter(enabled);
     }
@@ -903,13 +925,12 @@ impl InstalledLauncherProviders {
         self.quick_notes.note_remove_source(effective, action)
     }
     pub(super) fn note_query_row(&self, effective: &str, action: &Action, templates_enabled: bool) -> bool {
-        if bare_notes_query(effective) {
-            if !installed_note_root_query(action)
-                || (action.action == "query:note templates" && !templates_enabled)
-            {
+        if installed_note_root_query(action) {
+            if ((action.action == "query:note templates" || action.action == "query:note template list") && !templates_enabled)
+                || (matches!(action.action.as_str(), "query:note alias " | "query:note aliases") && !self.quick_notes.features.aliases_enabled) {
                 return false;
             }
-        } else if action.action != "query:note new " {
+        } else if bare_notes_query(effective) || action.action != "query:note new " {
             return false;
         } else if action.args.is_some() {
             let Some(name) = template_list_name(action) else { return false; };
@@ -1215,10 +1236,19 @@ impl InstalledLauncherProviders {
     }
 
     pub(super) fn cached_commands(&self, enabled_plugins: Option<&HashSet<String>>) -> Vec<Action> {
+        self.cached_commands_for_search(enabled_plugins, None)
+    }
+
+    pub(super) fn cached_commands_for_search(
+        &self,
+        enabled_plugins: Option<&HashSet<String>>,
+        capabilities: Option<&std::collections::HashMap<String, Vec<String>>>,
+    ) -> Vec<Action> {
         let mut commands: Vec<_> = self.plugins()
             .into_iter()
             .filter(|provider| {
                 enabled_plugins.is_none_or(|enabled| enabled.contains(provider.name()))
+                    && (provider.name() != "notes" || multi_launcher::settings::provider_search_capability_enabled(capabilities, "notes"))
             })
             .flat_map(admitted_commands)
             .collect();
@@ -1327,6 +1357,11 @@ pub(super) fn search_routed_excluding<'a>(
 }
 
 fn admitted_commands(provider: &dyn multi_launcher::plugin::Plugin) -> Vec<Action> {
+    // Notes owns its typed query destinations and the dedicated unused-assets
+    // opener. Its catalog already filters to routes installed by GPUI.
+    if provider.name() == "notes" {
+        return provider.commands();
+    }
     supported_launcher_search_actions(provider.commands())
         .into_iter()
         .filter(|action| match provider.name() {
@@ -1363,7 +1398,7 @@ mod tests {
         let notes = &providers.quick_notes as &dyn Plugin;
         let mut results = LauncherSearchResults::default();
         let expected = [
-            "note:dialog", "query:note search ", "query:note list", "query:note new ",
+            "note:dialog", "query:note search ", "query:note list", "query:note templates", "query:note new ",
             "query:note add ", "query:note open ", "query:note today", "query:note rm ",
             "note:unused_assets",
         ];
@@ -1401,6 +1436,75 @@ mod tests {
         let search = notes.search("note").remove(1);
         notes.search("note unused");
         assert!(!providers.note_query_row("note", &search, true));
+    }
+
+    #[test]
+    fn notes_completion_and_guidance_use_current_canonical_routes() {
+        use multi_launcher::commands::{Command, QueryPolicy, parse_action};
+        use multi_launcher::plugin::Plugin;
+        let mut providers = super::InstalledLauncherProviders::test_without_persisted_providers();
+        let enabled = HashSet::from(["notes".to_owned()]);
+        let commands = providers.cached_commands(Some(&enabled));
+        let canonical = multi_launcher::plugins::note::note_command_suggestions(true, true, true);
+        assert!(commands.iter().all(|row| canonical.contains(row)));
+        for label in ["note", "note add", "note alias", "note aliases", "note create", "note new",
+            "note list", "note open", "note search", "note today", "note rm", "note templates",
+            "note template list", "notes unused"] {
+            assert!(commands.iter().any(|row| row.label == label), "{label}");
+        }
+        assert!(!commands.iter().any(|row| matches!(row.label.as_str(), "note backlinks" | "note link" | "note graph")));
+        assert!(providers.cached_commands(Some(&HashSet::new())).is_empty());
+        let denied = HashMap::from([("notes".to_owned(), Vec::new())]);
+        assert!(providers.cached_commands_for_search(Some(&enabled), Some(&denied)).is_empty());
+        assert!(super::search_routed([&providers.quick_notes as &dyn Plugin], "note add", Some(&enabled), Some(&denied)).is_empty());
+        let index = multi_launcher::completion::build_index(&commands, &[]);
+        assert_eq!(multi_launcher::completion::suggestions(&index, "note a", 5),
+            ["note add", "note alias", "note aliases"]);
+        assert_eq!(multi_launcher::completion::suggestions(&index, "notes", 5), ["notes unused"]);
+        for query in ["note add", "notes create", "note alias", "note aliases", "note a"] {
+            let rows = providers.quick_notes.search(query);
+            assert!(!rows.is_empty(), "{query}");
+            for row in &rows {
+                assert!(providers.note_query_row(query, row, true));
+                assert!(!providers.note_query_row("note other", row, true));
+                let mut forged = row.clone();
+                forged.label.push('!');
+                assert!(!providers.note_query_row(query, &forged, true));
+                let Ok(Command::Query(command)) = parse_action(row) else { panic!("expected query guidance"); };
+                let outcome = multi_launcher::commands::handlers::handle_query(&command, multi_launcher::commands::ActivationSource::Click);
+                assert!(matches!(outcome.query, QueryPolicy::Set(_)));
+                assert!(outcome.activate_first_result.is_none());
+                assert!(outcome.toasts.is_empty());
+            }
+        }
+        let stale = providers.quick_notes.search("note add").remove(0);
+        providers.quick_notes.search("note create");
+        assert!(!providers.note_query_row("note add", &stale, true));
+        let settings = multi_launcher::settings::NoteSettings {
+            backlinks_enabled: false, aliases_enabled: false, templates_enabled: false, ..Default::default()
+        };
+        let owner_settings = super::super::note_owner_settings(Some(&serde_json::json!({
+            "external_open": "Notepad", "backlinks_enabled": true, "aliases_enabled": true, "templates_enabled": true
+        })), &settings);
+        let owner_settings: multi_launcher::plugins::note::NotePluginSettings = serde_json::from_value(owner_settings).unwrap();
+        assert_eq!(owner_settings.external_open, multi_launcher::plugins::note::NoteExternalOpen::Notepad);
+        assert!(!owner_settings.backlinks_enabled && !owner_settings.aliases_enabled && !owner_settings.templates_enabled);
+        let unused = commands.iter().find(|row| row.label == "notes unused").unwrap();
+        assert!(super::super::cached_unused_note_assets_current(&commands, unused, Some(&enabled), None));
+        assert!(!super::super::cached_unused_note_assets_current(&commands, unused, Some(&HashSet::new()), None));
+        assert!(!super::super::cached_unused_note_assets_current(&commands, unused, Some(&enabled), Some(&denied)));
+        assert!(!super::super::cached_unused_note_assets_current(&[], unused, Some(&enabled), None));
+        let mut forged = unused.clone();
+        forged.args = Some("forged".into());
+        assert!(!super::super::cached_unused_note_assets_current(&commands, &forged, Some(&enabled), None));
+        providers.configure_note_features(&settings);
+        let commands = providers.cached_commands(Some(&enabled));
+        assert!(!commands.iter().any(|row| matches!(row.label.as_str(), "note alias" | "note aliases" | "note templates" | "note template list")));
+        assert!(!providers.quick_notes.search("note").iter().any(|row| row.action == "query:note templates"));
+        assert!(providers.quick_notes.search("note alias").is_empty());
+        assert!(providers.quick_notes.search("note aliases").is_empty());
+        assert!(super::super::unused_note_assets::current_provider("notes unused",
+            &providers.quick_notes.search("notes unused")[0], Some(&enabled), None));
     }
 
     #[test]

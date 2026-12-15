@@ -3648,7 +3648,8 @@ pub fn note_remove_command_action() -> Action {
     note_command_action("note rm", "query:note rm ")
 }
 
-fn note_command_suggestions(
+/// Canonical Notes command completions, including the optional feature gates.
+pub fn note_command_suggestions(
     backlinks_enabled: bool,
     aliases_enabled: bool,
     templates_enabled: bool,
@@ -3744,7 +3745,7 @@ pub fn note_root_actions(backlinks_enabled: bool, templates_enabled: bool) -> Ve
     commands
 }
 
-fn note_suggestions_for_query_prefix(
+pub fn note_suggestions_for_query_prefix(
     rest: &str,
     backlinks_enabled: bool,
     aliases_enabled: bool,
