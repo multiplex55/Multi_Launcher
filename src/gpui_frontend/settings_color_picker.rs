@@ -1,6 +1,7 @@
 //! Retained Screen Color Picker defaults inside the common Settings host.
 use super::*;
-mod popup;
+pub(super) mod popup;
+use popup::ColorPopupHost as _;
 use multi_launcher::plugin::Plugin as _;
 use multi_launcher::plugins::color_picker::ColorPickerPlugin;
 use multi_launcher::settings::{

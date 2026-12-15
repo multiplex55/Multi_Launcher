@@ -1,0 +1,133 @@
+//! Gesture-specific authority and stock Color32 round trip for the shared popup.
+use super::*;
+use eframe::egui::{
+    Color32,
+    ecolor::{Hsva, HsvaGamma},
+};
+
+// Stock reconstructs a Color32 from stored, premultiplied channels as if
+// they were straight on each frame. Hue and saturation survive only when
+// that reconstructed key matches a previous popup output. egui's FixedCache
+// is private, so keep a small, editor-local history of recent selections.
+#[derive(Default)]
+pub(super) struct TrailColors(VecDeque<(Color32, Hsva)>);
+
+impl TrailColors {
+    pub(super) fn project(&self, [r, g, b, a]: [u8; 4]) -> Hsva {
+        let key = Color32::from_rgba_unmultiplied(r, g, b, a);
+        self.0
+            .iter()
+            .find(|(color, _)| *color == key)
+            .map_or_else(|| Hsva::from(key), |(_, hsv)| *hsv)
+    }
+
+    pub(super) fn picked(&mut self, hsv: HsvaGamma, alpha: u8) -> [u8; 4] {
+        let mut hsva = Hsva::from(hsv);
+        hsva.a = f32::from(alpha) / 255.;
+        let key = Color32::from(hsva);
+        self.0.retain(|(color, _)| *color != key);
+        self.0.push_front((key, hsva));
+        self.0.truncate(32);
+        key.to_array()
+    }
+}
+
+pub(super) fn queue_edit(queue: &mut VecDeque<Edit>, edit: Edit) {
+    // Pointer samples can outpace checked live application. Preserve ordering
+    // across other edits, but only the latest consecutive color is needed.
+    if let (Some(Edit::TrailColor(previous)), Edit::TrailColor(next)) = (queue.back_mut(), &edit) {
+        *previous = *next;
+    } else {
+        queue.push_back(edit);
+    }
+}
+
+impl GestureSettingsEditor {
+    pub(super) fn sync_trail_picker(&mut self, color: [u8; 4]) {
+        self.trail_picker.hsv = self.trail_colors.project(color).into();
+    }
+
+    pub(super) fn remount_trail_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut picker = TrailPicker::new(window, cx);
+        picker.hsv = self.trail_picker.hsv;
+        self.trail_picker = picker;
+    }
+}
+
+impl ColorPopupHost for GestureSettingsEditor {
+    const SWATCH_ID: &'static str = "gesture-trail-color";
+    const SWATCH_LABEL: &'static str = "Trail overlay color";
+
+    fn color_picker(&self) -> &TrailPicker {
+        &self.trail_picker
+    }
+
+    fn color_picker_mut(&mut self) -> &mut TrailPicker {
+        &mut self.trail_picker
+    }
+
+    fn picker_color(&self, cx: &App) -> Option<[u8; 4]> {
+        self.fields
+            .trail_color(cx)
+            .or_else(|| {
+                self.session
+                    .as_ref()
+                    .map(|session| session.shown().trail_color)
+            })
+            .map(|color| self.trail_colors.project(color).to_srgba_unmultiplied())
+    }
+
+    fn picker_enabled(&self, cx: &App) -> bool {
+        self.open
+            && !self.rehosting
+            && (self.popout || !self.collapsed)
+            && self.picker.is_none()
+            && !self.sync_fields
+            && self.session.is_some()
+            && (!self.busy() || self.applying_live)
+            && self.fields.trail_color(cx).is_some()
+    }
+
+    fn color_popup_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.picker_enabled(cx)
+            || !self.current_window(window)
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+        {
+            return false;
+        }
+        let (Some(root), Some(native)) = (self.root.upgrade(), self.native) else {
+            return false;
+        };
+        let root = root.read(cx);
+        root.gesture_settings
+            .as_ref()
+            .is_some_and(|editor| editor.entity_id() == cx.entity_id())
+            && !root.restart_admission.is_fenced()
+            && current_foreground_identity() == Some(native.identity)
+            && self.tracked_host(root, self.host.window_id(), native, self.popout)
+            && if self.popout {
+                checked_hash_popup_visible(native)
+            } else {
+                let revision = root
+                    .root_visibility
+                    .request_revision
+                    .load(Ordering::Acquire);
+                json_utility::native_host_current(
+                    &root.root_visibility,
+                    revision,
+                    Some(native),
+                    false,
+                )
+            }
+    }
+
+    fn apply_pick(&mut self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.trail_colors.picked(self.trail_picker.hsv, color[3]);
+        self.sync_trail_picker(next);
+        if self.fields.trail_color(cx) != Some(next) {
+            self.fields.set_trail_color(next, window, cx);
+            self.edit(Edit::TrailColor(next), window, cx);
+        }
+    }
+}

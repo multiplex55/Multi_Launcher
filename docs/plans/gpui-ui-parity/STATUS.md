@@ -3,17 +3,20 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- Product checkpoint e576265e04f2d62da89c9ddf5d8067f4e70a32d3 is on feat/gpui-ui-parity-gitlab, tracking origin/feat/gpui-ui-parity. GitLab verified the checkpoint on feat/gpui-ui-parity-gitlab. GitHub has no configured push destination or alias. Preserve the remote configuration.
+- Product checkpoint 59d3a3a5df126dae4a00294785163efec619b5f6 is on feat/gpui-ui-parity-gitlab, tracking origin/feat/gpui-ui-parity. GitLab verified the checkpoint on feat/gpui-ui-parity-gitlab. GitHub has no configured push destination or alias. Preserve the remote configuration.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
 
 The standalone execution-efficiency checkpoint updates [EXECUTION.md](EXECUTION.md). Follow it and [user priorities](USER_PRIORITIES.md) while preserving the full product scope and acceptance requirements. The [policy observation](EXECUTION_STRATEGY.md#record-progress-and-coordinate-ownership) records the available aggregate telemetry and its limits.
 
-P0.17 Timer and Alarm sound preview has focused implementation and paired Windows evidence. Nextest passed 1/1. Both frontends showed the None error and cleared it on sound selection. GPUI Cancel and Alarm error were verified. Stock valid playback exited unexpectedly. See the [P0.17 receipt](VALIDATION_LOG.md#p017-timer-and-alarm-sound-preview). Valid playback, remembered hosts and full visual and accessibility acceptance remain open.
+P0.17 Timer and Alarm sound preview has focused implementation and paired Windows evidence. Nextest passed 1/1. Both frontends showed the None error and cleared it on sound selection. GPUI Cancel and Alarm error were verified. Valid Alarm.wav Play exited both sandboxed frontends with 0xC0000008. Both remained responsive in the controlled replay outside the command sandbox. No audio signal was captured. See the [P0.17 receipt](VALIDATION_LOG.md#p017-timer-and-alarm-sound-preview). The exact cause, audible playback, remembered hosts and full visual and accessibility acceptance remain open.
 
-The [P0.14 receipt](VALIDATION_LOG.md#p014-launcher-branding-and-text-case-membership) covers independent Launcher branding and Text Case membership. P0.14 was committed as e576265e04f2d62da89c9ddf5d8067f4e70a32d3 and verified on GitLab. GitHub has no configured push destination or alias. The next eligible package is P0.18 Mouse Gesture Trail color interactive swatch ownership and extraction. Preserve the remaining G00–G26 acceptance gates.
+P0.17 was committed as 59d3a3a5df126dae4a00294785163efec619b5f6 and verified on GitLab. The [P0.14 receipt](VALIDATION_LOG.md#p014-launcher-branding-and-text-case-membership) covers independent Launcher branding and Text Case membership.
 
+P0.18 Mouse Gesture Settings now has an interactive Trail color swatch. [Focused Nextest and paired Windows replay](VALIDATION_LOG.md#p018-mouse-gesture-trail-color-swatch) verified 9/9 tests and matching translucent output after correcting hue retention. Both frontends saved `[124, 13, 13, 126]`. The [paired captures](evidence/visual/mouse-gesture-settings/README.md#p018-trail-color-popup) show differences in popup placement and indicator sizes.
+
+Next, continue P0.18 with editable channels, gamma/linear format selection and copy using an isolated clipboard. Confirm stock Additive behavior separately. P0.19 ordinary Jump is already Stage 3. Physical gesture release, hidden-launcher execution and the remaining G00–G26 acceptance gates stay open.
 
 Continue eligible work in user-priority order. Physical Explorer drop ingress, physical keypad and Num Lock, hardware F2, mixed-DPI behavior and other foreground scenarios require suitable Windows hardware or interaction. Clipboard Modify native replay needs an isolated clipboard. Safe root pinning needs a window-ordering design that preserves independent native tools. Keep affected acceptance criteria open while advancing independent work.
 

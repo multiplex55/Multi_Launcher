@@ -3910,4 +3910,31 @@ cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'tes
 
 The stable launcher built in 52.90s at SHA-256 `6A0BEC36B6CEE4F3B031A75028C5EA3B89BADCD56E0A7C5FA5516B1008A7D4A7`. Paired Windows used the same stable executable and Computer Use identity as P0.14, dark 1516 × 937 client geometry and disposable profiles under `target/mux-p017-sound-20261215-074649`. The identical settings baseline had SHA-256 `A743C40742B01AC55BFC58D0DA9F2034A7B66079AC2D53F773ABA33491FF55D0`. Both Paste Sequence shortcuts were null and notes directories were separate.
 
-In both modes Create Timer → Play with None displayed `'None' is not a valid sound.` Selecting Alarm.wav cleared the error. GPUI Cancel dismissed the draft, and Set Alarm reproduced the None error and cancelled. The owned GPUI process exited 0. Stock Play with Alarm.wav exited with code -1073741816 (0xC0000008); a refreshed window inventory found no window. Neither profile contained a timer or alarm store. Valid playback remains open for investigation. GPUI valid playback was unchanged and was not invoked in this replay. Full visual and accessibility acceptance and remembered hosts remain open.
+In both modes Create Timer → Play with None displayed `'None' is not a valid sound.` Selecting Alarm.wav cleared the error. GPUI Cancel dismissed the draft, and Set Alarm reproduced the None error and cancelled. The owned GPUI process exited 0. Stock Play with Alarm.wav exited with code -1073741816 (0xC0000008); a refreshed window inventory found no window. Neither profile contained a timer or alarm store. Valid playback remains open for investigation. Full visual and accessibility acceptance and remembered hosts remain open.
+
+Follow-up on the same artifact relaunched the disposable GPUI profile, selected Alarm.wav in New Timer and pressed Play. The window disappeared and owned PID 18172 exited with -1073741816 (0xC0000008). No timer or alarm store appeared. Both frontends reach the shared sound::play_sound service and its Rodio output worker. The Windows Application event-log query returned UnauthorizedAccessException, leaving fault attribution and the environment cause unresolved. Valid playback remains open.
+
+A subsequent authorized Windows Application Error (1000) query for owned PIDs 4280 at 07:48:54 and 18172 at 07:55:18 identified ntdll.dll 10.0.26100.10248, offset 0x16a50a and exception 0xC0000008 in both cases. The initial query was denied in the command sandbox.
+
+A controlled replay outside the command sandbox used the same artifact SHA and disposable fixtures. GPUI PID 25356 and egui PID 32424 both selected Alarm.wav and pressed Play. Both stayed responsive, cancelled the draft and closed through File > Close Application with exit code 0. No audio signal was captured. In this comparison the crash occurred only in sandboxed runs. The exact root cause remains unassigned and the shared audio service is unchanged.
+
+## P018 Mouse Gesture Trail color swatch
+
+The initial test compile reached the recursion limit while expanding `#[test]`. Moving the cases into the existing field tests with explicit imports kept the crate limit unchanged. The first focused run passed 8/8. Native comparison then exposed a hue mismatch after the seed quantized to black. GPUI saved `[124, 41, 13, 126]` because it retained the seed hue across distinct colors. The reviewed correction uses a bounded editor-local history keyed by the exact Color32 output. It preserves hue on an exact gray match and leaves Screen Color Picker channel handling unchanged.
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(gpui_frontend::gesture_settings::) | test(gpui_frontend::settings_color_picker::)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Final Nextest run `aa9556b1-0f61-4193-91c5-1fe0926495aa` passed 9/9 with 1562 skipped, including the exact translucent sequence and gray hue regression. Compilation took 34.76s and tests took 0.798s. The stable build took 1m 07s. Both Windows processes used `D:\Dev\rust\multi_launcher\target\fast-dev\multi_launcher.exe` at SHA-256 `3618C51256D28E44070D927CE8B645AFECDE06FC95026D3E6194EDDFC0AEBE57`.
+
+The final disposable pair under `target/mux-p018-trail-final-20261215-080644` started from identical settings SHA-256 `8FB6A6C87B449536416150092F802832D4F7847B918D98A26440DEEBDC18053C`, with separate notes directories, gesture activation disabled and both Paste Sequences shortcuts null. Both dark clients measured 1516 × 937 on the same display. Display scale was not independently recorded.
+
+Search `mg settings` opened the form. For stored `[252, 72, 24, 128]`, both swatches opened at U8 `[251, 72, 24, 128]` and GPUI retained exact hex `#FC481880`. On 275 px controls, alpha clicks at x=1 and x=136 produced A1 then A126. The same saturation/value point (272, 5) yielded U8 `[123, 12, 12, 126]` and durable `[124, 13, 13, 126]` in both frontends. GPUI displayed exact hex `#7C0D0D7E`.
+
+Stock verified Escape, Save/Reload, Pop Out, reopening the popup, Escape and Dock. GPUI verified outside dismissal, retention of the unsaved selection through Pop Out, reopening, Escape, Dock and Save/Reload. Reload also discarded a separate unsaved GPUI hue sample `#01020F7E` and restored the saved color. Both owned processes exited 0. Re-review approved the correction.
+
+Both saves retained `mouse_gestures` and `emoji` in `enabled_plugins` with gesture activation still disabled. The GPUI gesture object retained only `enabled` and `trail_color`. Stock also serialized default gesture fields.
+
+The [six paired captures](evidence/visual/mouse-gesture-settings/README.md#p018-trail-color-popup) show remaining vertical placement and indicator-size differences. Editable channels, gamma/linear selection, clipboard copy with isolation, Additive behavior, physical gesture release, hidden-launcher execution and full acceptance remain open.

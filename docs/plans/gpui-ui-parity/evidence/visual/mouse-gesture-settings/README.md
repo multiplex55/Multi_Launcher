@@ -38,3 +38,15 @@ GPUI verified collapsing, dragging the collapsed title, expanding it with Space,
 - Collapsed [egui](egui/dec10-gesture-aligned-egui-collapsed.jpg) [GPUI](gpui/dec10-gesture-aligned-gpui-collapsed.jpg) [GPUI moved](gpui/dec10-gesture-aligned-gpui-collapsed-moved.jpg)
 - GPUI [resized and scrolled](gpui/dec10-gesture-aligned-gpui-resized-scrolled.jpg), [native](gpui/dec10-gesture-aligned-gpui-native.jpg) and [Dock](gpui/dec10-gesture-aligned-gpui-docked.jpg)
 - Empty input recovery [egui](egui/dec10-gesture-candidate-egui-invalid.jpg) [GPUI](gpui/dec10-gesture-candidate-gpui-invalid.jpg)
+
+## P018 Trail color popup
+
+The December 15 Windows pair used the stable launcher at SHA-256 `3618C51256D28E44070D927CE8B645AFECDE06FC95026D3E6194EDDFC0AEBE57` and matching disposable settings. Both dark clients measured 1516 × 937 on the same display. Display scale was not recorded independently. The [validation receipt](../../../VALIDATION_LOG.md#p018-mouse-gesture-trail-color-swatch) records fixture isolation, gestures, Save/Reload and process cleanup.
+
+| State | Stock egui | GPUI |
+| --- | --- | --- |
+| Initial U8 display `[251, 72, 24, 128]` for stored `[252, 72, 24, 128]` | [Popup](egui/p018-trail-popup.jpg) | [Popup](gpui/p018-trail-popup.jpg) |
+| Translucent selection displaying `[123, 12, 12, 126]` | [Selection](egui/p018-trail-translucent.jpg) | [Selection](gpui/p018-trail-translucent.jpg) |
+| Reopened in the native settings host | [Pop Out](egui/p018-trail-native.jpg) | [Pop Out](gpui/p018-trail-native.jpg) |
+
+Both frontends persisted `[124, 13, 13, 126]`. GPUI shows the stored bytes as `#7C0D0D7E` beside the swatch. Popup vertical placement and indicator sizes differ. Editable channels, gamma/linear selection, clipboard copy and Additive remain open.

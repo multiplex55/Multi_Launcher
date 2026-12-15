@@ -5,29 +5,33 @@ use eframe::egui::ecolor::{Hsva, HsvaGamma};
 use gpui::{AnchoredPositionMode, fill, linear_color_stop, linear_gradient, quad};
 use gpui_kit::component::ActiveTheme as _;
 
-pub(super) struct Picker {
-    pub(super) focus: FocusHandle,
-    pub(super) hsv: HsvaGamma,
+pub(in crate::gpui_frontend) struct Picker {
+    pub(in crate::gpui_frontend) focus: FocusHandle,
+    pub(in crate::gpui_frontend) hsv: HsvaGamma,
     host: WindowId,
     _blur: Subscription,
     _activation: Subscription,
     open: bool,
+    generation: u64,
     drag: Option<(Control, Bounds<Pixels>)>,
 }
 
 impl Picker {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<ColorPickerSettings>) -> Self {
+    pub(in crate::gpui_frontend) fn new<T: ColorPopupHost>(
+        window: &mut Window,
+        cx: &mut Context<T>,
+    ) -> Self {
         let focus = cx.focus_handle();
         let owner = focus.clone();
         let blur = cx.on_blur(&focus, window, move |view, _, cx| {
-            if view.picker.focus == owner {
-                view.picker.close(cx);
+            if view.color_picker().focus == owner {
+                view.color_picker_mut().close(cx);
             }
         });
         let owner = focus.clone();
         let activation = cx.observe_window_activation(window, move |view, window, cx| {
-            if !window.is_window_active() && view.picker.focus == owner {
-                view.picker.close(cx);
+            if !window.is_window_active() && view.color_picker().focus == owner {
+                view.color_picker_mut().close(cx);
             }
         });
         Self {
@@ -37,19 +41,27 @@ impl Picker {
             _blur: blur,
             _activation: activation,
             open: false,
+            generation: 0,
             drag: None,
         }
     }
 
-    fn close(&mut self, cx: &mut Context<ColorPickerSettings>) {
+    pub(in crate::gpui_frontend) fn close<T: 'static>(&mut self, cx: &mut Context<T>) {
         if self.open {
             self.open = false;
+            self.generation = self.generation.wrapping_add(1);
             self.drag = None;
             cx.notify();
         }
     }
 
-    pub(super) fn sync(&mut self, color: [u8; 4]) {
+    pub(in crate::gpui_frontend) fn focused_popup(&self, window: &Window) -> bool {
+        self.open
+            && self.host == window.window_handle().window_id()
+            && self.focus.is_focused(window)
+    }
+
+    pub(in crate::gpui_frontend) fn sync(&mut self, color: [u8; 4]) {
         self.hsv = from_channels(self.hsv, color);
     }
 }
@@ -67,7 +79,7 @@ fn from_channels(previous: HsvaGamma, [r, g, b, _]: [u8; 4]) -> HsvaGamma {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Control {
+pub(in crate::gpui_frontend) enum Control {
     Plane,
     Hue,
     Alpha,
@@ -109,8 +121,29 @@ impl ColorPickerSettings {
         self.picker.close(cx);
         true
     }
+}
 
-    fn picker_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+impl ColorPopupHost for ColorPickerSettings {
+    const SWATCH_ID: &'static str = "color-picker-settings-swatch";
+    const SWATCH_LABEL: &'static str = "Color Picker default sRGBA";
+
+    fn color_picker(&self) -> &Picker {
+        &self.picker
+    }
+    fn color_picker_mut(&mut self) -> &mut Picker {
+        &mut self.picker
+    }
+    fn picker_color(&self, _: &App) -> Option<[u8; 4]> {
+        self.draft
+    }
+    fn picker_enabled(&self, _: &App) -> bool {
+        self.input_enabled()
+    }
+    fn apply_pick(&mut self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>) {
+        self.picker_changed(color, window, cx);
+    }
+
+    fn color_popup_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.input_enabled()
             && self.picker.host == window.window_handle().window_id()
             && window.is_window_active()
@@ -126,6 +159,22 @@ impl ColorPickerSettings {
                         .is_some_and(|view| view.entity_id() == cx.entity_id())
             })
     }
+}
+
+// The host owns the draft, persistence and interaction authority. A popup
+// and its drag capture belong to one mounted focus handle and opening.
+pub(in crate::gpui_frontend) trait ColorPopupHost:
+    Sized + 'static
+{
+    const SWATCH_ID: &'static str;
+    const SWATCH_LABEL: &'static str;
+
+    fn color_picker(&self) -> &Picker;
+    fn color_picker_mut(&mut self) -> &mut Picker;
+    fn picker_color(&self, cx: &App) -> Option<[u8; 4]>;
+    fn picker_enabled(&self, cx: &App) -> bool;
+    fn color_popup_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool;
+    fn apply_pick(&mut self, color: [u8; 4], window: &mut Window, cx: &mut Context<Self>);
 
     fn pick(
         &mut self,
@@ -135,30 +184,36 @@ impl ColorPickerSettings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.picker.open
-            || !self.picker.focus.is_focused(window)
-            || !self.picker_current(window, cx)
+        if !self.color_picker().open
+            || !self.color_picker().focus.is_focused(window)
+            || !self.color_popup_current(window, cx)
         {
             return;
         }
-        let Some(color) = self.draft else { return };
-        let color = edit(
-            &mut self.picker.hsv,
+        let Some(color) = self.picker_color(cx) else {
+            return;
+        };
+        let previous_hsv = self.color_picker().hsv;
+        let next = edit(
+            &mut self.color_picker_mut().hsv,
             color,
             control,
             (at.x - bounds.left()) / bounds.size.width,
             (at.y - bounds.top()) / bounds.size.height,
         );
-        self.picker_changed(color, window, cx);
+        if next != color || previous_hsv != self.color_picker().hsv {
+            self.apply_pick(next, window, cx);
+        }
         // Hue on gray and saturation on black also move the indicator.
         cx.notify();
     }
 
-    pub(super) fn swatch(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let color = self.draft.unwrap_or(DEFAULT_COLOR);
-        let enabled = self.input_enabled();
-        let open = enabled && self.picker.open;
-        let focus = self.picker.focus.clone();
+    fn swatch(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let color = self.picker_color(cx).unwrap_or(DEFAULT_COLOR);
+        let enabled = self.picker_enabled(cx);
+        let open = enabled && self.color_picker().open;
+        let focus = self.color_picker().focus.clone();
+        let generation = self.color_picker().generation;
         let border = if focus.is_focused(window) {
             cx.theme().primary
         } else {
@@ -167,10 +222,10 @@ impl ColorPickerSettings {
         let trigger = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
         let measured = trigger.clone();
         let mut swatch = div()
-            .id("color-picker-settings-swatch")
+            .id(Self::SWATCH_ID)
             .relative()
             .role(Role::Button)
-            .aria_label("Color Picker default sRGBA")
+            .aria_label(Self::SWATCH_LABEL)
             .w(px(42.))
             .h(px(28.))
             .border_1()
@@ -190,12 +245,17 @@ impl ColorPickerSettings {
                 .cursor_pointer()
                 // GPUI routes pointer, Enter/Space and AccessKit Click here.
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.picker.focus != focus || !view.picker_current(window, cx) {
+                    if view.color_picker().focus != focus
+                        || view.color_picker().generation != generation
+                        || !view.color_popup_current(window, cx)
+                    {
                         return;
                     }
-                    view.picker.focus.focus(window, cx);
-                    view.picker.open = !view.picker.open;
-                    view.picker.drag = None;
+                    let picker = view.color_picker_mut();
+                    picker.focus.focus(window, cx);
+                    picker.open = !picker.open;
+                    picker.generation = picker.generation.wrapping_add(1);
+                    picker.drag = None;
                     cx.notify();
                     window.prevent_default();
                     cx.stop_propagation();
@@ -206,7 +266,7 @@ impl ColorPickerSettings {
                 .min(window.viewport_size().height - px(183.))
                 .clamp(px(95.), px(275.));
             let [r, g, b, a] = color;
-            let owner = self.picker.focus.clone();
+            let owner = self.color_picker().focus.clone();
             let preview_owner = owner.clone();
             let view = cx.weak_entity();
             let panel = div()
@@ -222,8 +282,11 @@ impl ColorPickerSettings {
                 .border_color(cx.theme().border)
                 .bg(cx.theme().background)
                 .on_mouse_down_out(cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                    if view.picker.focus == owner && !trigger.get().contains(&event.position) {
-                        view.picker.close(cx);
+                    if view.color_picker().focus == owner
+                        && view.color_picker().generation == generation
+                        && !trigger.get().contains(&event.position)
+                    {
+                        view.color_picker_mut().close(cx);
                     }
                 }))
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -241,7 +304,7 @@ impl ColorPickerSettings {
                         |_, _, _| (),
                         move |bounds, _, window, _| {
                             paint_swatch(bounds, color, window);
-                            track_drag(window, view.clone(), preview_owner.clone());
+                            track_drag(window, view.clone(), preview_owner.clone(), generation);
                         },
                     )
                     .w(side)
@@ -265,7 +328,7 @@ impl ColorPickerSettings {
                 .with_priority(gpui_kit::base::POPUP_PRIORITY),
             );
         }
-        swatch
+        swatch.into_any_element()
     }
 
     fn control(
@@ -274,8 +337,10 @@ impl ColorPickerSettings {
         side: Pixels,
         color: [u8; 4],
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let hsv = self.picker.hsv;
+    ) -> AnyElement {
+        let hsv = self.color_picker().hsv;
+        let owner = self.color_picker().focus.clone();
+        let generation = self.color_picker().generation;
         let measured = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
         let bounds = measured.clone();
         let surface = canvas(
@@ -304,32 +369,45 @@ impl ColorPickerSettings {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
-                    if view.picker.open && view.picker_current(window, cx) {
-                        view.picker.focus.focus(window, cx);
-                        view.picker.drag = Some((control, bounds.get()));
+                    if view.color_picker().open
+                        && view.color_picker().focus == owner
+                        && view.color_picker().generation == generation
+                        && view.color_picker().focus.is_focused(window)
+                        && view.color_popup_current(window, cx)
+                    {
+                        view.color_picker().focus.focus(window, cx);
+                        view.color_picker_mut().drag = Some((control, bounds.get()));
                         view.pick(control, bounds.get(), event.position, window, cx);
                     }
                     window.prevent_default();
                     cx.stop_propagation();
                 }),
             )
+            .into_any_element()
     }
 }
 
 // Install capture for every visible popup frame, including the one before
 // mouse-down. A fast press/release can finish before the next repaint.
-fn track_drag(window: &mut Window, view: WeakEntity<ColorPickerSettings>, owner: FocusHandle) {
+fn track_drag<T: ColorPopupHost>(
+    window: &mut Window,
+    view: WeakEntity<T>,
+    owner: FocusHandle,
+    generation: u64,
+) {
     let moving = view.clone();
     let focus = owner.clone();
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
         if phase == DispatchPhase::Capture {
             let _ = moving.update(cx, |view, cx| {
-                if view.picker.focus != focus {
+                if view.color_picker().focus != focus
+                    || view.color_picker().generation != generation
+                {
                     return;
                 }
                 if event.pressed_button != Some(MouseButton::Left) {
-                    view.picker.drag = None;
-                } else if let Some((control, rect)) = view.picker.drag {
+                    view.color_picker_mut().drag = None;
+                } else if let Some((control, rect)) = view.color_picker().drag {
                     view.pick(control, rect, event.position, window, cx);
                 }
             });
@@ -338,8 +416,9 @@ fn track_drag(window: &mut Window, view: WeakEntity<ColorPickerSettings>, owner:
     window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
         if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
             let _ = view.update(cx, |view, cx| {
-                if view.picker.focus == owner
-                    && let Some((control, rect)) = view.picker.drag.take()
+                if view.color_picker().focus == owner
+                    && view.color_picker().generation == generation
+                    && let Some((control, rect)) = view.color_picker_mut().drag.take()
                 {
                     view.pick(control, rect, event.position, window, cx);
                 }

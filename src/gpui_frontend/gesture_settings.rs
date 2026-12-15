@@ -1,5 +1,6 @@
 //! Retained Mouse Gesture Settings form and checked work coordination.
 use super::*;
+use super::settings_color_picker::popup::{ColorPopupHost, Picker as TrailPicker};
 use fields::{Edit, EditHandler, Fields};
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::plugins::mouse_gestures::{
@@ -13,6 +14,7 @@ mod fields;
 pub(super) mod host;
 mod picker;
 mod session;
+mod trail_color;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::MouseGestureSettings;
@@ -118,6 +120,8 @@ pub(super) struct GestureSettingsEditor {
     sync_fields: bool,
     message: Option<String>,
     error: Option<String>,
+    trail_picker: TrailPicker,
+    trail_colors: trail_color::TrailColors,
     picker: Option<picker::Picker>,
     picker_epoch: u64,
 }
@@ -162,6 +166,8 @@ impl GestureSettingsEditor {
             sync_fields: false,
             message: None,
             error: None,
+            trail_picker: TrailPicker::new(window, cx),
+            trail_colors: trail_color::TrailColors::default(),
             picker: None,
             picker_epoch: 0,
         }
@@ -194,6 +200,9 @@ impl GestureSettingsEditor {
     }
 
     pub(super) fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        if value {
+            self.trail_picker.close(cx);
+        }
         self.rehosting = value;
         if !value {
             self.transition = None;
@@ -228,12 +237,14 @@ impl GestureSettingsEditor {
         self.native = native;
         self.subscriptions.clear();
         self.fields.replace_inputs(inputs);
+        self.remount_trail_picker(window, cx);
         self.subscriptions = self.fields.subscribe(window, cx, Self::edit);
         cx.notify();
     }
 
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
         self.retire_picker(cx);
+        self.trail_picker.close(cx);
         self.open = false;
         self.mount_owner.retire();
         self.transition = None;
@@ -350,7 +361,7 @@ impl GestureSettingsEditor {
         }
         if self.busy {
             if self.applying_live && edit.is_text_change() {
-                self.queued_edits.push_back(edit);
+                trail_color::queue_edit(&mut self.queued_edits, edit);
             }
             return;
         }
@@ -429,6 +440,9 @@ impl GestureSettingsEditor {
         let host = self.host;
         let popout = self.popout;
         let owner = self.owner.clone();
+        if matches!(work, Work::Reload) {
+            self.trail_picker.close(cx);
+        }
         self.applying_live = matches!(work, Work::Live(..));
         self.busy = true;
         self.error = None;
@@ -549,6 +563,7 @@ impl Render for GestureSettingsEditor {
             && let Some(shown) = shown
         {
             self.fields.reload(shown, window, cx);
+            self.trail_picker.hsv = self.trail_colors.project(shown.trail_color).into();
             self.sync_fields = false;
         }
         let disabled = self.rehosting || self.busy() || self.picker.is_some();
@@ -616,7 +631,14 @@ impl Render for GestureSettingsEditor {
             .aria_label("Mouse Gesture Settings")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if view.popout
+                if event.keystroke.modifiers == Modifiers::default()
+                    && event.keystroke.key == "escape"
+                    && view.trail_picker.focused_popup(window)
+                    && view.color_popup_current(window, cx)
+                {
+                    view.trail_picker.close(cx);
+                    cx.stop_propagation();
+                } else if view.popout
                     && event.keystroke.modifiers == Modifiers::default()
                     && event.keystroke.key == "escape"
                     && !window.has_active_dialog(cx)
@@ -660,7 +682,7 @@ impl Render for GestureSettingsEditor {
                             disabled && !self.applying_live,
                             on_edit,
                             open_picker,
-                            cx,
+                            self.swatch(window, cx),
                         ))
                     }),
             )
@@ -948,6 +970,7 @@ impl FloatingSettings {
                                 && view.current_window(window)
                                 && !window.has_active_dialog(cx)
                             {
+                                view.trail_picker.close(cx);
                                 view.collapsed = !view.collapsed;
                                 view.collapse_focus.focus(window, cx);
                                 cx.notify();

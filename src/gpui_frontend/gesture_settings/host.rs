@@ -300,6 +300,7 @@ impl GestureSettingsEditor {
             prepared: None,
             accepted_revision: None,
         });
+        self.trail_picker.close(cx);
         self.rehosting = true;
         self.error = None;
         let root = self.root.clone();
@@ -644,6 +645,7 @@ impl GestureSettingsEditor {
             return Err(SUPERSEDED.into());
         }
         self.transfer_focus = Some(active.focus);
+        self.remount_trail_picker(window, cx);
         self.transition = None;
         if !self.popout {
             self.remount_attached(window, cx);

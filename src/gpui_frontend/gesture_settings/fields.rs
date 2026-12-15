@@ -371,6 +371,9 @@ impl Fields {
                                     view.fields.numerics[numeric.index()].last_valid.set(value);
                                 }
                                 if let Some(edit) = parse(value.as_str()) {
+                                    if let Edit::TrailColor(color) = &edit {
+                                        view.sync_trail_picker(*color);
+                                    }
                                     on_edit(view, edit, window, cx);
                                 }
                                 cx.notify();
@@ -428,6 +431,20 @@ impl Fields {
         subscriptions
     }
 
+    pub(super) fn trail_color(&self, cx: &App) -> Option<[u8; 4]> {
+        let input = self.color.read(cx);
+        if input.has_active_composition() {
+            return None;
+        }
+        parse_color(input.value().as_str())
+    }
+
+    pub(super) fn set_trail_color(&self, color: [u8; 4], window: &mut Window, cx: &mut App) {
+        self.color.update(cx, |input, cx| {
+            input.set_value(format!("#{:08X}", u32::from_be_bytes(color)), window, cx);
+        });
+    }
+
     pub(super) fn render(
         &self,
         settings: &MouseGestureSettings,
@@ -435,7 +452,7 @@ impl Fields {
         text_disabled: bool,
         on_edit: EditHandler,
         open_picker: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-        _: &App,
+        trail_swatch: AnyElement,
     ) -> impl IntoElement {
         DeferredFields {
             fields: self.clone(),
@@ -444,6 +461,7 @@ impl Fields {
             text_disabled,
             on_edit,
             open_picker: Rc::new(open_picker),
+            trail_swatch,
         }
     }
 
@@ -455,9 +473,9 @@ impl Fields {
         text_disabled: bool,
         on_edit: EditHandler,
         open_picker: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        trail_swatch: AnyElement,
         cx: &App,
     ) -> AnyElement {
-        let color = u32::from_be_bytes(settings.trail_color);
         let chrome = appearance::current(cx);
         let palette = chrome.palette;
         let border = appearance::to_hsla(palette.control_border);
@@ -491,14 +509,7 @@ impl Fields {
             ))
             .child(
                 row("Trail color")
-                    .child(
-                        div()
-                            .w(px(40.0)).h(px(28.0))
-                            .rounded(px(3.0))
-                            .border_1()
-                            .border_color(border)
-                            .bg(rgba(color)),
-                    )
+                    .child(trail_swatch)
                     .child(input(
                         &self.color,
                         "Trail color, hexadecimal RGBA",
@@ -691,6 +702,7 @@ struct DeferredFields {
     disabled: bool,
     text_disabled: bool,
     on_edit: EditHandler,
+    trail_swatch: AnyElement,
     open_picker: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
 }
 
@@ -702,6 +714,7 @@ impl RenderOnce for DeferredFields {
             self.text_disabled,
             self.on_edit,
             move |event, window, app| (self.open_picker)(event, window, app),
+            self.trail_swatch,
             cx,
         )
     }
@@ -1028,11 +1041,70 @@ fn choice<T: Copy + Eq + 'static, const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Edit, NumericField, parse_color, parse_range};
+    use super::super::trail_color::{TrailColors, queue_edit};
+    use super::{Edit, MouseGestureSettings, NumericField, parse_color, parse_range};
+    use eframe::egui::ecolor::{Hsva, HsvaGamma};
+    use std::collections::VecDeque;
     use crate::gpui_frontend::{
         note_editor::number_drag::{NumberDrag, Precision},
         point, px,
     };
+
+    #[test]
+    fn trail_popup_projects_stored_bytes_and_returns_premultiplied_channels() {
+        let seed = [252, 72, 24, 128];
+        let mut colors = TrailColors::default();
+        assert_eq!(colors.project(seed).to_srgba_unmultiplied(), [251, 72, 24, 128]);
+        let red = HsvaGamma::from(Hsva::from_srgb([255, 0, 0]));
+        assert_eq!(colors.picked(red, 0), [0; 4]);
+        assert_eq!(colors.picked(red, 126), [126, 0, 0, 126]);
+        assert_eq!(colors.picked(red, 255), [255, 0, 0, 255]);
+        let mut settings = MouseGestureSettings::default();
+        Edit::TrailColor(seed).apply(&mut settings);
+        assert_eq!(settings.trail_color, seed);
+    }
+
+    #[test]
+    fn trail_popup_quantized_black_resets_seed_hue_but_exact_gray_remembers_it() {
+        let mut colors = TrailColors::default();
+        let seed = colors.project([252, 72, 24, 128]);
+        // Stock native replay on 275 px controls: alpha x=1, then x=136,
+        // followed by a saturation/value click at (272, 5).
+        let faint = colors.picked(seed.into(), 1);
+        assert_eq!(faint, [1, 0, 0, 1]);
+        let black = colors.picked(colors.project(faint).into(), 126);
+        assert_eq!(black, [0, 0, 0, 126]);
+        let mut plane = HsvaGamma::from(colors.project(black));
+        plane.s = 272. / 275.;
+        plane.v = 1. - 5. / 275.;
+        let picked = colors.picked(plane, 126);
+        assert_eq!(picked, [124, 13, 13, 126]);
+        assert_eq!(colors.project(picked).to_srgba_unmultiplied(), [123, 12, 12, 126]);
+
+        let mut gray = HsvaGamma::from(colors.project([128, 128, 128, 255]));
+        gray.h = 2. / 3.;
+        let unchanged = colors.picked(gray, 255);
+        assert_eq!(unchanged, [128, 128, 128, 255]);
+        assert_eq!(colors.project(unchanged).h, gray.h);
+    }
+
+    #[test]
+    fn trail_drag_coalesces_only_adjacent_colors() {
+        let mut queue = VecDeque::new();
+        for alpha in 0..=255 {
+            queue_edit(&mut queue, Edit::TrailColor([1, 2, 3, alpha]));
+        }
+        queue_edit(&mut queue, Edit::TrailWidth(4.));
+        queue_edit(&mut queue, Edit::TrailColor([0; 4]));
+        assert!(matches!(
+            queue.make_contiguous(),
+            [
+                Edit::TrailColor([1, 2, 3, 255]),
+                Edit::TrailWidth(4.),
+                Edit::TrailColor([0, 0, 0, 0])
+            ]
+        ));
+    }
 
     #[test]
     fn gesture_settings_field_parsing_keeps_alpha_and_rejects_invalid_drafts() {
