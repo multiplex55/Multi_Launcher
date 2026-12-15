@@ -39,3 +39,16 @@ The `E26467` pair placed the Timer Sound trigger at about y258 with a filled tri
 Stock's controller drag from x190 to x267 changed Minutes from 0 to 19 and Duration to `0:19:00`. A longer drag clamped to `0:59:00`. A settled Alarm draft `1d 12:00` changed to `1d 12:19` with the next-day preview. Both drafts were cancelled. [Minutes](egui/dec11-timer-egui-scrub-77px.jpg) [Clamp](egui/dec11-timer-egui-scrub-clamped.jpg) [Dated Alarm](egui/dec11-timer-egui-alarm-scrub-dated.jpg)
 
 On paired `8FA862`, the controller's 40-pixel gesture applied 10 stock Minutes and 40 GPUI Minutes. A 77-pixel GPUI gesture clamped at 59. A click still allowed typed editing. GPUI's dated Alarm preserved `1d` through its scrub and refused to change the invalid Time draft. Nothing was scheduled. Stock consumes the frame delta only while a drag is held, and GPUI consumes each delivered move. The controller exposes a single end-to-end drag, so a paced held-pointer comparison remains open. [Stock 40 px](egui/dec11-timer-egui-scrub-40px-exact.jpg) [GPUI 40 px](gpui/dec11-timer-gpui-scrub-40px.jpg) [GPUI clamp](gpui/dec11-timer-gpui-scrub-77px.jpg) [Click-edit](gpui/dec11-timer-gpui-scrub-click-edit.jpg) [Dated Alarm](gpui/dec11-timer-gpui-alarm-scrub-40px.jpg) [Invalid Alarm](gpui/dec11-timer-gpui-alarm-scrub-invalid.jpg)
+
+### P019 Timer and Alarm parent Jump Mode
+
+The [paired Windows receipt](../../../VALIDATION_LOG.md#p019-timer-and-alarm-parent-jump-mode) records the build, fixture and actions. The native Timer captures show the same `10m` and `muxjump` draft. Stock places a Jump instruction strip beside Dock. GPUI omits that strip and its badges cover part of the Dock, Play, Start and Cancel labels. In the Sound chooser stock shows item letters and a blue selection. GPUI shows a checkmark without item hints. Both suppress the parent hints while the chooser owns focus.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Attached Timer | [Stock](egui/p019-jump-timer-attached.jpg) | [GPUI](gpui/p019-jump-timer-attached.jpg) |
+| Start focused | [Stock](egui/p019-jump-timer-start-focus.jpg) | [GPUI](gpui/p019-jump-timer-start-focus.jpg) |
+| Native Timer | [Stock](egui/p019-jump-timer-native.jpg) | [GPUI](gpui/p019-jump-timer-native.jpg) |
+| Sound chooser | [Stock](egui/p019-jump-sound-owner.jpg) | [GPUI](gpui/p019-jump-sound-owner.jpg) |
+| Blank native Alarm | [Stock](egui/p019-jump-alarm-native.jpg) | [GPUI](gpui/p019-jump-alarm-native.jpg) |
+| Malformed Time | [Stock](egui/p019-jump-alarm-invalid.jpg) | [GPUI](gpui/p019-jump-alarm-invalid.jpg) |

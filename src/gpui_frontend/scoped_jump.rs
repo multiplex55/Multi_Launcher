@@ -202,11 +202,13 @@ pub(super) fn dispatch(
     let xml = context_stack_has_primary(contexts, "XmlUtilityWindow");
     let regex = context_stack_has_primary(contexts, "RegexUtilityWindow");
     let image = context_stack_has_primary(contexts, "NoteImageViewer");
-    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !image {
+    let timer = context_stack_has_primary(contexts, "TimerWindow");
+    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !image && !timer {
         return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
             .unwrap_or(false);
     }
     let mut note = None;
+    let mut timer_view = None;
     let handled = root.update(app, |root, cx| {
         if root.root_window.is_some_and(|owner| owner.window_id() == window.window_handle().window_id())
             && root.retire_dashboard_pinned_jump()
@@ -236,6 +238,14 @@ pub(super) fn dispatch(
         }
         if image {
             return root.handle_note_image_jump(receipt, window, cx);
+        }
+        if timer {
+            if let Some(view) = &root.timer_view
+                && exact_host(root, root.timer_popup.as_ref(), view.read(cx).host_popout, receipt, window)
+            {
+                timer_view = Some(view.clone());
+            }
+            return false;
         }
         if json {
             let Some(view) = root.json_view.clone() else {
@@ -282,7 +292,10 @@ pub(super) fn dispatch(
         false
     })
     .unwrap_or(false);
-    // NoteEditor::current revalidates the root owner outside its update.
+    // Both editors revalidate the root owner outside its update.
+    if let Some(view) = timer_view {
+        return view.update(app, |view, cx| view.handle_timer_jump(receipt, window, cx));
+    }
     handled || note.is_some_and(|editor| {
         editor.update(app, |view, cx| {
             if popup {

@@ -3,6 +3,7 @@ use super::*;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::timer_session::{TimerKind, TimerRow, TimerSession};
 mod authoring;
+mod jump;
 mod picker;
 mod scrub;
 mod floating;
@@ -102,7 +103,7 @@ pub(super) struct TimerView {
     frame_focus: FocusHandle,
     title_focus: FocusHandle,
     resize_focus: FocusHandle,
-    sound_focus: FocusHandle,
+    jump: jump::TimerJump,
     sound_menu_epoch: std::rc::Rc<std::cell::Cell<u64>>,
     body_scroll: ScrollHandle,
     collapsed: bool,
@@ -134,6 +135,7 @@ impl TimerView {
         visibility: RootVisibility,
         host_native: Option<NativeWindow>,
         host_visibility_revision: u64,
+        jump_controller: JumpModeController,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -141,6 +143,8 @@ impl TimerView {
         let mount = owner.attach();
         let inputs = Self::create_inputs(window, cx, ["", "", "", "", ""]);
         let (duration_sub, picker_subs) = Self::subscribe_inputs(&inputs, window, cx);
+        let focus = cx.focus_handle();
+        let jump = jump::TimerJump::new(jump_controller, &focus, window, cx);
         Self {
             open: true,
             session,
@@ -166,11 +170,11 @@ impl TimerView {
             host_visibility_revision,
             owner,
             mount,
-            focus: cx.focus_handle(),
+            focus,
             frame_focus: cx.focus_handle(),
             title_focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
-            sound_focus: cx.focus_handle(),
+            jump,
             sound_menu_epoch: Default::default(),
             body_scroll: ScrollHandle::default(),
             collapsed: false,
@@ -209,6 +213,7 @@ impl TimerView {
 
     pub(super) fn reset_fresh_form(&mut self, alarm: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.mount = self.owner.attach();
+        self.jump = jump::TimerJump::new(self.jump.core.controller.fresh(), &self.focus, window, cx);
         self.operation_generation = self.operation_generation.wrapping_add(1).max(1);
         self.open = true;
         self.alarm = alarm;
@@ -856,7 +861,7 @@ impl TimerView {
         &mut self,
         host: AnyWindowHandle,
         native: Option<NativeWindow>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.mount = self.owner.attach();
@@ -864,6 +869,7 @@ impl TimerView {
         self.host_native = native;
         self.host_visibility_revision = self.visibility.request_revision.load(Ordering::Acquire);
         self.focus = cx.focus_handle();
+        self.jump = jump::TimerJump::new(self.jump.core.controller.fresh(), &self.focus, window, cx);
         self.frame_focus = cx.focus_handle();
         self.title_focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
@@ -1195,6 +1201,7 @@ impl TimerView {
 
     pub(super) fn toggle_collapsed(&mut self, mount: floating_workspace::MountIdentity) {
         if self.floating_mount_is_current(mount) {
+            self.jump.invalidate();
             self.collapsed = !self.collapsed;
         }
     }
@@ -1566,6 +1573,7 @@ impl Render for TimerView {
         let input_escape = self.mount.clone();
         let mut panel = div()
             .id("timer-pane")
+            .key_context("TimerWindow")
             .track_focus(&self.focus)
             .capture_action(cx.listener(
                 move |view, _: &gpui_kit::base::input::Escape, window, cx| {
@@ -1621,7 +1629,12 @@ impl Render for TimerView {
             .p_2();
         if self.open {
             let busy = self.busy.load(Ordering::Acquire);
-            panel = panel.child(self.render_authoring(&inputs, busy, cx));
+            let scope = self.jump_scope(cx);
+            let draft = self.jump.begin(scope);
+            panel = panel.child(self.render_authoring(&inputs, busy, scope, draft.clone(), cx));
+            if let Some(draft) = draft {
+                panel = panel.child(self.jump.publish(draft, self.mount.clone(), scope, cx));
+            }
             if let Some(error) = &self.feedback {
                 panel = panel.child(Label::new(error.clone()));
             }
@@ -1828,6 +1841,7 @@ impl RootWindow {
                     self.root_visibility.clone(),
                     root_native,
                     host_visibility_revision,
+                    self.search_jump_mode.fresh(),
                     window,
                     cx,
                 )

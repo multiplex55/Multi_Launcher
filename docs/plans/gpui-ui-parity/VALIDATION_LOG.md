@@ -4097,3 +4097,22 @@ In attached GPUI Settings, choosing Additive immediately showed Normal with `[0,
 Stock used the same binary. The first Additive selection likewise returned to Normal transparent black while live Search showed `#ff4800`. After native main Settings Save, an explicit Search refresh showed `#000000`. With black at Alpha 255, Additive hid both alpha controls and Normal restored them at 255. Stock cancelled those later edits and exited 0. Both files retained Screen `[255, 72, 0, 0]`, Trail `[252, 72, 24, 128]` and unset Paste Sequences shortcuts. Neither replay activated the clipboard.
 
 The [captures](evidence/visual/screen-color/README.md#p014-color-picker-additive-blending) distinguish the first toggle from the opaque black case. Shared cache behavior, exact pointer scrubbing and live clipboard publication remain open.
+
+### P019 Timer and Alarm parent Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(timer_view|timer_host|scoped_jump)::/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+The first test compile hit a recursive GPUI `#[test]` expansion. Explicit imports in the new test module resolved it. Nextest `0147297a-7076-412a-bff0-6c3caa5e8f6e` passed 21/21 with 1,574 skipped after 1m05s of compilation and 1.382s of tests. Coverage includes Timer and Alarm hint order, blank and malformed Time, clipping, stale generations, focus-only selection, repeat ownership and existing host transfer checks.
+
+The 1m51s build produced `target/fast-dev/multi_launcher.exe` with SHA-256 `5096CB9AE5AF48E9705C44F1CC183EC7342C47A04C71BBF53F74B4A6090F651B`. Separate disposable profiles for `--ui=gpui` and `--ui=egui` used matching settings SHA-256 `1C223380ED9F9106AF686D1406D164A92B7FC96F91118D16B25818C500A7AB5C`, dark 1516 × 937 clients, Timer enabled, Shift+Space Jump Mode, both Paste Sequences shortcuts unset and no scheduled state.
+
+GPUI attached Timer showed A–J. F focused Name for `muxjump` and B focused Duration for `10m`. I focused Start and the launcher still showed no running timers. A focused Pop Out. A separate Space transferred the draft. Shift+Space initially showed no overlay in the foreground native window. Clicking Duration established form focus and the same A–J hints appeared. G focused Sound. A fresh Space opened the chooser, where Shift+Space showed neither parent nor item hints. Escape dismissed the chooser.
+
+GPUI opened bare `alarm` attached after the native Timer. Explicit Pop Out opened the blank Alarm with A–I. B focused Time for `bad`. Reentering Jump omitted Hour and Minute and assigned A–G, including F Start and G Cancel. G followed by a fresh Space closed the form. GPUI exited 0.
+
+Stock reproduced the attached and native Timer A–J order, Name and Duration edits, Start focus without scheduling and Pop Out only after fresh Space. The native form had explicit field focus. In the open Sound chooser, Shift+Space showed only item hints. Bare `alarm` remembered the native presentation. Blank and malformed Time produced the same A–I and A–G sequences as GPUI. Both frontends kept the malformed draft open after G until fresh Space activated Cancel. Stock exited 0. Neither profile created Timer or Alarm storage files. Both retained null Paste Sequences shortcuts.
+
+The [twelve captures](evidence/visual/timer/README.md#p019-timer-and-alarm-parent-jump-mode) show the missing GPUI instruction strip, label overlap and chooser differences. Individual Sound hints, remembered presentation, automatic native focus and physical held-key verification remain open.

@@ -1,3 +1,4 @@
+use super::jump::Role;
 use super::*;
 use gpui_kit::component::Side;
 
@@ -83,7 +84,7 @@ impl TimerView {
 
     #[inline(never)]
     fn render_sound_picker(&self, disabled: bool, cx: &mut Context<Self>) -> AnyElement {
-        let focus = self.sound_focus.clone();
+        let focus = self.jump.sound.clone();
         let receipt = self.mount.clone();
         let epoch = self.sound_menu_epoch.clone();
         let editor = cx.weak_entity();
@@ -169,6 +170,8 @@ impl TimerView {
         &self,
         inputs: &timer_host::Inputs,
         busy: bool,
+        scope: jump::Scope,
+        draft: Option<jump::Draft>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let disabled = busy || self.rehosting;
@@ -179,23 +182,31 @@ impl TimerView {
         let rehost_click_mount = rehost_mount.clone();
         let rehost_source_popout = self.host_popout;
         let current_text = inputs.duration.read(cx).value().to_string();
-        let picker_disabled = disabled
-            || (self.alarm
-                && !current_text.trim().is_empty()
-                && multi_launcher::plugins::timer::parse_alarm_spec(&current_text).is_err());
+        let picker_disabled = disabled || !scope.picker_enabled;
         let palette = appearance::current(cx).palette;
         let field_fill = appearance::to_hsla(palette.window_surface);
         let body_label = |id: &'static str, label: &'static str| Label::new(label).id(id).text_sm();
-        let number = |field: scrub::Field, id: &'static str, label: &'static str, accessibility: &'static str, input: &Entity<InputState>| {
+        let number = |field: scrub::Field,
+                      id: &'static str,
+                      label: &'static str,
+                      accessibility: &'static str,
+                      input: &Entity<InputState>| {
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .child(body_label(id, label))
-                .child(self.render_picker_number(field, input, accessibility, picker_disabled, cx))
+                .child(self.jump.wrap(
+                    self.render_picker_number(field, input, accessibility, picker_disabled, cx),
+                    Role::Number(field),
+                    &draft,
+                    cx,
+                ))
                 .into_any_element()
         };
         let rehost = Button::new("timer-rehost")
+            .track_focus(&self.jump.host)
+            .tab_stop(true)
             .small()
             .h(px(28.0))
             .self_start()
@@ -228,7 +239,11 @@ impl TimerView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(rehost)
+            .child(
+                div()
+                    .self_start()
+                    .child(self.jump.wrap(rehost, Role::Host, &draft, cx)),
+            )
             .child(
                 div()
                     .flex()
@@ -240,16 +255,21 @@ impl TimerView {
                     ))
                     .child(
                         div().w(px(220.0)).min_w_0().child(
-                            Input::new(&inputs.duration)
-                                .small()
-                                .h(px(24.0))
-                                .bg(field_fill)
-                                .readonly(disabled)
-                                .aria_label(if self.alarm {
-                                    "Alarm date and time"
-                                } else {
-                                    "Duration"
-                                }),
+                            self.jump.wrap(
+                                Input::new(&inputs.duration)
+                                    .small()
+                                    .h(px(24.0))
+                                    .bg(field_fill)
+                                    .readonly(disabled)
+                                    .aria_label(if self.alarm {
+                                        "Alarm date and time"
+                                    } else {
+                                        "Duration"
+                                    }),
+                                Role::Duration,
+                                &draft,
+                                cx,
+                            ),
                         ),
                     ),
             )
@@ -328,12 +348,17 @@ impl TimerView {
                     .child(body_label("timer-name-caption", "Name"))
                     .child(
                         div().w(px(220.0)).min_w_0().child(
-                            Input::new(&inputs.label)
-                                .small()
-                                .h(px(24.0))
-                                .bg(field_fill)
-                                .readonly(disabled)
-                                .aria_label("Name"),
+                            self.jump.wrap(
+                                Input::new(&inputs.label)
+                                    .small()
+                                    .h(px(24.0))
+                                    .bg(field_fill)
+                                    .readonly(disabled)
+                                    .aria_label("Name"),
+                                Role::Name,
+                                &draft,
+                                cx,
+                            ),
                         ),
                     ),
             )
@@ -343,30 +368,42 @@ impl TimerView {
                     .items_center()
                     .gap(px(6.0))
                     .child(body_label("timer-sound-label", "Sound"))
-                    .child(self.render_sound_picker(disabled, cx))
+                    .child(self.jump.wrap(
+                        self.render_sound_picker(disabled, cx),
+                        Role::Sound,
+                        &draft,
+                        cx,
+                    ))
                     .child(
-                        Button::new("timer-preview")
-                            .small()
-                            .h(px(28.0))
-                            .label("Play")
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if !view.busy.load(Ordering::Acquire)
-                                    && preview.is_current()
-                                    && preview.matches(&view.mount)
-                                    && view.current(window, cx)
-                                    && window.is_window_active()
-                                    && !window.has_active_dialog(cx)
-                                {
-                                    match preview_sound_name(view.sound) {
-                                        Ok(name) => multi_launcher::sound::play_sound(name),
-                                        Err(error) => {
-                                            view.feedback = Some(error.into());
-                                            cx.notify();
+                        self.jump.wrap(
+                            Button::new("timer-preview")
+                                .track_focus(&self.jump.play)
+                                .tab_stop(true)
+                                .small()
+                                .h(px(28.0))
+                                .label("Play")
+                                .disabled(disabled)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if !view.busy.load(Ordering::Acquire)
+                                        && preview.is_current()
+                                        && preview.matches(&view.mount)
+                                        && view.current(window, cx)
+                                        && window.is_window_active()
+                                        && !window.has_active_dialog(cx)
+                                    {
+                                        match preview_sound_name(view.sound) {
+                                            Ok(name) => multi_launcher::sound::play_sound(name),
+                                            Err(error) => {
+                                                view.feedback = Some(error.into());
+                                                cx.notify();
+                                            }
                                         }
                                     }
-                                }
-                            })),
+                                })),
+                            Role::Play,
+                            &draft,
+                            cx,
+                        ),
                     ),
             )
             .child(
@@ -374,28 +411,42 @@ impl TimerView {
                     .flex()
                     .gap(px(6.0))
                     .child(
-                        Button::new("timer-start")
-                            .small()
-                            .h(px(28.0))
-                            .label("Start")
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if start.is_current() && start.matches(&view.mount) {
-                                    view.start(window, cx);
-                                }
-                            })),
+                        self.jump.wrap(
+                            Button::new("timer-start")
+                                .track_focus(&self.jump.start)
+                                .tab_stop(true)
+                                .small()
+                                .h(px(28.0))
+                                .label("Start")
+                                .disabled(disabled)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if start.is_current() && start.matches(&view.mount) {
+                                        view.start(window, cx);
+                                    }
+                                })),
+                            Role::Start,
+                            &draft,
+                            cx,
+                        ),
                     )
                     .child(
-                        Button::new("timer-close")
-                            .small()
-                            .h(px(28.0))
-                            .label("Cancel")
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if close.is_current() && close.matches(&view.mount) {
-                                    view.close(window, cx);
-                                }
-                            })),
+                        self.jump.wrap(
+                            Button::new("timer-close")
+                                .track_focus(&self.jump.cancel)
+                                .tab_stop(true)
+                                .small()
+                                .h(px(28.0))
+                                .label("Cancel")
+                                .disabled(disabled)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if close.is_current() && close.matches(&view.mount) {
+                                        view.close(window, cx);
+                                    }
+                                })),
+                            Role::Cancel,
+                            &draft,
+                            cx,
+                        ),
                     ),
             )
             .into_any_element()
