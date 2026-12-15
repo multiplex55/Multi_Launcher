@@ -13053,6 +13053,12 @@ impl RootWindow {
             return;
         }
         let action = &receipt.result.action;
+        let saved = context_authoring::saved_target(
+            &receipt.result,
+            &self.search_catalog.canonical_saved,
+            self.search_catalog.canonical_revision,
+            multi_launcher::actions::actions_version(),
+        );
         let (folder, bookmark) = context_authoring::direct_kind(&receipt.result,
             !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "folders")
                 && self.search_catalog.providers.folder_row_is_current(&receipt.invocation.history_query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()),
@@ -13066,11 +13072,12 @@ impl RootWindow {
         let resolver = ActionTargetResolverContext::new(
             if folder { folders.as_ref().unwrap_or(&empty) } else if bookmark { &empty } else { &self.search_catalog.folder_aliases_lc },
             if bookmark { bookmarks.as_ref().unwrap_or(&empty) } else if folder { &empty } else { &self.search_catalog.bookmark_aliases_lc },
-            if indexed { &[] } else { self.search_catalog.saved_actions() },
+            if saved.is_some() { &self.search_catalog.canonical_saved } else if indexed { &[] } else { self.search_catalog.saved_actions() },
         );
         let target = ActionTargetResolver.resolve(action, &resolver);
         let surface = receipt.invocation.surface;
         let mut context = ActionResolutionContext::new(surface, &receipt.invocation.history_query);
+        context.custom_action_row = saved.as_ref().map(|target| target.row.clone());
         context.can_add_favorite = target.target.persistent_ref().is_some();
         let pin = action_sheet::resolve_pin_capability(&mut context, &receipt.result);
         let choices: Vec<_> = UniversalActionRegistry.resolve(&target, &context).into_iter().filter_map(|item| {
@@ -13083,9 +13090,10 @@ impl RootWindow {
                     context_authoring::Choice::Pin { expected: pin.clone(), remove },
                 UniversalActionOperation::UiIntent(UniversalUiIntent::RecomputePins) =>
                     context_authoring::Choice::RecomputePins,
-                operation => context_authoring::authoring_choice(operation, action, folder, bookmark)?,
+                operation => context_authoring::app_choice(operation, saved.as_ref())
+                    .or_else(|| context_authoring::authoring_choice(operation, action, folder, bookmark))?,
             };
-            Some((presentation.label, choice))
+            Some((presentation.label, presentation.group, choice))
         }).collect();
         if choices.is_empty() { return; }
         self.external_launch.retire_focus_bound_effects();
@@ -13118,7 +13126,12 @@ impl RootWindow {
                 let selected = Rc::new(RefCell::new(None));
                 let clicked = selected.clone();
                 let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-                    choices.iter().fold(menu, |menu, (label, choice)| {
+                    let mut previous_group = None;
+                    choices.iter().fold(menu, |mut menu, (label, group, choice)| {
+                        if saved.is_some() && previous_group.is_some_and(|previous| previous != *group) {
+                            menu = menu.separator();
+                        }
+                        previous_group = Some(*group);
                         let clicked = clicked.clone(); let choice = choice.clone();
                         menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, _, _| {
                             *clicked.borrow_mut() = Some(choice.clone());
@@ -13165,6 +13178,10 @@ impl RootWindow {
                                     let action = &receipt.result.action;
                                     let remove = matches!(&choice, context_authoring::Choice::FolderRemove | context_authoring::Choice::BookmarkRemove);
                                     match choice {
+                                        context_authoring::Choice::AppEdit(target) =>
+                                            root.start_context_app_action(receipt, target, false, focus, window, cx),
+                                        context_authoring::Choice::AppRepair(target) =>
+                                            root.start_context_app_action(receipt, target, true, focus, window, cx),
                                         context_authoring::Choice::RecomputePins => root.recompute_result_pins(window, cx),
                                         context_authoring::Choice::Pin { expected, remove } => {
                                             root.write_result_pin(action.clone(), query.clone(), expected, remove, window, cx);

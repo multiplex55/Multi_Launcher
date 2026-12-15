@@ -894,24 +894,102 @@ impl AppEditorState {
 }
 
 impl RootWindow {
-    pub(super) fn install_sheet_app_edit(
+    /// Open a saved result only after the durable catalog still matches the issued row.
+    pub(super) fn start_context_app_action(
         &mut self,
-        snapshot: CatalogSnapshot,
-        index: usize,
-        action: Action,
-        target: multi_launcher::actions::CustomActionRowTarget,
+        receipt: ContextFavoriteReceipt,
+        target: context_authoring::SavedTarget,
+        repair: bool,
         focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.app_editor.accepts_external_drop()
+            || self.app_editor.sheet_lease.is_some()
+            || !focus.is_focused(window)
+            || !self.context_favorite_is_live(&receipt, window, cx)
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || context_authoring::saved_target(&receipt.result, &self.search_catalog.canonical_saved,
+                self.search_catalog.canonical_revision, multi_launcher::actions::actions_version()).as_ref() != Some(&target)
+        { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let blur_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let inactive = lease.clone();
+        let active_guard = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() { inactive.store(false, Ordering::Release); }
+        });
+        self.app_editor.sheet_lease = Some(lease.clone());
+        let app_data_root = self.app_data_root.path().to_path_buf();
+        let task = cx.background_executor().spawn(async move { load_canonical_app_catalog(&app_data_root) });
+        let root = cx.entity().downgrade();
+        let host = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let _guards = (blur_guard, active_guard);
+            let result = task.await;
+            let fallback = root.clone();
+            let fallback_lease = lease.clone();
+            let delivered = host.update(cx, |_, window, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    if !root.app_editor.sheet_lease.as_ref().is_some_and(|current| Arc::ptr_eq(current, &lease)) { return; }
+                    root.app_editor.sheet_lease = None;
+                    let valid = lease.load(Ordering::Acquire)
+                        && root.context_favorite_serial == receipt.serial
+                        && root.context_favorite_is_live(&receipt, window, cx)
+                        && focus.is_focused(window) && !window.has_active_dialog(cx)
+                        && root.external_owner_is_current(Some(&focus), window, cx)
+                        && root.app_editor.accepts_external_drop()
+                        && context_authoring::saved_target(&receipt.result, &root.search_catalog.canonical_saved,
+                            root.search_catalog.canonical_revision, multi_launcher::actions::actions_version()).as_ref() == Some(&target);
+                    if !valid { cx.notify(); return; }
+                    match result {
+                        Ok((version, snapshot)) if context_authoring::snapshot_matches_target(
+                            &target, &root.search_catalog.canonical_saved, &snapshot.rows, version,
+                        ) => {
+                            root.install_saved_app_action(snapshot, target.index, target.action, target.row,
+                                repair, focus, window, cx);
+                        }
+                        Ok(_) => root.launcher_search_error = Some("App catalog changed; refresh before trying again.".into()),
+                        Err(error) => root.launcher_search_error = Some(format!("Could not read app catalog: {error}")),
+                    }
+                    cx.notify();
+                });
+            });
+            if delivered.is_err() {
+                let _ = fallback.update(cx, |root, cx| {
+                    if root.app_editor.sheet_lease.as_ref().is_some_and(|current| Arc::ptr_eq(current, &fallback_lease)) {
+                        root.app_editor.sheet_lease = None;
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    pub(super) fn install_saved_app_action(
+        &mut self,
+        snapshot: CatalogSnapshot,
+        index: usize,
+        action: Action,
+        target: multi_launcher::actions::CustomActionRowTarget,
+        repair: bool,
+        focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.app_editor.accepts_external_drop()
+            || snapshot.actions_version != multi_launcher::actions::actions_version()
             || snapshot.rows.get(index) != Some(&action)
+            || snapshot.rows.iter().filter(|candidate| *candidate == &action).count() != 1
             || multi_launcher::actions::custom_action_row_target(&snapshot.rows, index).as_ref()
                 != Some(&target)
         {
             return;
         }
         self.open_app_editor_with_focus(Some(focus), false, false, window, cx);
+        if !self.app_editor.open { return; }
         self.app_editor.reads.invalidate();
         self.app_editor
             .publish_catalog_at_version(snapshot.rows, snapshot.actions_version);
@@ -921,7 +999,8 @@ impl RootWindow {
             index,
             original: action,
         };
-        self.edit_app(selection, window, cx);
+        if repair { self.repair_app_target(selection, window, cx); }
+        else { self.edit_app(selection, window, cx); }
         self.publish_app_editor_search_actions(snapshot.verified_folders, window, cx);
     }
     /// The menu route supplies its live origin before dismissing the menu.

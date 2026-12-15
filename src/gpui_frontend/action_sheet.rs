@@ -141,6 +141,17 @@ fn saved_row_receipt(
     ))
 }
 
+fn saved_repair_matches(
+    result: &LauncherSearchResult,
+    saved: Option<&(u64, usize, multi_launcher::actions::CustomActionRowTarget)>,
+    index: usize,
+    action: &Action,
+) -> bool {
+    result.origin == LauncherResultOrigin::Saved
+        && &result.action == action
+        && saved.is_some_and(|(_, expected, _)| *expected == index)
+}
+
 fn alias_origin_matches(origin: &LauncherResultOrigin, source: multi_launcher::plugins::omni_search::OmniSource) -> bool {
     use multi_launcher::plugins::omni_search::OmniSource;
     match (origin, source) {
@@ -476,6 +487,8 @@ impl RootWindow {
             operation if pin_operation(operation, action, &query).is_some() => true,
             UniversalActionOperation::UiIntent(UniversalUiIntent::RecomputePins) => true,
             UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action: candidate, row: Some(target) }) => saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && candidate == action && target == saved),
+            UniversalActionOperation::UiIntent(UniversalUiIntent::RepairCustomAction { index, action: candidate }) =>
+                saved_repair_matches(&result, saved_row.as_ref(), *index, candidate),
             UniversalActionOperation::UiIntent(UniversalUiIntent::OpenTempfileAlias { path }) =>
                 super::tempfile_alias::admitted(&result, &query, path, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                     && self.tempfile_search.receipt(generation, &query, action).is_some(),
@@ -892,7 +905,12 @@ impl RootWindow {
                     }
                     UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action, row: Some(target) })
                         if sheet.saved_row.as_ref().is_some_and(|(_, expected, expected_target)| *expected == index && *expected_target == target) && action == sheet.result.action => {
-                        root.start_sheet_app_edit(sheet, index, action, target, window, cx);
+                        root.start_sheet_app_action(sheet, index, action, target, false, window, cx);
+                    }
+                    UniversalActionOperation::UiIntent(UniversalUiIntent::RepairCustomAction { index, action })
+                        if saved_repair_matches(&sheet.result, sheet.saved_row.as_ref(), index, &action) => {
+                        let Some((_, _, target)) = sheet.saved_row.clone() else { return; };
+                        root.start_sheet_app_action(sheet, index, action, target, true, window, cx);
                     }
                     UniversalActionOperation::UiIntent(UniversalUiIntent::OpenTempfileAlias { path }) => {
                         root.open_tempfile_alias(sheet.generation, sheet.row, sheet.query.clone(), sheet.result.action.clone(), path, window, cx);
@@ -1013,12 +1031,13 @@ impl RootWindow {
         }).detach();
     }
 
-    fn start_sheet_app_edit(
+    fn start_sheet_app_action(
         &mut self,
         sheet: Sheet,
         index: usize,
         action: Action,
         target: multi_launcher::actions::CustomActionRowTarget,
+        repair: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1151,11 +1170,12 @@ impl RootWindow {
                     match result {
                         Ok(snapshot) if snapshot.rows.as_slice() == canonical.as_ref() => {
                             clear_sheet_edit_error(&mut root.launcher_search_error);
-                            root.install_sheet_app_edit(
+                            root.install_saved_app_action(
                                 snapshot,
                                 index,
                                 action,
                                 target,
+                                repair,
                                 sheet.return_focus,
                                 window,
                                 cx,
@@ -1213,7 +1233,7 @@ mod tests {
         Action, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults,
         ResolvedQueryResultsLayout,
     };
-    use super::{APP_EDIT_CONFLICT, alias_origin_matches, clear_sheet_edit_error, primary_allowed, saved_row_receipt, sheet_key_owned, snapshot_matches};
+    use super::{APP_EDIT_CONFLICT, alias_origin_matches, clear_sheet_edit_error, primary_allowed, saved_repair_matches, saved_row_receipt, sheet_key_owned, snapshot_matches};
 
     #[test]
     fn omni_remove_choices_require_exact_kind_and_literal_target() {
@@ -1397,6 +1417,25 @@ mod tests {
         assert!(saved_row_receipt(&results, 1, &duplicate, 9).is_none());
         results.actions[0].origin = LauncherResultOrigin::Provider("foreign".into());
         assert!(saved_row_receipt(&results, 0, &canonical, 9).is_none());
+    }
+
+    #[test]
+    fn saved_repair_sheet_requires_exact_saved_row_and_never_admits_missing_or_provider_rows() {
+        let a = Action { label: "A".into(), desc: "App".into(), action: "C:\\App.exe".into(), args: Some("--first".into()) };
+        let b = Action { label: "B".into(), desc: "App".into(), action: "C:\\App.exe".into(), args: Some("--second".into()) };
+        let canonical = vec![a.clone(), b.clone()];
+        let mut results = LauncherSearchResults::default();
+        results.replace_test_actions("app".into(), vec![b.clone()], ResolvedQueryResultsLayout::new(false, 1), 1);
+        let saved = saved_row_receipt(&results, 0, &canonical, 9).unwrap();
+        let result = &mut results.actions[0];
+        assert!(saved_repair_matches(result, Some(&saved), 1, &b));
+        assert!(!saved_repair_matches(result, Some(&saved), 0, &a));
+        assert!(!saved_repair_matches(result, Some(&saved), 1, &a));
+        assert!(!saved_repair_matches(result, None, 1, &b));
+        result.origin = LauncherResultOrigin::Missing { index: Some(1) };
+        assert!(!saved_repair_matches(result, Some(&saved), 1, &b));
+        result.origin = LauncherResultOrigin::Provider("foreign".into());
+        assert!(!saved_repair_matches(result, Some(&saved), 1, &b));
     }
 
     #[test]
