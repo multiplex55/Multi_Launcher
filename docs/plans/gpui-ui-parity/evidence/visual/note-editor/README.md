@@ -328,3 +328,20 @@ In separate stock and GPUI sessions starting from the same saved bytes, Plain Li
 The same `b7bfa29d` executable used the saved disposable Note and selected `Disposable`. Ctrl+. → Insert link → Link new opened a blank name. Pop Out and Dock preserved `Café fixture`; Link created `cafe-fixture.md` and replaced the exact selection with `[[cafe-fixture]]`. One Undo restored the parent source and kept the created target file.
 
 Markdown → Insert Link prefilled `Disposable` and a blank URL. After entering `https://example.test/insert`, Pop Out retained both values. Insert from the native host wrote `[Disposable](https://example.test/insert)` over the captured selection. One Undo restored the original source, and the parent file retained SHA-256 `5F311A22F283B8791F7B0740412FEBC7EBC01044F27EEE06BAFF76C356648FFD`. The synthetic URL was never opened. Matched stock form presentation and remaining cancellation cases stay open.
+
+### Corrected Save as New and retained Notes policy
+
+The corrected paired stable launcher had SHA-256 `BBFE40A348D0F2F064E3465168EF4BC10FC2BA2F2F5FC4BA8EE8E06258B9E469`. Both modes used fresh case-variant originals. Save as New in each created `alpha-1.md` with SHA-256 `5F311A22F283B8791F7B0740412FEBC7EBC01044F27EEE06BAFF76C356648FFD` and kept `alpha.MD` byte-identical at `F564EF0D701DC382FDF65B360B59776F3F78A929F7099058314689723C0A72E7`.
+
+On the same GPUI launcher, Settings Search reached **Always overwrite existing notes**. Saving the three policies changed only `note_always_overwrite` from false to true, `note_confirm_discard_unsaved_changes` from true to false and `note_save_on_close` from false to true in the disposable profile. The already-open Note then saved a scratch edit to `alpha-1.md` when closed, with no decision prompt. The original `alpha.MD` stayed byte-identical. Both owned launchers exited.
+
+### Matched centered Note prompts
+
+The two frontends used the same stable launcher at SHA-256 `5715ECE1BD1F67FC99905C17ECFA7FE95034C8584E36167BDD47C41604AC9418` and separate 1516 × 937 disposable profiles. At rest, both Note Conflict dialogs measured about 340 × 112 at x588, y427–428. Plain Links measured about 340 × 248 at x588, y359–360 in both modes. GPUI now uses a separate tinted title, left-to-right stock button order and adjacent Plain Links label and count columns. The close icon, primary action emphasis and window shadow still differ slightly.
+
+GPUI title close dismissed the conflict in the attached and native Note. Escape dismissed attached Plain Links. In the 422 × 352 native Note window, Plain Links was centered inside its owning window and its title close returned to the unchanged source. The native Convert action replaced the exact synthetic URL and one Undo restored the plain URL. Stock Cancel kept the source. Both profiles retained only the byte-identical case-variant original and both owned launchers exited.
+
+| Prompt | egui | GPUI |
+| --- | --- | --- |
+| Note exists | [Stock](g12-centered-conflict-egui-5715ece1.jpg) | [GPUI](g12-centered-conflict-settled-gpui-5715ece1.jpg) |
+| Convert plain links | [Stock](g12-centered-plain-links-egui-5715ece1.jpg) | [GPUI attached](g12-centered-plain-links-gpui-5715ece1.jpg) and [GPUI native](g12-centered-plain-links-native-gpui-5715ece1.jpg) |

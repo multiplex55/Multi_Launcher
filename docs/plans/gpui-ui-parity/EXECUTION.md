@@ -27,3 +27,7 @@ After each coherent checkpoint, update the affected rows in [PARITY_MATRIX.md](P
 - [DECISIONS.md](DECISIONS.md) records significant architectural decisions and explicit exceptions.
 - [USER_PRIORITIES.md](USER_PRIORITIES.md), GUI specifications, goal packets and the final acceptance contract preserve priority, ownership and feature detail.
 - [EXECUTION_STRATEGY.md](EXECUTION_STRATEGY.md) and other historical registers remain reference material where linked. They do not supersede the current status or matrix.
+
+## MUX migration checkpoint
+
+The current execution stops at the user-requested migration checkpoint with the original GPUI goal and acceptance unfinished. Resume only when directed on MUX. Use the existing `feat/gpui-ui-parity` branch and [STATUS.md](STATUS.md) for the exact next batch and machine setup. Start from the verified GitLab checkpoint and confirm the intended GitLab and GitHub destinations independently under the existing push policy. Rebuild only the stable Windows artifacts and scoped tests needed for the next batch. Temporary profiles, build products, credentials and desktop state belong to the local machine.

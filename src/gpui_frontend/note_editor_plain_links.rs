@@ -52,25 +52,39 @@ impl NoteEditor {
         let body = self.body.clone();
         let owner = cx.weak_entity();
         let report = Rc::new(report);
-        window.open_dialog(cx, move |dialog, _, _| {
+        let prompt = prompt::Prompt::new(window, cx);
+        let initial = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial.replace(false) {
+                prompt.focus(window, cx);
+            }
             let source = source.clone();
             let report = report.clone();
             let mount = mount.clone();
             let body = body.clone();
             let owner = owner.clone();
-            dialog
-                .title("Convert plain links?")
-                .overlay_closable(false)
+            let convert = prompt.clone();
+            let cancel = prompt.clone();
+            let dismiss = prompt.clone();
+            let content = div()
+                .flex()
+                .flex_col()
+                .gap_1()
                 .child(review_counts(&report))
                 .child(
                     div()
                         .flex()
-                        .gap_1()
+                        .gap(px(6.))
                         .child(
                             Button::new("note-convert-plain-links")
+                                .small()
+                                .compact()
+                                .h(px(28.))
                                 .label("Convert")
                                 .on_click(move |_, window, app| {
-                                    window.close_dialog(app);
+                                    if !convert.dismiss(window, app) {
+                                        return;
+                                    }
                                     let _ = owner.update(app, |view, cx| {
                                         if !view.markdown_menu_available()
                                             || !mount.matches(&view.mount)
@@ -101,12 +115,39 @@ impl NoteEditor {
                         )
                         .child(
                             Button::new("note-cancel-plain-links")
+                                .small()
+                                .compact()
+                                .h(px(28.))
                                 .label("Cancel")
-                                .on_click(|_, window, app| window.close_dialog(app)),
+                                .on_click(move |_, window, app| {
+                                    cancel.dismiss(window, app);
+                                }),
                         ),
-                )
+                );
+            prompt.render(
+                dialog,
+                "Convert plain links?",
+                content,
+                move |window, app| {
+                    dismiss.dismiss(window, app);
+                },
+                cx,
+            )
         });
     }
+}
+
+fn count_rows(report: &PlainLinkConversionReport) -> [(&'static str, usize); 5] {
+    [
+        ("Web links:", report.web_links),
+        ("Directories:", report.directories),
+        ("Files:", report.files),
+        (
+            "Already linked/protected candidates:",
+            report.skipped_existing,
+        ),
+        ("Skipped/invalid paths:", report.skipped_invalid_paths),
+    ]
 }
 
 #[inline(never)]
@@ -116,25 +157,59 @@ fn review_counts(report: &PlainLinkConversionReport) -> AnyElement {
         .flex_col()
         .gap_1()
         .children(
-            [
-                ("Web links:", report.web_links),
-                ("Directories:", report.directories),
-                ("Files:", report.files),
-                (
-                    "Already linked/protected candidates:",
-                    report.skipped_existing,
-                ),
-                ("Skipped/invalid paths:", report.skipped_invalid_paths),
-            ]
-            .map(|(label, count)| {
-                div()
-                    .id(label)
-                    .flex()
-                    .justify_between()
-                    .gap_2()
-                    .child(Label::new(label))
-                    .child(Label::new(count.to_string()))
-            }),
+            count_rows(report)
+                .into_iter()
+                .enumerate()
+                .map(|(index, (label, count))| {
+                    div()
+                        .id(("note-link-count-row", index))
+                        .flex()
+                        .items_center()
+                        .min_h(px(28.))
+                        .gap(px(6.))
+                        .child(
+                            div().w(px(229.)).min_w_0().child(
+                                Label::new(label)
+                                    .id(("note-link-count-label", index))
+                                    .text_size(px(14.))
+                                    .line_height(px(16.))
+                                    .whitespace_normal(),
+                            ),
+                        )
+                        .child(
+                            Label::new(count.to_string())
+                                .id(("note-link-count-value", index))
+                                .text_size(px(14.))
+                                .flex_shrink_0(),
+                        )
+                }),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PlainLinkConversionReport, count_rows};
+
+    #[test]
+    fn plain_links_review_keeps_all_five_counts_in_stock_order() {
+        let report = PlainLinkConversionReport {
+            content: String::new(),
+            web_links: 1,
+            directories: 2,
+            files: 3,
+            skipped_existing: 4,
+            skipped_invalid_paths: 5,
+        };
+        assert_eq!(
+            count_rows(&report),
+            [
+                ("Web links:", 1),
+                ("Directories:", 2),
+                ("Files:", 3),
+                ("Already linked/protected candidates:", 4),
+                ("Skipped/invalid paths:", 5),
+            ]
+        );
+    }
 }

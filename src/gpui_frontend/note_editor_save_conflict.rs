@@ -17,6 +17,19 @@ struct Review {
     after: Cell<Option<AfterSave>>,
 }
 
+fn emphasized(button: Button, color: Hsla) -> gpui::Div {
+    div().relative().child(button).child(
+        div()
+            .absolute()
+            .left(px(2.))
+            .top(px(5.))
+            .bottom(px(5.))
+            .w(px(2.))
+            .rounded_full()
+            .bg(color),
+    )
+}
+
 impl Review {
     fn take(
         &self,
@@ -64,11 +77,13 @@ impl NoteEditor {
             cx.focus_handle().tab_stop(true),
         ];
         let initial = Cell::new(true);
+        let prompt = prompt::Prompt::new(window, cx);
         window.open_dialog(cx, move |dialog, window, cx| {
             if initial.replace(false) {
                 controls[2].focus(window, cx);
             }
             let decide = {
+                let prompt = prompt.clone();
                 let controls = controls.clone();
                 let editor = editor.clone();
                 let body = body.clone();
@@ -78,14 +93,12 @@ impl NoteEditor {
                 let conflict = conflict.clone();
                 let reset = reset.clone();
                 move |choice: Choice, window: &mut Window, app: &mut App| {
-                    if !window.has_active_dialog(app)
-                        || window.has_active_prompt()
-                        || !window.is_window_active()
-                        || !controls.iter().any(|focus| focus.is_focused(window))
+                    if (choice != Choice::Cancel
+                        && !controls.iter().any(|focus| focus.is_focused(window)))
+                        || !prompt.dismiss(window, app)
                     {
                         return;
                     }
-                    window.close_dialog(app);
                     let _ = editor.update(app, |view, cx| {
                         let Some(after) = review.take(
                             choice,
@@ -136,84 +149,98 @@ impl NoteEditor {
             let action = decide.clone();
             let overwrite = decide.clone();
             let save_as_new = decide.clone();
-            dialog
-                .title("Note exists")
-                .centered()
-                .width(px(430.))
-                .overlay_closable(false)
-                .keyboard(false)
+            let dismiss = decide.clone();
+            let body = div()
+                .id("note-conflict-prompt")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                    let key = event.keystroke.key.as_str();
+                    if key == "tab" {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        if let Some(index) = key_controls.iter().position(|f| f.is_focused(window))
+                        {
+                            let step = if event.keystroke.modifiers.shift {
+                                2
+                            } else {
+                                1
+                            };
+                            key_controls[(index + step) % 3].focus(window, cx);
+                        }
+                    } else if event.is_held && matches!(key, "enter" | "space" | "escape") {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    } else if key == "escape" && event.keystroke.modifiers == Modifiers::default() {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        escape(Choice::Cancel, window, cx);
+                    }
+                })
+                .capture_action(move |_: &gpui_kit::base::input::Escape, window, cx| {
+                    cx.stop_propagation();
+                    action(Choice::Cancel, window, cx);
+                })
+                .child(
+                    Label::new("A note with this name already exists.")
+                        .id("note-conflict-heading")
+                        .text_size(px(17.))
+                        .line_height(px(20.))
+                        .whitespace_normal(),
+                )
+                .children(error.clone().map(|message| {
+                    Label::new(message)
+                        .id("note-conflict-error")
+                        .text_color(cx.theme().danger)
+                        .whitespace_normal()
+                }))
                 .child(
                     div()
-                        .id("note-conflict-prompt")
                         .flex()
-                        .flex_col()
-                        .gap_2()
-                        .capture_key_down(move |event: &KeyDownEvent, window, cx| {
-                            let key = event.keystroke.key.as_str();
-                            if key == "tab" {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                                if let Some(index) =
-                                    key_controls.iter().position(|f| f.is_focused(window))
-                                {
-                                    let step = if event.keystroke.modifiers.shift {
-                                        2
-                                    } else {
-                                        1
-                                    };
-                                    key_controls[(index + step) % 3].focus(window, cx);
-                                }
-                            } else if event.is_held && matches!(key, "enter" | "space" | "escape") {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                            } else if key == "escape"
-                                && event.keystroke.modifiers == Modifiers::default()
-                            {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                                escape(Choice::Cancel, window, cx);
-                            }
-                        })
-                        .capture_action(move |_: &gpui_kit::base::input::Escape, window, cx| {
-                            cx.stop_propagation();
-                            action(Choice::Cancel, window, cx);
-                        })
-                        .child(Label::new("A note with this name already exists."))
-                        .children(
-                            error
-                                .clone()
-                                .map(|message| Label::new(message).whitespace_normal()),
-                        )
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(emphasized(
+                            Button::new("note-conflict-overwrite")
+                                .small()
+                                .compact()
+                                .h(px(28.))
+                                .label("Overwrite")
+                                .track_focus(&controls[0])
+                                .on_click(move |_, window, cx| {
+                                    overwrite(Choice::Overwrite, window, cx)
+                                }),
+                            cx.theme().danger,
+                        ))
+                        .child(emphasized(
+                            Button::new("note-conflict-new")
+                                .small()
+                                .compact()
+                                .h(px(28.))
+                                .label("Save as New")
+                                .track_focus(&controls[1])
+                                .on_click(move |_, window, cx| {
+                                    save_as_new(Choice::SaveAsNew, window, cx)
+                                }),
+                            cx.theme().primary,
+                        ))
                         .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("note-conflict-overwrite")
-                                        .label("Overwrite")
-                                        .track_focus(&controls[0])
-                                        .on_click(move |_, window, cx| {
-                                            overwrite(Choice::Overwrite, window, cx)
-                                        }),
-                                )
-                                .child(
-                                    Button::new("note-conflict-new")
-                                        .label("Save as New")
-                                        .track_focus(&controls[1])
-                                        .on_click(move |_, window, cx| {
-                                            save_as_new(Choice::SaveAsNew, window, cx)
-                                        }),
-                                )
-                                .child(
-                                    Button::new("note-conflict-cancel")
-                                        .label("Cancel")
-                                        .track_focus(&controls[2])
-                                        .on_click(move |_, window, cx| {
-                                            decide(Choice::Cancel, window, cx)
-                                        }),
-                                ),
+                            Button::new("note-conflict-cancel")
+                                .small()
+                                .compact()
+                                .h(px(28.))
+                                .label("Cancel")
+                                .track_focus(&controls[2])
+                                .on_click(move |_, window, cx| decide(Choice::Cancel, window, cx)),
                         ),
-                )
+                );
+            prompt.render(
+                dialog.keyboard(false),
+                "Note exists",
+                body,
+                move |window, cx| dismiss(Choice::Cancel, window, cx),
+                cx,
+            )
         });
         cx.notify();
     }
@@ -222,8 +249,8 @@ impl NoteEditor {
 #[cfg(test)]
 mod tests {
     use super::{
-        AfterSave, Choice, ForegroundIdentity, Identity, NativeWindow, Review,
-        SaveAttemptReceipt, SaveHostReceipt, WindowId, floating_workspace, note_editor_host,
+        AfterSave, Choice, ForegroundIdentity, Identity, NativeWindow, Review, SaveAttemptReceipt,
+        SaveHostReceipt, WindowId, floating_workspace, note_editor_host,
     };
     use std::cell::Cell;
 

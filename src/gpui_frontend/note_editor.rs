@@ -19,6 +19,8 @@ mod insert_link;
 mod image_upload;
 #[path = "note_editor_plain_links.rs"]
 mod plain_links;
+#[path = "note_editor_prompt.rs"]
+mod prompt;
 #[path = "note_editor_save_conflict.rs"]
 mod save_conflict;
 #[path = "note_editor_export.rs"]
