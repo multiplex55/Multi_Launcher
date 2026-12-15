@@ -458,3 +458,13 @@ Stock initially positioned the attached Explorer beside the Pad at x933, y47 wit
 
 - [Stock inactive Explorer](g15-dependencies-inactive-egui-416483e3.jpg)
 - [GPUI inactive Explorer](g15-dependencies-inactive-gpui-416483e3.jpg)
+
+## Corrected Reference and Explorer navigation
+
+Both modes ran the same stable Windows launcher at SHA-256 `9919123017F5F35A7039360211940816BBF6491227CC9AF81A278F3E70BC2E28` on matched 1516 × 937 disposable profiles. Both Reference frames opened at x895, y47 with a 620 × 540 frame and a right-aligned title close control. GPUI now has the second Grouped Pop Out row and intrinsic-width cards. Its first two card widths closely match stock, with tighter vertical spacing. Both collapse to a compact title. Stock stayed at x895 on first collapse and GPUI shifted to x933. Stock also retained a larger close icon and a different active-tab tint.
+
+In GPUI, searching `pop` showed disabled Insert for an untouched Pad, enabled it after a pointer placed the source caret, and disabled it again after exact insertion of `pop([10, 20, 30])`. One source Undo removed the example. With the two-line fixture, clicking Direct upstream selected the complete `total = 2 + 3` line and preserved the source. Both owned launchers exited.
+
+- [Stock Groups](g15-reference-client-fit-egui-99191230.jpg)
+- [GPUI Groups](g15-reference-client-fit-gpui-99191230.jpg)
+- [GPUI full upstream line selection](g15-dependencies-full-line-gpui-99191230.jpg)

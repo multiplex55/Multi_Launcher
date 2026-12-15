@@ -3,6 +3,8 @@
 ## Current checkpoint
 
 - Branch: `feat/gpui-ui-parity`
+- Clipboard confirmation auto-reveal `301da0ee5167d5b68b9145ccbc0045cd606854a2` was verified on GitLab. The paired recheck launcher used SHA-256 `9919123017F5F35A7039360211940816BBF6491227CC9AF81A278F3E70BC2E28`.
+- Reference placement and controls `0ab7cc5096d54809befd4e8fc54425d3b1d80bd9` and Dependency full-line selection `962f806da3dea34df45ef23a5120250939844d23` were verified on GitLab. The combined launcher run `6eaf2863-b288-45e8-8fb6-73b7bc426496` passed all ten selected tests.
 - Dependency Explorer and the shared Pad caret receipt checkpoint `416483e35c500040ea91d51a00173617f7cb8de1` was verified on GitLab. The stable Windows SHA-256 was `2FD6F7A473F5B171A4298663D290E564F3DDF03110A7ACE8AAECD1B650842F85`.
 - Paired Reference and Recovery evidence checkpoint `bfccde06a3cfb18faec09ebcf92770f1abec5fa8` was verified on GitLab. The GitHub read-only check required credentials, and GitHub was absent from `origin`'s reported push destinations.
 - Launcher key ownership `75514d761ecd3fce40cde2fb392e8b436965c0a4` and Notes Settings `b8a269b7a3e16b2aba965c656f36201154e9801f` were pushed and verified on GitLab. They follow Note Save Conflict `f670b109` and the Note Editor shortcut `fc1512de`.
@@ -12,9 +14,9 @@
 
 ## Active work
 
-G15/P0.11 [Calculation Pad Examples & Reference](gui/calculation-pad-reference.md) recovered from the first-paint fault. The corrected artifact opened on Windows and passed exact insertion, independent Pop Out and Dock, and one Undo. Both modes in the [paired Dependency Explorer replay](evidence/visual/calculation-pad/README.md#dependency-explorer-paired-windows-replay) seeded line 2, followed the direct upstream relationship and retained an inactive companion after Pad close. GPUI also popped out and docked the inactive Explorer. Stock selected the full upstream source line while GPUI moved only the caret. The source selection correction and Reference placement, collapse and density are the current package.
+G15/P0.11 [Calculation Pad Examples & Reference](gui/calculation-pad-reference.md) recovered from the first-paint fault and passed exact insertion, independent Pop Out and Dock, and one Undo. The [corrected paired replay](evidence/visual/calculation-pad/README.md#corrected-reference-and-explorer-navigation) verified that the starting Reference frame matches stock, GPUI Insert requires and consumes a real-caret receipt, and the Dependency jump selects the full source line. Both modes retained an inactive Explorer after Pad close. GPUI also popped out and docked the inactive Explorer. The current source package aligns the Explorer presentation and fixes the Reference first-collapse anchor difference.
 
-G13/P0.07 Clipboard Modify Settings now has a confirmed factory reset and exact timestamped backup. Six shared store tests and the grouped launcher checks passed. Native Settings interaction remains open.
+G13/P0.07 Clipboard Modify Settings [paired native replay](VALIDATION_LOG.md#clipboard-modify-factory-reset-paired-windows-replay) verified Cancel and exact reset and backup bytes. The corrected GPUI Settings window revealed both confirmation buttons without the extra scroll and confirmed the same hashes.
 
 G12/P0.09 Notes Settings and G05/P0.12 Search key ownership passed grouped focused checks. Ordinary Left and Right in an empty Grid reach the input caret, while populated Grid boundaries and physical keypad navigation remain owned by Search.
 
@@ -22,8 +24,8 @@ G06/P0.14 now has [paired Bookmarks Restore and Reset outcomes](evidence/visual/
 
 ## Immediate next actions
 
-1. Address Reference side-by-side placement and collapse and the Explorer full-line selection difference. Replay the checked Reference caret, updated navigation and Reference presentation on Windows.
-2. When native control is available, batch Reference and Clipboard Settings replay with Notes conflict and settings, source menus, existing image menu and Quick Notes focus and dismissal.
+1. Verify the Explorer presentation and the corrected first-collapse anchor on Windows. Replay remaining inherited and native host and horizontal source navigation cases as scoped.
+2. Batch Notes conflict and Settings replay with source menus, existing image menu and Quick Notes focus and dismissal.
 3. Continue with the next independently actionable P0 GUI family based on source and [the parity matrix](PARITY_MATRIX.md).
 
 ## Active blockers and evidence gaps
@@ -39,4 +41,4 @@ At startup, follow [the mandatory resumption sequence](../../CODEX_KICKSTART_GPU
 
 For Note Conflict native replay, set `ML_NOTES_DIR` in the launched child's environment to its synthetic profile's `notes` directory. The ordinary default resolves beside the executable. Test with the case-variant `alpha.MD` fixture and confirm that lowercase `alpha.md` resolves to the same path before launching.
 
-The scoped shared and stock Dependency Explorer run `fa367fa3-b935-420f-8534-86bfcfc7e4a8` and GPUI launcher run `50f757d0-ef8f-4445-83dd-107c94693128` each passed all nine selected tests. Independent review confirmed that source caret keys need a dispatched editor action and a current, focused Pad. Reference caret eligibility and the Explorer's remaining native and visual cases stay open.
+The scoped shared and stock Dependency Explorer run `fa367fa3-b935-420f-8534-86bfcfc7e4a8` and GPUI launcher run `50f757d0-ef8f-4445-83dd-107c94693128` each passed all nine selected tests. Independent review confirmed that source caret keys need a dispatched editor action and a current, focused Pad. The Explorer's remaining native and visual cases and protected Reference Copy stay open.
