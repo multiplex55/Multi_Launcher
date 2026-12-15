@@ -3337,15 +3337,15 @@ impl Default for NotePlugin {
     }
 }
 
-#[derive(Clone, Copy)]
-enum NoteRelationshipCommand {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NoteRelationshipCommand {
     Backlinks,
     Links,
     Mentions,
 }
 
 impl NoteRelationshipCommand {
-    fn query_name(self) -> &'static str {
+    pub fn query_name(self) -> &'static str {
         match self {
             Self::Backlinks => "backlinks",
             Self::Links => "links",
@@ -3468,21 +3468,17 @@ fn relationship_entity_action(
     action
 }
 
-/// Project the stock Backlinks command on an owned Note revision. Only the
-/// versioned copy holds the shared cache lock, never index construction or Todo
-/// initialization. Return the exact Notes used to resolve the resulting rows.
-pub fn note_backlinks_search_snapshot(
+/// Project stock relationships off the shared Note lock, using only the
+/// caller's captured Todo rows. Return the exact Notes used for resolution.
+pub fn note_relationship_search_snapshot(
+    command: NoteRelationshipCommand,
     args: &str,
     backlinks_enabled: bool,
+    todos: &[crate::plugins::todo::TodoEntry],
 ) -> anyhow::Result<(u64, Vec<Note>, Vec<Action>)> {
     let (version, notes) = note_cache_snapshot_with_version()?;
     let resolver = NoteCache::resolution_cache(notes);
-    let rows = relationship_actions(
-        NoteRelationshipCommand::Backlinks,
-        &resolver,
-        args,
-        backlinks_enabled,
-    );
+    let rows = relationship_actions_with_todos(command, &resolver, args, backlinks_enabled, Some(todos));
     Ok((version, resolver.notes, rows))
 }
 
@@ -3491,6 +3487,16 @@ fn relationship_actions(
     guard: &NoteCache,
     args: &str,
     backlinks_enabled: bool,
+) -> Vec<Action> {
+    relationship_actions_with_todos(command, guard, args, backlinks_enabled, None)
+}
+
+fn relationship_actions_with_todos(
+    command: NoteRelationshipCommand,
+    guard: &NoteCache,
+    args: &str,
+    backlinks_enabled: bool,
+    captured: Option<&[crate::plugins::todo::TodoEntry]>,
 ) -> Vec<Action> {
     if matches!(
         command,
@@ -3550,8 +3556,14 @@ fn relationship_actions(
         }];
     };
 
-    let todos = TODO_DATA.read().map(|g| g.clone()).unwrap_or_default();
-    let index = build_index_from_notes_and_todos(&guard.notes, &todos);
+    let stock;
+    let todos = if let Some(captured) = captured {
+        captured
+    } else {
+        stock = TODO_DATA.read().map(|g| g.clone()).unwrap_or_default();
+        &stock
+    };
+    let index = build_index_from_notes_and_todos(&guard.notes, todos);
     let source = EntityKey::new(LinkTarget::Note, note.slug.clone());
     let mut actions = Vec::new();
 
@@ -3560,7 +3572,7 @@ fn relationship_actions(
             relationship_entity_action(
                 NoteRelationshipCommand::Links,
                 &guard.notes,
-                &todos,
+                todos,
                 EntityKey::new(link.target_type, link.target_id),
             )
         }));
@@ -3582,7 +3594,7 @@ fn relationship_actions(
                         } else {
                             NoteRelationshipCommand::Mentions
                         };
-                        relationship_entity_action(row_command, &guard.notes, &todos, entity)
+                        relationship_entity_action(row_command, &guard.notes, todos, entity)
                     }),
             );
         }
@@ -3609,7 +3621,7 @@ fn relationship_actions(
             index
                 .get_backlinks(&source, filters)
                 .into_iter()
-                .map(|entity| relationship_entity_action(command, &guard.notes, &todos, entity)),
+                .map(|entity| relationship_entity_action(command, &guard.notes, todos, entity)),
         );
     }
 
@@ -3795,9 +3807,16 @@ fn note_search_parts(query: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// Match the stock command boundary, including its literal space after the verb.
-pub fn note_backlinks_args(query: &str) -> Option<&str> {
+pub fn note_relationship_args(query: &str) -> Option<(NoteRelationshipCommand, &str)> {
     let (_, command, args) = note_search_parts(query)?;
-    command.eq_ignore_ascii_case("backlinks").then_some(args)
+    let kind = if command.eq_ignore_ascii_case("backlinks") {
+        NoteRelationshipCommand::Backlinks
+    } else if command.eq_ignore_ascii_case("mentions") {
+        NoteRelationshipCommand::Mentions
+    } else {
+        return None;
+    };
+    Some((kind, args))
 }
 
 impl Plugin for NotePlugin {

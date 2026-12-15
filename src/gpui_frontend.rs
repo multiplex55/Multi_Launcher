@@ -3105,7 +3105,7 @@ struct RootWindow {
     todo_quick_add_mount: utility_mount::MountOwner,
     todo_popup: Option<utility_mount::UtilityPopup>,
     todo_retiring: Vec<RetiringHashWindow>,
-    todo_owner: Arc<Mutex<Option<Result<Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, String>>>>,
+    todo_owner: search_providers::TodoOwnerSlot,
     todo_wake: Arc<HashWakeSignal>,
     calendar_view: Option<Entity<calendar_view::CalendarView>>,
     calendar_owner: Arc<Mutex<Option<Result<Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, String>>>>,
@@ -12205,13 +12205,13 @@ impl RootWindow {
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         if effective.as_deref().is_none_or(|enabled| enabled.contains("notes"))
             && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notes")
-            && let Some(request) = self.search_catalog.providers.backlinks_request(
-                &multi_launcher::common::query::split_action_filters(&query).0,
+            && let Some(request) = self.search_catalog.providers.note_relationship_request(
+                &multi_launcher::common::query::split_action_filters(&query).0, &self.todo_owner,
             )
         {
             self.start_relationship_search(
                 move || request.project(),
-                |root, projection| root.search_catalog.providers.install_backlinks(projection),
+                |root, projection| root.search_catalog.providers.install_note_relationship(projection),
                 query, scroll_to_search, cx,
             );
             return false;
@@ -14160,7 +14160,7 @@ impl RootWindow {
         }
         if let LauncherResultOrigin::Note { version, note } = &result.origin {
             let effective = multi_launcher::common::query::split_action_filters(&query).0;
-            if search_providers::note_backlinks_query(&effective)
+            if search_providers::note_relationship_query(&effective)
                 && (!self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("notes"))
                     || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notes")
                     || !self.search_catalog.providers.note_source(&effective, &result.action)
@@ -14387,6 +14387,8 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "notes") {
             if quick_notes::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 self.open_quick_notes(window, cx);
+            } else if result.action.action.starts_with("query:todo links id:") {
+                self.start_mention_handoff(generation, index, search_command_epoch, query, result.action, source, origin, window, cx);
             } else if self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("notes"))
                 && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notes")
                 && self.search_catalog.providers.note_query_row(

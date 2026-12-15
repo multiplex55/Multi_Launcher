@@ -33,6 +33,12 @@ fn selector(query: &str) -> Option<(&str, &str, &str)> {
 
 pub(super) fn is_query(query: &str) -> bool { selector(query).is_some() }
 
+pub(super) fn exact_destination_id(action: &str) -> Option<&str> {
+    let query = action.strip_prefix("query:")?;
+    let id = query.strip_prefix("todo links id:")?;
+    (selector(query) == Some((id, "", ""))).then_some(id)
+}
+
 pub(super) fn bare_query(query: &str) -> bool {
     !is_query(query) && split_action_filters(query).0.eq_ignore_ascii_case("todo links")
 }
@@ -170,6 +176,59 @@ impl Receipt {
 }
 
 impl RootWindow {
+    // Notes owns the source. Todo Search capability is checked separately
+    // when composing results for the new query.
+    pub(super) fn start_mention_handoff(&mut self, generation: u64, index: usize, epoch: u64,
+        query: String, action: Action, source: ActivationSource, origin: LauncherResultActivationOrigin,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let effective = split_action_filters(&query).0;
+        let Some((version, todos)) = self.search_catalog.providers.mention_todos(&effective) else { return; };
+        if exact_destination_id(&action.action).is_none()
+            || !notes_provider_row_is_current(&self.search_catalog.providers, &query, &action,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) { return; }
+        let Ok(Command::Query(command @ QueryCommand::Set { .. })) = parse_action(&action) else { return; };
+        let Some(native) = self.native_window else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let host = window.window_handle();
+        let focus = window.focused(cx);
+        if window.has_active_dialog(cx) || !self.external_owner_is_current(focus.as_ref(), window, cx)
+            || current_foreground_identity() != Some(native.identity) { return; }
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let signal = self.launcher_results.generation_signal.clone();
+        let activation = self.search_command_epoch_signal.clone();
+        let check = cx.background_executor().spawn(async move {
+            todos.durable_current(|| signal.load(Ordering::Acquire) == generation
+                && activation.load(Ordering::Acquire) == epoch && note::note_version() == version
+                && json_utility::native_host_current(&visibility, revision, Some(native), false)
+                && current_foreground_identity() == Some(native.identity))
+        });
+        cx.spawn(async move |weak, cx| {
+            if !check.await { return; }
+            let _ = host.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |root, cx| {
+                    if root.search_command_epoch != epoch || root.restart_admission.is_fenced()
+                        || root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "notes")
+                        || root.query.read(cx).value().as_str() != query
+                        || !root.external_owner_is_current(focus.as_ref(), window, cx)
+                        || window.has_active_dialog(cx) || root.dashboard_body_owned(cx)
+                        || !root.launcher_result_activation_is_live(origin, window, cx)
+                        || !json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
+                        || current_foreground_identity() != Some(native.identity) || note::note_version() != version
+                        || !root.launcher_results.resolve_result(generation, index, &query).is_some_and(|row|
+                            row.action == action && matches!(row.origin, LauncherResultOrigin::Provider(name) if name == "notes"))
+                        || !notes_provider_row_is_current(&root.search_catalog.providers, &query, &action,
+                            root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()) { return; }
+                    let outcome = multi_launcher::commands::handlers::handle_query(&command, source);
+                    if let Err(error) = root.apply_query_set_outcome(outcome, permit, window, cx) {
+                        root.launcher_search_error = Some(error);
+                    }
+                    cx.notify();
+                });
+            });
+        }).detach();
+    }
+
     pub(super) fn todo_links_request(&self, query: &str) -> Option<Request> {
         if !is_query(query) || !self.todo_edit_search_enabled()
             || self.todo_links.as_ref().is_some_and(|projection| projection.source.admitted(self, query))

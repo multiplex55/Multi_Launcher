@@ -6911,6 +6911,15 @@ impl RootWindow {
         cx.notify();
     }
     fn note_origin_enabled(&self, origin: &OpenOrigin, expected: &Note, version: u64) -> bool {
+        if let OpenOrigin::Search { query, action, .. } = origin {
+            let effective = multi_launcher::common::query::split_action_filters(query).0;
+            if super::search_providers::note_mentions_query(&effective)
+                && !self.search_catalog.providers.note_source(&effective, action)
+                    .is_some_and(|(current, note)| current == version && note.as_ref() == expected)
+            {
+                return false;
+            }
+        }
         match origin {
             OpenOrigin::TodoLink { generation, index, receipt } =>
                 receipt.current_note(self, *generation, *index, expected, version),

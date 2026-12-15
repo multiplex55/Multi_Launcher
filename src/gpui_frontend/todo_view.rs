@@ -1663,7 +1663,12 @@ impl RootWindow {
                             && multi_launcher::plugins::todo::todo_edit_filter(
                                 &multi_launcher::common::query::split_action_filters(&query).0,
                             ).is_some();
-                        if direct_edit || (root.todo_edit_search_enabled() && super::todo_links::is_query(&query))
+                        let mentions = root.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("notes"))
+                            && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "notes")
+                            && super::search_providers::note_mentions_query(
+                                &multi_launcher::common::query::split_action_filters(&query).0,
+                            );
+                        if direct_edit || mentions || (root.todo_edit_search_enabled() && super::todo_links::is_query(&query))
                             || (omni_search::is_omni_query(&query)
                             && root
                                 .enabled_plugins
