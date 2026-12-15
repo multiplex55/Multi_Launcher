@@ -1,5 +1,5 @@
-//! The Reset dialog is a separate keyboard owner. Its ordinary button
-//! listeners retain the selected widget's checked confirmation transaction.
+//! Each Dashboard slot review is a separate keyboard owner. Its ordinary button
+//! listeners retain the checked Reset or Remove transaction.
 use super::*;
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 
@@ -12,10 +12,17 @@ enum Action {
 impl Action {
     const ORDER: [Self; 2] = [Self::Confirm, Self::Cancel];
 
-    fn spec(self) -> (&'static str, &'static str) {
+    fn name(self) -> &'static str {
         match self {
-            Self::Confirm => ("confirm", "Confirm"),
-            Self::Cancel => ("cancel", "Cancel"),
+            Self::Confirm => "confirm",
+            Self::Cancel => "cancel",
+        }
+    }
+
+    fn label(self, operation: SlotReview) -> &'static str {
+        match self {
+            Self::Confirm => operation.confirm_label(),
+            Self::Cancel => "Cancel",
         }
     }
 
@@ -29,7 +36,7 @@ impl Action {
         }
         Self::ORDER
             .into_iter()
-            .find(|option| core.id(option.spec().0) == *id)
+            .find(|option| core.id(option.name()) == *id)
     }
 }
 
@@ -39,11 +46,19 @@ struct Opening {
     mount: utility_mount::MountReceipt,
     host: WindowId,
     popout: bool,
-    token: SlotToken,
+    operation: SlotReview,
+    selected: Option<SlotToken>,
     revision: u64,
 }
 
 impl Opening {
+    fn accepts_context(&self, contexts: &[KeyContext]) -> bool {
+        context_stack_has_primary(contexts, self.operation.context())
+            && !["AlertDialog", "PopupMenu", "List"]
+                .iter()
+                .any(|name| context_stack_has_primary(contexts, name))
+    }
+
     fn matches(
         &self,
         generation: u64,
@@ -60,12 +75,16 @@ impl Opening {
             && self.mount.is_current()
             && self.host == host
             && self.popout == popout
-            && Some(self.token) == selected
+            && self.selected == selected
+            && match self.operation {
+                SlotReview::Reset(token) => Some(token) == selected,
+                SlotReview::Remove(_) => true,
+            }
             && self.revision == revision
     }
 }
 
-pub(in crate::gpui_frontend::dashboard_editor) struct ResetJump {
+pub(in crate::gpui_frontend::dashboard_editor) struct ReviewJump {
     opening: Opening,
     authority: HostAuthority,
     core: scoped_jump::ScopedJump,
@@ -76,7 +95,7 @@ pub(in crate::gpui_frontend::dashboard_editor) struct ResetJump {
     _activation: Subscription,
 }
 
-impl ResetJump {
+impl ReviewJump {
     fn owns(&self, view: &Editor, window: &Window, cx: &App) -> bool {
         self.opening.matches(
             self.core.generation,
@@ -88,6 +107,14 @@ impl ResetJump {
             self.settled.get(),
         ) && !view.rehosting
             && !view.unverified
+            && view.draft.as_ref().is_some_and(|draft| {
+                draft.try_lock().is_ok_and(|draft| {
+                    draft
+                        .slots()
+                        .iter()
+                        .any(|row| row.token == self.opening.operation.token())
+                })
+            })
             && !view.presentation.exit_draining()
             && window.is_window_active()
             && (self.dialog.is_focused(window) || self.dialog.contains_focused(window, cx))
@@ -111,44 +138,45 @@ impl ResetJump {
 }
 
 impl Editor {
-    pub(super) fn begin_reset_jump(
+    pub(super) fn begin_review_jump(
         &mut self,
+        operation: SlotReview,
         dialog: &FocusHandle,
         buttons: [FocusHandle; 2],
         settled: Rc<Cell<bool>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
-        self.reset_jump = None;
+        self.review_jump = None;
         self.jump.retire();
         if !self.jump.enabled() {
             return None;
         }
         let authority = self.host_authority(cx)?;
-        let core =
-            scoped_jump::ScopedJump::new("dashboard-widget-reset", self.jump.fresh_controller());
+        let core = scoped_jump::ScopedJump::new(operation.surface(), self.jump.fresh_controller());
         let generation = core.generation;
         let opening = Opening {
             generation,
             mount: self.mount.clone(),
             host: self.host.window_id(),
             popout: self.popout,
-            token: self.selected?,
+            operation,
+            selected: self.selected,
             revision: self.revision,
         };
         let blur = cx.on_focus_out(dialog, window, move |view, _, window, cx| {
             if window.has_active_dialog(cx) {
-                view.retire_reset_hints(generation, window, cx);
+                view.retire_review_hints(generation, window, cx);
             } else {
-                view.finish_reset_jump(Some(generation));
+                view.finish_review_jump(Some(generation));
             }
         });
         let activation = cx.observe_window_activation(window, move |view, window, cx| {
             if !window.is_window_active() {
-                view.retire_reset_hints(generation, window, cx);
+                view.retire_review_hints(generation, window, cx);
             }
         });
-        self.reset_jump = Some(ResetJump {
+        self.review_jump = Some(ReviewJump {
             opening,
             authority,
             core,
@@ -161,9 +189,14 @@ impl Editor {
         Some(generation)
     }
 
-    fn retire_reset_hints(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn retire_review_hints(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(review) = self
-            .reset_jump
+            .review_jump
             .as_mut()
             .filter(|review| review.core.generation == generation)
             && review.core.controller.retire()
@@ -173,17 +206,17 @@ impl Editor {
         }
     }
 
-    pub(super) fn finish_reset_jump(&mut self, generation: Option<u64>) {
+    pub(super) fn finish_review_jump(&mut self, generation: Option<u64>) {
         if self
-            .reset_jump
+            .review_jump
             .as_ref()
             .is_some_and(|review| Some(review.core.generation) == generation)
         {
-            self.reset_jump = None;
+            self.review_jump = None;
         }
     }
 
-    pub(super) fn reset_footer(
+    pub(super) fn review_footer(
         &self,
         generation: Option<u64>,
         confirm: AnyElement,
@@ -193,7 +226,7 @@ impl Editor {
     ) -> AnyElement {
         let mut footer = div().flex().gap(px(spacing));
         let Some(review) = self
-            .reset_jump
+            .review_jump
             .as_ref()
             .filter(|review| Some(review.core.generation) == generation && !review.settled.get())
         else {
@@ -202,7 +235,8 @@ impl Editor {
         let core = &review.core;
         let draft = core.begin();
         for (role, button) in Action::ORDER.into_iter().zip([confirm, cancel]) {
-            let (name, label) = role.spec();
+            let name = role.name();
+            let label = role.label(review.opening.operation);
             footer = footer.child(core.wrap(
                 button,
                 name.into(),
@@ -216,14 +250,14 @@ impl Editor {
         let publisher = draft.map(|draft| {
             core.publish(draft, cx, move |view, frame, window, cx, changed| {
                 let Some(review) = view
-                    .reset_jump
+                    .review_jump
                     .as_ref()
                     .filter(|review| Some(review.core.generation) == generation)
                 else {
                     return;
                 };
                 let owned = review.owns(view, window, cx);
-                let Some(review) = &mut view.reset_jump else {
+                let Some(review) = &mut view.review_jump else {
                     return;
                 };
                 let controller = &mut review.core.controller;
@@ -241,31 +275,26 @@ impl Editor {
         footer.children(publisher).into_any_element()
     }
 
-    pub(in crate::gpui_frontend) fn handle_reset_jump(
+    pub(in crate::gpui_frontend) fn handle_review_jump(
         &mut self,
         receipt: PhysicalKeydown,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(review) = self.reset_jump.as_ref() else {
+        let Some(review) = self.review_jump.as_ref() else {
             return false;
         };
         let generation = review.core.generation;
         if !window.has_active_dialog(cx) {
-            self.finish_reset_jump(Some(generation));
+            self.finish_review_jump(Some(generation));
             return false;
         }
         let contexts = window.context_stack();
-        if !review.owns(self, window, cx)
-            || !context_stack_has_primary(&contexts, "DashboardWidgetReset")
-            || ["AlertDialog", "PopupMenu", "List"]
-                .iter()
-                .any(|name| context_stack_has_primary(&contexts, name))
-        {
-            self.retire_reset_hints(generation, window, cx);
+        if !review.owns(self, window, cx) || !review.opening.accepts_context(&contexts) {
+            self.retire_review_hints(generation, window, cx);
             return false;
         }
-        let Some(review) = self.reset_jump.as_mut() else {
+        let Some(review) = self.review_jump.as_mut() else {
             return false;
         };
         let core = &mut review.core;
@@ -297,28 +326,30 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Opening};
+    use super::super::RemoveTarget;
+    use super::{Action, Opening, SlotReview};
     use crate::gpui_frontend::{
         JumpGeometryDraft, JumpGeometryFrame, JumpModeController, PhysicalKeydown,
         clipped_jump_geometry, scoped_jump::ScopedJump, utility_mount::MountOwner,
     };
-    use gpui_kit::{Bounds, Modifiers, WindowId, point, px, size};
+    use gpui_kit::{Bounds, KeyContext, Modifiers, WindowId, point, px, size};
     use multi_launcher::dashboard::checked_editor::DashboardDraft;
     use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
     use multi_launcher::launcher::jump_mode::{TargetKind, TargetMetadata};
 
-    fn mounted() -> ScopedJump {
+    fn mounted(operation: SlotReview) -> ScopedJump {
         ScopedJump::new(
-            "dashboard-widget-reset",
+            operation.surface(),
             JumpModeController::new(true, Default::default(), Default::default()),
         )
     }
 
-    fn measured(core: &ScopedJump, width: f32) -> JumpGeometryFrame {
+    fn measured(core: &ScopedJump, operation: SlotReview, width: f32) -> JumpGeometryFrame {
         let mut draft = JumpGeometryDraft::new(core.generation);
         let viewport = Bounds::new(point(px(0.), px(0.)), size(px(width), px(32.)));
         for action in Action::ORDER.into_iter().rev() {
-            let (name, label) = action.spec();
+            let name = action.name();
+            let label = action.label(operation);
             let meta = TargetMetadata::new(core.id(name), label, TargetKind::Button, action as u64);
             let row = Bounds::new(
                 point(px(action as u64 as f32 * 80.), px(0.)),
@@ -351,7 +382,8 @@ mod tests {
             mount: mount.clone(),
             host,
             popout: true,
-            token,
+            operation: SlotReview::Reset(token),
+            selected: Some(token),
             revision: 7,
         };
         let current = || opening.matches(3, &mount, host, true, Some(token), 7, false);
@@ -375,6 +407,93 @@ mod tests {
         assert!(!opening.matches(3, &replacement, host, true, Some(token), 7, false));
     }
 
+    fn duplicate_slots() -> DashboardDraft {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"grid":{"rows":2,"cols":2},"slots":[
+            {"id":"duplicate","widget":"timers","row":0,"col":0},
+            {"id":"duplicate","widget":"pinned_commands","row":0,"col":1,"settings":{"witness":"keep"}}
+        ]}"#).unwrap();
+        DashboardDraft::load(&path).unwrap()
+    }
+
+    #[test]
+    fn remove_review_uses_exact_token_and_preserves_duplicate_sibling() {
+        let mut draft = duplicate_slots();
+        let first = &draft.slots()[0];
+        let target = RemoveTarget {
+            token: first.token,
+            expected: first.slot.clone(),
+        };
+        let sibling = draft.slots()[1].clone();
+        assert_eq!(target.title(), "Remove slot 'duplicate'?");
+        let mut fallback = target.expected.clone();
+        fallback.id = None;
+        assert_eq!(
+            RemoveTarget {
+                token: target.token,
+                expected: fallback
+            }
+            .title(),
+            "Remove slot 'timers'?"
+        );
+        draft.swap(target.token, sibling.token).unwrap();
+        assert!(target.remove(&mut draft).is_err());
+        assert_eq!(draft.slots().len(), 2);
+        draft.swap(target.token, sibling.token).unwrap();
+        target.remove(&mut draft).unwrap();
+        assert!(target.remove(&mut draft).is_err());
+        assert_eq!(draft.slots().len(), 1);
+        assert_eq!(draft.slots()[0].token, sibling.token);
+        assert_eq!(draft.slots()[0].slot, sibling.slot);
+        assert_eq!(draft.slots()[0].slot.settings["witness"], "keep");
+    }
+
+    #[test]
+    fn remove_review_owns_a_distinct_context_with_or_without_another_selected_slot() {
+        let draft = duplicate_slots();
+        let token = draft.slots()[0].token;
+        let sibling = draft.slots()[1].token;
+        let host = WindowId::from(11);
+        let mount = MountOwner::default().attach();
+        let remove = SlotReview::Remove(token);
+        let reset = SlotReview::Reset(token);
+        let remove_context = KeyContext::parse(remove.context()).unwrap();
+        let reset_context = KeyContext::parse(reset.context()).unwrap();
+        assert_ne!(remove.surface(), reset.surface());
+        assert_eq!(Action::Confirm.label(remove), "Remove");
+        assert_eq!(Action::Cancel.label(remove), "Cancel");
+        for selected in [None, Some(token), Some(sibling)] {
+            let opening = Opening {
+                generation: 9,
+                mount: mount.clone(),
+                host,
+                popout: false,
+                operation: remove,
+                selected,
+                revision: 4,
+            };
+            assert!(opening.matches(9, &mount, host, false, selected, 4, false));
+            assert!(!opening.matches(9, &mount, host, false, selected, 5, false));
+            assert!(!opening.matches(8, &mount, host, false, selected, 4, false));
+            assert!(opening.accepts_context(std::slice::from_ref(&remove_context)));
+            assert!(!opening.accepts_context(std::slice::from_ref(&reset_context)));
+            assert!(!opening.accepts_context(&[
+                remove_context.clone(),
+                KeyContext::parse("PopupMenu").unwrap()
+            ]));
+            let other = Opening {
+                operation: reset,
+                ..opening
+            };
+            assert!(!other.accepts_context(std::slice::from_ref(&remove_context)));
+            assert_eq!(
+                other.matches(9, &mount, host, false, selected, 4, false),
+                selected == Some(token)
+            );
+        }
+    }
+
     fn key(virtual_key: u16) -> PhysicalKeydown {
         PhysicalKeydown {
             hwnd: 1,
@@ -387,72 +506,89 @@ mod tests {
     }
 
     #[test]
-    fn reset_review_only_resolves_visible_confirm_and_cancel_then_yields_to_fresh_input() {
-        for (letter, action, activation) in
-            [(b'A', Action::Confirm, 0x0d), (b'B', Action::Cancel, 0x20)]
-        {
-            let mut core = mounted();
-            let frame = measured(&core, 160.);
-            assert_eq!(frame.targets.len(), 2);
-            assert!(core.controller.start(&frame));
-            assert_eq!(
-                core.controller
-                    .hint_for(&core.id("confirm"))
-                    .unwrap()
-                    .as_str(),
-                "A"
-            );
-            assert_eq!(
-                core.controller
-                    .hint_for(&core.id("cancel"))
-                    .unwrap()
-                    .as_str(),
-                "B"
-            );
-            assert!(Action::selected(&core, &frame, &core.id("close")).is_none());
-            assert!(Action::selected(&core, &measured(&core, 76.), &core.id("cancel")).is_none());
-            assert!(Action::selected(&mounted(), &frame, &core.id("confirm")).is_none());
-            let blocked =
-                core.controller
-                    .process_key_down(key(activation), Some(&frame), core.generation);
-            assert!(blocked.consumed && blocked.selected_target.is_none());
-            let result =
-                core.controller
-                    .process_key_down(key(letter.into()), Some(&frame), core.generation);
-            assert!(result.consumed && !core.controller.is_active());
-            assert_eq!(
-                Action::selected(&core, &frame, &result.selected_target.unwrap()),
-                Some(action)
-            );
-            let held = core.controller.process_key_down(
-                PhysicalKeydown {
-                    held: true,
-                    ..key(activation)
-                },
-                Some(&frame),
-                core.generation,
-            );
-            assert!(held.consumed && held.selected_target.is_none());
-            let fresh =
-                core.controller
-                    .process_key_down(key(activation), Some(&frame), core.generation);
-            assert!(!fresh.consumed && fresh.selected_target.is_none());
+    fn slot_reviews_only_resolve_visible_actions_then_yield_to_fresh_input() {
+        let token = duplicate_slots().slots()[0].token;
+        for operation in [SlotReview::Reset(token), SlotReview::Remove(token)] {
+            for (letter, action, activation) in
+                [(b'A', Action::Confirm, 0x0d), (b'B', Action::Cancel, 0x20)]
+            {
+                let mut core = mounted(operation);
+                let frame = measured(&core, operation, 160.);
+                assert_eq!(frame.targets.len(), 2);
+                assert!(core.controller.start(&frame));
+                assert_eq!(
+                    core.controller
+                        .hint_for(&core.id("confirm"))
+                        .unwrap()
+                        .as_str(),
+                    "A"
+                );
+                assert_eq!(
+                    core.controller
+                        .hint_for(&core.id("cancel"))
+                        .unwrap()
+                        .as_str(),
+                    "B"
+                );
+                assert!(Action::selected(&core, &frame, &core.id("close")).is_none());
+                assert!(
+                    Action::selected(&core, &measured(&core, operation, 76.), &core.id("cancel"))
+                        .is_none()
+                );
+                assert!(
+                    Action::selected(&mounted(operation), &frame, &core.id("confirm")).is_none()
+                );
+                let blocked = core.controller.process_key_down(
+                    key(activation),
+                    Some(&frame),
+                    core.generation,
+                );
+                assert!(blocked.consumed && blocked.selected_target.is_none());
+                let result = core.controller.process_key_down(
+                    key(letter.into()),
+                    Some(&frame),
+                    core.generation,
+                );
+                assert!(result.consumed && !core.controller.is_active());
+                assert_eq!(
+                    Action::selected(&core, &frame, &result.selected_target.unwrap()),
+                    Some(action)
+                );
+                let held = core.controller.process_key_down(
+                    PhysicalKeydown {
+                        held: true,
+                        ..key(activation)
+                    },
+                    Some(&frame),
+                    core.generation,
+                );
+                assert!(held.consumed && held.selected_target.is_none());
+                let fresh = core.controller.process_key_down(
+                    key(activation),
+                    Some(&frame),
+                    core.generation,
+                );
+                assert!(!fresh.consumed && fresh.selected_target.is_none());
+            }
         }
     }
 
     #[test]
-    fn reset_review_first_escape_only_clears_hints_and_fences_held_escape() {
-        let mut core = mounted();
-        let frame = measured(&core, 160.);
-        assert!(core.controller.start(&frame));
-        for (held, consumed) in [(false, true), (true, true), (false, false)] {
-            let result = core.controller.process_key_down(
-                PhysicalKeydown { held, ..key(0x1b) },
-                Some(&frame),
-                core.generation,
-            );
-            assert_eq!(result.consumed, consumed);
-            assert!(result.selected_target.is_none() && !core.controller.is_active());
+    fn slot_reviews_first_escape_only_clears_hints_and_fences_held_escape() {
+        let token = duplicate_slots().slots()[0].token;
+        for operation in [SlotReview::Reset(token), SlotReview::Remove(token)] {
+            let mut core = mounted(operation);
+            let frame = measured(&core, operation, 160.);
+            assert!(core.controller.start(&frame));
+            for (held, consumed) in [(false, true), (true, true), (false, false)] {
+                let result = core.controller.process_key_down(
+                    PhysicalKeydown { held, ..key(0x1b) },
+                    Some(&frame),
+                    core.generation,
+                );
+                assert_eq!(result.consumed, consumed);
+                assert!(result.selected_target.is_none() && !core.controller.is_active());
+            }
         }
     }
 }

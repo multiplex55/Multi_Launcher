@@ -69,4 +69,10 @@ With a live selection and at least one warning, Auto-place nearest free slot app
 
 Each opening of the widget Reset review owns its measured Confirm and Cancel buttons. The scoped dispatcher checks the active host and dialog, editor mount, selected slot, draft revision and opening generation. The title X stays accessible through ordinary navigation. The editor receives no hints while the review owns focus.
 
-A focuses Confirm and B focuses Cancel. Fresh activation follows the existing checked review callbacks. The capture handler respects keys already consumed by Jump. [Paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-reset-review-jump-mode) verified cancellation and a Timers reset without changing the sibling slot. In both hosts the first Escape removes the hints. A second Escape closes only the GPUI review and leaves the stock review open. Remove review hints remain open.
+A focuses Confirm and B focuses Cancel. Fresh activation follows the existing checked review callbacks. The capture handler respects keys already consumed by Jump. [Paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-reset-review-jump-mode) verified cancellation and a Timers reset without changing the sibling slot. In both hosts the first Escape removes the hints. A second Escape closes only the GPUI review and leaves the stock review open.
+
+## Remove review Jump Mode
+
+The review uses the settled slot ID or, when absent, the widget name in `Remove slot '{label}'?`. It asks `Remove this slot from the dashboard?` without the Reset warning. Reset and Remove share focus and key handling, with a separate operation, opening generation and target slot for each review. Removing an unselected slot is allowed. The checked callback requires the same selection, mount, host, revision, token and reviewed slot configuration.
+
+A focuses Remove and B focuses Cancel. The title X cancels without a hint. The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-remove-review-jump-mode) verified that a fresh Return removed only Timers when two slots had the same ID. The sibling remained in place. As in Reset, the first Escape clears hints and only GPUI dismisses the review on the second Escape. Review placement and the stock instruction banner still differ.

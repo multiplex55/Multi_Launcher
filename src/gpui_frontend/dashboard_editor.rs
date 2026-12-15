@@ -307,7 +307,7 @@ pub(super) struct Editor {
     focus: FocusHandle,
     jump: jump::ToolbarJump,
     slot_chooser: Option<slot_fields::SlotChooser>,
-    reset_jump: Option<reset_confirmation::ResetJump>,
+    review_jump: Option<reset_confirmation::ReviewJump>,
     collapse_focus: FocusHandle,
     title_close_focus: FocusHandle,
     collapsed: bool,
@@ -400,7 +400,7 @@ impl Editor {
             focus: cx.focus_handle(),
             jump,
             slot_chooser: None,
-            reset_jump: None,
+            review_jump: None,
             collapse_focus: cx.focus_handle(),
             title_close_focus: cx.focus_handle(),
             collapsed: false,
@@ -525,7 +525,7 @@ impl Editor {
     pub(super) fn revoke(&mut self) {
         self.jump.retire();
         self.slot_chooser = None;
-        self.reset_jump = None;
+        self.review_jump = None;
         self.preview_pointer = None;
         if let Some(lease) = &self.lease {
             lease.store(false, Ordering::Release);
@@ -656,7 +656,7 @@ impl Editor {
         self.transfer_source = Some(authority);
         self.jump.retire();
         self.slot_chooser = None;
-        self.reset_jump = None;
+        self.review_jump = None;
         self.preview_pointer = None;
         self.rehosting = true;
         let root = self.root.clone();
@@ -672,7 +672,7 @@ impl Editor {
     pub(super) fn set_host_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.jump.retire();
         self.slot_chooser = None;
-        self.reset_jump = None;
+        self.review_jump = None;
         self.rehosting = value;
         if !value {
             self.recent_notes_transfer = None;
@@ -1359,75 +1359,62 @@ impl Editor {
         let weak = cx.entity().downgrade();
         let revision = self.revision;
         let selection = self.selected;
-        let Some(description) = self
-            .painted
-            .as_ref()
-            .and_then(|draft| draft.slots.iter().find(|row| row.token == token))
-            .map(|row| {
-                format!(
-                    "Remove {} at row {}, column {}?",
-                    row.widget, row.row, row.col
-                )
-            }) else { return; };
+        let Some((expected, _)) = self.slot_metadata(token) else { return; };
+        let target = reset_confirmation::RemoveTarget { token, expected };
         let Some(authority) = self.host_authority(cx) else {
             return;
         };
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let weak = weak.clone();
-            let authority = authority.clone();
-            let description = description.clone();
-            alert
-                .title(Label::new("Remove Dashboard widget?"))
-                .description(Label::new(description))
-                .confirm()
-                .close_button(true)
-                .keyboard(true)
-                .on_ok(move |_, window, app| {
-                    weak.update(app, |view, cx| {
-                        if !view.review_is_current(&authority, revision, window, cx)
-                            || view.unverified
-                            || view.selected != selection
-                        {
-                            return false;
-                        }
-                        let Some(draft) = view.draft.clone() else {
-                            return false;
-                        };
-                        let outcome = draft
-                            .lock()
-                            .map_err(|_| "Dashboard draft unavailable".to_owned())
-                            .and_then(|mut draft| {
-                                draft.remove(token).map_err(|error| error.to_string())
-                            });
-                        match outcome {
-                            Ok(()) => {
-                                if view.selected == Some(token) {
-                                    view.selected = None;
-                                    view.recent_notes_fields = None;
-                                    view.todo_fields = None;
-                                    view.recent_commands_fields = None;
-                                    view.timers_fields = None;
-                        view.clipboard_snippets_fields = None;
-                                    view.quick_tools_fields = None;
-                                    view.pinned_commands.selection_changed();
-                                }
-                                if view.swap == Some(token) { view.swap = None; }
-                                view.dirty = true;
-                                view.revision = view.revision.wrapping_add(1);
-                                view.status = None;
-                                cx.notify();
-                                true
+        self.open_slot_confirmation(
+            reset_confirmation::SlotReview::Remove(token),
+            target.title(),
+            window,
+            cx,
+            move |window, app| {
+                weak.update(app, |view, cx| {
+                    if !view.review_is_current(&authority, revision, window, cx)
+                        || view.unverified
+                        || view.selected != selection
+                    {
+                        return false;
+                    }
+                    let Some(draft) = view.draft.clone() else {
+                        return false;
+                    };
+                    let outcome = draft
+                        .lock()
+                        .map_err(|_| "Dashboard draft unavailable".to_owned())
+                        .and_then(|mut draft| {
+                            target.remove(&mut draft).map_err(|error| error.to_string())
+                        });
+                    match outcome {
+                        Ok(()) => {
+                            if view.selected == Some(token) {
+                                view.selected = None;
+                                view.recent_notes_fields = None;
+                                view.todo_fields = None;
+                                view.recent_commands_fields = None;
+                                view.timers_fields = None;
+                                view.clipboard_snippets_fields = None;
+                                view.quick_tools_fields = None;
+                                view.pinned_commands.selection_changed();
                             }
-                            Err(error) => {
-                                view.status = Some(error);
-                                cx.notify();
-                                false
-                            }
+                            if view.swap == Some(token) { view.swap = None; }
+                            view.dirty = true;
+                            view.revision = view.revision.wrapping_add(1);
+                            view.status = None;
+                            cx.notify();
+                            true
                         }
-                    })
-                    .unwrap_or(false)
+                        Err(error) => {
+                            view.status = Some(error);
+                            cx.notify();
+                            false
+                        }
+                    }
                 })
-        });
+                .unwrap_or(false)
+            },
+        );
     }
 }
 
@@ -2658,7 +2645,7 @@ impl FloatingEditor {
                                 editor.collapsed = !editor.collapsed;
                                 editor.jump.retire();
                                 editor.slot_chooser = None;
-                                editor.reset_jump = None;
+                                editor.review_jump = None;
                                 editor.collapse_focus.focus(window, cx);
                                 cx.notify();
                             }

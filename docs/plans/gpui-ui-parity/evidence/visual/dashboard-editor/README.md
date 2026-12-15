@@ -151,3 +151,12 @@ Both editors show the amber warning and red conflict with Preview unchecked. Sel
 | Native | [Stock native review](egui/p019-jump-reset-dialog-native.jpg) | [GPUI native review](gpui/p019-jump-reset-dialog-native.jpg) |
 
 Only Confirm and Cancel have hints. The banner, badge anchors and attached dialog placement differ. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-reset-review-jump-mode) verified separate keyboard activation and cancellation. The first Escape clears the hints in both frontends. The second closes only the GPUI review and leaves the stock review open.
+
+## P019 Dashboard Editor Remove review Jump Mode
+
+| Host | Stock | GPUI |
+| --- | --- | --- |
+| Attached | [Stock attached review](egui/p019-jump-remove-dialog-attached.jpg) | [GPUI attached review](gpui/p019-jump-remove-dialog-attached.jpg) |
+| Native | [Stock native review](egui/p019-jump-remove-dialog-native.jpg) | [GPUI native review](gpui/p019-jump-remove-dialog-native.jpg) |
+
+The review for `duplicate` exposes only A Remove and B Cancel. Stock places the attached review below the editor and the native review at the upper left. GPUI centers each review in its owning viewport. The instruction banner and edge badges differ. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-remove-review-jump-mode) verified cancellation and fresh Return removing only Timers, leaving Pinned Commands at (0,1). Neither frontend saved the Dashboard.

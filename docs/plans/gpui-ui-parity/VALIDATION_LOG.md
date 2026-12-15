@@ -4247,4 +4247,21 @@ Attached and native reviews in both frontends showed only A Confirm and B Cancel
 
 In both native editors, B followed by a fresh Space preserved 7 and the unchecked setting. On reopening, A only focused Confirm. A fresh Return reset Timers to 5 with completions checked. The Pinned Commands sibling remained. Stock's instruction banner and badge anchoring differ, as does the attached review position.
 
-Both processes exited 0 without Save. Final settings matched the baseline SHA-256 `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81` in both profiles. Both dashboard files retained SHA-256 `6B42227A6EAA9D74CF378FFB4CD06FEA5772BE4A33D0F7EDA463912461D4088A`.
+Both processes exited 0 without Dashboard Save. Only `utility_presentations.dashboard-editor` changed from docked to popout in each settings file. Settings SHA-256 went from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. The final settings matched the already detached baseline. Both dashboard files retained SHA-256 `6B42227A6EAA9D74CF378FFB4CD06FEA5772BE4A33D0F7EDA463912461D4088A`.
+
+### P019 Dashboard Editor Remove review Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest run `528621e6-ecca-47f8-99e0-e4d94f254c00` passed 30/30. Tests covered distinct Reset and Remove contexts, stale or swapped targets, duplicate IDs, held activation and Escape. The duplicate-ID test checked the surviving sibling's opaque settings witness. Held keys were sampled in automated tests only.
+
+The [paired Windows replay](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-remove-review-jump-mode) used the locked `target/fast-dev/multi_launcher.exe` with SHA-256 `151E94BFDD4B82FB145DE1F70B23D15554818B5FEB29BFF7BD5434AE4CEAC5FB`. Both profiles contained Timers at (0,0) and Pinned Commands at (0,1), each labeled `duplicate`.
+
+Both attached and native reviews exposed only A Remove and B Cancel. The title X had no hint. Return immediately after opening the attached review did nothing. The first Escape cleared the hints without closing the review. A second fresh Escape dismissed only the GPUI review and left the stock review open. In both hosts B focused Cancel and fresh Space dismissed the review with both slots intact. The native X also canceled without removal.
+
+In both native editors A focused Remove with both rows still present. A fresh Return removed Timers alone. Pinned Commands remained at (0,1). GPUI asked to discard the dirty draft and the replay confirmed discard. Stock closed directly. Both processes exited 0 without Dashboard Save and both dashboard files retained SHA-256 `C208B8E48F1914164A830C1BB4E667606A707F39287731ACE01719B8FFDE2D98`. Only `utility_presentations.dashboard-editor` changed from docked to popout in each settings file. Settings SHA-256 went from `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` to `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`.
+
+Stock placed the attached review below the editor and the native review at the upper left. GPUI centered the review in its owning viewport. The instruction banner and badge anchors also differ.

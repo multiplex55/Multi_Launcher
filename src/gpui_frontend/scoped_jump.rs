@@ -233,8 +233,9 @@ pub(super) fn dispatch(
     let image = context_stack_has_primary(contexts, "NoteImageViewer");
     let timer = context_stack_has_primary(contexts, "TimerWindow");
     let dashboard = context_stack_has_primary(contexts, "DashboardEditorWindow");
-    let reset = context_stack_has_primary(contexts, "DashboardWidgetReset");
-    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !image && !timer && !dashboard && !reset {
+    let dashboard_review = context_stack_has_primary(contexts, "DashboardWidgetReset")
+        || context_stack_has_primary(contexts, "DashboardSlotRemove");
+    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !image && !timer && !dashboard && !dashboard_review {
         return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
             .unwrap_or(false);
     }
@@ -247,9 +248,9 @@ pub(super) fn dispatch(
         {
             cx.notify();
         }
-        // The custom Reset surface disables Kit's default dialog key map.
+        // The custom Dashboard reviews disable Kit's default dialog key map.
         // Capture its exact editor before the generic XML review route.
-        if reset {
+        if dashboard_review {
             if !popup && !context_stack_has_primary(contexts, "AlertDialog")
                 && let Some(view) = &root.dashboard_editor
                 && exact_host(root, root.dashboard_editor_popup.as_ref(), view.read(cx).popout, receipt, window)
@@ -346,8 +347,8 @@ pub(super) fn dispatch(
     // These editors revalidate the root owner outside its update.
     if let Some(view) = dashboard_editor {
         return view.update(app, |view, cx| {
-            if reset {
-                view.handle_reset_jump(receipt, window, cx)
+            if dashboard_review {
+                view.handle_review_jump(receipt, window, cx)
             } else if slot_chooser {
                 view.handle_slot_chooser_key(receipt, window, cx)
             } else {

@@ -2,11 +2,100 @@ use super::*;
 use std::cell::Cell;
 use std::rc::Rc;
 mod hints;
-pub(super) use hints::ResetJump;
+pub(super) use hints::ReviewJump;
+
+use multi_launcher::dashboard::config::SlotConfig;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SlotReview {
+    Reset(SlotToken),
+    Remove(SlotToken),
+}
+
+impl SlotReview {
+    fn surface(self) -> &'static str {
+        match self {
+            Self::Reset(_) => "dashboard-widget-reset",
+            Self::Remove(_) => "dashboard-slot-remove",
+        }
+    }
+
+    fn context(self) -> &'static str {
+        match self {
+            Self::Reset(_) => "DashboardWidgetReset",
+            Self::Remove(_) => "DashboardSlotRemove",
+        }
+    }
+
+    fn confirm_label(self) -> &'static str {
+        match self {
+            Self::Reset(_) => "Confirm",
+            Self::Remove(_) => "Remove",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Reset(_) => "Reset widget settings",
+            Self::Remove(_) => "Remove this slot from the dashboard?",
+        }
+    }
+
+    fn token(self) -> SlotToken {
+        match self {
+            Self::Reset(token) | Self::Remove(token) => token,
+        }
+    }
+}
+
+/// The displayed label is not unique. The checked draft token identifies
+/// the row, and the reviewed configuration must still belong to that token.
+pub(super) struct RemoveTarget {
+    pub(super) token: SlotToken,
+    pub(super) expected: SlotConfig,
+}
+
+impl RemoveTarget {
+    pub(super) fn title(&self) -> String {
+        let label = self.expected.id.as_deref().unwrap_or(&self.expected.widget);
+        format!("Remove slot '{label}'?")
+    }
+
+    pub(super) fn remove(&self, draft: &mut DashboardDraft) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            draft
+                .slots()
+                .iter()
+                .any(|row| row.token == self.token && row.slot == self.expected),
+            "Dashboard slot changed"
+        );
+        draft.remove(self.token)
+    }
+}
 
 impl Editor {
     pub(super) fn open_widget_reset_confirmation(
         &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        accept: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    ) {
+        let Some(token) = self.selected else {
+            return;
+        };
+        self.open_slot_confirmation(
+            SlotReview::Reset(token),
+            "Confirm destructive action".into(),
+            window,
+            cx,
+            accept,
+        );
+    }
+
+    pub(super) fn open_slot_confirmation(
+        &mut self,
+        operation: SlotReview,
+        title: String,
         window: &mut Window,
         cx: &mut Context<Self>,
         accept: impl Fn(&mut Window, &mut App) -> bool + 'static,
@@ -23,7 +112,8 @@ impl Editor {
         let accept = Rc::new(accept);
         let root = self.root.clone();
         let editor = cx.weak_entity();
-        let generation = self.begin_reset_jump(
+        let generation = self.begin_review_jump(
+            operation,
             &dialog_focus,
             [confirm_focus.clone(), cancel_focus.clone()],
             settled.clone(),
@@ -33,7 +123,7 @@ impl Editor {
         let finish = {
             let editor = editor.clone();
             move |cx: &mut App| {
-                let _ = editor.update(cx, |view, _| view.finish_reset_jump(generation));
+                let _ = editor.update(cx, |view, _| view.finish_review_jump(generation));
             }
         };
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -41,6 +131,8 @@ impl Editor {
                 dialog_focus.focus(window, cx);
             }
             let theme = appearance::current(cx);
+            let id = operation.surface();
+            let reset = matches!(operation, SlotReview::Reset(_));
             let palette = theme.palette;
             let metrics = theme.metrics;
             let text = appearance::to_hsla(palette.primary_text);
@@ -76,8 +168,8 @@ impl Editor {
             let confirm = div()
                 .relative()
                 .child(
-                    Button::new("dashboard-widget-reset-confirm")
-                        .label("Confirm")
+                    Button::new(SharedString::from(format!("{id}-confirm")))
+                        .label(operation.confirm_label())
                         .small()
                         .h(px(28.0))
                         .track_focus(&confirm_focus)
@@ -94,17 +186,19 @@ impl Editor {
                             }
                         }),
                 )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(2.0))
-                        .top(px(5.0))
-                        .bottom(px(5.0))
-                        .w(px(2.0))
-                        .rounded_full()
-                        .bg(appearance::to_hsla(palette.error)),
-                );
-            let cancel = Button::new("dashboard-widget-reset-cancel")
+                .when(reset, |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .left(px(2.0))
+                            .top(px(5.0))
+                            .bottom(px(5.0))
+                            .w(px(2.0))
+                            .rounded_full()
+                            .bg(appearance::to_hsla(palette.error)),
+                    )
+                });
+            let cancel = Button::new(SharedString::from(format!("{id}-cancel")))
                 .label("Cancel")
                 .small()
                 .h(px(28.0))
@@ -113,7 +207,7 @@ impl Editor {
                 .on_click(move |_, window, cx| dismiss(window, cx));
             let footer = editor
                 .update(cx, |view, cx| {
-                    view.reset_footer(
+                    view.review_footer(
                         generation,
                         confirm.into_any_element(),
                         cancel.into_any_element(),
@@ -140,8 +234,8 @@ impl Editor {
                 .shadow_lg()
                 .child(
                     div()
-                        .id("dashboard-widget-reset")
-                        .key_context("DashboardWidgetReset")
+                        .id(id)
+                        .key_context(operation.context())
                         .track_focus(&dialog_focus)
                         .flex()
                         .flex_col()
@@ -201,11 +295,13 @@ impl Editor {
                                 .h(px(43.0))
                                 .bg(appearance::to_hsla(palette.control_active_fill))
                                 .child(
-                                    Label::new("Confirm destructive action")
+                                    Label::new(title.clone())
+                                        .max_w(px(260.))
+                                        .truncate()
                                         .text_size(px(metrics.heading_text_size)),
                                 )
                                 .child(
-                                    Button::new("dashboard-widget-reset-close")
+                                    Button::new(SharedString::from(format!("{id}-close")))
                                         .small()
                                         .ghost()
                                         .absolute()
@@ -217,7 +313,7 @@ impl Editor {
                                         .accessibility_label("Close confirmation")
                                         .child(
                                             Label::new("×")
-                                                .id("dashboard-widget-reset-close-glyph")
+                                                .id(SharedString::from(format!("{id}-close-glyph")))
                                                 .text_size(px(20.0)),
                                         )
                                         .on_click(move |_, window, cx| title_dismiss(window, cx)),
@@ -230,34 +326,38 @@ impl Editor {
                                 .p(px(metrics.window_padding))
                                 .gap(px(metrics.item_spacing_y))
                                 .child(
-                                    Label::new("Reset widget settings")
-                                        .id("dashboard-widget-reset-description")
+                                    Label::new(operation.description())
+                                        .id(SharedString::from(format!("{id}-description")))
                                         .text_size(px(metrics.body_text_size))
                                         .line_height(px(metrics.line_height))
                                         .text_color(text),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(metrics.item_spacing_x))
-                                        .child(div().size(px(7.0)).rounded_full().bg(warning))
-                                        .child(
-                                            Label::new("This action cannot be undone.")
-                                                .id("dashboard-widget-reset-warning")
-                                                .text_size(px(metrics.body_text_size))
-                                                .line_height(px(metrics.line_height))
-                                                .text_color(warning),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .mt(px(metrics.section_spacing))
-                                        .mb(px((metrics.item_spacing_y - metrics.stroke_width)
-                                            .max(0.0)))
-                                        .h(px(metrics.stroke_width))
-                                        .bg(border),
-                                )
+                                .when(reset, |body| {
+                                    body.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(metrics.item_spacing_x))
+                                            .child(div().size(px(7.0)).rounded_full().bg(warning))
+                                            .child(
+                                                Label::new("This action cannot be undone.")
+                                                    .id("dashboard-widget-reset-warning")
+                                                    .text_size(px(metrics.body_text_size))
+                                                    .line_height(px(metrics.line_height))
+                                                    .text_color(warning),
+                                            ),
+                                    )
+                                })
+                                .when(reset, |body| {
+                                    body.child(
+                                        div()
+                                            .mt(px(metrics.section_spacing))
+                                            .mb(px((metrics.item_spacing_y - metrics.stroke_width)
+                                                .max(0.0)))
+                                            .h(px(metrics.stroke_width))
+                                            .bg(border),
+                                    )
+                                })
                                 .child(footer),
                         ),
                 )
