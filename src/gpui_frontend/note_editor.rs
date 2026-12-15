@@ -298,8 +298,12 @@ impl SavePolicyUpdate {
     }
 }
 
-#[derive(Clone)]
-enum Decision { Close }
+enum Decision {
+    Close { controls: [FocusHandle; 3], _keys: Subscription },
+}
+
+#[derive(Clone, Copy)]
+enum CloseChoice { Save, Discard, KeepEditing }
 #[derive(Clone, Copy)]
 enum AfterSave {
     Stay,
@@ -1725,7 +1729,9 @@ impl NoteEditor {
         else if self.details_focus.is_focused(window) && self.details_pane_is_visible() { Some(EditorFocus::DetailsPane) }
         else if self.preview.read(cx).focus_handle().is_focused(window) { Some(EditorFocus::Preview) }
         else if self.resize_focus.is_focused(window) { Some(EditorFocus::Resize) }
-        else if self.focus.is_focused(window) || self.attached_title_has_focus(window, cx) { Some(EditorFocus::Pane) }
+        else if self.focus.is_focused(window) || self.attached_title_has_focus(window, cx)
+            || matches!(&self.decision, Some(Decision::Close { controls, .. }) if controls.iter().any(|control| control.is_focused(window)))
+        { Some(EditorFocus::Pane) }
         else { None }
     }
 
@@ -2306,8 +2312,8 @@ impl NoteEditor {
         }
     }
     pub(super) fn focus_attached_window(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.decision.is_some() {
-            self.focus.focus(window, cx);
+        if let Some(Decision::Close { controls, .. }) = &self.decision && !self.pending {
+            controls[2].focus(window, cx);
         } else {
             self.focus_content(window, cx);
         }
@@ -2636,6 +2642,12 @@ impl NoteEditor {
         let revision = self.decision_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         self.decision = decision;
         revision
+    }
+
+    fn close_decision_current(&self, revision: u64, mount: &utility_mount::MountReceipt) -> bool {
+        matches!(&self.decision, Some(Decision::Close { .. }))
+            && decision_receipt_current(&self.decision_epoch, revision, mount)
+            && mount.matches(&self.mount)
     }
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
         editor_blocks_close(
@@ -3055,8 +3067,7 @@ impl NoteEditor {
         }
         if !held {
             if self.decision.is_some() && !self.pending {
-                self.set_decision(None);
-                cx.notify();
+                self.keep_editing(window, cx);
             } else if self.find.model.is_open() && !self.pending {
                 if self.find_composing(window, cx) { return false; }
                 self.close_find(window, cx);
@@ -3310,10 +3321,54 @@ impl NoteEditor {
             }
             ClosePolicy::Decide => {
                 self.expand_attached_editor(window, cx);
-                self.set_decision(Some(Decision::Close));
+                let controls = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+                controls[2].focus(window, cx);
+                let keys = self.close_decision_keys(controls[2].clone(), cx);
+                self.set_decision(Some(Decision::Close { controls, _keys: keys }));
                 cx.notify();
             }
         }
+    }
+
+    fn close_decision_keys(&self, keep: FocusHandle, cx: &mut Context<Self>) -> Subscription {
+        // Kit's Root Tab actions run before raw key capture. Save also moves
+        // focus to the issuing content, beyond a prompt-only focus trap.
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        cx.intercept_keystrokes(move |event, window, app| {
+            let key = event.keystroke.key.as_str();
+            let modifiers = event.keystroke.modifiers;
+            if window.default_prevented() || !matches!(key, "tab" | "enter" | "space")
+                || modifiers.control || modifiers.alt || modifiers.platform || modifiers.function
+            {
+                return;
+            }
+            let handled = owner.update(app, |view, cx| {
+                let Some(Decision::Close { controls, .. }) = &view.decision else { return false };
+                if controls[2] != keep || !mount.matches(&view.mount) || !mount.is_current()
+                    || !view.owns_focus(window, cx) || !view.current(window, cx)
+                {
+                    return false;
+                }
+                if view.pending { return true; }
+                if key != "tab" { return false; }
+                let next = controls.iter().position(|control| control.is_focused(window))
+                    .map(|index| (index + if modifiers.shift { 2 } else { 1 }) % controls.len())
+                    .unwrap_or(2);
+                controls[next].focus(window, cx);
+                true
+            }).unwrap_or(false);
+            if handled {
+                window.prevent_default();
+                app.stop_propagation();
+            }
+        })
+    }
+
+    fn keep_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_decision(None);
+        self.focus_content(window, cx);
+        cx.notify();
     }
 
     fn expand_attached_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3563,6 +3618,8 @@ impl NoteEditor {
         if quick_notes_origin.is_none() {
             self.focus_content(window, cx);
         }
+        let close_decision = (matches!(after, AfterSave::Close) && self.decision.is_some())
+            .then(|| self.decision_epoch.load(Ordering::Acquire));
         let issuing_focus = quick_notes_origin.is_none().then(|| {
             if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
                 self.body.focus_handle(cx)
@@ -3731,7 +3788,7 @@ impl NoteEditor {
                         true
                     });
                     clear_save_reservation(&reservation_registry, reservation_key, save_attempt);
-                    if settled.unwrap_or(false) && let Some(review) = review {
+                    if settled.unwrap_or(false) && (review.is_some() || close_decision.is_some()) {
                         let _ = host.update(cx, |_, window, cx| {
                             let _ = weak.update(cx, |view, cx| {
                                 if !receipt.is_current() || !receipt.matches(&view.mount)
@@ -3746,9 +3803,15 @@ impl NoteEditor {
                                 {
                                     return;
                                 }
-                                view.show_save_conflict(
-                                    issued_receipt, review, after, alias_input_reset, message, window, cx,
-                                );
+                                if let Some(review) = review {
+                                    view.show_save_conflict(
+                                        issued_receipt, review, after, alias_input_reset, message, window, cx,
+                                    );
+                                } else if close_decision.is_some_and(|epoch| view.close_decision_current(epoch, &receipt))
+                                    && let Some(Decision::Close { controls, .. }) = &view.decision
+                                {
+                                    controls[2].focus(window, cx);
+                                }
                             });
                         });
                     }
@@ -3851,6 +3914,12 @@ impl NoteEditor {
                             view.pending = false;
                         } else {
                             view.pending = false;
+                            // The write settles its close prompt even if promotion
+                            // fails or focus moved. Retiring the editor separately
+                            // requires promotion and the issuing host/focus lease.
+                            if close_decision.is_some_and(|epoch| view.close_decision_current(epoch, &receipt)) {
+                                view.set_decision(None);
+                            }
                             view.body.update(cx, |body, cx| body.set_readonly(false, cx));
                             view.baseline = saved_input;
                             view.link_revision.fetch_add(1, Ordering::AcqRel);
@@ -4475,68 +4544,76 @@ impl NoteEditor {
     }
 
     #[inline(never)]
-    fn render_footer(
-        &self,
-        mut panel: Stateful<Div>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        if self.decision.is_some() {
-            let decision_revision = self.decision_epoch.load(Ordering::Acquire);
-            let save_receipt = self.mount.clone();
-            let discard_receipt = self.mount.clone();
-            let keep_receipt = self.mount.clone();
-            panel = panel
-                .child(Label::new("Save changes before continuing?"))
-                .child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .gap_2()
-                        .child(
-                            Button::new("note-decision-save")
-                                .label("Save")
-                                .disabled(self.pending)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if !decision_receipt_current(&view.decision_epoch, decision_revision, &save_receipt) || !save_receipt.matches(&view.mount) || !view.current(window, cx) {
-                                        return;
-                                    }
-                                    let after = match view.decision.clone() {
-                                        Some(Decision::Close) => AfterSave::Close,
-                                        None => return,
-                                    };
-                                    view.save(after, window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("note-decision-discard")
-                                .label("Discard")
-                                .disabled(self.pending)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if !decision_receipt_current(&view.decision_epoch, decision_revision, &discard_receipt) || !discard_receipt.matches(&view.mount) || !view.current(window, cx) || view.pending {
-                                        return;
-                                    }
-                                    match view.decision.clone() {
-                                        Some(Decision::Close) => view.retire(window, cx),
-                                        None => {}
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("note-decision-keep")
-                                .label("Keep Editing")
-                                .disabled(self.pending)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if decision_receipt_current(&view.decision_epoch, decision_revision, &keep_receipt) && keep_receipt.matches(&view.mount) && view.current(window, cx) && !view.pending {
-                                        view.set_decision(None);
-                                        view.focus.focus(window, cx);
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                );
+    fn render_close_decision(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Decision::Close { controls, .. } = self.decision.as_ref()?;
+        let revision = self.decision_epoch.load(Ordering::Acquire);
+        let mount = self.mount.clone();
+        let owner = cx.weak_entity();
+        let decide = move |choice, window: &mut Window, app: &mut App| {
+            let _ = owner.update(app, |view, cx| {
+                if !view.close_decision_current(revision, &mount)
+                    || view.pending
+                    || !view.current(window, cx)
+                {
+                    return;
+                }
+                match choice {
+                    CloseChoice::Save => view.save(AfterSave::Close, window, cx),
+                    CloseChoice::Discard => view.retire(window, cx),
+                    CloseChoice::KeepEditing => view.keep_editing(window, cx),
+                }
+            });
+        };
+        let mut buttons = div().flex().flex_wrap().gap(px(6.));
+        for (index, (id, label, choice, color)) in [
+            ("note-decision-save", "Save Changes", CloseChoice::Save, cx.theme().primary),
+            ("note-decision-discard", "Discard Changes", CloseChoice::Discard, cx.theme().danger),
+            ("note-decision-keep", "Keep Editing", CloseChoice::KeepEditing, cx.theme().primary),
+        ].into_iter().enumerate() {
+            let choose = decide.clone();
+            buttons = buttons.child(prompt::emphasized(
+                Button::new(id)
+                    .small()
+                    .compact()
+                    .h(px(28.))
+                    .label(label)
+                    .track_focus(&controls[index])
+                    .disabled(self.pending)
+                    .on_click(move |_, window, app| choose(choice, window, app)),
+                color,
+            ));
         }
-        panel
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                Label::new("Save changes before closing this note?")
+                    .id("note-decision-heading")
+                    .text_size(px(17.))
+                    .line_height(px(20.))
+                    .whitespace_normal(),
+            )
+            .child(buttons);
+        let prompt = prompt::Prompt::panel(
+            "Discard unsaved changes?",
+            body,
+            move |window, app| decide(CloseChoice::KeepEditing, window, app),
+            cx,
+        )
+        .w(px(344.))
+        .max_w_full()
+        .max_h_full()
+        .overflow_hidden()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background)
+        .shadow_md();
+        // An attached editor shares its host with other notes. Keep both
+        // centering and pointer interception inside this editor's own bounds.
+        Some(div().absolute().inset_0().occlude().flex().items_center().justify_center()
+            .overflow_hidden().child(prompt).into_any_element())
     }
 }
 
@@ -4627,6 +4704,7 @@ impl Render for NoteEditor {
             .id(SharedString::from(format!("note-editor-pane-{floating_suffix}")))
             .key_context("NoteEditorPane")
             .track_focus(&self.focus)
+            .relative()
             .flex()
             .flex_col()
             .gap(px(NOTE_PANEL_SPACING))
@@ -4642,6 +4720,11 @@ impl Render for NoteEditor {
             }))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 let gesture = &event.keystroke;
+                if view.decision.is_some() && event.is_held && matches!(gesture.key.as_str(), "enter" | "space") {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 let font_shortcut = FontSizeStep::from_shortcut(&gesture.key, gesture.modifiers)
                     .is_some_and(|step| view.owns_focus(window, cx) && view.change_note_font_size(step, window, cx));
                 if font_shortcut || view.find_enter(event, window, cx) || view.preview_source_history(event, window, cx) {
@@ -4790,7 +4873,7 @@ impl Render for NoteEditor {
         if let Some(message) = &self.message {
             panel = panel.child(Label::new(message.clone()));
         }
-        self.render_footer(panel, cx).children(self.render_markdown_menu())
+        panel.children(self.render_close_decision(cx)).children(self.render_markdown_menu())
     }
 }
 

@@ -1,6 +1,19 @@
-//! Chrome shared only by the Note Editor's two centered review prompts.
+//! Chrome shared by the Note Editor's centered review prompts.
 use super::*;
 use gpui_kit::component::dialog::Dialog;
+
+pub(super) fn emphasized(button: Button, color: Hsla) -> gpui::Div {
+    div().relative().child(button).child(
+        div()
+            .absolute()
+            .left(px(2.))
+            .top(px(5.))
+            .bottom(px(5.))
+            .w(px(2.))
+            .rounded_full()
+            .bg(color),
+    )
+}
 
 #[derive(Clone)]
 pub(super) struct Prompt {
@@ -35,14 +48,12 @@ impl Prompt {
         true
     }
 
-    pub(super) fn render(
-        &self,
-        dialog: Dialog,
+    pub(super) fn panel(
         title: &'static str,
         body: impl IntoElement,
         cancel: impl Fn(&mut Window, &mut App) + 'static,
         cx: &App,
-    ) -> Dialog {
+    ) -> Stateful<Div> {
         let header = div()
             .flex()
             .flex_shrink_0()
@@ -73,6 +84,25 @@ impl Prompt {
                     )
                     .on_click(move |_, window, cx| cancel(window, cx)),
             );
+        div()
+            .id("note-prompt")
+            .role(Role::Group)
+            .aria_label(title)
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .child(header)
+            .child(div().p(px(8.)).child(body))
+    }
+
+    pub(super) fn render(
+        &self,
+        dialog: Dialog,
+        title: &'static str,
+        body: impl IntoElement,
+        cancel: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &App,
+    ) -> Dialog {
         dialog
             .centered()
             .width(px(340.))
@@ -82,17 +112,6 @@ impl Prompt {
             .min_h_0()
             .overflow_hidden()
             .rounded(px(4.))
-            .child(
-                div()
-                    .id("note-prompt")
-                    .role(Role::Group)
-                    .aria_label(title)
-                    .track_focus(&self.focus)
-                    .flex()
-                    .flex_col()
-                    .flex_shrink_0()
-                    .child(header)
-                    .child(div().p(px(8.)).child(body)),
-            )
+            .child(Self::panel(title, body, cancel, cx).track_focus(&self.focus))
     }
 }

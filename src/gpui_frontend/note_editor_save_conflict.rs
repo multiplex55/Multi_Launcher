@@ -1,5 +1,6 @@
 //! The window owns this decision. Closing the dialog drops its pending action.
 use super::*;
+use super::prompt::emphasized;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -15,19 +16,6 @@ struct Review {
     epoch: u64,
     revision: u64,
     after: Cell<Option<AfterSave>>,
-}
-
-fn emphasized(button: Button, color: Hsla) -> gpui::Div {
-    div().relative().child(button).child(
-        div()
-            .absolute()
-            .left(px(2.))
-            .top(px(5.))
-            .bottom(px(5.))
-            .w(px(2.))
-            .rounded_full()
-            .bg(color),
-    )
 }
 
 impl Review {
@@ -58,7 +46,7 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The previous close footer must not survive Cancel, Escape or title close.
+        // The previous close decision must not survive Cancel, Escape or title close.
         let review = Rc::new(Review {
             issued,
             epoch: self.set_decision(None),
