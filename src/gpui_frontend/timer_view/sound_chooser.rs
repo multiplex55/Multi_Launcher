@@ -1,6 +1,7 @@
 //! A Timer-owned list inside Kit's popover. The checked sound is the form
 //! draft. Moving the keyboard cursor, including by Jump, never edits it.
 use super::*;
+use crate::gpui_frontend::scoped_jump::badge_slot;
 use gpui_kit::accesskit::Toggled;
 use gpui_kit::base::actions::{Confirm, SelectDown, SelectUp};
 use gpui_kit::component::popover::Popover;
@@ -22,33 +23,6 @@ fn selected_option(
         return None;
     }
     (0..SOUND_NAMES.len()).find(|&index| core.id(option_name(index)) == *id)
-}
-
-// The stock list includes both partially visible edge rows. Badges are
-// positioned in the viewport's right gutter, independently of scrolled text.
-// An edge row must still have a positive measured intersection before it can
-// use a slot. Inset its badge horizontally if it could overlap the next one.
-fn badge_slot(
-    visible: Bounds<Pixels>,
-    viewport: Bounds<Pixels>,
-    height: Pixels,
-    inset: Pixels,
-    scale: f32,
-) -> Option<Bounds<Pixels>> {
-    let mut slot = visible.intersect(&viewport);
-    // Kit snaps the badge's position and dimensions to device pixels. Project
-    // the clipped slot onto that same grid so a snapped badge still fits the
-    // strict paint-time containment check at either edge.
-    let height = px((height.as_f32() * scale).ceil() / scale);
-    if slot.size.height <= px(0.) || slot.size.width <= px(0.) || viewport.size.height < height {
-        return None;
-    }
-    if slot.size.height < height {
-        slot.origin.y = slot.origin.y.min(viewport.bottom() - height);
-        slot.size.height = height;
-        slot.size.width = px(((slot.size.width - inset).as_f32() * scale).floor() / scale);
-    }
-    (slot.size.width > px(0.)).then_some(slot)
 }
 
 pub(super) struct SoundChooser {

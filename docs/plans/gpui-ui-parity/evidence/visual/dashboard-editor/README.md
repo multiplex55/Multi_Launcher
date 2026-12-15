@@ -109,3 +109,14 @@ Both show A–P on the toolbar. Stock also shows an instruction banner and furth
 | Weather selected | [Stock selected](egui/p019-jump-slots-selected.jpg) | [GPUI selected](gpui/p019-jump-slots-selected.jpg) |
 
 The 982 × 752 unselected editors show Q–ZM across both rows. GPUI allows room for a two-letter disclosure badge and bounds each combo hint to the trigger width with Jump enabled. The compact layouts wrap and clip differently, changing which edge inputs are visible. Stock Weather property hints and Reset change the selected sequence. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-slot-jump-mode) records the edit, separate activation, menu and confirmation differences, and unchanged layout bytes.
+
+## P019 Dashboard Editor chooser Jump Mode
+
+| State | Stock | GPUI |
+| --- | --- | --- |
+| Attached Widget type | [Stock attached](egui/p019-jump-chooser-widget-attached.jpg) | [GPUI attached](gpui/p019-jump-chooser-widget-attached.jpg) |
+| Scrolled Widget type | [Stock scrolled](egui/p019-jump-chooser-widget-scrolled.jpg) | [GPUI scrolled](gpui/p019-jump-chooser-widget-scrolled.jpg) |
+| Native Widget type | [Stock native](egui/p019-jump-chooser-widget-native.jpg) | [GPUI native](gpui/p019-jump-chooser-widget-native.jpg) |
+| Native Overflow | [Stock Overflow](egui/p019-jump-chooser-overflow-native.jpg) | [GPUI Overflow](gpui/p019-jump-chooser-overflow-native.jpg) |
+
+Both initial Widget lists show A–F. After the wheel input GPUI badges include a partially clipped `command_history` at the top and `gesture_recent` at the bottom. Stock shows `clipboard_recent` through `frequent_commands`, with a faint unbadged `gesture_cheat_sheet` at the bottom edge. Scroll distance, checkmarks, hint placement and the stock instruction banner still differ. The [paired receipt](../../../VALIDATION_LOG.md#p019-dashboard-editor-chooser-jump-mode) records fresh activation, the stock attached Escape outcome and a separate GPUI pending Timers count replay.

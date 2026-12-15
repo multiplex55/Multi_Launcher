@@ -304,6 +304,7 @@ pub(super) struct Editor {
     pub(super) transfer_source: Option<HostAuthority>,
     focus: FocusHandle,
     jump: jump::ToolbarJump,
+    slot_chooser: Option<slot_fields::SlotChooser>,
     collapse_focus: FocusHandle,
     title_close_focus: FocusHandle,
     collapsed: bool,
@@ -394,6 +395,7 @@ impl Editor {
             transfer_source: None,
             focus: cx.focus_handle(),
             jump,
+            slot_chooser: None,
             collapse_focus: cx.focus_handle(),
             title_close_focus: cx.focus_handle(),
             collapsed: false,
@@ -516,6 +518,7 @@ impl Editor {
     }
     pub(super) fn revoke(&mut self) {
         self.jump.retire();
+        self.slot_chooser = None;
         self.preview_pointer = None;
         if let Some(lease) = &self.lease {
             lease.store(false, Ordering::Release);
@@ -645,6 +648,7 @@ impl Editor {
             .unwrap_or_else(|| self.quick_tools_focused_field(window, cx));
         self.transfer_source = Some(authority);
         self.jump.retire();
+        self.slot_chooser = None;
         self.preview_pointer = None;
         self.rehosting = true;
         let root = self.root.clone();
@@ -659,6 +663,7 @@ impl Editor {
 
     pub(super) fn set_host_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.jump.retire();
+        self.slot_chooser = None;
         self.rehosting = value;
         if !value {
             self.recent_notes_transfer = None;
@@ -1263,7 +1268,17 @@ impl Editor {
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut DashboardDraft) -> anyhow::Result<bool>,
     ) {
-        if self.busy || self.unverified || !self.current(window, cx) || window.has_active_dialog(cx)
+        self.edit_checked_by(window, cx, |view, window, cx| view.current(window, cx), update);
+    }
+
+    fn edit_checked_by(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        owns: impl FnOnce(&Self, &mut Window, &mut App) -> bool,
+        update: impl FnOnce(&mut DashboardDraft) -> anyhow::Result<bool>,
+    ) {
+        if self.busy || self.unverified || !owns(self, window, cx) || window.has_active_dialog(cx)
         {
             return;
         }
@@ -2422,6 +2437,7 @@ impl Render for Editor {
             self.sync_placement_fields(&draft.slots, window, cx);
         }
         self.begin_toolbar_jump(window, cx);
+        self.prune_slot_chooser();
         if let Some(draft) = snapshot {
             let slots = &draft.slots;
             let attached = !self.popout;
@@ -2652,6 +2668,7 @@ impl FloatingEditor {
                             {
                                 editor.collapsed = !editor.collapsed;
                                 editor.jump.retire();
+                                editor.slot_chooser = None;
                                 editor.collapse_focus.focus(window, cx);
                                 cx.notify();
                             }

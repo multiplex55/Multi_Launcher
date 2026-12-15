@@ -36,4 +36,15 @@ With both slots expanded, no selection, Show remove and Show swap enabled, the n
 | ID, Remove, Select, Swap, disclosure | Q, R, S, T, U | ZC, ZD, ZE, ZF, ZG |
 | Widget type, Row, Column, Row span, Column span, Overflow | V, W, X, Y, ZA, ZB | ZH, ZI, ZJ, ZK, ZL, ZM |
 
-The disclosure appears visually first. Its logical position follows Swap. Selecting another slot adds Swap with selected before Swap when Show swap is enabled. Collapsing a slot removes the second group. [Paired evidence](../VALIDATION_LOG.md#p019-dashboard-editor-slot-jump-mode) verifies separate activation and the selected branch. Stock additionally registers selected widget fields and Reset, so hint letters can differ after selection. GPUI still needs child menu items, confirmation controls, preview cells, widget properties and Reset.
+The disclosure appears visually first. Its logical position follows Swap. Selecting another slot adds Swap with selected before Swap when Show swap is enabled. Collapsing a slot removes the second group. [Paired evidence](../VALIDATION_LOG.md#p019-dashboard-editor-slot-jump-mode) verifies separate activation and the selected branch. Stock additionally registers selected widget fields and Reset, so hint letters can differ after selection. Confirmation controls, preview cells, widget properties and Reset still need Jump coverage. GPUI also lacks the ordinary Weather property fields.
+
+## Chooser Jump Mode
+
+Widget type and Overflow share a controlled Kit Popover in `dashboard_editor/slot_fields/chooser.rs`. While the popup owns focus, its visible options replace the editor hints. The opening generation, slot token, trigger, input, host and draft revision must still match. Widget type settles pending fields before opening and refreshes its checked target after each successful keyboard edit. Hint selection only moves focus.
+
+| Menu | Initial hints | Fresh Space | Fresh Return | Pointer selection |
+| --- | --- | --- | --- | --- |
+| Widget type | A–F in sorted registry order, beginning with `browser_tabs`, `calendar`, `clipboard_recent` and `clipboard_snippets` | Commit and stay open | Commit and stay open | Commit and close |
+| Overflow | A scroll, B clip, C auto | Stay open with the previous value | Close with the previous value | Close with the previous value |
+
+The [paired Windows receipt](../VALIDATION_LOG.md#p019-dashboard-editor-chooser-jump-mode) covers attached and native Widget, native Overflow, scrolling, separate Escape stages and the differing stock attached Escape outcome. A separate GPUI replay retained a pending Timers count of 7 across two Widget changes.

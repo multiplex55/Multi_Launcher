@@ -4173,3 +4173,22 @@ Both native editors showed [the same Q–ZM sequence](gui/dashboard-editor.md#sl
 Stock then assigned B and C to Weather Location and URL template, moving Rows to D, with Reset near the end. GPUI lacks those targets. The [eight captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-slot-jump-mode) show that compact wrapping and clipping also affect the set of visible inputs. Chooser options, confirmation controls, preview cells, widget properties and Reset remain open.
 
 Stock Alt+F4 closed directly. GPUI discarded the edit through its existing prompt. Neither run used Save. In both profiles `dashboard.json` retained SHA-256 `101A57D9EE46DE7570B2E07693C078A76A7EEA7CCE622E8524B9A9739838763D` before and after replay. Both processes exited 0.
+
+### P019 Dashboard Editor chooser Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump|timer_view::sound_chooser)::/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+The first 23/23 pass preceded a review finding. A pending field could advance the draft revision after the chooser had captured its target. The corrected Widget trigger settles pending labels and selected property fields before mounting the popup. A regression changes a label, rejects stale metadata and applies two checked Widget edits to the same slot. Final Nextest run `12216f20-4ae8-4c18-a526-cc8ff86834f9` passed 24/24, including Timer coverage for the shared clipped-badge helper.
+
+Both Windows frontends ran `target/fast-dev/multi_launcher.exe` with SHA-256 `C23BA0D2D6799D0A3E9D43849A30226A2FEE1698024FC3241EEE7D3962070BAE`. Separate disposable profiles started from settings SHA-256 `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224`, with Paste Sequences shortcuts unset, and the same Weather and Pinned Commands layout as the slot replay. Neither used Save. Both retained `dashboard.json` SHA-256 `101A57D9EE46DE7570B2E07693C078A76A7EEA7CCE622E8524B9A9739838763D` and exited 0.
+
+Stock initially showed no attached chooser hints after pointer-only opening. Focusing Rows by pointer, jumping to V and pressing fresh Space established the route. Both attached Widget menus then showed A–F in [registry order](gui/dashboard-editor.md#chooser-jump-mode). B focused Calendar. Fresh Space checked it and kept the menu open. C focused `clipboard_recent` with Calendar still checked. Return checked `clipboard_recent` and kept the menu open. Clicking `clipboard_snippets` committed and closed. The native C and Return sequence also left both menus open.
+
+The [eight captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-chooser-jump-mode) show different scroll increments and edge treatment. GPUI attached Escape cleared the scrolled hints and a second Escape closed the menu. Stock verified those two stages in the native editor. The stock attached post-scroll Escape sequence also closed the editor and Settings in that replay. Both were reopened for native verification.
+
+Both native Overflow menus showed A scroll, B clip and C auto. B focused clip while scroll stayed checked. Fresh Space kept the menu and value unchanged. Return closed it with scroll retained. Pointer selection also closed without changing scroll. The stock pointer behavior was additionally observed during calibration on the preceding binary. GPUI restored focus to the trigger.
+
+A separate GPUI native replay changed the first selected Timers slot’s count from 5 to 7 without Return. Opening Widget and using B then Return checked Calendar and kept the menu open. After scrolling, C then Return switched back to Timers with the menu still open. Count 7 and the sibling `pinned_commands` survived. The process exited 0 without Save and the layout retained SHA-256 `9AEA4A13F734F3AFF01FE3F795FA6AB942AD365A5E542DABA206C47DBC516BF4`. Stock pending-field behavior, attached Escape consistency, matching scroll distances, badge geometry, checkmarks and the instruction banner remain open.

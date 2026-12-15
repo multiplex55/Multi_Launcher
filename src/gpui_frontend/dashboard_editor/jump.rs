@@ -197,6 +197,10 @@ impl ToolbarJump {
         self.core.controller.enabled
     }
 
+    pub(super) fn fresh_controller(&self) -> JumpModeController {
+        self.core.controller.fresh()
+    }
+
     pub(super) fn retire(&mut self) -> bool {
         self.blur = None;
         self.activation = None;
@@ -306,7 +310,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.jump.enabled() {
+        if !self.jump.enabled() || self.slot_chooser.is_some() {
             return false;
         }
         let held_activation = receipt.held

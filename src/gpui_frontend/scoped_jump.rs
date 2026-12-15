@@ -12,6 +12,33 @@ pub(super) fn target_id(kind: &str, generation: u64, name: impl Into<String>) ->
         TargetGeneration(generation),
     )
 }
+// The stock list includes both partially visible edge rows. Badges are
+// positioned in the viewport's right gutter, independently of scrolled text.
+// An edge row must still have a positive measured intersection before it can
+// use a slot. Inset its badge horizontally if it could overlap the next one.
+pub(super) fn badge_slot(
+    visible: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+    height: Pixels,
+    inset: Pixels,
+    scale: f32,
+) -> Option<Bounds<Pixels>> {
+    let mut slot = visible.intersect(&viewport);
+    // Kit snaps the badge's position and dimensions to device pixels. Project
+    // the clipped slot onto that same grid so a snapped badge still fits the
+    // strict paint-time containment check at either edge.
+    let height = px((height.as_f32() * scale).ceil() / scale);
+    if slot.size.height <= px(0.) || slot.size.width <= px(0.) || viewport.size.height < height {
+        return None;
+    }
+    if slot.size.height < height {
+        slot.origin.y = slot.origin.y.min(viewport.bottom() - height);
+        slot.size.height = height;
+        slot.size.width = px(((slot.size.width - inset).as_f32() * scale).floor() / scale);
+    }
+    (slot.size.width > px(0.)).then_some(slot)
+}
+
 pub(super) struct ScopedJump {
     pub controller: JumpModeController,
     pub generation: u64,
@@ -197,6 +224,7 @@ pub(super) fn dispatch(
         || context_stack_has_primary(contexts, "AlertDialog");
     let popup = context_stack_has_primary(contexts, "PopupMenu");
     let timer_sound = popup && context_stack_has_primary(contexts, "TimerSoundChooser");
+    let slot_chooser = popup && context_stack_has_primary(contexts, "DashboardSlotChooser");
     let note_close = context_stack_has_primary(contexts, "NoteCloseDecision");
     let note_pane = context_stack_has_primary(contexts, "NoteEditorPane");
     let json = context_stack_has_primary(contexts, "JsonUtilityWindow");
@@ -231,7 +259,7 @@ pub(super) fn dispatch(
             }
             return view.update(cx, |view, cx| view.handle_review_jump(receipt, window, cx));
         }
-        if popup && !timer_sound {
+        if popup && !timer_sound && !slot_chooser {
             note = root.note_editors.focused_image_menu(window, cx);
             return false;
         }
@@ -242,7 +270,7 @@ pub(super) fn dispatch(
         if image {
             return root.handle_note_image_jump(receipt, window, cx);
         }
-        if dashboard {
+        if dashboard || slot_chooser {
             if let Some(view) = &root.dashboard_editor
                 && exact_host(root, root.dashboard_editor_popup.as_ref(), view.read(cx).popout, receipt, window)
             {
@@ -305,7 +333,13 @@ pub(super) fn dispatch(
     .unwrap_or(false);
     // These editors revalidate the root owner outside its update.
     if let Some(view) = dashboard_editor {
-        return view.update(app, |view, cx| view.handle_toolbar_jump(receipt, window, cx));
+        return view.update(app, |view, cx| {
+            if slot_chooser {
+                view.handle_slot_chooser_key(receipt, window, cx)
+            } else {
+                view.handle_toolbar_jump(receipt, window, cx)
+            }
+        });
     }
     if let Some(view) = timer_view {
         return view.update(app, |view, cx| {
