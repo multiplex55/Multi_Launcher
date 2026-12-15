@@ -4209,3 +4209,25 @@ After scrolling the attached editors, both showed A Pop Out, B Count, C Show rec
 The full native views showed A Dock, B Count, C Show recent completions, D Rows and ZQ Reset. ZQ only focused Reset. Fresh Space opened the review. Confirm restored 5 and checked for Timers alone, preserving the sibling. GPUI then selected Pinned Commands. Both Timers hints disappeared. ZO focused Reset, fresh Space opened the Pinned Commands review and Cancel retained that slot.
 
 GPUI showed its dirty draft prompt on native close. Stock closed directly. Both processes exited 0 without Save. Both `dashboard.json` files retained SHA-256 `6B42227A6EAA9D74CF378FFB4CD06FEA5772BE4A33D0F7EDA463912461D4088A`. Other property fields, the warning-only placement action, confirmation hints, banner and badge geometry remain open. Stock `DashboardEditorDialog::preview` handles pointer interactions without registering cell hints. This corrects the earlier target inventory and leaves broader Preview acceptance unchanged.
+
+### P019 Dashboard Editor warning recovery
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::/) | test(/dashboard::checked_editor::tests::dashboard_(normalization_warnings|checked_placement|stock_add|inline_placement)/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest run `64917329-ce42-4a62-93be-be1caf5fda8a` passed 31/31 across the library and launcher. Focused cases cover normalization and unknown widgets, sorted warning sources, eligibility and order, stale owners, no space, unchanged placement and checked recovery. The [Windows comparison](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-warning-recovery) used `target/fast-dev/multi_launcher.exe` with SHA-256 `929AA6D0835D85E1C757E7FC4C3BEE1D48EB680645CA321D9069A39FFC614E11`. Both disposable profiles started with settings SHA-256 `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224` and both Paste Sequences shortcuts unset. Roots measured 1516 × 937 and detached editors 982 × 752.
+
+The 2 × 2 layout placed Timers `anchor` and Quick Tools `repair` at (0,0). With Preview unchecked and no selection, both editors showed the amber warning `slot 'repair' overlaps another slot at row 0, col 0` and the red conflict `Slot 'anchor' overlaps 'repair' at row 0, col 0`. Save was disabled. The conditional recovery button was absent.
+
+After scrolling to select `repair`, both showed H Auto-place nearest, I Compact layout, J Auto-place nearest free slot, K Add and L Reload. Save had no hint. Attached J transferred focus only. Pop Out preserved the selection and overlap. In both native editors J again transferred focus only. A fresh Space moved `repair` to (0,1) and kept `anchor` at (0,0). The warning, conflict and conditional button disappeared and Save became available.
+
+Before Save, both layouts retained SHA-256 `2D1E0B616ECEE5C85698D34ED7E91C59F0DEF86836A4F70FE69DE440E78E115D`. Ordinary Save in both frontends wrote the repaired positions and preserved both opaque witness values. Both processes exited 0.
+
+| Frontend | Saved dashboard SHA-256 | Quick Tools settings |
+| --- | --- | --- |
+| GPUI | `EB1BB630DD7A53529573BD5308BDADD15DA9D8CFD77B4D35A347147A9E144C66` | Retained the original witness alone in `repair` settings. |
+| Stock | `F1E628499D1DCE79599E3C39CBFC4BAD07518297FCF768AF287A85AB2C2A0E5A` | Displaying the selected panel also materialized five default queries, `preferred_columns = 3` and `visible_rows = 2`. |
+
+The Quick Tools default settings difference remains open under Properties. Badge geometry and separators differ. Both editors normalize the layout during rendering. The cost of this work has not been measured.

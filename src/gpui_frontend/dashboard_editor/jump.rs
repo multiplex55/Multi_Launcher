@@ -17,6 +17,7 @@ pub(super) enum Control {
     Remove,
     Nearest,
     Compact,
+    FreeSlot,
     Add,
     Reload,
     Save,
@@ -39,7 +40,7 @@ impl Control {
         }
     }
 
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Host,
         Self::Rows,
         Self::Columns,
@@ -49,6 +50,7 @@ impl Control {
         Self::Remove,
         Self::Nearest,
         Self::Compact,
+        Self::FreeSlot,
         Self::Add,
         Self::Reload,
         Self::Save,
@@ -70,6 +72,7 @@ impl Control {
             Self::Remove => ("show-remove", "Show remove", Checkbox),
             Self::Nearest => ("auto-place-nearest", "Auto-place nearest", Button),
             Self::Compact => ("compact-layout", "Compact layout", Button),
+            Self::FreeSlot => ("auto-place-free-slot", "Auto-place free slot", Button),
             Self::Add => ("slot/add", "Add slot", Button),
             Self::Reload => ("reload", "Reload dashboard", Button),
             Self::Save => ("save", "Save dashboard", Button),
@@ -92,6 +95,9 @@ impl Control {
                 Self::Preview | Self::Snap | Self::Swap | Self::Remove | Self::Reload => true,
                 Self::Rows | Self::Columns => !scope.unverified && scope.grid.is_some(),
                 Self::Save => !scope.unverified && !scope.save_blocked,
+                Self::FreeSlot => {
+                    !scope.unverified && scope.layout_warning && scope.selected.is_some()
+                }
                 _ => !scope.unverified,
             }
     }
@@ -124,6 +130,7 @@ struct Scope {
     loaded: bool,
     unverified: bool,
     save_blocked: bool,
+    layout_warning: bool,
     blocked: bool,
 }
 
@@ -165,6 +172,7 @@ impl Scope {
             loaded,
             unverified: editor.unverified,
             save_blocked: editor.save_conflict_blocks(conflict, cx),
+            layout_warning: editor.has_layout_warning(),
             blocked: !editor.mounted(window.window_handle().window_id(), editor.popout)
                 || editor.rehosting
                 || editor.busy
@@ -474,6 +482,7 @@ mod tests {
             loaded: true,
             unverified: false,
             save_blocked: false,
+            layout_warning: false,
             blocked: false,
         }
     }
@@ -488,21 +497,22 @@ mod tests {
     pub(super) fn measured(core: &ScopedJump, scope: Scope, height: f32) -> JumpGeometryFrame {
         let mut draft = JumpGeometryDraft::new(core.generation);
         let viewport = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(height)));
-        for control in Control::ALL
+        for (index, control) in Control::ALL
             .into_iter()
-            .rev()
             .filter(|control| control.allowed(scope))
+            .enumerate()
         {
             let (name, label, kind) = control.spec();
             let meta = TargetMetadata::new(core.id(name), label, kind, control.order());
             let row = Bounds::new(
-                point(px(0.), px(control as usize as f32 * 32.)),
+                point(px(0.), px(index as f32 * 32.)),
                 size(px(100.), px(28.)),
             );
             if let Some(geometry) = clipped_jump_geometry(meta, row, viewport) {
                 draft.targets.push(geometry);
             }
         }
+        draft.targets.reverse();
         draft.finish(
             None,
             &[],
@@ -546,6 +556,77 @@ mod tests {
                 assert!(Control::selected(&core, scope, &frame, &id).is_some());
             }
         }
+    }
+
+    #[test]
+    fn dashboard_warning_repair_is_between_compact_and_add_only_for_live_selected_slot() {
+        let mut core = mounted();
+        let (selected, other, _) = super::slots::tests::selected_pair(&core);
+        let scope = Scope {
+            layout_warning: true,
+            save_blocked: true,
+            preview: false,
+            ..selected
+        };
+        let frame = measured(&core, scope, 544.);
+        assert!(core.controller.start(&frame));
+        for (name, hint) in [
+            ("compact-layout", "I"),
+            ("auto-place-free-slot", "J"),
+            ("slot/add", "K"),
+            ("reload", "L"),
+        ] {
+            assert_eq!(
+                core.controller.hint_for(&core.id(name)).unwrap().as_str(),
+                hint
+            );
+        }
+        assert!(!frame.has_target(&core.id("save")));
+        let repair = core.id("auto-place-free-slot");
+        assert_eq!(
+            Control::selected(&core, scope, &frame, &repair),
+            Some(Control::FreeSlot)
+        );
+        for invalid in [
+            Scope {
+                layout_warning: false,
+                ..scope
+            },
+            Scope {
+                selected: None,
+                ..scope
+            },
+            Scope {
+                unverified: true,
+                ..scope
+            },
+            Scope {
+                blocked: true,
+                ..scope
+            },
+        ] {
+            assert!(!invalid.accepts(Some(scope)));
+            assert!(Control::selected(&core, invalid, &frame, &repair).is_none());
+        }
+        assert!(
+            !Scope {
+                selected: Some(other),
+                ..scope
+            }
+            .accepts(Some(scope))
+        );
+        assert!(
+            !Scope {
+                revision: scope.revision + 1,
+                ..scope
+            }
+            .accepts(Some(scope))
+        );
+        assert!(Control::FreeSlot.allowed(Scope {
+            save_blocked: false,
+            preview: true,
+            ..scope
+        }));
     }
 
     #[test]

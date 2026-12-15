@@ -324,7 +324,7 @@ pub(super) mod tests {
         (
             scope,
             draft.slots()[1].token,
-            painted(core, scope, &rows(&draft), 1344.),
+            painted(core, scope, &rows(&draft), 1376.),
         )
     }
 
@@ -334,7 +334,7 @@ pub(super) mod tests {
         let rows = rows(&draft);
         let mut core = mounted();
         let scope = ready();
-        let frame = painted(&core, scope, &rows, 1344.);
+        let frame = painted(&core, scope, &rows, 1376.);
         assert!(core.controller.start(&frame));
         let roles = [
             C::Id,
@@ -379,7 +379,7 @@ pub(super) mod tests {
             ..ready()
         };
         rows.0.get_mut(&first).unwrap().expanded = false;
-        let frame = painted(&core, scope, &rows, 1344.);
+        let frame = painted(&core, scope, &rows, 1376.);
         assert!(!frame.has_target(&core.id(C::SwapSelected.name(first))));
         assert!(frame.has_target(&core.id(C::SwapSelected.name(second))));
         for role in [
@@ -420,7 +420,7 @@ pub(super) mod tests {
         let core = mounted();
         let scope = ready();
         let original = rows(&draft);
-        let frame = painted(&core, scope, &original, 1344.);
+        let frame = painted(&core, scope, &original, 1376.);
         let first = draft.slots()[0].token;
         let second = draft.slots()[1].token;
         let id = core.id(C::Remove.name(first));

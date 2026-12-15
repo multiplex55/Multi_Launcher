@@ -8,6 +8,7 @@ use multi_launcher::dashboard::widgets::WidgetRegistry;
 use multi_launcher::plugin::Plugin;
 use jump::{Control, SlotControl};
 mod jump;
+mod layout_warnings;
 mod recent_notes_properties;
 mod quick_tools_properties;
 mod recent_commands_properties;
@@ -90,6 +91,7 @@ struct PaintedDraft {
     grid: multi_launcher::dashboard::config::GridConfig,
     slots: Vec<PaintedSlot>,
     problems: Vec<DashboardPlacementProblem>,
+    normalization_warnings: Vec<String>,
 }
 
 impl PaintedDraft {
@@ -355,6 +357,7 @@ pub(super) struct Editor {
     presentation_base: Option<presentation::Snapshot>,
     presentation_revision: Option<u64>,
     presentation_warning: Option<String>,
+    blocked_warning: Option<(u64, String)>,
     preview_pointer: Option<PreviewPointer>,
     swap: Option<SlotToken>,
     dirty: bool,
@@ -446,6 +449,7 @@ impl Editor {
             presentation_base: None,
             presentation_revision: None,
             presentation_warning: None,
+            blocked_warning: None,
             preview_pointer: None,
             swap: None,
             dirty: false,
@@ -773,6 +777,7 @@ impl Editor {
                     Ok((draft, base, (disclosure, pending_failure))) => {
                         view.revision = view.revision.wrapping_add(1);
                         view.painted = None;
+                        view.blocked_warning = None;
                         view.draft = Some(Arc::new(Mutex::new(draft)));
                         view.selected = None;
                         view.collapsed_slots.clear();
@@ -1330,18 +1335,11 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut snapped = false;
-        self.edit_checked(window, cx, |draft| {
-            let outcome = draft.place_checked(
+        self.edit_placement(window, cx, |draft| {
+            draft.place_checked(
                 token, expected, proposed, snap, &WidgetRegistry::with_defaults(),
-            )?;
-            snapped = matches!(outcome, PlacementOutcome::Snapped { .. });
-            Ok(outcome.changed())
+            )
         });
-        if snapped {
-            self.status = Some("Slot snapped to the nearest free space after a conflict.".into());
-            cx.notify();
-        }
     }
 
     fn remove_review(&mut self, token: SlotToken, window: &mut Window, cx: &mut Context<Self>) {
@@ -1944,26 +1942,7 @@ impl Editor {
                 });
             toggles = toggles.child(self.jump.wrap(checkbox, control, cx));
         }
-        let selected = draft.slots.iter().find(|slot| self.selected == Some(slot.token))
-            .map(|slot| (slot.token, slot.placement()));
-        let receipt = self.mount.clone();
-        let revision = self.revision;
-        let nearest = Button::new("dashboard-editor-auto-place-nearest")
-            .label("Auto-place nearest")
-            .small()
-            .h(px(28.0))
-            .disabled(self.busy || self.rehosting || self.unverified)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                let Some((token, expected)) = selected else { return; };
-                if view.selected != Some(token)
-                    || !view.slot_control_current(token, &receipt, revision, window, cx)
-                {
-                    return;
-                }
-                view.edit_checked(window, cx, |draft| {
-                    draft.place_nearest(token, expected).map(|outcome| outcome.changed())
-                });
-            }));
+        let nearest = self.nearest_control(draft, layout_warnings::Nearest::Toolbar, cx);
         toggles = toggles
             .child(self.jump.button(nearest, Control::Nearest, cx))
             .child(self.jump.button(self.compact_layout_control(cx), Control::Compact, cx));
@@ -1976,6 +1955,7 @@ impl Editor {
             .gap_1()
             .child(Label::new("Preview").id("dashboard-editor-preview-heading"))
             .child(toggles);
+        preview = self.append_layout_warnings(preview, draft, cx);
         for (index, issue) in draft.problems.iter().enumerate() {
             let color = appearance::to_hsla(palette.error);
             preview = preview.child(
@@ -2088,7 +2068,10 @@ impl Editor {
                     && !view.busy && !view.unverified && view.current(window, cx)
                     && !window.has_active_dialog(cx) && view.settle_layout_fields(window, cx)
                 {
-                    view.edit_checked(window, cx, |draft| draft.compact_layout(&WidgetRegistry::with_defaults()));
+                    view.edit_placement(window, cx, |draft| {
+                        draft.compact_layout(&WidgetRegistry::with_defaults())
+                            .map(|changed| PlacementOutcome::Placed { changed })
+                    });
                 }
             }))
     }
@@ -2112,7 +2095,7 @@ impl Editor {
                     return;
                 }
                 let Some(token) = selected else {
-                    view.status = Some("Select a slot to split.".into());
+                    view.blocked_warning = Some((view.revision, "Select a slot to split.".into()));
                     cx.notify();
                     return;
                 };
@@ -2124,9 +2107,9 @@ impl Editor {
                 // Settling the current fields can update label or settings
                 // leaves. Use the same token's resulting checked config.
                 let Some((expected, _)) = view.slot_metadata(token) else { return; };
-                view.edit_checked(window, cx, |draft| {
+                view.edit_placement(window, cx, |draft| {
                     draft.split_slot(token, &expected, direction, &WidgetRegistry::with_defaults())
-                        .map(|_| true)
+                        .map(|_| PlacementOutcome::Placed { changed: true })
                 });
             }))
     }
@@ -2418,6 +2401,7 @@ impl Render for Editor {
                     })
                     .collect(),
                 problems: draft.placement_problems(32),
+                normalization_warnings: draft.normalization_warnings(&WidgetRegistry::with_defaults()),
             })
         }) {
             self.preview_ordinals.retain(|token, _| snapshot.slots.iter().any(|slot| slot.token == *token));
@@ -2475,7 +2459,7 @@ impl Render for Editor {
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()).id("dashboard-editor-status"));
         }
-        if let Some(warning) = &self.presentation_warning {
+        if self.painted.is_none() && let Some(warning) = &self.presentation_warning {
             panel = panel.child(Label::new(warning.clone()).id("dashboard-editor-disclosure-warning"));
         }
         div()
@@ -3106,6 +3090,7 @@ mod tests {
                 })
                 .collect(),
             problems: Vec::new(),
+            normalization_warnings: Vec::new(),
         };
         let selected = preview.slots[0].token;
         let other = preview.slots[1].token;

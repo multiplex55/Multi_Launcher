@@ -23,7 +23,7 @@ Stock registers the parent controls in `src/gui/dashboard_editor_dialog.rs` line
 
 Hints transfer focus only. The ordinary checked listeners still own editing, saving and host transfer. The selected slot token, draft revision, grid inputs, host mount and eligible controls must still match the measured state. A child menu or modal owns input ahead of the toolbar. GPUI uses a 26 px minimum checkbox height when Jump is enabled.
 
-[Paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-toolbar-jump-mode) covers the attached and native toolbar. Initial focus and dirty native Alt+F4 differed. The separate warning-only Auto-place free slot control is absent in GPUI. The slot controls below extend the same frame.
+[Paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-toolbar-jump-mode) covers the attached and native toolbar. Initial focus and dirty native Alt+F4 differed. The [conditional repair button](#warning-recovery) follows Compact layout when eligible. The slot controls below extend the same frame.
 
 ## Slot Jump Mode
 
@@ -56,3 +56,11 @@ The selected panel contributes to the same measured frame as the editor toolbar 
 Stock `render_selected_settings` registers Reset after the slot actions. Timers uses the widget settings counter in `src/dashboard/widgets/active_timers.rs`. When visible, Count and Show recent completions follow Pop Out or Dock and precede Rows. Missing or malformed Timers fields leave the available Reset button eligible.
 
 GPUI binds Reset for Recent Notes, Quick Tools, Todo, Recent Commands, Frequent Commands, Timers, Clipboard and Snippets, and Pinned Commands. The two command-count widgets share a renderer. [Paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-properties-jump-mode) verified Timers Count, Show recent completions, Reset focus and separate confirmation. GPUI also verified Pinned Commands Reset after switching selection. Other Reset routes still need physical verification. Additional property targets and confirmation hints remain open.
+
+## Warning recovery
+
+Stock `dashboard_editor_dialog.rs` lines 1144–1172 collects normalized layout warnings, blocked layout actions and disclosure persistence warnings. GPUI reads `DashboardDraft::normalization_warnings` from the checked draft and merges, sorts and deduplicates those sources in `dashboard_editor/layout_warnings.rs`. The amber warnings stay visible with Preview unchecked. Red placement conflicts separately govern Save. Generic status messages and stale draft errors do not offer repair.
+
+With a live selection and at least one warning, Auto-place nearest free slot appears after Compact layout and before Add in Jump order. The selected slot need not be named in the warning. Both nearest actions use the same checked placement operation. An unchanged successful placement can clear a blocked warning. A full grid can still expose the action and explain why placement failed.
+
+[Paired Windows evidence](../VALIDATION_LOG.md#p019-dashboard-editor-warning-recovery) verified focus-only J and a fresh Space repairing an overlapping Quick Tools slot without writing until Save. Stock materialized default Quick Tools settings when the selected panel was displayed. Matching that behavior in GPUI remains open.

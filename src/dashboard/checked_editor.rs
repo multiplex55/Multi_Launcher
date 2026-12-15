@@ -157,6 +157,19 @@ fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SlotToken(u64);
 
+/// A checked layout proposal failed validation. Stale draft receipts, storage
+/// failures and malformed raw records are separate errors, not placement advice.
+#[derive(Debug)]
+pub struct LayoutRejection(String);
+
+impl std::fmt::Display for LayoutRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LayoutRejection {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DashboardPlacementProblem {
     EmptyGrid,
@@ -990,7 +1003,7 @@ impl DashboardDraft {
         }).collect();
         let config = DashboardConfig { version: 1, grid: self.grid.clone(), slots };
         if let Some(warning) = normalization_rejection(&config, registry) {
-            anyhow::bail!(warning);
+            anyhow::bail!(LayoutRejection(warning));
         }
         Ok(())
     }
@@ -1022,7 +1035,8 @@ impl DashboardDraft {
 
     pub fn compact_layout(&mut self, registry: &WidgetRegistry) -> anyhow::Result<bool> {
         anyhow::ensure!(self.grid.rows > 0 && self.grid.cols > 0, PlacementError::EmptyGrid);
-        let planned = compact_plan(&self.placement_config(), registry).map_err(anyhow::Error::msg)?;
+        let planned = compact_plan(&self.placement_config(), registry)
+            .map_err(|message| LayoutRejection(message.into()))?;
         let mut updated = self.stage_placements(planned.iter().map(Placement::from))?;
         for (_, item) in &mut updated {
             let placement = Placement::from(&item.slot);
@@ -1070,7 +1084,8 @@ impl DashboardDraft {
     ) -> anyhow::Result<SlotToken> {
         let index = self.slots.iter().position(|item| item.token == token && &item.slot == expected)
             .ok_or(PlacementError::SlotChanged)?;
-        let (primary, appended) = split_plan(expected, direction).map_err(anyhow::Error::msg)?;
+        let (primary, appended) = split_plan(expected, direction)
+            .map_err(|message| LayoutRejection(message.into()))?;
         let mut config = self.placement_config();
         config.slots[index] = primary;
         config.slots.push(appended.clone());
@@ -1080,7 +1095,7 @@ impl DashboardDraft {
             check_exact(&config.grid, Placement::from(&config.slots[index]), neighbors)?;
         }
         if let Some(warning) = normalization_rejection(&config, registry) {
-            anyhow::bail!(warning);
+            anyhow::bail!(LayoutRejection(warning));
         }
         let mut primary = self.slots[index].clone();
         primary.set_placement(Placement::from(&config.slots[index]))?;
@@ -1099,6 +1114,11 @@ impl DashboardDraft {
         self.next_token = next_token;
         self.slots_changed = true;
         Ok(token)
+    }
+
+    /// Stock editor warnings without replacing the raw draft with normalized slots.
+    pub fn normalization_warnings(&self, registry: &WidgetRegistry) -> Vec<String> {
+        super::layout::normalize_slots(&self.placement_config(), registry).1
     }
 
     fn placement_config(&self) -> DashboardConfig {
@@ -1740,6 +1760,38 @@ mod tests {
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(saved["slots"][0]["settings"]["queries"][0], "legacy untouched");
         assert_eq!(saved["slots"][0]["settings"]["queries"][1]["opaque_row"], serde_json::json!({"keep": [1, 2]}));
+    }
+
+    #[test]
+    fn dashboard_normalization_warnings_preserve_unknown_slots_and_separate_save_conflicts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let initial = r#"{"grid":{"rows":2,"cols":2},"slots":[
+            {"id":"anchor","widget":"timers","row":0,"col":0,"opaque":1},
+            {"id":"repair","widget":"quick_tools","row":0,"col":0,"opaque":2},
+            {"widget":"unavailable","row":1,"col":1}
+        ]}"#;
+        std::fs::write(&path, initial).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let registry = WidgetRegistry::with_defaults();
+        let anchor = draft.slots()[0].token;
+        let repair = draft.slots()[1].token;
+        let origin = Placement::from(&draft.slots()[1].slot);
+        assert_eq!(draft.normalization_warnings(&registry), [
+            "slot 'repair' overlaps another slot at row 0, col 0",
+            "dropping unknown widget 'unavailable'",
+        ]);
+        assert_eq!(draft.placement_problems(32), [DashboardPlacementProblem::Overlap {
+            first: anchor, second: repair, row: 0, col: 0,
+        }]);
+        assert!(draft.place_nearest(repair, origin).unwrap().changed());
+        assert_eq!(Placement::from(&draft.slots()[0].slot), origin);
+        assert_eq!(Placement::from(&draft.slots()[1].slot), Placement { col: 1, ..origin });
+        assert!(draft.placement_problems(32).is_empty());
+        assert_eq!(draft.normalization_warnings(&registry), ["dropping unknown widget 'unavailable'"]);
+        assert!(!draft.place_nearest(anchor, origin).unwrap().changed());
+        assert_eq!(draft.slots()[2].slot.widget, "unavailable");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
     }
 
     #[test]

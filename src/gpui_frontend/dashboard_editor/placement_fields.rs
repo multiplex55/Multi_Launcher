@@ -676,16 +676,9 @@ impl Editor {
             && Placement::from(&slot) == expected
         {
             let snap = self.snap_on_edit;
-            let mut snapped = false;
-            self.edit_checked(window, cx, |draft| {
-                let outcome = draft.place_inline_numeric(token, &slot, &label, proposed, snap, &WidgetRegistry::with_defaults())?;
-                snapped = matches!(outcome, PlacementOutcome::Snapped { .. });
-                Ok(outcome.changed())
+            self.edit_placement(window, cx, |draft| {
+                draft.place_inline_numeric(token, &slot, &label, proposed, snap, &WidgetRegistry::with_defaults())
             });
-            if snapped {
-                self.status = Some("Slot snapped to the nearest free space after a conflict.".into());
-                cx.notify();
-            }
         }
         self.rebase_unchanged_numeric_edits(previous_revision);
         let current = self

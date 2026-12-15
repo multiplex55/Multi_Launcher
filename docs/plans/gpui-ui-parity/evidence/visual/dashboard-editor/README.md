@@ -131,3 +131,14 @@ Both initial Widget lists show A–F. After the wheel input GPUI badges include 
 | Native Reset review | [Stock native review](egui/p019-jump-properties-confirm-native.jpg) | [GPUI native review](gpui/p019-jump-properties-confirm-native.jpg) |
 
 The attached captures show Show recent completions checked in stock and unchecked in GPUI because the two edits happened in different orders. Both reached count 8 with completions checked before opening the review. Count and Show recent completions received B and C in both hosts. Reset received Q in the scrolled views and ZQ in the full native views. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-properties-jump-mode) records the stock Rows correction, cancellation, retained Pop Out state and confirmed Timers defaults. Banner, badge position and review layout still differ.
+
+## P019 Dashboard Editor warning recovery
+
+| State | Stock | GPUI |
+| --- | --- | --- |
+| Overlap without selection | [Stock unselected](egui/p019-jump-warning-unselected.jpg) | [GPUI unselected](gpui/p019-jump-warning-unselected.jpg) |
+| Attached with repair selected | [Stock attached](egui/p019-jump-warning-attached.jpg) | [GPUI attached](gpui/p019-jump-warning-attached.jpg) |
+| Native before repair | [Stock native](egui/p019-jump-warning-native.jpg) | [GPUI native](gpui/p019-jump-warning-native.jpg) |
+| Native after repair | [Stock repaired](egui/p019-jump-warning-repaired.jpg) | [GPUI repaired](gpui/p019-jump-warning-repaired.jpg) |
+
+Both editors show the amber warning and red conflict with Preview unchecked. Selecting `repair` adds J between Compact and Add. Activation moves only the selected slot, clears the messages and makes Save available. Separators and badge placement differ. The [paired receipt](../../../VALIDATION_LOG.md#p019-dashboard-editor-warning-recovery) includes the unchanged pre-Save files and the Quick Tools defaults difference after Save.
