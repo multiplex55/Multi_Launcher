@@ -533,15 +533,15 @@ Do not silently incorporate unrelated pre-existing changes into a milestone comm
 
 ## Best-Effort Push After Commits
 
-The agent responsible for Git commits (normally the parent/orchestration agent) is authorized to push commits for the current task without requesting separate user approval, unless the current task explicitly forbids pushing. This does not change agent ownership, branch discipline, or the existing commit cadence.
+The agent responsible for Git commits (normally the parent/orchestration agent) must push each successful commit immediately to the configured GitLab destination without requesting separate approval for routine pushes. This does not change agent ownership, branch discipline, or the existing commit cadence.
 
-Use `origin` for fetches, pulls and checkpoint pushes. GitLab is the fetch source. The intended push destinations are GitLab and GitHub. The coordinator must inspect `git remote -v`, `git remote get-url --push --all origin` and `git branch -vv` when starting or resuming. Report a missing destination and preserve the remote configuration.
+Use `origin` for GitLab fetches and pulls. The coordinator must inspect `git remote -v`, `git remote get-url --push --all origin` and `git branch -vv` when starting or resuming. Push only to the configured GitLab destination. Report a missing destination and preserve the remote configuration.
 
-After each required milestone or checkpoint commit, attempt one non-force `git push origin HEAD` from the current task branch. Verify GitLab and GitHub separately with `git ls-remote --exit-code <url> refs/heads/<current-branch>` and compare the returned SHA to the local checkpoint. Use each configured push URL for these checks. If GitHub is absent from the push list, use the existing `github` alias for the read-only check. If a branch has advanced, verify that its reported tip contains the checkpoint. Record push and verification outcomes independently for each provider, including partial failures. Never push unrelated branches or use force-push.
+Immediately after every successful commit, attempt one non-force push of the current development branch to its configured GitLab URL using an explicit branch refspec. Use the verified GitLab URL directly if `origin` has multiple push URLs. Verify with `git ls-remote --exit-code <gitlab-url> refs/heads/<current-branch>` and compare the returned SHA to the local commit. If the branch has advanced, verify that its reported tip contains the commit. Record the push and verification outcomes. Never push unrelated branches, use force-push, or modify remote configuration.
 
 **Commit locally first.** Pushing is best-effort, never a prerequisite for continuing implementation, verification, review, subsequent checkpoint commits, or task completion. If the push fails or is unavailable for any reason (including network, authentication, permissions, missing remote, missing upstream, or remote rejection), preserve the successful local commit and continue the existing workflow without asking the user to intervene.
 
-Do not reset, rebase, merge, pull, rewrite history, change branches, or enter repeated retry loops merely to make a failed push succeed. Later checkpoint commits may each receive their normal single push attempt. In the final report, give GitLab and GitHub synchronization results separately and identify any commit retained locally or awaiting verification.
+Do not reset, rebase, merge, pull, rewrite history, change branches, or enter repeated retry loops merely to make a failed push succeed. Each later successful commit receives its own immediate push attempt. In the final report, give the GitLab synchronization result and identify any commit retained locally or awaiting verification.
 
 ---
 

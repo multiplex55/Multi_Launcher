@@ -158,7 +158,7 @@ All G00–G26 work stays on this one branch. Resume the existing checkout from i
 
 Follow [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) and the current agent configuration for role allocation. The parent coordinates source ownership, records, commits, and best-effort pushes. Keep review snapshot-safe and use one shared heavy build/test process and one live desktop controller.
 
-Use `origin` for GitLab fetches and pulls. Check branch tracking and both configured push URLs on resumption. After each coherent commit, attempt one `git push origin HEAD` and verify the corresponding branch SHA against each configured push URL as described in [AGENTS.md](../AGENTS.md#best-effort-push-after-commits). Record GitLab and GitHub outcomes independently. Preserve the local commit and continue if either provider fails. Publishing the migration into master or publishing a release requires separate authorization.
+Use `origin` for GitLab fetches and pulls. Check branch tracking and configured push URLs on resumption. Immediately after every successful commit, push only the current development branch to the configured GitLab URL and verify the remote contains the committed SHA as described in [AGENTS.md](../AGENTS.md#best-effort-push-after-commits). Record the GitLab outcome. Preserve the local commit and continue independent work if the push fails. Publishing the migration into master or publishing a release requires separate authorization.
 
 ## 9. Persistent planning and evidence
 

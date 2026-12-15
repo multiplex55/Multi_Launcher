@@ -32,10 +32,11 @@ discovery, minimize polling and repeated context, and retire completed agents.
 Centralize shared edits, Git, Cargo and native verification. Use origin for GitLab
 fetches and pulls. Check git remote -v, git remote get-url --push --all origin,
 and git branch -vv on startup or resumption. Preserve remote configuration.
-The orchestrator uses git push origin HEAD for checkpoints, then checks GitLab
-and GitHub branch SHAs independently. Read-only verification can use the existing
-github alias if GitHub is absent from origin's push URLs. Report missing push
-destinations and verification outcomes for each provider.
+Immediately after every successful commit, push only the current development
+branch to the configured GitLab URL without separate routine approval. Use an
+explicit branch refspec and verify the remote contains the committed SHA.
+Preserve local commits and continue independent work after a push failure.
+Never force-push or modify remote configuration. Report the GitLab outcome.
 Keep one heavy
 Cargo process and one native desktop controller, and preserve the goal's
 verification cadence and acceptance evidence. Track allocation, acceptance,
