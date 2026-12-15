@@ -46,11 +46,15 @@ impl Picker {
         }
     }
 
+    pub(in crate::gpui_frontend) fn invalidate_controls(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.drag = None;
+    }
+
     pub(in crate::gpui_frontend) fn close<T: 'static>(&mut self, cx: &mut Context<T>) {
         if self.open {
             self.open = false;
-            self.generation = self.generation.wrapping_add(1);
-            self.drag = None;
+            self.invalidate_controls();
             cx.notify();
         }
     }
@@ -169,6 +173,7 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
 {
     const SWATCH_ID: &'static str;
     const SWATCH_LABEL: &'static str;
+    const SHOW_RGB_AT_ZERO_ALPHA: bool = false;
 
     fn color_picker(&self) -> &Picker;
     fn color_picker_mut(&mut self) -> &mut Picker;
@@ -196,6 +201,14 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
             .into_any_element()
     }
 
+    fn blending_row(&self, _: Pixels, _: &mut Context<Self>) -> AnyElement {
+        Label::new("Normal").into_any_element()
+    }
+
+    fn alpha_visible(&self) -> bool {
+        true
+    }
+
     fn pick(
         &mut self,
         control: Control,
@@ -204,7 +217,10 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.color_picker().focused_popup(window, cx) || !self.color_popup_current(window, cx) {
+        if (control == Control::Alpha && !self.alpha_visible())
+            || !self.color_picker().focused_popup(window, cx)
+            || !self.color_popup_current(window, cx)
+        {
             return;
         }
         let Some(color) = self.picker_color(cx) else {
@@ -251,7 +267,9 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
             .child(
                 canvas(
                     move |rect, _, _| measured.set(rect.dilate(px(1.))),
-                    move |bounds, _, window, _| paint_swatch(bounds, color, window),
+                    move |bounds, _, window, _| {
+                        paint_swatch(bounds, color, Self::SHOW_RGB_AT_ZERO_ALPHA, window)
+                    },
                 )
                 .size_full(),
             );
@@ -327,17 +345,19 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
-                            paint_swatch(bounds, color, window);
+                            paint_swatch(bounds, color, Self::SHOW_RGB_AT_ZERO_ALPHA, window);
                             track_drag(window, view.clone(), preview_owner.clone(), generation);
                         },
                     )
                     .w(side)
                     .h(px(28.)),
                 )
-                .child(Label::new("Normal"))
+                .child(self.blending_row(side, cx))
                 .child(self.control(Control::Plane, side, color, cx))
                 .child(self.control(Control::Hue, side, color, cx))
-                .child(self.control(Control::Alpha, side, color, cx));
+                .when(self.alpha_visible(), |panel| {
+                    panel.child(self.control(Control::Alpha, side, color, cx))
+                });
             swatch = swatch.child(
                 deferred(
                     anchored()
@@ -394,6 +414,7 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
                     if view.color_picker().open
+                        && (control != Control::Alpha || view.alpha_visible())
                         && view.color_picker().focus == owner
                         && view.color_picker().generation == generation
                         && view.color_picker().focus.contains_focused(window, cx)
@@ -465,20 +486,25 @@ fn checkers(rect: Bounds<Pixels>, window: &mut Window) {
     }
 }
 
-fn paint_swatch(rect: Bounds<Pixels>, color: [u8; 4], window: &mut Window) {
+fn paint_swatch(
+    rect: Bounds<Pixels>,
+    color: [u8; 4],
+    show_rgb_at_zero_alpha: bool,
+    window: &mut Window,
+) {
     let [r, g, b, a] = color;
     if a != 255 {
         checkers(rect, window);
     }
     if a != 0 {
         window.paint_quad(fill(rect, rgba(u32::from_be_bytes(color))));
-        if a != 255 {
-            let right = Bounds::new(
-                point(rect.center().x, rect.top()),
-                size(rect.size.width / 2., rect.size.height),
-            );
-            window.paint_quad(fill(right, rgba(u32::from_be_bytes([r, g, b, 255]))));
-        }
+    }
+    if a != 255 && (a != 0 || show_rgb_at_zero_alpha) {
+        let right = Bounds::new(
+            point(rect.center().x, rect.top()),
+            size(rect.size.width / 2., rect.size.height),
+        );
+        window.paint_quad(fill(right, rgba(u32::from_be_bytes([r, g, b, 255]))));
     }
 }
 

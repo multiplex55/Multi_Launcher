@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- Product checkpoint b264643aa3074d8d90c679c32ead38fea1d30318 is on feat/gpui-ui-parity-gitlab, tracking origin/feat/gpui-ui-parity. GitLab verified the checkpoint on feat/gpui-ui-parity-gitlab. GitHub has no configured push destination or alias. Preserve the remote configuration.
+- Product checkpoint c06d9b45c59cf71cbfd5c1529980403b8bbb3c1b is on feat/gpui-ui-parity-gitlab, tracking origin/feat/gpui-ui-parity. GitLab verified the checkpoint on feat/gpui-ui-parity-gitlab. GitHub has no configured push destination or alias. Preserve the remote configuration.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -18,7 +18,9 @@ P0.18 Mouse Gesture Settings now has an interactive Trail color swatch. [Focused
 
 P0.18 [editable Trail color channels](VALIDATION_LOG.md#p018-trail-color-numeric-channels) passed 11/11 focused tests after fixing Escape from a focused channel. Both frontends saved and reloaded `[251, 72, 0, 255]` after Linear alpha and U8 blue edits. GPUI retained the format through Pop Out. The format is editor-local in GPUI and style-wide in stock.
 
-Next, continue P0.18 with stock Additive behavior and verify Copy using an isolated clipboard. The embedded settings swatch, exact scrub deltas, compact layout, IME, visual parity, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
+P0.18 [Additive blending](VALIDATION_LOG.md#p018-trail-color-additive-blending) passed 13/13 focused tests. Both frontends saved `[251, 72, 0, 0]` after selecting Additive on the opaque seed. Both retained Additive on black, hid the alpha field and slider, then restored them on Normal.
+
+Next, connect Trail color Copy and test its output using a fake clipboard. Native Copy acceptance requires an isolated clipboard. If isolation is unavailable, continue an independent eligible workflow. Cross-widget color cache and format sharing, the embedded settings swatch, exact scrub deltas, compact layout, IME, visual dimensions, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
 
 Continue eligible work in user-priority order. Physical Explorer drop ingress, physical keypad and Num Lock, hardware F2, mixed-DPI behavior and other foreground scenarios require suitable Windows hardware or interaction. Clipboard Modify native replay needs an isolated clipboard. Safe root pinning needs a window-ordering design that preserves independent native tools. Keep affected acceptance criteria open while advancing independent work.
 

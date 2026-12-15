@@ -27,6 +27,16 @@ impl TrailColors {
     }
 }
 
+pub(super) fn change_blending(mut hsv: Hsva, additive: bool) -> Option<Hsva> {
+    // Zero is transparent in both directions. Only a strictly negative
+    // alpha selects additive blending in the stock picker.
+    if hsv.a == 0. || (hsv.a < 0.) == additive {
+        return None;
+    }
+    hsv.a = if additive { -hsv.a.abs() } else { hsv.a.abs() };
+    Some(hsv)
+}
+
 pub(super) fn queue_edit(queue: &mut VecDeque<Edit>, edit: Edit) {
     // Pointer samples can outpace checked live application. Preserve ordering
     // across other edits, but only the latest consecutive color is needed.
@@ -48,19 +58,27 @@ impl GestureSettingsEditor {
         picker.hsv = self.trail_picker.hsv;
         self.trail_picker = picker;
     }
+
     pub(super) fn apply_trail_value(
         &mut self,
         hsva: Hsva,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let had_alpha = self.alpha_visible();
         let next = self.trail_colors.picked(hsva);
         self.sync_trail_picker(next);
         if self.fields.trail_color(cx) != Some(next) {
             self.fields.set_trail_color(next, window, cx);
             self.edit(Edit::TrailColor(next), window, cx);
         }
-        if let Some(row) = &self.trail_channels {
+        if had_alpha != self.alpha_visible() {
+            // Reprojection can change the sign even during a channel edit.
+            // Retire captures and field identities before changing the row.
+            self.trail_picker.invalidate_controls();
+            self.trail_picker.focus.focus(window, cx);
+            self.open_channels(self.trail_space, window, cx);
+        } else if let Some(row) = &self.trail_channels {
             row.refresh(self.trail_colors.project(next), window, cx);
         }
         cx.notify();
@@ -70,6 +88,7 @@ impl GestureSettingsEditor {
 impl ColorPopupHost for GestureSettingsEditor {
     const SWATCH_ID: &'static str = "gesture-trail-color";
     const SWATCH_LABEL: &'static str = "Trail overlay color";
+    const SHOW_RGB_AT_ZERO_ALPHA: bool = true;
 
     fn color_picker(&self) -> &TrailPicker {
         &self.trail_picker
@@ -145,9 +164,21 @@ impl ColorPopupHost for GestureSettingsEditor {
     }
 
     fn channel_row(&self, side: Pixels, _: [u8; 4], cx: &mut Context<Self>) -> AnyElement {
-        self.trail_channels
-            .as_ref()
-            .map_or_else(|| div().into_any_element(), |row| row.render(side, cx))
+        self.trail_channels.as_ref().map_or_else(
+            || div().into_any_element(),
+            |row| row.render(side, self.alpha_visible(), cx),
+        )
+    }
+
+    fn blending_row(&self, side: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        self.trail_channels.as_ref().map_or_else(
+            || div().into_any_element(),
+            |row| row.blending_row(side, !self.alpha_visible(), cx),
+        )
+    }
+
+    fn alpha_visible(&self) -> bool {
+        self.trail_picker.hsv.a >= 0.
     }
 
     fn apply_pick(&mut self, _: [u8; 4], window: &mut Window, cx: &mut Context<Self>) {

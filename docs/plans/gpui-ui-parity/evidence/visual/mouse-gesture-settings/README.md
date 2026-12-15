@@ -60,4 +60,15 @@ The December 15 Windows pair used the stable launcher at SHA-256 `EC974293E80F6C
 | Linear (F) channels for the translucent seed | [Linear](egui/p018-trail-channels-linear.jpg) | [Linear](gpui/p018-trail-channels-linear.jpg) |
 | Gamma byte (U8) channels | [U8](egui/p018-trail-channels-u8.jpg) | [U8](gpui/p018-trail-channels-u8.jpg) |
 
-Both frontends saved and reloaded `[251, 72, 0, 255]` after setting Linear alpha to 1 and U8 blue to 0. GPUI retains the format within this editor. Stock shares the format across styles. Copy, Additive, exact scrub deltas, compact layout, IME and full visual acceptance remain open.
+Both frontends saved and reloaded `[251, 72, 0, 255]` after setting Linear alpha to 1 and U8 blue to 0. GPUI retains the format within this editor. Stock shares the format across styles.
+
+## P018 Trail color Additive blending
+
+The December 15 Windows pair used stable launcher SHA-256 `621392DFD3D78CD7AA84A07B329EB0AE8E54CA6252CCC19F0F31DFFFE1EE2263` with matching disposable settings and dark 1516 × 937 clients. The [validation receipt](../../../VALIDATION_LOG.md#p018-trail-color-additive-blending) records the color history, saved bytes and Reload check.
+
+| State after selecting Additive | Stock egui | GPUI |
+| --- | --- | --- |
+| Opaque seed projects to Normal with all four U8 channels zero | [Opaque seed](egui/p018-trail-additive.jpg) | [Opaque seed](gpui/p018-trail-additive.jpg) |
+| Black retains Additive with the alpha field and slider hidden | [Black](egui/p018-trail-additive-black.jpg) | [Black](gpui/p018-trail-additive-black.jpg) |
+
+Both saves retained `[251, 72, 0, 0]` from the opaque seed. On black, switching to Normal restored both alpha controls and alpha 255. Popup dimensions, compact layout, IME and full visual acceptance remain open.

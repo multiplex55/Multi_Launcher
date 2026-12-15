@@ -1041,7 +1041,7 @@ fn choice<T: Copy + Eq + 'static, const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::trail_color::{TrailColors, queue_edit};
+    use super::super::trail_color::{TrailColors, change_blending, queue_edit};
     use super::super::trail_channels::{channel_edit, channel_text};
     use eframe::egui::style::NumericColorSpace::{GammaByte, Linear};
     use super::{Edit, MouseGestureSettings, NumericField, parse_color, parse_range};
@@ -1118,6 +1118,44 @@ mod tests {
         assert_eq!(channel_text(GammaByte, projected), ["251", "72", "24", "255"]);
         let no_blue = channel_edit(GammaByte, projected, 2, "0").unwrap();
         assert_eq!(colors.picked(no_blue), [251, 72, 0, 255]);
+    }
+
+    #[test]
+    fn trail_additive_reprojects_stored_bytes_through_the_transparent_cache_key() {
+        let mut colors = TrailColors::default();
+        let seed = colors.project([251, 72, 0, 255]);
+        assert!(change_blending(seed, false).is_none());
+        let additive = change_blending(seed, true).unwrap();
+        assert_eq!(additive.a, -1.);
+        let stored = colors.picked(additive);
+        assert_eq!(stored, [251, 72, 0, 0]);
+        assert_eq!(colors.project(stored), Hsva::default());
+
+        let transparent = Hsva { a: 0., ..Hsva::from_srgb([251, 72, 24]) };
+        assert!(change_blending(transparent, true).is_none());
+        assert_eq!(colors.picked(transparent), [0; 4]);
+        assert_eq!(colors.picked(additive), stored);
+        assert_eq!(colors.project(stored).to_srgba_unmultiplied(), [251, 72, 24, 0]);
+        assert_eq!(change_blending(additive, false), Some(seed));
+    }
+
+    #[test]
+    fn trail_additive_rgb_edits_keep_signed_alpha_and_reject_alpha_edits() {
+        let mut colors = TrailColors::default();
+        let black = Hsva { a: -0.375, ..Hsva::default() };
+        assert_eq!(colors.picked(black), [0; 4]);
+        let projected = colors.project([0; 4]);
+        assert_eq!(projected.a, -0.375);
+        for space in [GammaByte, Linear] {
+            assert!(channel_edit(space, projected, 3, "1").is_none());
+        }
+        let gamma = channel_edit(GammaByte, projected, 0, "192").unwrap();
+        assert_eq!(gamma.a, projected.a);
+        assert_eq!(colors.picked(gamma), [192, 0, 0, 0]);
+        let linear = channel_edit(Linear, projected, 2, "1").unwrap();
+        assert_eq!(linear.a, projected.a);
+        assert_eq!(colors.picked(linear), [0, 0, 255, 0]);
+        assert_eq!(change_blending(projected, false).unwrap().a, 0.375);
     }
 
     #[test]

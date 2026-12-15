@@ -3957,3 +3957,22 @@ Both frontends displayed Linear (F) RGBA `0.965 / 0.064 / 0.009 / 0.502` for the
 GPUI Enter settled alpha at `1.000` with the popup still open. Tab moved from blue to alpha and Escape dismissed the popup without changing Search. Switching only the format to F after Save left Save disabled. Pop Out retained F. A 20 px native blue scrub produced `0.060` and unsaved `#FB4845FF`. Reload restored `#FB4800FF` before Dock. Both owned processes exited 0.
 
 In a separate stock preflight after an earlier transparent edit, Additive persisted `[251, 72, 0, 0]`. The next render showed Normal and `[251, 72, 24, 0]`. Recheck this sequence with controlled color history before accepting Additive. Stock format selection is style-wide while GPUI retains it within the current gesture editor. Copy with an isolated clipboard, the embedded settings surface, exact scrub deltas, compact layout, IME, visual parity, physical gesture release and hidden-launcher execution remain open.
+
+## P018 Trail color Additive blending
+
+The dedicated gesture popup derives blending from the sign of projected HSVA alpha. The checked gesture session still stores four color bytes. Focused tests cover exact zero, transparent cache history, signed RGB edits and rejection of alpha edits during Additive. Review also identified a zero-alpha preview difference. Both gesture swatches now show projected opaque RGB on the right and checkerboard on the left at zero alpha. The Screen Color Picker keeps its existing behavior.
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(gpui_frontend::gesture_settings::) | test(gpui_frontend::settings_color_picker::)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Final Nextest run `d951e74a-da6e-459f-87f0-e1e286180c5c` passed 13/13 with 1562 skipped. Compilation took 26.04s and tests took 0.873s. The stable build took 1m 06s. Both Windows processes used `D:\Dev\rust\multi_launcher\target\fast-dev\multi_launcher.exe` at SHA-256 `621392DFD3D78CD7AA84A07B329EB0AE8E54CA6252CCC19F0F31DFFFE1EE2263`.
+
+The disposable pair under `target/mux-trail-additive-20261215-083539` started from identical settings SHA-256 `C86D45AF3A5C7974AF96AFF58C2337C260A2959A77196810BF1099F48B1F62F5`. Gesture activation was disabled and both Paste Sequences shortcuts were null. Both dark clients measured 1516 × 937. Display scale was not recorded independently.
+
+Both frontends opened with opaque `[251, 72, 0, 255]`. Selecting Additive yielded Normal and U8 `[0, 0, 0, 0]` on the next frame in these fresh profiles. Save persisted `[251, 72, 0, 0]` in both settings files, with GPUI hex `#FB480000`. The earlier stock preflight had a different transparent color in its cache, which affected the displayed channels.
+
+After reopening, setting alpha to 255 on projected black and choosing Additive kept Additive selected in both frontends. The alpha field and slider disappeared. Selecting Normal restored both controls and alpha 255. Escape and Reload restored the previously saved bytes. Both owned processes exited 0. The [paired captures](evidence/visual/mouse-gesture-settings/README.md#p018-trail-color-additive-blending) show both projections.
+
+The GPUI cache and numeric format remain editor-local. Cross-widget sharing, the embedded settings swatch, Copy with an isolated clipboard, exact scrub deltas, visual dimensions, compact layout, IME, physical gesture release and hidden-launcher execution remain open.

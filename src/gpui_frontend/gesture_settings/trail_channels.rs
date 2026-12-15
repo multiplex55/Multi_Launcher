@@ -2,7 +2,10 @@
 use super::super::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use super::*;
 use eframe::egui::{ecolor::Hsva, style::NumericColorSpace};
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::{
+    Sizable as _,
+    radio::{Radio, RadioGroup},
+};
 use std::cell::RefCell;
 
 use NumericColorSpace::{GammaByte, Linear};
@@ -22,6 +25,9 @@ pub(super) fn channel_edit(
     index: usize,
     text: &str,
 ) -> Option<Hsva> {
+    if index == 3 && hsv.a < 0. {
+        return None;
+    }
     let value = text.trim().parse::<f32>().ok().filter(|v| v.is_finite())?;
     match space {
         GammaByte => {
@@ -31,7 +37,15 @@ pub(super) fn channel_edit(
                 return None;
             }
             channels[index] = next;
-            Some(Hsva::from_srgba_unmultiplied(channels))
+            if hsv.a < 0. {
+                let [r, g, b, _] = channels;
+                Some(Hsva {
+                    a: hsv.a,
+                    ..Hsva::from_additive_srgb([r, g, b])
+                })
+            } else {
+                Some(Hsva::from_srgba_unmultiplied(channels))
+            }
         }
         Linear => {
             let mut channels = hsv.to_rgba_unmultiplied();
@@ -45,7 +59,14 @@ pub(super) fn channel_edit(
             }
             channels[index] = next;
             let [r, g, b, a] = channels;
-            Some(Hsva::from_rgba_unmultiplied(r, g, b, a))
+            if hsv.a < 0. {
+                Some(Hsva {
+                    a: hsv.a,
+                    ..Hsva::from_rgb([r, g, b])
+                })
+            } else {
+                Some(Hsva::from_rgba_unmultiplied(r, g, b, a))
+            }
         }
     }
 }
@@ -117,9 +138,11 @@ impl GestureSettingsEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.trail_channels
-            .as_ref()
-            .is_some_and(|row| &row.inputs[index] == input)
+        (index != 3 || self.alpha_visible())
+            && self
+                .trail_channels
+                .as_ref()
+                .is_some_and(|row| &row.inputs[index] == input)
             && self.trail_picker.focused_popup(window, cx)
             && self.color_popup_current(window, cx)
     }
@@ -148,9 +171,50 @@ impl Channels {
         }
     }
 
+    pub(super) fn blending_row(
+        &self,
+        side: Pixels,
+        additive: bool,
+        cx: &mut Context<GestureSettingsEditor>,
+    ) -> AnyElement {
+        let token = self.inputs[0].clone();
+        let group = RadioGroup::horizontal("trail-color-blending")
+            .selected_index(Some(usize::from(additive)))
+            .child(Radio::new("trail-blend-normal").small().label("Normal"))
+            .child(Radio::new("trail-blend-additive").small().label("Additive"))
+            .on_change(cx.listener(move |view, selected: &usize, window, cx| {
+                if !view.channel_current(0, &token, window, cx)
+                    || view.trail_channels.as_ref().is_none_or(|row| {
+                        row.inputs
+                            .iter()
+                            .any(|input| input.read(cx).has_active_composition())
+                    })
+                {
+                    return;
+                }
+                if let Some(value) =
+                    trail_color::change_blending(view.trail_picker.hsv.into(), *selected == 1)
+                {
+                    view.trail_picker.focus.focus(window, cx);
+                    view.apply_trail_value(value, window, cx);
+                }
+                cx.stop_propagation();
+            }));
+        div()
+            .w(side)
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_sm()
+            .child("Blending:")
+            .child(group)
+            .into_any_element()
+    }
+
     pub(super) fn render(
         &self,
         side: Pixels,
+        alpha_visible: bool,
         cx: &mut Context<GestureSettingsEditor>,
     ) -> AnyElement {
         let token = self.inputs[0].clone();
@@ -184,7 +248,7 @@ impl Channels {
             .flex_wrap()
             .gap(px(3.))
             .child(toggle)
-            .children((0..4).map(|index| self.field(index, cx)))
+            .children((0..if alpha_visible { 4 } else { 3 }).map(|index| self.field(index, cx)))
             .into_any_element()
     }
 
