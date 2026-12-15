@@ -364,7 +364,8 @@ impl Editor {
                     .gap_2()
                     .child(Label::new(format!("Widget: {}", kind.widget_name())))
                     .child(settings_available(cx))
-                    .child(
+                    .child(self.jump_reset(
+                        token, kind.widget_name(), disabled,
                         Button::new("dashboard-recent-commands-reset")
                             .small()
                             .label("Reset to defaults")
@@ -374,7 +375,8 @@ impl Editor {
                                     view.reset_recent_commands_properties(token, kind, window, cx);
                                 }
                             })),
-                    ),
+                        cx,
+                    )),
             );
         let (kind, count) = match config {
             Ok((kind, count)) => (kind, count),

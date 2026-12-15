@@ -1,7 +1,8 @@
-//! Parent toolbar only. A completed hint transfers focus to the existing
+//! Shared editor frame. A completed hint transfers focus to the existing
 //! control. All mutations continue through its normal checked listener.
 use super::*;
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
+mod properties;
 mod slots;
 pub(super) use slots::SlotControl;
 
@@ -26,6 +27,18 @@ pub(super) enum Control {
 }
 
 impl Control {
+    // Stock's widget settings use a second order counter. Their two live
+    // Timers fields sort between the host action and the first grid input.
+    const FIRST_SLOT: usize = Self::ALL.len() + 2;
+
+    fn order(self) -> u64 {
+        if self == Self::Host {
+            0
+        } else {
+            self as u64 + 2
+        }
+    }
+
     const ALL: [Self; 16] = [
         Self::Host,
         Self::Rows,
@@ -159,6 +172,8 @@ impl Scope {
                 || editor.presentation.exit_draining()
                 || editor.preview_pointer.is_some()
                 || editor.placement_drag_active()
+                || editor.timers_drag_active()
+                || editor.timers_count_composing(cx)
                 || !current,
         }
     }
@@ -170,6 +185,7 @@ pub(super) struct ToolbarJump {
     handles: [FocusHandle; Control::ALL.len()],
     scope: Option<Scope>,
     slots: slots::SlotRows,
+    properties: Option<properties::PropertyTargets>,
     draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
     blur: Option<Subscription>,
     activation: Option<Subscription>,
@@ -187,6 +203,7 @@ impl ToolbarJump {
             handles: std::array::from_fn(|_| cx.focus_handle()),
             scope: None,
             slots: Default::default(),
+            properties: None,
             draft: None,
             blur: None,
             activation: None,
@@ -223,7 +240,7 @@ impl ToolbarJump {
             name.into(),
             label,
             kind,
-            control as u64,
+            control.order(),
             self.draft
                 .clone()
                 .filter(|_| self.scope.is_some_and(|scope| control.allowed(scope))),
@@ -240,6 +257,11 @@ impl ToolbarJump {
     }
 
     pub(super) fn publish(&mut self, cx: &mut Context<Editor>) -> Option<AnyElement> {
+        // Properties are RenderOnce children. They register during layout,
+        // after this publisher has taken ownership of the draft.
+        if let Some(properties) = &mut self.properties {
+            properties.bind(self.draft.as_ref());
+        }
         let draft = self.draft.take()?;
         let slot = self.core.frame.clone();
         let mount = self.mount.clone();
@@ -254,6 +276,7 @@ impl ToolbarJump {
                         || !window.is_window_active()
                         || Scope::new(view, window, cx) != scope
                         || !view.jump.slots.matches(view)
+                        || !view.property_targets_current()
                     {
                         if view.jump.retire() {
                             cx.notify();
@@ -284,11 +307,15 @@ impl Editor {
             return;
         }
         let scope = Scope::new(self, window, cx);
-        if self.jump.scope != Some(scope) || !self.jump.slots.matches(self) {
+        let properties_changed = !self.property_targets_current();
+        if self.jump.scope != Some(scope) || !self.jump.slots.matches(self) || properties_changed {
             self.jump.retire();
             self.jump.core.frame = Default::default();
             self.jump.scope = Some(scope);
             self.jump.slots = slots::SlotRows::new(self);
+            if properties_changed {
+                self.jump.properties = properties::PropertyTargets::new(self, cx);
+            }
             if let Some(fields) = self.current_grid_fields() {
                 let inputs = fields.inputs.each_ref().map(|input| input.focus_handle(cx));
                 [
@@ -322,7 +349,12 @@ impl Editor {
             }) || self
                 .slot_labels
                 .values()
-                .any(|field| field.action_focused(window)));
+                .any(|field| field.action_focused(window))
+                || self
+                    .jump
+                    .properties
+                    .as_ref()
+                    .is_some_and(|p| p.action_focused(window)));
         if !held_activation && !self.jump.core.controller.should_process_key_down(receipt) {
             return false;
         }
@@ -350,7 +382,10 @@ impl Editor {
             return true;
         }
         let scope = Scope::new(self, window, cx);
-        if !scope.accepts(self.jump.scope) || !self.jump.slots.matches(self) {
+        if !scope.accepts(self.jump.scope)
+            || !self.jump.slots.matches(self)
+            || !self.property_targets_current()
+        {
             self.jump.retire();
             self.jump.core.frame = Default::default();
             cx.notify();
@@ -367,6 +402,14 @@ impl Editor {
             let frame = frame.as_ref()?;
             if let Some(control) = Control::selected(core, scope, frame, id) {
                 return Some(self.jump.handle(control).clone());
+            }
+            if let Some(focus) = self
+                .jump
+                .properties
+                .as_ref()
+                .and_then(|properties| properties.resolve(core, scope, frame, id))
+            {
+                return Some(focus);
             }
             let (token, control) = self.jump.slots.selected(core, scope, frame, id)?;
             self.slot_jump_focus(token, control, cx)
@@ -451,7 +494,7 @@ mod tests {
             .filter(|control| control.allowed(scope))
         {
             let (name, label, kind) = control.spec();
-            let meta = TargetMetadata::new(core.id(name), label, kind, control as u64);
+            let meta = TargetMetadata::new(core.id(name), label, kind, control.order());
             let row = Bounds::new(
                 point(px(0.), px(control as usize as f32 * 32.)),
                 size(px(100.), px(28.)),

@@ -59,7 +59,7 @@ impl SlotControl {
 
     fn order(self, index: usize) -> u64 {
         // Reserve Section after the header actions even though it paints first.
-        (Control::ALL.len() + index * Self::ALL.len() + self as usize) as u64
+        (Control::FIRST_SLOT + index * Self::ALL.len() + self as usize) as u64
     }
 
     fn allowed(self, scope: Scope, token: SlotToken, row: &SlotRow) -> bool {
@@ -147,7 +147,7 @@ impl SlotRows {
             return None;
         }
         let order = frame.target_geometry(id)?.metadata.visual_order() as usize;
-        let relative = order.checked_sub(Control::ALL.len())?;
+        let relative = order.checked_sub(Control::FIRST_SLOT)?;
         let control = SlotControl::ALL[relative % SlotControl::ALL.len()];
         let index = relative / SlotControl::ALL.len();
         let (&token, row) = self.0.iter().find(|(_, row)| row.index == index)?;
@@ -232,7 +232,7 @@ impl Editor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{
         Scope,
         tests::{measured, mounted, ready},
@@ -252,8 +252,8 @@ mod tests {
         std::fs::write(
             &path,
             br#"{"grid":{"rows":2,"cols":2},"slots":[
-            {"id":"same","widget":"active_timers","row":0,"col":0},
-            {"id":"same","widget":"active_timers","row":1,"col":0}
+            {"id":"same","widget":"timers","row":0,"col":0},
+            {"id":"same","widget":"pinned_commands","row":1,"col":0}
         ]}"#,
         )
         .unwrap();
@@ -313,13 +313,28 @@ mod tests {
         )
     }
 
+    pub(in super::super) fn selected_pair(
+        core: &ScopedJump,
+    ) -> (Scope, super::SlotToken, JumpGeometryFrame) {
+        let draft = fixture();
+        let scope = Scope {
+            selected: Some(draft.slots()[0].token),
+            ..ready()
+        };
+        (
+            scope,
+            draft.slots()[1].token,
+            painted(core, scope, &rows(&draft), 1344.),
+        )
+    }
+
     #[test]
     fn dashboard_slot_hints_follow_stock_order_for_two_duplicate_ids() {
         let draft = fixture();
         let rows = rows(&draft);
         let mut core = mounted();
         let scope = ready();
-        let frame = painted(&core, scope, &rows, 1280.);
+        let frame = painted(&core, scope, &rows, 1344.);
         assert!(core.controller.start(&frame));
         let roles = [
             C::Id,
@@ -364,7 +379,7 @@ mod tests {
             ..ready()
         };
         rows.0.get_mut(&first).unwrap().expanded = false;
-        let frame = painted(&core, scope, &rows, 1280.);
+        let frame = painted(&core, scope, &rows, 1344.);
         assert!(!frame.has_target(&core.id(C::SwapSelected.name(first))));
         assert!(frame.has_target(&core.id(C::SwapSelected.name(second))));
         for role in [
@@ -405,7 +420,7 @@ mod tests {
         let core = mounted();
         let scope = ready();
         let original = rows(&draft);
-        let frame = painted(&core, scope, &original, 1280.);
+        let frame = painted(&core, scope, &original, 1344.);
         let first = draft.slots()[0].token;
         let second = draft.slots()[1].token;
         let id = core.id(C::Remove.name(first));

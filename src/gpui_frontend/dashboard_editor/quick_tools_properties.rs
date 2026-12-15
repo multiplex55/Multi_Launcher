@@ -614,7 +614,8 @@ impl Editor {
             .child(div().flex().items_center().gap_2()
                 .child(Label::new("Widget: quick_tools"))
                 .child(settings_available(cx))
-                .child(Button::new("dashboard-quick-tools-reset").small().label("Reset to defaults")
+                .child(self.jump_reset(token, "quick_tools", controls_disabled,
+                    Button::new("dashboard-quick-tools-reset").small().label("Reset to defaults")
                     .disabled(controls_disabled)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.selected == Some(token) && view.mount_is_current(&mount)
@@ -622,7 +623,7 @@ impl Editor {
                         {
                             view.review_quick_tools_reset(token, reset_identity, window, cx);
                         }
-                    }))),
+                    })), cx)),
             );
         let config = match config {
             Ok(config) => config,

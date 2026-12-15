@@ -424,7 +424,8 @@ impl Editor {
                     .gap_2()
                     .child(Label::new("Widget: clipboard_snippets"))
                     .child(settings_available(cx))
-                    .child(
+                    .child(self.jump_reset(
+                        token, "clipboard_snippets", disabled,
                         Button::new("dashboard-clipboard-snippets-reset")
                             .small()
                             .label("Reset to defaults")
@@ -439,7 +440,8 @@ impl Editor {
                                     view.reset_clipboard_snippets(token, window, cx);
                                 }
                             })),
-                    ),
+                        cx,
+                    )),
             );
         let Ok(config) = config else {
             return Some(panel.child(Label::new("Clipboard and Snippets settings are invalid. Reset to defaults to edit this widget.")).into_any_element());

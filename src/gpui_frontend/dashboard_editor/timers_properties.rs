@@ -47,10 +47,14 @@ impl Editor {
         })
     }
 
-    fn current_timers_fields(&self) -> Option<&Fields> {
+    pub(super) fn current_timers_fields(&self) -> Option<&Fields> {
         self.timers_fields.as_ref().filter(|fields| {
             self.selected == Some(fields.token) && self.mount_is_current(&fields.mount)
         })
+    }
+
+    pub(super) fn timers_drag_active(&self) -> bool {
+        self.current_timers_fields().is_some_and(|fields| fields.drag.borrow().is_some())
     }
 
     pub(super) fn timers_count_focus(&self, window: &Window, cx: &App) -> bool {
@@ -350,7 +354,8 @@ impl Editor {
                     .gap_2()
                     .child(Label::new("Widget: timers"))
                     .child(settings_available(cx))
-                    .child(
+                    .child(self.jump_reset(
+                        token, "timers", disabled,
                         Button::new("dashboard-timers-reset")
                             .small()
                             .label("Reset to defaults")
@@ -365,7 +370,8 @@ impl Editor {
                                     view.reset_timers_properties(token, window, cx);
                                 }
                             })),
-                    ),
+                        cx,
+                    )),
             );
         let Ok(config) = config else {
             return Some(
@@ -396,14 +402,15 @@ impl Editor {
                                 .id("dashboard-timers-count-caption")
                                 .text_sm(),
                         )
-                        .child(count_input(fields, config.count, disabled, cx))
+                        .child(self.jump_timer_count(token, disabled,
+                            count_input(fields, config.count, disabled, cx), cx))
                         .child(
                             Label::new("timers")
                                 .id("dashboard-timers-count-unit")
                                 .text_sm(),
                         ),
                 )
-                .child(
+                .child(self.jump_timer_recent(token, disabled,
                     Checkbox::new("dashboard-timers-recent-completions")
                         .accessibility_label("Show recent completions")
                         .checked(checked)
@@ -452,7 +459,8 @@ impl Editor {
                                 }
                             });
                         }),
-                )
+                    cx,
+                ))
                 .into_any_element(),
         )
     }

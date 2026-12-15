@@ -4153,7 +4153,7 @@ Stock took pointer focus on Rows. The initial GPUI numeric focus ring seen with 
 
 After explicit GPUI native window activation, both native editors showed A–P. K only focused Reload, with a visible GPUI focus ring. Stock Alt+F4 closed the editor directly in this replay. GPUI displayed its existing “Discard Dashboard draft?” review and OK closed the editor. Sibling Settings remained in both runs. Neither profile created `dashboard.json` and both processes exited 0.
 
-The [four captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-toolbar-jump-mode) show the stock instruction banner and additional targets, differing wrapping, badges and native title suffix. Initial focus, physical repeat behavior, modal Jump, warning-only placement, per-slot and preview targets remain open.
+The [four captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-toolbar-jump-mode) show the stock instruction banner and additional targets, differing wrapping, badges and native title suffix. Initial focus, physical repeat behavior, modal Jump, warning-only placement and per-slot targets remain open.
 
 ### P019 Dashboard Editor slot Jump Mode
 
@@ -4170,7 +4170,7 @@ In both attached editors Q focused the first ID unchanged. End, X and Return cha
 
 Both native editors showed [the same Q–ZM sequence](gui/dashboard-editor.md#slot-jump-mode) with neither slot selected. V focused Widget type. Fresh Space opened its menu. GPUI suppressed parent hints and Escape closed the menu. Stock showed only chooser hints A–F. The first Escape cleared those hints and the second closed the menu. R focused Remove and fresh Space opened each frontend’s existing review. Cancel kept both slots. T focused Swap without changing the source. S focused Select and a fresh Space selected the first slot, exposing Swap with selected on the second.
 
-Stock then assigned B and C to Weather Location and URL template, moving Rows to D, with Reset near the end. GPUI lacks those targets. The [eight captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-slot-jump-mode) show that compact wrapping and clipping also affect the set of visible inputs. Chooser options, confirmation controls, preview cells, widget properties and Reset remain open.
+Stock then assigned B and C to Weather Location and URL template, moving Rows to D, with Reset near the end. GPUI lacks those targets. The [eight captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-slot-jump-mode) show that compact wrapping and clipping also affect the set of visible inputs. Chooser options, confirmation controls, widget properties and Reset remain open.
 
 Stock Alt+F4 closed directly. GPUI discarded the edit through its existing prompt. Neither run used Save. In both profiles `dashboard.json` retained SHA-256 `101A57D9EE46DE7570B2E07693C078A76A7EEA7CCE622E8524B9A9739838763D` before and after replay. Both processes exited 0.
 
@@ -4192,3 +4192,20 @@ The [eight captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-e
 Both native Overflow menus showed A scroll, B clip and C auto. B focused clip while scroll stayed checked. Fresh Space kept the menu and value unchanged. Return closed it with scroll retained. Pointer selection also closed without changing scroll. The stock pointer behavior was additionally observed during calibration on the preceding binary. GPUI restored focus to the trigger.
 
 A separate GPUI native replay changed the first selected Timers slot’s count from 5 to 7 without Return. Opening Widget and using B then Return checked Calendar and kept the menu open. After scrolling, C then Return switched back to Timers with the menu still open. Count 7 and the sibling `pinned_commands` survived. The process exited 0 without Save and the layout retained SHA-256 `9AEA4A13F734F3AFF01FE3F795FA6AB942AD365A5E542DABA206C47DBC516BF4`. Stock pending-field behavior, attached Escape consistency, matching scroll distances, badge geometry, checkmarks and the instruction banner remain open.
+
+### P019 Dashboard Editor Properties Jump Mode
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+Nextest run `66d34315-46a7-4877-9e4e-57ca99690b0a` passed 22/22 tests. The property tests cover the full two-slot order, a single Reset, unavailable fields, clipping and stale ownership. The [eight supported widget types](gui/dashboard-editor.md#properties-jump-mode) share seven Reset renderers. Windows replay covered Timers in both frontends and Pinned Commands in GPUI.
+
+Both frontends used `target/fast-dev/multi_launcher.exe` with SHA-256 `18CA46FF813E35229D5EE6F40E2AF00356DDA1A27D46F63646A85D997BE2EBAB` and separate disposable profiles. The 1516 × 937 roots and 982 × 752 native editors started from matching settings SHA-256 `09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224`, destructive confirmation enabled and both Paste Sequences shortcuts unset. The first slot was Timers with count 7 and Show recent completions unchecked. The second was Pinned Commands.
+
+After scrolling the attached editors, both showed A Pop Out, B Count, C Show recent completions and Q Reset. On the first immediate stock chord after the wheel input, the new hints were not yet visible and 8 went to Rows. The grid was restored to 3 × 3 before the verified sequence. B focused Count and fresh entry changed 7 to 8. C focused Show recent completions and a fresh Space checked it. The edit order differed between runs. The [attached captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-properties-jump-mode) therefore show stock checked and GPUI unchecked. Q focused Reset. A fresh Space opened the existing review. Cancel kept 8 and the checked box. Pop Out preserved both.
+
+The full native views showed A Dock, B Count, C Show recent completions, D Rows and ZQ Reset. ZQ only focused Reset. Fresh Space opened the review. Confirm restored 5 and checked for Timers alone, preserving the sibling. GPUI then selected Pinned Commands. Both Timers hints disappeared. ZO focused Reset, fresh Space opened the Pinned Commands review and Cancel retained that slot.
+
+GPUI showed its dirty draft prompt on native close. Stock closed directly. Both processes exited 0 without Save. Both `dashboard.json` files retained SHA-256 `6B42227A6EAA9D74CF378FFB4CD06FEA5772BE4A33D0F7EDA463912461D4088A`. Other property fields, the warning-only placement action, confirmation hints, banner and badge geometry remain open. Stock `DashboardEditorDialog::preview` handles pointer interactions without registering cell hints. This corrects the earlier target inventory and leaves broader Preview acceptance unchanged.

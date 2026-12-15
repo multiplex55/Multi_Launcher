@@ -36,7 +36,7 @@ With both slots expanded, no selection, Show remove and Show swap enabled, the n
 | ID, Remove, Select, Swap, disclosure | Q, R, S, T, U | ZC, ZD, ZE, ZF, ZG |
 | Widget type, Row, Column, Row span, Column span, Overflow | V, W, X, Y, ZA, ZB | ZH, ZI, ZJ, ZK, ZL, ZM |
 
-The disclosure appears visually first. Its logical position follows Swap. Selecting another slot adds Swap with selected before Swap when Show swap is enabled. Collapsing a slot removes the second group. [Paired evidence](../VALIDATION_LOG.md#p019-dashboard-editor-slot-jump-mode) verifies separate activation and the selected branch. Stock additionally registers selected widget fields and Reset, so hint letters can differ after selection. Confirmation controls, preview cells, widget properties and Reset still need Jump coverage. GPUI also lacks the ordinary Weather property fields.
+The disclosure appears visually first. Its logical position follows Swap. Selecting another slot adds Swap with selected before Swap when Show swap is enabled. Collapsing a slot removes the second group. [Paired evidence](../VALIDATION_LOG.md#p019-dashboard-editor-slot-jump-mode) verifies separate activation and the selected branch. Selected widget fields and Reset can change the hint sequence. GPUI still lacks the ordinary Weather property fields. Stock’s `DashboardEditorDialog::preview` at `src/gui/dashboard_editor_dialog.rs` line 2818 handles pointer selection and drag without registering cell hints. General Preview acceptance remains separate.
 
 ## Chooser Jump Mode
 
@@ -48,3 +48,11 @@ Widget type and Overflow share a controlled Kit Popover in `dashboard_editor/slo
 | Overflow | A scroll, B clip, C auto | Stay open with the previous value | Close with the previous value | Close with the previous value |
 
 The [paired Windows receipt](../VALIDATION_LOG.md#p019-dashboard-editor-chooser-jump-mode) covers attached and native Widget, native Overflow, scrolling, separate Escape stages and the differing stock attached Escape outcome. A separate GPUI replay retained a pending Timers count of 7 across two Widget changes.
+
+## Properties Jump Mode
+
+The selected panel contributes to the same measured frame as the editor toolbar and slots. The deferred property renderers register only mounted controls. Selection, widget type, input identity, mount and revision must remain current. The existing Reset handlers and destructive confirmation policy still own changes.
+
+Stock `render_selected_settings` registers Reset after the slot actions. Timers uses the widget settings counter in `src/dashboard/widgets/active_timers.rs`. When visible, Count and Show recent completions follow Pop Out or Dock and precede Rows. Missing or malformed Timers fields leave the available Reset button eligible.
+
+GPUI binds Reset for Recent Notes, Quick Tools, Todo, Recent Commands, Frequent Commands, Timers, Clipboard and Snippets, and Pinned Commands. The two command-count widgets share a renderer. [Paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-properties-jump-mode) verified Timers Count, Show recent completions, Reset focus and separate confirmation. GPUI also verified Pinned Commands Reset after switching selection. Other Reset routes still need physical verification. Additional property targets and confirmation hints remain open.

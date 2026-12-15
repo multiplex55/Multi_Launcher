@@ -521,7 +521,8 @@ impl Editor {
                     .gap_2()
                     .child(Label::new("Widget: pinned_commands"))
                     .child(settings_available(cx))
-                    .child(
+                    .child(self.jump_reset(
+                        slot, "pinned_commands", disabled,
                         Button::new("dashboard-pinned-commands-reset")
                             .small()
                             .label("Reset to defaults")
@@ -529,7 +530,8 @@ impl Editor {
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.review_pinned_commands_reset(reset.clone(), window, cx);
                             })),
-                    ),
+                        cx,
+                    )),
             );
         let Ok(config) = config else {
             return Some(panel.child(Label::new("Pinned Commands settings are invalid. Reset to defaults to edit this widget.")).into_any_element());

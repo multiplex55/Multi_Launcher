@@ -305,12 +305,13 @@ impl Editor {
             .child(div().flex().items_center().gap_2()
                 .child(Label::new("Widget: todo").id("todo-widget-label"))
                     .child(settings_available(cx))
-                .child(Button::new("dashboard-todo-properties-reset").small().label("Reset to defaults")
+                .child(self.jump_reset(token, "todo", disabled,
+                    Button::new("dashboard-todo-properties-reset").small().label("Reset to defaults")
                     .disabled(disabled).on_click(cx.listener(move |view, _, window, cx| {
                         if view.mount_is_current(&mount) && view.revision == revision {
                             view.reset_todo_properties(token, window, cx);
                         }
-                    }))));
+                    })), cx)));
         let Ok(config) = result else {
             return Some(panel.child(Label::new("Todo settings are invalid. Reset to defaults to edit this widget.")
                 .id("todo-invalid-settings")).into_any_element());

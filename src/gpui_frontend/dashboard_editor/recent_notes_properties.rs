@@ -365,7 +365,7 @@ impl Editor {
                     .gap_2()
                     .child(Label::new("Widget: recent_notes"))
                     .child(settings_available(cx))
-                    .child(reset),
+                    .child(self.jump_reset(token, "recent_notes", disabled, reset, cx)),
             );
         let config = match result {
             Ok(config) => config,
