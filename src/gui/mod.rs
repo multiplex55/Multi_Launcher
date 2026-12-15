@@ -309,7 +309,8 @@ use crate::visibility::{
 };
 use action_sheet::ActionSheetState;
 use chrono::{NaiveDate, Timelike};
-use confirmation_modal::{ConfirmationModal, ConfirmationResult, DestructiveAction};
+pub use confirmation_modal::DestructiveAction;
+use confirmation_modal::{ConfirmationModal, ConfirmationResult};
 use dashboard_editor_dialog::DashboardEditorDialog;
 use eframe::egui;
 use egui_toast::{Toast, ToastKind, ToastOptions, Toasts};

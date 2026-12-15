@@ -410,18 +410,8 @@ impl RootWindow {
             };
             let confirm_root = root.clone();
             let chosen = request.clone();
-            let theme = appearance::current(cx);
-            let metrics = theme.metrics;
-            let palette = theme.palette;
-            let text = appearance::to_hsla(palette.primary_text);
-            let warning = appearance::to_hsla(palette.warning);
             let confirm = Button::new("recycle-clean-confirm")
-                .small()
-                .h(px(metrics.row_min_height))
                 .track_focus(&confirm_focus)
-                .tab_stop(true)
-                .label("Confirm")
-                .disabled(!valid)
                 .on_click(move |_, window, cx| {
                     if !review_owns_focus(&confirm_owner, window, cx) {
                         return;
@@ -453,165 +443,57 @@ impl RootWindow {
                         });
                     });
                 });
-            let title = div()
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w_full()
-                .h(px(
-                    metrics.row_min_height + 2.0 * (metrics.panel_padding + metrics.stroke_width)
-                ))
-                .pr(px(metrics.row_min_height))
-                .bg(appearance::to_hsla(palette.control_active_fill))
-                .child(
-                    Label::new("Confirm destructive action")
-                        .text_size(px(metrics.heading_text_size)),
-                )
-                .child(
-                    Button::new("recycle-clean-close")
-                        .small()
-                        .ghost()
-                        .tab_stop(true)
-                        .track_focus(&close_focus)
-                        .absolute()
-                        .right(px(metrics.panel_padding))
-                        .size(px(28.0))
-                        .px_0()
-                        .accessibility_label("Close confirmation")
-                        .child(
-                            Label::new("×")
-                                .id("recycle-clean-close-glyph")
-                                .text_size(px(20.0)),
-                        )
-                        .on_click(move |_, window, cx| title_close(false, window, cx)),
-                );
-            let body = div()
-                .flex()
-                .flex_col()
-                .p(px(metrics.window_padding))
-                .gap(px(metrics.item_spacing_y))
-                .child(
-                    Label::new(if valid {
-                        "Empty recycle bin"
-                    } else {
-                        "The Recycle Bin result changed. Cancel and search again."
-                    })
-                    .text_size(px(metrics.body_text_size))
-                    .line_height(px(metrics.line_height)),
-                )
-                .child(
-                    Label::new(format!("Triggered by {}", request.source.label()))
-                        .text_size(px(metrics.small_text_size))
-                        .line_height(px(metrics.small_text_size + metrics.item_spacing_y))
-                        .text_color(text.opacity(0.65)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(metrics.item_spacing_x))
-                        .child(div().size(px(7.0)).rounded_full().bg(warning))
-                        .child(
-                            Label::new("This action cannot be undone.")
-                                .text_color(warning)
-                                .text_size(px(metrics.body_text_size))
-                                .line_height(px(metrics.line_height)),
-                        ),
-                )
-                .child(
-                    div()
-                        .mt(px(metrics.section_spacing))
-                        .mb(px((metrics.item_spacing_y - metrics.stroke_width).max(0.0)))
-                        .h(px(metrics.stroke_width))
-                        .bg(appearance::to_hsla(palette.control_border)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(metrics.item_spacing_x))
-                        .child(div().relative().child(confirm).when(valid, |button| {
-                            button.child(
-                                div()
-                                    .absolute()
-                                    .left(px(2.0))
-                                    .top(px(5.0))
-                                    .bottom(px(5.0))
-                                    .w(px(2.0))
-                                    .rounded_full()
-                                    .bg(appearance::to_hsla(palette.error)),
-                            )
-                        }))
-                        .child(
-                            Button::new("recycle-clean-cancel")
-                                .small()
-                                .h(px(metrics.row_min_height))
-                                .track_focus(&cancel_focus)
-                                .tab_stop(true)
-                                .label("Cancel")
-                                .on_click(move |_, window, cx| dismiss(false, window, cx)),
-                        ),
-                );
-            dialog
-                .centered()
-                .width(px(340.0))
-                .overlay(false)
-                .overlay_closable(false)
-                .keyboard(false)
-                .close_button(false)
-                .p_0()
-                .min_h(px(0.0))
-                .entrance(gpui_kit::component::dialog::DialogEntrance::Fade)
-                .rounded(px(metrics.corner_radius))
-                .overflow_hidden()
-                .shadow_lg()
-                .child(
-                    div()
-                        .id("recycle-clean-review")
-                        .track_focus(&dialog_focus)
-                        .flex()
-                        .flex_col()
-                        .bg(appearance::to_hsla(palette.window_surface))
-                        .capture_key_down(move |event: &KeyDownEvent, window, cx| {
-                            if !review_owns_focus(&keys, window, cx) {
-                                return;
+            let panel = div()
+                .id("recycle-clean-review")
+                .track_focus(&dialog_focus)
+                .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                    if !review_owns_focus(&keys, window, cx) {
+                        return;
+                    }
+                    let key = event.keystroke.key.as_str();
+                    let modifiers = event.keystroke.modifiers;
+                    let is_escape = key == "escape" && modifiers == Modifiers::default();
+                    if is_escape || event.is_held && matches!(key, "enter" | "space") {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        if is_escape && !event.is_held {
+                            escape(true, window, cx);
+                        }
+                    } else if key == "tab"
+                        && !modifiers.control
+                        && !modifiers.alt
+                        && !modifiers.platform
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        let current =
+                            buttons.iter().position(|button| button.is_focused(window));
+                        let next = match (current, modifiers.shift) {
+                            (Some(index), true) => {
+                                (index + buttons.len() - 1) % buttons.len()
                             }
-                            let key = event.keystroke.key.as_str();
-                            let modifiers = event.keystroke.modifiers;
-                            let is_escape = key == "escape" && modifiers == Modifiers::default();
-                            if is_escape || event.is_held && matches!(key, "enter" | "space") {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                                if is_escape && !event.is_held {
-                                    escape(true, window, cx);
-                                }
-                            } else if key == "tab"
-                                && !modifiers.control
-                                && !modifiers.alt
-                                && !modifiers.platform
-                            {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                                let current =
-                                    buttons.iter().position(|button| button.is_focused(window));
-                                let next = match (current, modifiers.shift) {
-                                    (Some(index), true) => {
-                                        (index + buttons.len() - 1) % buttons.len()
-                                    }
-                                    (Some(index), false) => (index + 1) % buttons.len(),
-                                    (None, true) => buttons.len() - 1,
-                                    (None, false) => 0,
-                                };
-                                buttons[next].focus(window, cx);
-                            }
-                        })
-                        .capture_action(move |_: &gpui_kit::base::input::Escape, window, cx| {
-                            escape_action(true, window, cx);
-                        })
-                        .child(title)
-                        .child(body),
-                )
+                            (Some(index), false) => (index + 1) % buttons.len(),
+                            (None, true) => buttons.len() - 1,
+                            (None, false) => 0,
+                        };
+                        buttons[next].focus(window, cx);
+                    }
+                })
+                .capture_action(move |_: &gpui_kit::base::input::Escape, window, cx| {
+                    escape_action(true, window, cx);
+                });
+            super::destructive_review::Review {
+                kind: multi_launcher::gui::DestructiveAction::EmptyRecycleBin,
+                source: request.source,
+                stale: (!valid).then_some("The Recycle Bin result changed. Cancel and search again."),
+                confirm,
+                cancel: Button::new("recycle-clean-cancel")
+                    .track_focus(&cancel_focus)
+                    .on_click(move |_, window, cx| dismiss(false, window, cx)),
+                close: Button::new("recycle-clean-close")
+                    .track_focus(&close_focus)
+                    .on_click(move |_, window, cx| title_close(false, window, cx)),
+            }.render(dialog, panel, cx)
         });
     }
 }

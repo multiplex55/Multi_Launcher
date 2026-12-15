@@ -6,6 +6,16 @@ use multi_launcher::history::HistoryEntry;
 #[derive(Default)]
 pub(super) struct Owner { serial: u64, active: bool, claimed: bool }
 
+impl Owner {
+    fn dismiss(&mut self, serial: u64) -> bool {
+        if !self.active || self.serial != serial || self.claimed {
+            return false;
+        }
+        self.active = false;
+        true
+    }
+}
+
 pub(super) fn current_provider(query: &str, action: &Action, plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
     multi_launcher::plugins::history::clear_action("hi clear").as_ref() == Some(action)
         && plugins.is_none_or(|set| set.contains("history"))
@@ -73,7 +83,16 @@ impl RootWindow {
         self.start_checked_history_clear(request.action, snapshot, guard, request.query, request.source, window, cx);
     }
     fn show_history_clear_review(&mut self, request: Request, snapshot: Arc<VecDeque<HistoryEntry>>, window: &mut Window, cx: &mut Context<Self>) {
-        let cancel_focus = cx.focus_handle(); let owner = cx.focus_handle(); let root = cx.entity().downgrade();
+        // The snapshot reply already revalidated this exact result. Keep the
+        // issuing row visible behind the modal without transferring focus to it.
+        if let Some((true, _)) = select_search_result_state(
+            &mut self.launcher_results, &request.query, request.generation, request.index,
+        ) {
+            cx.notify();
+        }
+        let cancel_focus = cx.focus_handle();
+        let owner = cx.focus_handle();
+        let root = cx.entity().downgrade();
         let first = Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
             if first.replace(false) { cancel_focus.focus(window, cx); }
@@ -86,37 +105,90 @@ impl RootWindow {
                     && root.query.read(cx).value().as_str() == request.query
                     && current_provider(&request.query, &request.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
             });
-            let cancel = root.clone(); let accept = root.clone(); let keys = root.clone(); let escape = root.clone();
-            let request = request.clone(); let chosen = request.clone(); let serial = request.serial;
-            let snapshot = snapshot.clone(); let cancel_focus = cancel_focus.clone(); let owner = owner.clone(); let key_owner = owner.clone();
-            dialog.title("Clear history?").keyboard(false).close_button(false).overlay_closable(false)
-                .child(div().track_focus(&owner).capture_key_down(move |event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.modifiers != Modifiers::default() || !key_owner.contains_focused(window, cx) { return; }
-                    let escape_key = event.keystroke.key == "escape";
-                    if !escape_key && !(event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space")) { return; }
-                    let _ = keys.update(cx, |root, cx| { if root.history_clear.active && root.history_clear.serial == serial {
-                        window.prevent_default(); cx.stop_propagation(); if escape_key && !event.is_held { root.history_clear.active = false; root.pane_escape_latched = true; window.close_dialog(cx); cx.notify(); }
-                    }});
-                }).capture_action(move |_: &gpui_kit::base::input::Escape, window, cx| { let _ = escape.update(cx, |root, cx| {
-                    if root.history_clear.active && root.history_clear.serial == serial { root.history_clear.active = false; root.pane_escape_latched = true; window.close_dialog(cx); cx.stop_propagation(); cx.notify(); }
-                }); }).flex().flex_col().gap_2().child(Label::new(if valid { "Remove all history entries?" } else { "History selection changed. Cancel and open it again." }))
-                    .child(div().flex().gap_2().child(Button::new("history-clear-cancel").label("Cancel").track_focus(&cancel_focus).on_click(move |_, window, cx| {
-                        let _ = cancel.update(cx, |root, cx| { if root.history_clear.active && root.history_clear.serial == serial { root.history_clear.active = false; window.close_dialog(cx); cx.notify(); } });
-                    })).child(Button::new("history-clear-confirm").label("Clear").disabled(!valid).on_click(move |_, window, cx| {
-                        let _ = accept.update(cx, |root, cx| {
-                            if root.history_clear.claimed || !root.history_clear_current(&chosen, window, cx) || !owner.contains_focused(window, cx)
-                                || context_stack_has_primary(&window.context_stack(), "PopupMenu") || context_stack_has_primary(&window.context_stack(), "AlertDialog") { return; }
-                            root.history_clear.claimed = true;
-                            window.close_dialog(cx); let weak = cx.entity().downgrade(); let chosen = chosen.clone(); let snapshot = snapshot.clone();
-                            window.defer(cx, move |window, cx| { let _ = weak.update(cx, |root, cx| root.begin_history_clear_effect(chosen, snapshot, window, cx)); });
-                        });
-                    }))))
+            let serial = request.serial;
+            let dismiss = {
+                let root = root.clone();
+                move |escape: bool, window: &mut Window, cx: &mut App| {
+                    let _ = root.update(cx, |root, cx| {
+                        if !root.history_clear.dismiss(serial) { return; }
+                        if escape {
+                            root.pane_escape_latched = true;
+                            cx.stop_propagation();
+                        }
+                        window.close_dialog(cx);
+                        cx.notify();
+                    });
+                }
+            };
+            let keys = dismiss.clone();
+            let escape = dismiss.clone();
+            let close = dismiss.clone();
+            let key_owner = owner.clone();
+            let panel = div().id("history-clear-review").track_focus(&owner)
+                .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                    if !key_owner.contains_focused(window, cx) { return; }
+                    let key = event.keystroke.key.as_str();
+                    let escape = key == "escape" && event.keystroke.modifiers == Modifiers::default();
+                    if escape || event.is_held && matches!(key, "enter" | "space") {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        if escape && !event.is_held { keys(true, window, cx); }
+                    }
+                })
+                .capture_action(move |_: &gpui_kit::base::input::Escape, window, cx| {
+                    escape(true, window, cx);
+                });
+            let accept = root.clone();
+            let chosen = request.clone();
+            let snapshot = snapshot.clone();
+            let owner = owner.clone();
+            let confirm = Button::new("history-clear-confirm").on_click(move |_, window, cx| {
+                let _ = accept.update(cx, |root, cx| {
+                    if root.history_clear.claimed || !root.history_clear_current(&chosen, window, cx)
+                        || !owner.contains_focused(window, cx)
+                        || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                        || context_stack_has_primary(&window.context_stack(), "AlertDialog") { return; }
+                    root.history_clear.claimed = true;
+                    window.close_dialog(cx);
+                    let weak = cx.entity().downgrade();
+                    let chosen = chosen.clone();
+                    let snapshot = snapshot.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |root, cx| root.begin_history_clear_effect(chosen, snapshot, window, cx));
+                    });
+                });
+            });
+            super::destructive_review::Review {
+                kind: multi_launcher::gui::DestructiveAction::ClearHistory,
+                source: request.source,
+                stale: (!valid).then_some("History selection changed. Cancel and open it again."),
+                confirm,
+                cancel: Button::new("history-clear-cancel")
+                    .track_focus(&cancel_focus)
+                    .on_click(move |_, window, cx| dismiss(false, window, cx)),
+                close: Button::new("history-clear-close")
+                    .on_click(move |_, window, cx| close(false, window, cx)),
+            }.render(dialog, panel, cx)
         });
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn history_clear_dismissal_only_retires_the_current_unclaimed_review_once() {
+        let mut owner = super::Owner { serial: 7, active: true, claimed: false };
+        assert!(!owner.dismiss(6));
+        assert!(owner.active);
+        assert!(owner.dismiss(7));
+        assert!(!owner.dismiss(7));
+        owner.serial = 8;
+        owner.active = true;
+        owner.claimed = true;
+        assert!(!owner.dismiss(8));
+        assert!(owner.active && owner.claimed);
+    }
+
     #[test]
     fn clear_provider_requires_exact_live_row() {
         let enabled = std::collections::HashSet::from(["history".to_owned()]);
@@ -126,8 +198,22 @@ mod tests {
         assert!(!super::current_provider("hi clear", &action, Some(&std::collections::HashSet::new()), None));
         let no_search = std::collections::HashMap::from([("history".to_owned(), Vec::new())]);
         assert!(!super::current_provider("hi clear", &action, Some(&enabled), Some(&no_search)));
-        assert!(super::current_provider("-id:unrelated hi clear", &action, Some(&enabled), None));
-        assert!(!super::current_provider("-id:history:clear hi clear", &action, Some(&enabled), None));
+        // The shared action filter grammar negates with '!'. A literal '-id:'
+        // remains part of the query and cannot admit the exact Clear command.
+        for (query, allowed) in [
+            ("!id:unrelated hi clear", true),
+            ("hi clear !id:history:clear", false),
+            ("id:history:clear hi clear", true),
+            ("id:unrelated hi clear", false),
+            ("-id:unrelated hi clear", false),
+        ] {
+            let stock = super::search_providers::search_routed(
+                [&multi_launcher::plugins::history::HistoryPlugin as &dyn multi_launcher::plugin::Plugin],
+                query, Some(&enabled), None,
+            );
+            assert_eq!(stock.iter().any(|(_, row)| row == &action), allowed, "{query}");
+            assert_eq!(super::current_provider(query, &action, Some(&enabled), None), allowed, "{query}");
+        }
         let mut forged = action.clone(); forged.label.push('!');
         assert!(!super::current_provider("hi clear", &forged, Some(&enabled), None));
     }

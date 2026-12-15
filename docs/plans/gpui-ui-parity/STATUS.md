@@ -25,7 +25,7 @@ The Note checkpoint changes [stock save ownership](../../../src/gui/note_panel.r
 
 MUX resumed from GitLab SHA `47b94ab5d064744727787aa8765f07b74336a4f0` on the existing `feat/gpui-ui-parity-gitlab` checkout, which tracks `origin/feat/gpui-ui-parity`. The link-form checkpoint matched first-open attached placement and field dimensions, and corrected native GPUI Escape dismissal. Paired replay confirmed Unicode prefill, empty and synthetic URL insertion, and one Undo. Link New kept a byte-identical target after Undo in both frontends. [Paired evidence](evidence/visual/note-editor/README.md#mux-paired-attached-link-forms)
 
-Checkpoints through `6168c0f9a` remain local on MUX. For each checkpoint, the GitLab HTTPS push and readback required credentials. GitLab SSH readback still showed the handoff SHA `47b94ab5d064744727787aa8765f07b74336a4f0`. GitHub is absent from the configured push destinations and its independent readback required authentication.
+Checkpoints through `9a042c06f` remained local at the last synchronization check. For each checkpoint, the GitLab HTTPS push and readback required credentials. GitLab SSH readback still showed the handoff SHA `47b94ab5d064744727787aa8765f07b74336a4f0`. GitHub is absent from the configured push destinations and its independent readback required authentication.
 
 The image-width checkpoint restored Width and Reset Jump targets, repaired the guarded Reset action, and verified native Reset, one Undo and Dock on MUX. Quick Notes GPUI keyboard dismissal and focus through Pop Out and Dock also passed. [Image and Quick Notes replay](VALIDATION_LOG.md#mux-g12-image-menu-and-quick-notes-baseline)
 
@@ -51,7 +51,9 @@ Paired Note and Quick Notes menus now match the stock 32-pixel action pitch. Nat
 
 Bare `note` and `notes` now expose the ten stock results with working GPUI destinations in their stock relative order. Paired Windows verified unselected Enter, selected Quick Notes, List and Unused Assets. Exact Notes selection also survives the same-query owner wake. [Bare Notes Search replay](VALIDATION_LOG.md#mux-g05-bare-notes-search-admission)
 
-Continue G05/P0.01 with **Launcher completion and checked History replay**. Inspect the paired Notes completion discrepancy and use the shared matching semantics for the installed command list. Then run the pending paired Windows History replay and Clear through their checked owners. Keep the remaining Notes routes and full launcher acceptance open. [Launcher criteria](gui/launcher.md)
+Paired G05 History replay verified the saved shortcut and its arguments, document, folder, loopback URL and missing-file refusal. The rebuilt Clear review matched the centered stock frame and showed the original activation source. GPUI cancellation and stale-data refusal preserved stores, and fresh confirmation and opt-out each recorded one audit and one Usage increment. Physical held-key, indexed-only and provider-origin History scenarios remain open. [MUX History replay and Clear](VALIDATION_LOG.md#mux-g05-checked-history-replay-and-clear)
+
+Continue G05/P0.01 with **Notes completion and typed query guidance**. Reuse the stock Notes command catalog for the installed GPUI destinations and their feature gates. Extend the checked Notes query receipt to support the corresponding bare guidance, then compare `note`, `notes`, Tab and a continued query on Windows. The stock `note backlinks` completion depends on a separate root Search route with current relation results and checked activation. Keep unsupported routes and full launcher acceptance open. [Launcher criteria](gui/launcher.md)
 
 ## Local setup on MUX
 

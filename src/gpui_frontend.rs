@@ -15,6 +15,7 @@ mod external_launch;
 mod history_search;
 mod missing_search;
 mod history_clear;
+mod destructive_review;
 mod recycle_clean;
 mod browser_tabs;
 mod note_remove;
