@@ -1,6 +1,13 @@
 use super::*;
 use gpui_kit::component::Side;
 
+fn preview_sound_name(index: usize) -> Result<&'static str, &'static str> {
+    match multi_launcher::sound::SOUND_NAMES.get(index).copied() {
+        Some(name) if name != "None" => Ok(name),
+        _ => Err("'None' is not a valid sound."),
+    }
+}
+
 #[derive(Clone)]
 struct SoundChoice {
     editor: WeakEntity<TimerView>,
@@ -49,7 +56,10 @@ impl SoundChoice {
                 }
                 // The popover owns focus restoration. Its previous focus can
                 // be Duration or another live control in this Timer form.
-                view.sound = self.index;
+                if view.sound != self.index {
+                    view.sound = self.index;
+                    view.feedback = None;
+                }
                 cx.notify();
                 false
             })
@@ -348,9 +358,13 @@ impl TimerView {
                                     && window.is_window_active()
                                     && !window.has_active_dialog(cx)
                                 {
-                                    multi_launcher::sound::play_sound(
-                                        multi_launcher::sound::SOUND_NAMES[view.sound],
-                                    );
+                                    match preview_sound_name(view.sound) {
+                                        Ok(name) => multi_launcher::sound::play_sound(name),
+                                        Err(error) => {
+                                            view.feedback = Some(error.into());
+                                            cx.notify();
+                                        }
+                                    }
                                 }
                             })),
                     ),
@@ -385,5 +399,18 @@ impl TimerView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_sound_name;
+
+    #[test]
+    fn timer_sound_preview_rejects_none_and_accepts_real_sounds() {
+        let names = multi_launcher::sound::SOUND_NAMES;
+        assert_eq!(preview_sound_name(0), Err("'None' is not a valid sound."));
+        assert_eq!(preview_sound_name(1), Ok(names[1]));
+        assert!(preview_sound_name(names.len()).is_err());
     }
 }

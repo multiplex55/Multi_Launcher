@@ -3899,3 +3899,15 @@ Settings Search for Icon routed to its checkbox in both modes. Space changed onl
 Settings Search for Text Case revealed membership in both modes. Disabling retained the emoji sibling and `case upper hello` returned no row. Re-enabling persisted both members with Search capability checked. GPUI acknowledged both saves and restored HELLO immediately on the retained query. Stock restored it after a query edit and displayed a hotkey-route stale-save warning on enable despite persisted membership. GPUI's semantic top-level changes were confined to `show_launcher_icon`, `show_launcher_title` and `enabled_plugins` values and order. Stock performed broader whole-form normalization. Both owned processes exited with code 0.
 
 Screen captures were inspected in the tool transcript and no image files were checked in. GPUI UIA reported launcher Search focus even when Space demonstrated distinct checkbox targets. Full visual and accessibility acceptance, announcements, Pop Out and compact scenarios remain open.
+
+## P017 Timer and Alarm sound preview
+
+Focused binary Nextest run `072b3e2b-22a2-4a8e-8876-330c38cbc83c` passed 1/1 with 1567 skipped, after 30.22s of compilation and 0.253s of tests.
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(timer_sound_preview_rejects_none_and_accepts_real_sounds)'
+```
+
+The stable launcher built in 52.90s at SHA-256 `6A0BEC36B6CEE4F3B031A75028C5EA3B89BADCD56E0A7C5FA5516B1008A7D4A7`. Paired Windows used the same stable executable and Computer Use identity as P0.14, dark 1516 × 937 client geometry and disposable profiles under `target/mux-p017-sound-20261215-074649`. The identical settings baseline had SHA-256 `A743C40742B01AC55BFC58D0DA9F2034A7B66079AC2D53F773ABA33491FF55D0`. Both Paste Sequence shortcuts were null and notes directories were separate.
+
+In both modes Create Timer → Play with None displayed `'None' is not a valid sound.` Selecting Alarm.wav cleared the error. GPUI Cancel dismissed the draft, and Set Alarm reproduced the None error and cancelled. The owned GPUI process exited 0. Stock Play with Alarm.wav exited with code -1073741816 (0xC0000008); a refreshed window inventory found no window. Neither profile contained a timer or alarm store. Valid playback remains open for investigation. GPUI valid playback was unchanged and was not invoked in this replay. Full visual and accessibility acceptance and remembered hosts remain open.
