@@ -3877,3 +3877,25 @@ The paired first candidate `1E2D9F785AB9D15547729D73D6175D7CD07A840586651C3B9006
 On the final candidate both modes passed attached Ctrl+G, line 20, Enter and native Pop Out, Ctrl+G, line 33, Enter after two-axis scrolling. Both revealed and centered the destination and restored its left edge. Stock native measured 1082 × 792 and GPUI 1906 × 1016, so compact native sizing and broader visual and IME coverage remain open. Stale and composition guards have focused automated coverage.
 
 [Stock offscreen](evidence/visual/calculation-pad/egui/mux-p011-source-offscreen.jpg) · [GPUI offscreen](evidence/visual/calculation-pad/gpui/mux-p011-source-offscreen.jpg) · [Stock result](evidence/visual/calculation-pad/egui/mux-p011-source-result-source.jpg) · [GPUI result](evidence/visual/calculation-pad/gpui/mux-p011-source-result-source.jpg) · [Stock attached Go](evidence/visual/calculation-pad/egui/mux-p011-source-goto.jpg) · [GPUI attached Go](evidence/visual/calculation-pad/gpui/mux-p011-source-goto.jpg) · [Stock native Go](evidence/visual/calculation-pad/egui/mux-p011-source-goto-native.jpg) · [GPUI native Go](evidence/visual/calculation-pad/gpui/mux-p011-source-goto-native.jpg) · [Stock native dependency](evidence/visual/calculation-pad/egui/mux-p011-source-dependency-native.jpg) · [GPUI native dependency](evidence/visual/calculation-pad/gpui/mux-p011-source-dependency-native.jpg) · [GPUI wrapped native result](evidence/visual/calculation-pad/gpui/mux-p011-source-wrapped-native.jpg)
+
+## P014 Launcher branding and Text Case membership
+
+Focused library Nextest run `58a390e9-b207-4d1d-876b-685bbd7dfc36` passed 3/3 checks with 9461 skipped. Compilation took 9m 40s and tests took 0.328s. The checks covered legacy positional branding, exact scoped keys, cancellation and invalid source preservation, and Text Case membership conversion and re-enable with retained capabilities.
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --lib -E 'test(launcher_branding) | test(text_case_membership) | test(membership_edit_admits_only_supported_installed_ids) | test(disabled_membership_does_not_remove_installed_editor_rows)'
+```
+
+Focused binary Nextest `ca122ecf-2a0f-46b3-9d47-901e7d866367` passed 7/7 checks with 1560 skipped. Compilation took 3m 17s and tests took 0.425s. Coverage includes catalog routes, editor row retention and admission, exact acknowledgement, wrapping and distinct controls, rendered focus order and the Text Case Search fence. All ten focused checks passed across both targets.
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(launcher_branding) | test(text_case_membership) | test(membership_edit_admits_only_supported_installed_ids) | test(disabled_membership_does_not_remove_installed_editor_rows) | test(settings_search_focus_rows_follow_the_rendered_conditional_order)'
+```
+
+The stable launcher built in 3m 49s at SHA-256 `EC39C06864D01784ED5862589857EF518A77CC4A8C242015C6DDD7B65814986E`. Paired Windows used `D:\Dev\rust\multi_launcher\target\fast-dev\multi_launcher.exe` in both modes with dark 1516 × 937 client geometry and 1518 × 969 outer capture on the same monitor. The scaling percentage was unrecorded. The initial stock fixture had a blank hotkey that blocked Save. After cancellation and exit, both profiles used identical baselines with Ctrl+Alt+Shift+F10 and both Paste Sequence shortcuts null.
+
+Settings Search for Icon routed to its checkbox in both modes. Space changed only Icon and Save showed acknowledgement and live disappearance while Title remained visible. A subsequent Title draft was cancelled and retained the acknowledged settings. Reopening and saving Title independently left both controls false on disk and live. GPUI used the exact Title search result and Space, while stock clicked the distinct Title checkbox.
+
+Settings Search for Text Case revealed membership in both modes. Disabling retained the emoji sibling and `case upper hello` returned no row. Re-enabling persisted both members with Search capability checked. GPUI acknowledged both saves and restored HELLO immediately on the retained query. Stock restored it after a query edit and displayed a hotkey-route stale-save warning on enable despite persisted membership. GPUI's semantic top-level changes were confined to `show_launcher_icon`, `show_launcher_title` and `enabled_plugins` values and order. Stock performed broader whole-form normalization. Both owned processes exited with code 0.
+
+Screen captures were inspected in the tool transcript and no image files were checked in. GPUI UIA reported launcher Search focus even when Space demonstrated distinct checkbox targets. Full visual and accessibility acceptance, announcements, Pop Out and compact scenarios remain open.

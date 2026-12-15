@@ -92,6 +92,8 @@ pub enum ScopedSetting {
     GridColumns,
     GridRespectCapability,
     GridPluginOptOut,
+    LauncherIcon,
+    LauncherTitle,
     FollowMouse,
     StaticLocationEnabled,
     StaticPosition,
@@ -256,6 +258,8 @@ impl ScopedSetting {
                 ("query_results_layout", Some("respect_plugin_capability"))
             }
             Self::GridPluginOptOut => ("query_results_layout", Some("plugin_opt_out")),
+            Self::LauncherIcon => ("show_launcher_icon", None),
+            Self::LauncherTitle => ("show_launcher_title", None),
             Self::FollowMouse => ("follow_mouse", None),
             Self::StaticLocationEnabled => ("static_location_enabled", None),
             Self::StaticPosition => ("static_pos", None),
@@ -308,6 +312,8 @@ impl ScopedSetting {
                 Bool(settings.query_results_layout.respect_plugin_capability)
             }
             Self::GridPluginOptOut => Strings(settings.query_results_layout.plugin_opt_out.clone()),
+            Self::LauncherIcon => Bool(settings.show_launcher_icon),
+            Self::LauncherTitle => Bool(settings.show_launcher_title),
             Self::FollowMouse => Bool(settings.follow_mouse),
             Self::StaticLocationEnabled => Bool(settings.static_location_enabled),
             Self::StaticPosition => OptionalPair(settings.static_pos),
@@ -364,6 +370,8 @@ impl ScopedSetting {
                 | Self::MatchExact
                 | Self::GridEnabled
                 | Self::GridRespectCapability
+                | Self::LauncherIcon
+                | Self::LauncherTitle
                 | Self::PasteSequencesEscapeCancelEnabled
                 | Self::PasteSequencesKeepDialogVisible
                 | Self::CalculatorSaveOnEnter
@@ -1194,6 +1202,8 @@ impl Settings {
         }
         let placement = [ScopedSetting::FollowMouse, ScopedSetting::StaticLocationEnabled, ScopedSetting::StaticPosition, ScopedSetting::StaticSize];
         let grouped = placement.iter().any(|field| seen.contains(field));
+        let branding_field = [ScopedSetting::LauncherIcon, ScopedSetting::LauncherTitle]
+            .into_iter().find(|field| seen.contains(field));
         let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
@@ -1211,7 +1221,7 @@ impl Settings {
             .or(seen.contains(&ScopedSetting::NoteShowDetails).then_some(ScopedSetting::NoteShowDetails));
         let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || note_field.is_some() || paste_field.is_some()
+        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
@@ -1222,6 +1232,8 @@ impl Settings {
             ScopedSetting::ColorPickerColor
         } else if calculator_group {
             ScopedSetting::CalculatorSaveOnEnter
+        } else if let Some(field) = branding_field {
+            field
         } else if let Some(field) = note_field {
             field
         } else if let Some(field) = paste_field {
@@ -1260,7 +1272,7 @@ impl Settings {
         } else { None };
         let positional_root = positional.as_ref().zip(fields.as_ref())
             .map(|(values, fields)| positional_settings_object(values, fields));
-        if (paste_field.is_some() || note_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
+        if (branding_field.is_some() || paste_field.is_some() || note_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive))
             && !bytes.iter().all(u8::is_ascii_whitespace)
         {
@@ -1503,6 +1515,54 @@ mod tests {
     use super::{
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, *,
     };
+
+    #[test]
+    fn launcher_branding_persists_only_changed_keys_and_rejects_invalid_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"show_launcher_icon":true,"show_launcher_title":false,"opaque":{"wide":123456789012345678901}}"#;
+        std::fs::write(&path, original).unwrap();
+        let icon = change(Field::LauncherIcon, Value::Bool(true), Value::Bool(false));
+        let token = SettingsBooleanSaveToken::new(555);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_scoped_preferences_cancellable(&path, std::slice::from_ref(&icon), &token), Err(ScopedSettingsError::Cancelled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let ack = Settings::save_scoped_preferences_checked(&path, &[icon.clone()]).unwrap();
+        assert_eq!(ack.values, vec![(Field::LauncherIcon, Value::Bool(false))]);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""opaque":{"wide":123456789012345678901}"#));
+        let saved = Settings::read_current(&path).unwrap();
+        assert!(!saved.show_launcher_icon && !saved.show_launcher_title);
+        let title = change(Field::LauncherTitle, Value::Bool(false), Value::Bool(true));
+        let ack = Settings::save_scoped_preferences_checked(&path, &[title.clone()]).unwrap();
+        assert_eq!(ack.values, vec![(Field::LauncherTitle, Value::Bool(true))]);
+        let saved = Settings::read_current(&path).unwrap();
+        assert!(!saved.show_launcher_icon && saved.show_launcher_title);
+        let duplicate = br#"{"show_launcher_icon":true,"show_launcher_icon":false}"#;
+        std::fs::write(&path, duplicate).unwrap();
+        assert!(Settings::save_scoped_preferences_checked(&path, &[icon]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), duplicate);
+    }
+
+    #[test]
+    fn launcher_branding_preserves_legacy_positional_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let defaults = Settings::default();
+        let original = super::super::legacy_positional_settings(&defaults);
+        std::fs::write(&path, &original).unwrap();
+        let changes = [
+            change(Field::LauncherIcon, Value::Bool(defaults.show_launcher_icon), Value::Bool(!defaults.show_launcher_icon)),
+            change(Field::LauncherTitle, Value::Bool(defaults.show_launcher_title), Value::Bool(!defaults.show_launcher_title)),
+        ];
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert_eq!(ack.values.len(), 2);
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(saved.show_launcher_icon, !defaults.show_launcher_icon);
+        assert_eq!(saved.show_launcher_title, !defaults.show_launcher_title);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(is_positional_settings(&raw));
+    }
 
     #[test]
     fn note_save_policy_writes_only_the_requested_top_level_keys() {

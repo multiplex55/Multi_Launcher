@@ -9,6 +9,7 @@ pub enum StatelessPlugin {
     DateArithmetic,
     BaseConvert,
     UnitConvert,
+    TextCase,
     Google,
     Wikipedia,
     Youtube,
@@ -33,6 +34,7 @@ impl StatelessPlugin {
             Self::UnitConvert => {
                 <crate::plugins::unit_convert::UnitConvertPlugin as BuiltinIdentity>::ID
             }
+            Self::TextCase => <crate::plugins::text_case::TextCasePlugin as BuiltinIdentity>::ID,
             Self::Google => <crate::plugins_builtin::WebSearchPlugin as BuiltinIdentity>::ID,
             Self::Wikipedia => <crate::plugins::wikipedia::WikipediaPlugin as BuiltinIdentity>::ID,
             Self::Youtube => <crate::plugins::youtube::YoutubePlugin as BuiltinIdentity>::ID,
@@ -49,7 +51,7 @@ impl StatelessPlugin {
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        [Self::DateArithmetic, Self::BaseConvert, Self::UnitConvert, Self::Google,
+        [Self::DateArithmetic, Self::BaseConvert, Self::UnitConvert, Self::TextCase, Self::Google,
          Self::Wikipedia, Self::Youtube, Self::Reddit, Self::Runescape, Self::Weather,
          Self::History, Self::Tempfile, Self::Timer, Self::HashGenerator]
             .into_iter().find(|plugin| plugin.id() == id)
@@ -412,6 +414,28 @@ mod tests {
             let settings = Settings::read_current(&path).unwrap();
             assert_eq!(settings.enabled_capabilities.unwrap().get(id), Some(&vec!["search".to_owned()]));
         }
+    }
+
+    #[test]
+    fn text_case_membership_conversion_and_reenable_preserve_search_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"enabled_capabilities":{"text_case":["search"],"emoji":[]}}"#).unwrap();
+        let plugin = StatelessPlugin::from_id("text_case").unwrap();
+        assert_eq!(plugin, StatelessPlugin::TextCase);
+        let before = Settings::plugin_membership_snapshot(&path).unwrap();
+        assert_eq!(before.propose(disable(plugin, false)), Err(PluginMembershipError::ReviewRequired));
+        let disabled = Settings::save_plugin_membership_checked(&path, &before, disable(plugin, true), || true).unwrap();
+        let members = disabled.snapshot.enabled.as_ref().unwrap();
+        assert!(!members.contains("text_case") && members.contains("emoji"));
+        let enabled = Settings::save_plugin_membership_checked(&path, &disabled.snapshot, PluginMembershipRequest {
+            plugin, enabled: true, reviewed_all_to_explicit: false,
+        }, || true).unwrap();
+        let members = enabled.snapshot.enabled.unwrap();
+        assert!(members.contains("text_case") && members.contains("emoji"));
+        let capabilities = Settings::read_current(&path).unwrap().enabled_capabilities.unwrap();
+        assert_eq!(capabilities["text_case"], ["search"]);
+        assert!(capabilities["emoji"].is_empty());
     }
 
     #[test]

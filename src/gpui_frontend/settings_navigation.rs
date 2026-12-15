@@ -32,6 +32,8 @@ pub(super) enum Target {
     Duration,
     Inline,
     ErrorToasts,
+    LauncherIcon,
+    LauncherTitle,
     FollowMouse,
     StaticPosition,
     StaticX,
@@ -86,6 +88,8 @@ impl Target {
             ids::FEEDBACK_TOAST_DURATION | ids::FEEDBACK_TOAST_DURATION_VALUE => Self::Duration,
             ids::FEEDBACK_INLINE_ERRORS => Self::Inline,
             ids::FEEDBACK_ERROR_TOASTS => Self::ErrorToasts,
+            ids::LAUNCHER_SHOW_ICON => Self::LauncherIcon,
+            ids::LAUNCHER_SHOW_TITLE => Self::LauncherTitle,
             ids::LAUNCHER_FOLLOW_MOUSE => Self::FollowMouse,
             ids::LAUNCHER_STATIC_POSITION => Self::StaticPosition,
             "launcher.static_x" => Self::StaticX,
@@ -145,7 +149,7 @@ impl Target {
             Self::LauncherHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
-            Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
+            Self::LauncherIcon | Self::LauncherTitle | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
             | Self::StaticWidth | Self::StaticHeight => Some(MainSection::LauncherWindow),
             target if target.search_section() => Some(MainSection::SearchResults),
             _ => Some(MainSection::ActionsFeedback),
@@ -1040,6 +1044,20 @@ mod tests {
         let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
         for (query, expected) in [("follow mouse", Target::FollowMouse), ("use static position", Target::StaticPosition), ("static position x", Target::StaticX), ("static window height", Target::StaticHeight)] {
             assert!(catalog.search(query).iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(expected)));
+        }
+    }
+
+    #[test]
+    fn real_catalog_routes_launcher_branding_controls() {
+        use super::ids;
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        for (query, id, target) in [
+            ("show launcher icon", ids::LAUNCHER_SHOW_ICON, Target::LauncherIcon),
+            ("show launcher title", ids::LAUNCHER_SHOW_TITLE, Target::LauncherTitle),
+        ] {
+            assert!(catalog.search(query).iter().any(|entry| entry.id.as_str() == id));
+            assert_eq!(Target::from_id(id), Some(target));
+            assert_eq!(target.main_section(), Some(MainSection::LauncherWindow));
         }
     }
 

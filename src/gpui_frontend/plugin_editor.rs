@@ -1724,7 +1724,7 @@ mod tests {
 
     #[test]
     fn membership_edit_admits_only_supported_installed_ids() {
-        for name in ["date_arithmetic", "base_convert", "unit_convert", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator"] {
+        for name in ["date_arithmetic", "base_convert", "unit_convert", "text_case", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator"] {
             assert_eq!(editable_membership(name).unwrap().id(), name);
         }
         assert!(editable_membership("uninstalled_plugin").is_none());
@@ -1735,7 +1735,7 @@ mod tests {
     fn disabled_membership_does_not_remove_installed_editor_rows() {
         let providers = super::super::search_providers::InstalledLauncherProviders::test_without_persisted_providers();
         let disabled = std::collections::HashSet::<String>::new();
-        for name in ["date_arithmetic", "base_convert", "unit_convert", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator"] {
+        for name in ["date_arithmetic", "base_convert", "unit_convert", "text_case", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator"] {
             assert!(!disabled.contains(name));
             assert!(providers.plugins().any(|provider| provider.name() == name));
             assert!(editable_membership(name).is_some());
@@ -1789,6 +1789,27 @@ mod tests {
         assert!(matches!(effective_membership(Some(&canonical), None), Some(Cow::Borrowed(value)) if value == &canonical));
         let implicit = effective_membership(None, Some(StatelessPlugin::DateArithmetic)).unwrap();
         assert!(!implicit.contains("date_arithmetic") && implicit.contains("base_convert"));
+    }
+
+    #[test]
+    fn pending_text_case_membership_fences_only_its_search_results() {
+        use super::super::search_providers::{InstalledLauncherProviders, search_routed};
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let canonical = HashSet::from(["text_case".to_owned(), "emoji".to_owned()]);
+        let search = |query: &str, members: &HashSet<String>| {
+            search_routed(providers.plugins(), query, Some(members), None)
+        };
+        let before = search("case upper hello", &canonical);
+        let sibling = search("emoji thumbs", &canonical);
+        assert!(before.iter().any(|(name, _)| name == "text_case"));
+        assert!(sibling.iter().any(|(name, _)| name == "emoji"));
+        for current in [None, Some(&canonical)] {
+            let pending = effective_membership(current, Some(StatelessPlugin::TextCase)).unwrap();
+            assert!(!search("case upper hello", &pending).iter().any(|(name, _)| name == "text_case"));
+            assert_eq!(search("emoji thumbs", &pending), sibling);
+        }
+        let settled = effective_membership(Some(&canonical), None).unwrap();
+        assert_eq!(search("case upper hello", &settled), before);
     }
 
     #[test]

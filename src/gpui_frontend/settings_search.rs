@@ -12,6 +12,7 @@ pub(super) const WAIT: &str = "Wait for Search and Launcher settings to finish."
 #[derive(Clone, Copy)]
 enum SettingRow {
     Checkbox(Target, Field, &'static str),
+    CheckboxGroup(&'static [(Target, Field, &'static str)]),
     Number(Target, usize, &'static str),
     NumberGroup(&'static [(Target, usize, &'static str, &'static str)]),
 }
@@ -20,7 +21,18 @@ impl SettingRow {
     fn contains(self, target: Target) -> bool {
         match self {
             Self::Checkbox(row_target, ..) | Self::Number(row_target, ..) => row_target == target,
+            Self::CheckboxGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
             Self::NumberGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
+        }
+    }
+
+    fn checkbox_field(self, target: Target) -> Option<Field> {
+        match self {
+            Self::Checkbox(row_target, field, _) if row_target == target => Some(field),
+            Self::CheckboxGroup(fields) => fields.iter()
+                .find(|(field_target, ..)| *field_target == target)
+                .map(|(_, field, _)| *field),
+            _ => None,
         }
     }
 
@@ -43,6 +55,11 @@ const STATIC_GEOMETRY_FIELDS: &[(Target, usize, &str, &str)] = &[
     (Target::StaticHeight, 7, "H", "Static window height"),
 ];
 
+const LAUNCHER_BRANDING_FIELDS: &[(Target, Field, &str)] = &[
+    (Target::LauncherIcon, Field::LauncherIcon, "Show Launcher Icon"),
+    (Target::LauncherTitle, Field::LauncherTitle, "Show Launcher Title"),
+];
+
 #[derive(Clone, Copy)]
 pub(super) enum Projection {
     Search,
@@ -50,7 +67,7 @@ pub(super) enum Projection {
 }
 
 fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: bool) -> impl Iterator<Item = SettingRow> {
-    use SettingRow::{Checkbox, Number, NumberGroup};
+    use SettingRow::{Checkbox, CheckboxGroup, Number, NumberGroup};
     let rows: &[SettingRow] = match projection {
         Projection::Search => &[
         Checkbox(Target::Autocomplete, Field::QueryAutocomplete, "Enable query autocomplete"),
@@ -63,6 +80,7 @@ fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: b
         Checkbox(Target::Respect, Field::GridRespectCapability, "Respect plugin list/grid capability"),
         ],
         Projection::Launcher => &[
+        CheckboxGroup(LAUNCHER_BRANDING_FIELDS),
         Checkbox(Target::FollowMouse, Field::FollowMouse, "Follow mouse"),
         Checkbox(Target::StaticPosition, Field::StaticLocationEnabled, "Use static position"),
         NumberGroup(STATIC_GEOMETRY_FIELDS),
@@ -85,6 +103,8 @@ struct Values {
     grid: bool,
     columns: usize,
     respect: bool,
+    show_launcher_icon: bool,
+    show_launcher_title: bool,
     follow_mouse: bool,
     static_enabled: bool,
     static_position: Option<(i32, i32)>,
@@ -101,6 +121,8 @@ impl Values {
             grid: settings.query_results_layout.enabled,
             columns: settings.query_results_layout.cols,
             respect: settings.query_results_layout.respect_plugin_capability,
+            show_launcher_icon: settings.show_launcher_icon,
+            show_launcher_title: settings.show_launcher_title,
             follow_mouse: settings.follow_mouse,
             static_enabled: settings.static_location_enabled,
             static_position: settings.static_pos,
@@ -148,6 +170,16 @@ impl Values {
                 Field::GridRespectCapability,
                 Value::Bool(self.respect),
                 Value::Bool(next.respect),
+            ),
+            (
+                Field::LauncherIcon,
+                Value::Bool(self.show_launcher_icon),
+                Value::Bool(next.show_launcher_icon),
+            ),
+            (
+                Field::LauncherTitle,
+                Value::Bool(self.show_launcher_title),
+                Value::Bool(next.show_launcher_title),
             ),
         ]
         .into_iter()
@@ -312,6 +344,8 @@ impl SearchSettings {
             Field::MatchExact,
             Field::GridEnabled,
             Field::GridRespectCapability,
+            Field::LauncherIcon,
+            Field::LauncherTitle,
             Field::FollowMouse,
             Field::StaticLocationEnabled,
         ]
@@ -416,7 +450,7 @@ impl SearchSettings {
         match target {
             Autocomplete | Exact | Fuzzy | Usage | Page | Grid => true,
             Columns | Respect => draft.grid,
-            FollowMouse => true,
+            LauncherIcon | LauncherTitle | FollowMouse => true,
             StaticPosition => !draft.follow_mouse,
             StaticX | StaticY | StaticWidth | StaticHeight => !draft.follow_mouse && draft.static_enabled,
             _ => false,
@@ -449,7 +483,8 @@ impl SearchSettings {
             return false;
         };
         let focus = match row {
-            SettingRow::Checkbox(_, field, _) => self.checkbox_focus.get(&field).cloned(),
+            SettingRow::Checkbox(..) | SettingRow::CheckboxGroup(..) => row.checkbox_field(target)
+                .and_then(|field| self.checkbox_focus.get(&field).cloned()),
             SettingRow::Number(..) | SettingRow::NumberGroup(..) => row
                 .number_input(target)
                 .map(|input| self.inputs[input].focus_handle(cx)),
@@ -1044,6 +1079,8 @@ fn apply_acknowledged(
             (Field::GridRespectCapability, Value::Bool(v)) => {
                 catalog.query_results_layout.respect_plugin_capability = *v
             }
+            (Field::LauncherIcon, Value::Bool(v)) => catalog.branding.icon = *v,
+            (Field::LauncherTitle, Value::Bool(v)) => catalog.branding.title = *v,
             _ => {}
         }
     }
@@ -1057,6 +1094,8 @@ impl SearchSettings {
             Field::MatchExact => draft.exact,
             Field::GridEnabled => draft.grid,
             Field::GridRespectCapability => draft.respect,
+            Field::LauncherIcon => draft.show_launcher_icon,
+            Field::LauncherTitle => draft.show_launcher_title,
             Field::FollowMouse => draft.follow_mouse,
             Field::StaticLocationEnabled => displayed_static(draft.follow_mouse, draft.static_enabled),
             _ => false,
@@ -1084,6 +1123,8 @@ impl SearchSettings {
                             Field::MatchExact => draft.exact = checked,
                             Field::GridEnabled => draft.grid = checked,
                             Field::GridRespectCapability => draft.respect = checked,
+                            Field::LauncherIcon => draft.show_launcher_icon = checked,
+                            Field::LauncherTitle => draft.show_launcher_title = checked,
                             Field::FollowMouse => {
                                 if draft.follow_mouse != checked {
                                     draft.static_enabled = false;
@@ -1197,6 +1238,14 @@ impl SearchSettings {
                     SettingRow::Checkbox(_, field, label) => panel.child(
                         self.render_checkbox(field, label, draft, busy, cx),
                     ),
+                    SettingRow::CheckboxGroup(fields) => {
+                        let mut group = div().id("settings-launcher-branding-row")
+                            .flex().flex_wrap().items_center().gap_2().w_full();
+                        for &(_, field, label) in fields {
+                            group = group.child(self.render_checkbox(field, label, draft, busy, cx));
+                        }
+                        panel.child(group)
+                    }
                 };
             }
         }
@@ -1435,7 +1484,7 @@ mod tests {
         use Target::*;
 
         let basic = [Autocomplete, Fuzzy, Usage, Exact, Page, Grid];
-        let window = [FollowMouse, StaticPosition];
+        let window = [LauncherIcon, LauncherTitle, FollowMouse, StaticPosition];
         let static_rows = [StaticX, StaticY, StaticWidth, StaticHeight];
         for grid in [false, true] {
             for static_geometry in [false, true] {
@@ -1451,6 +1500,7 @@ mod tests {
                     let actual: Vec<_> = rendered_settings_rows(projection, grid, static_geometry)
                         .flat_map(|row| match row {
                             SettingRow::Checkbox(target, ..) | SettingRow::Number(target, ..) => vec![target],
+                            SettingRow::CheckboxGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
                             SettingRow::NumberGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
                         })
                         .collect();
@@ -1470,7 +1520,7 @@ mod tests {
             let found = rows.iter().copied().enumerate()
                 .find(|(_, row)| row.contains(target))
                 .and_then(|(index, row)| row.number_input(target).map(|input| (index, input)));
-            assert_eq!(found, Some((2, input)));
+            assert_eq!(found, Some((3, input)));
         }
         assert_eq!(rows.iter().filter(|row| matches!(row, SettingRow::NumberGroup(_))).count(), 1);
         assert!(rendered_settings_rows(Projection::Launcher, false, false)
@@ -1479,6 +1529,18 @@ mod tests {
             rendered_settings_rows(Projection::Search, false, true).filter(|row| matches!(row, SettingRow::NumberGroup(_))).count(),
             0,
         );
+    }
+
+    #[test]
+    fn launcher_branding_targets_share_a_wrapping_row_with_distinct_controls() {
+        use super::{Field, Projection, Target, rendered_settings_rows};
+
+        let rows: Vec<_> = rendered_settings_rows(Projection::Launcher, false, true).collect();
+        let find = |target| rows.iter().copied().enumerate()
+            .find(|(_, row)| row.contains(target))
+            .and_then(|(index, row)| row.checkbox_field(target).map(|field| (index, field)));
+        assert_eq!(find(Target::LauncherIcon), Some((0, Field::LauncherIcon)));
+        assert_eq!(find(Target::LauncherTitle), Some((0, Field::LauncherTitle)));
     }
 
     #[test]
@@ -1509,6 +1571,47 @@ mod tests {
         resolve_count, resolve_float, save_settlement_is_current,
     };
     use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingValue as Value, Settings};
+
+    #[test]
+    fn launcher_branding_changes_apply_independently_only_after_exact_ack() {
+        use multi_launcher::settings::ScopedSettingsAcknowledgement;
+
+        let mut settings = Settings::default();
+        settings.show_launcher_icon = true;
+        settings.show_launcher_title = true;
+        let baseline = Values::from_settings(&settings);
+        let mut desired = baseline.clone();
+        desired.show_launcher_icon = false;
+        let changes = baseline.changes(&desired);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field, Field::LauncherIcon);
+        let mut catalog = super::super::tests::completion_catalog(Vec::new(), true, None);
+        catalog.branding = super::super::launcher_header::Branding { icon: true, title: true };
+        let wrong = ScopedSettingsAcknowledgement {
+            values: vec![(Field::LauncherTitle, Value::Bool(false))],
+            persisted: true,
+        };
+        assert!(!apply_acknowledged(&mut catalog, &changes, &wrong));
+        assert!(catalog.branding.icon && catalog.branding.title);
+        let correct = ScopedSettingsAcknowledgement {
+            values: vec![(Field::LauncherIcon, Value::Bool(false))],
+            persisted: true,
+        };
+        assert!(apply_acknowledged(&mut catalog, &changes, &correct));
+        assert!(!catalog.branding.icon && catalog.branding.title);
+        desired = baseline.clone();
+        desired.show_launcher_title = false;
+        let changes = baseline.changes(&desired);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field, Field::LauncherTitle);
+        let correct = ScopedSettingsAcknowledgement {
+            values: vec![(Field::LauncherTitle, Value::Bool(false))],
+            persisted: true,
+        };
+        assert!(apply_acknowledged(&mut catalog, &changes, &correct));
+        assert!(!catalog.branding.icon && !catalog.branding.title);
+    }
+
     #[test]
     fn exact_ack_changes_live_catalog_and_chooses_one_refresh() {
         use multi_launcher::settings::{
