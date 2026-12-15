@@ -139,6 +139,12 @@ fn floating_attachment_is_current(
 fn edited_alias(original: &str, initial_display: &str, current_display: &str) -> String {
     if initial_display == current_display { original.to_owned() } else { current_display.to_owned() }
 }
+fn add_normalized_tag(tags: &mut Vec<String>, value: &str) -> Result<(), &'static str> {
+    let mut candidate = tags.clone();
+    candidate.push(value.to_owned());
+    *tags = snippets::normalize_snippet_tags(candidate)?;
+    Ok(())
+}
 fn rehost_allowed(open: bool, rehosting: bool, same_mode: bool, busy: bool) -> bool {
     open && !rehosting && !same_mode && !busy
 }
@@ -1949,6 +1955,17 @@ impl RenderOnce for SnippetPromptFields {
 }
 
 impl SnippetsView {
+    fn add_tag(&mut self, instance: u64, mount: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !mount.is_current() || !mount.matches(&self.mount) || self.pending || self.preview_pending || self.preview_child.is_some() { return; }
+        let Some(edit) = self.edit.as_mut().filter(|edit| edit.instance == instance) else { return; };
+        let value = edit.tag_input.read(cx).value().to_string();
+        match add_normalized_tag(&mut edit.tags, &value) {
+            Ok(()) => { edit.tag_input.update(cx, |input, cx| input.set_value("", window, cx)); self.feedback = None; }
+            Err(message) => self.feedback = Some(message.into()),
+        }
+        cx.notify();
+    }
+
     #[inline(never)]
     fn render_editor(
         &self,
@@ -1965,6 +1982,8 @@ impl SnippetsView {
         let reveal_mount = mount.clone();
         let cancel_mount = mount.clone();
         let add_tag_mount = mount.clone();
+        let tag_key_mount = mount.clone();
+        let tag_input = edit.tag_input.clone();
         panel = panel.child(Label::new(if edit.kind == DraftKind::New { "Add snippet" } else { "Edit snippet" }))
             .child(Label::new("Alias"))
             .child(Input::new(&edit.alias).aria_label("Snippet alias"));
@@ -2014,19 +2033,19 @@ impl SnippetsView {
                 })));
         }
         panel = panel.child(div().flex().items_center().gap_2()
-            .child(div().flex_1().min_w_0().child(Input::new(&edit.tag_input).aria_label("Add snippet tag")))
+            .child(div().flex_1().min_w_0()
+                .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key != "enter" || event.keystroke.modifiers != Modifiers::default()
+                        || !tag_input.focus_handle(cx).is_focused(window) || tag_input.read(cx).has_active_composition()
+                        || !tag_key_mount.is_current() || !tag_key_mount.matches(&view.mount) { return; }
+                    if !event.is_held { view.add_tag(instance, &tag_key_mount, window, cx); }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }))
+                .child(Input::new(&edit.tag_input).aria_label("Add snippet tag")))
             .child(Button::new("snippet-add-tag").label("Add tag").disabled(self.pending || self.preview_pending)
             .on_click(cx.listener(move |view, _, window, cx| {
-                if !add_tag_mount.is_current() || !add_tag_mount.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
-                let Some(edit) = view.edit.as_mut().filter(|edit| edit.instance == instance) else { return; };
-                let value = edit.tag_input.read(cx).value().to_string();
-                let mut tags = edit.tags.clone();
-                tags.push(value);
-                match snippets::normalize_snippet_tags(tags) {
-                    Ok(tags) => { edit.tags = tags; edit.tag_input.update(cx, |input, cx| input.set_value("", window, cx)); view.feedback = None; }
-                    Err(message) => view.feedback = Some(message.into()),
-                }
-                cx.notify();
+                view.add_tag(instance, &add_tag_mount, window, cx);
             })))).child(tag_edit);
         panel = panel.child(Label::new("Text"));
         if let Some(body) = &edit.body { panel = panel.child(Textarea::new(body).aria_label("Snippet text")); }
@@ -2611,6 +2630,16 @@ mod tests {
     #[test]
     fn tag_draft_preserves_comma_inside_one_tag() {
         assert_eq!(multi_launcher::plugins::snippets::normalize_snippet_tags(vec!["alpha,beta".into(), "work".into()]).unwrap(), vec!["alpha,beta", "work"]);
+    }
+    #[test]
+    fn tag_add_is_atomic_and_repeated_entry_is_idempotent() {
+        let mut tags = vec!["Work".to_owned()];
+        super::add_normalized_tag(&mut tags, "  release   note ").unwrap();
+        super::add_normalized_tag(&mut tags, "RELEASE NOTE").unwrap();
+        assert_eq!(tags, vec!["Work", "release note"]);
+        let before = tags.clone();
+        assert!(super::add_normalized_tag(&mut tags, &"x".repeat(65)).is_err());
+        assert_eq!(tags, before);
     }
     #[test]
     fn removal_receipt_targets_exact_duplicate_occurrence_and_expires() {

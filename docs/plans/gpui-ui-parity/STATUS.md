@@ -25,7 +25,7 @@ The Note checkpoint changes [stock save ownership](../../../src/gui/note_panel.r
 
 MUX resumed from GitLab SHA `47b94ab5d064744727787aa8765f07b74336a4f0` on the existing `feat/gpui-ui-parity-gitlab` checkout, which tracks `origin/feat/gpui-ui-parity`. The link-form checkpoint matched first-open attached placement and field dimensions, and corrected native GPUI Escape dismissal. Paired replay confirmed Unicode prefill, empty and synthetic URL insertion, and one Undo. Link New kept a byte-identical target after Undo in both frontends. [Paired evidence](evidence/visual/note-editor/README.md#mux-paired-attached-link-forms)
 
-GitLab accepted checkpoint `99453eb94` and both HTTPS and SSH readback confirmed `99453eb94c43c6975d21aa45891eff9f5f7e0bff` on `feat/gpui-ui-parity`. GitHub is absent from the configured push destinations and its independent readback still requires authentication.
+GitLab accepted checkpoint `4fe10edd2` and both HTTPS and SSH readback confirmed `4fe10edd29756849aeac01d90fa7e91697532584` on `feat/gpui-ui-parity`. GitHub is absent from the configured push destinations and its independent readback still requires authentication.
 
 The image-width checkpoint restored Width and Reset Jump targets, repaired the guarded Reset action, and verified native Reset, one Undo and Dock on MUX. Quick Notes GPUI keyboard dismissal and focus through Pop Out and Dock also passed. [Image and Quick Notes replay](VALIDATION_LOG.md#mux-g12-image-menu-and-quick-notes-baseline)
 
@@ -73,7 +73,9 @@ P0.03/P0.04 Folder and Bookmark Search now apply canonical external changes to t
 
 P0.07 GPUI Settings now exposes **Open Clipboard Modify** in attached and native Settings. Focused checks cover stale Settings mounts, exact popout commitment before the initial protected read, and no reread on promotion. Paired native opener invocation remains open until an isolated clipboard is available. Wider Clipboard Modify Settings controls and placement remain open. [Settings opener evidence](VALIDATION_LOG.md#mux-p007-clipboard-modify-settings-opener)
 
-Continue P0.08 with **focused Enter in the Snippet Editor Tag field**. Route Enter and Add tag through the same normalized edit and verify disposable Save, reopen and Cancel with no clipboard effect. P0.05 physical Explorer ingress remains open because the controller fences the drop destination to the Explorer window. P0.06 Omni sources have existing paired scope and the mixed watcher replay. Remaining G05 providers, physical keypad, foreground, broader Note Links and fuzzy and JSON Todo Links stay open. [User priorities](USER_PRIORITIES.md)
+P0.08 Snippet Editor now adds a tag on focused Enter. Paired Windows replay verified normalization, comma handling through Add tag, Save, reopen and Cancel. The two saves produced identical canonical files. [Snippet Editor tag replay](VALIDATION_LOG.md#mux-p008-snippet-editor-tag-enter)
+
+Continue P0.10 with unsaved Home and Target placement for one MultiManager member. Verify an exact captured window can preview the draft rectangle while the workspace and binding stores retain their saved bytes. P0.05 physical Explorer ingress remains open because the controller fences the drop destination to the Explorer window. P0.06 Omni sources have existing paired scope and the mixed watcher replay. Remaining G05 providers, physical keypad, foreground, broader Note Links and fuzzy and JSON Todo Links stay open. [User priorities](USER_PRIORITIES.md)
 
 ## Local setup on MUX
 
