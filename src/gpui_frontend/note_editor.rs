@@ -299,11 +299,36 @@ impl SavePolicyUpdate {
 }
 
 enum Decision {
-    Close { controls: [FocusHandle; 3], _keys: Subscription },
+    Close {
+        controls: [FocusHandle; 3],
+        jump: scoped_jump::ScopedJump,
+        _keys: Subscription,
+    },
 }
 
-#[derive(Clone, Copy)]
+const CLOSE_JUMP_SURFACE: &str = "note-close-decision";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CloseChoice { Save, Discard, KeepEditing }
+
+impl CloseChoice {
+    const ALL: [Self; 3] = [Self::Save, Self::Discard, Self::KeepEditing];
+
+    fn metadata(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Save => ("save", "Save Changes", "note-decision-save"),
+            Self::Discard => ("discard", "Discard Changes", "note-decision-discard"),
+            Self::KeepEditing => ("keep", "Keep Editing", "note-decision-keep"),
+        }
+    }
+
+    fn from_target(id: &TargetId, generation: u64) -> Option<Self> {
+        Self::ALL.into_iter().find(|choice| {
+            *id == scoped_jump::target_id(CLOSE_JUMP_SURFACE, generation, choice.metadata().0)
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 enum AfterSave {
     Stay,
@@ -2207,6 +2232,11 @@ impl NoteEditor {
         self.transition_pending = false;
         self.transition_guard.fetch_add(1, Ordering::AcqRel);
         self.presentation_epoch = self.presentation_epoch.wrapping_add(1).max(1);
+        // A closed native host may recover its decision into an attached Note.
+        // Its old window's hints and painted geometry cannot follow it.
+        if let Some(Decision::Close { jump, .. }) = &mut self.decision {
+            *jump = scoped_jump::ScopedJump::new(CLOSE_JUMP_SURFACE, jump.controller.fresh());
+        }
         self.native_host_transition = if target == note_editor_host::Presentation::Popout {
             receipt.transition
         } else {
@@ -3320,14 +3350,54 @@ impl NoteEditor {
                 self.save(AfterSave::Close, window, cx);
             }
             ClosePolicy::Decide => {
+                let Some(root) = self.root.upgrade() else { return };
+                let jump = scoped_jump::ScopedJump::new(CLOSE_JUMP_SURFACE, root.read(cx).search_jump_mode.fresh());
                 self.expand_attached_editor(window, cx);
                 let controls = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
                 controls[2].focus(window, cx);
                 let keys = self.close_decision_keys(controls[2].clone(), cx);
-                self.set_decision(Some(Decision::Close { controls, _keys: keys }));
+                self.set_decision(Some(Decision::Close { controls, jump, _keys: keys }));
                 cx.notify();
             }
         }
+    }
+
+    pub(super) fn handle_close_decision_jump(
+        &mut self,
+        receipt: PhysicalKeydown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending || window.has_active_prompt() || !self.current(window, cx)
+            || !scoped_jump::host_matches(
+                self.native,
+                self.host.window_id() == window.window_handle().window_id(),
+                self.presentation == note_editor_host::Presentation::Popout
+                    || (self.visibility.active.load(Ordering::Acquire) && self.visibility.visible.load(Ordering::Acquire)),
+                window.is_window_active(),
+                receipt,
+            )
+        {
+            return false;
+        }
+        let Some(Decision::Close { controls, jump, .. }) = &mut self.decision else { return false };
+        if !controls.iter().any(|control| control.is_focused(window))
+            || !jump.controller.should_process_key_down(receipt)
+        {
+            return false;
+        }
+        let frame = jump.frame.borrow();
+        let retired = jump.controller.reconcile_frame(frame.as_ref());
+        let outcome = jump.controller.process_key_down(receipt, frame.as_ref(), jump.generation);
+        if let Some(id) = outcome.selected_target
+            && frame.as_ref().is_some_and(|frame| frame.has_target(&id))
+            && let Some(choice) = CloseChoice::from_target(&id, jump.generation)
+        {
+            // Only an explicit subsequent button activation may save or discard.
+            controls[choice as usize].focus(window, cx);
+        }
+        if retired || outcome.repaint { cx.notify(); }
+        outcome.consumed
     }
 
     fn close_decision_keys(&self, keep: FocusHandle, cx: &mut Context<Self>) -> Subscription {
@@ -4544,10 +4614,41 @@ impl NoteEditor {
     }
 
     #[inline(never)]
-    fn render_close_decision(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let Decision::Close { controls, .. } = self.decision.as_ref()?;
+    fn render_close_decision(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Decision::Close { controls, jump, .. } = self.decision.as_mut()?;
         let revision = self.decision_epoch.load(Ordering::Acquire);
         let mount = self.mount.clone();
+        let generation = jump.generation;
+        let host = self.host.window_id();
+        let active = !self.pending && !self.transition_pending && window.is_window_active()
+            && host == window.window_handle().window_id()
+            && controls.iter().any(|control| control.is_focused(window));
+        if !active {
+            jump.controller.retire();
+            jump.frame.borrow_mut().take();
+        }
+        let draft = active.then(|| jump.begin()).flatten();
+        let publisher = draft.clone().map(|draft| {
+            let issued = mount.clone();
+            jump.publish(draft, cx, move |view, frame, window, cx, changed| {
+                if !view.close_decision_current(revision, &issued) || view.host.window_id() != host
+                    || window.window_handle().window_id() != host
+                {
+                    return;
+                }
+                let Some(Decision::Close { controls, jump, .. }) = &mut view.decision else { return };
+                if jump.generation != generation { return; }
+                let repaint = if view.pending || view.transition_pending || !window.is_window_active()
+                    || !controls.iter().any(|control| control.is_focused(window))
+                {
+                    jump.controller.retire()
+                } else {
+                    jump.controller.reconcile_frame(Some(frame))
+                        || (changed && jump.controller.is_active() && frame.matches_active_session)
+                };
+                if repaint { cx.notify(); }
+            })
+        });
         let owner = cx.weak_entity();
         let decide = move |choice, window: &mut Window, app: &mut App| {
             let _ = owner.update(app, |view, cx| {
@@ -4565,13 +4666,14 @@ impl NoteEditor {
             });
         };
         let mut buttons = div().flex().flex_wrap().gap(px(6.));
-        for (index, (id, label, choice, color)) in [
-            ("note-decision-save", "Save Changes", CloseChoice::Save, cx.theme().primary),
-            ("note-decision-discard", "Discard Changes", CloseChoice::Discard, cx.theme().danger),
-            ("note-decision-keep", "Keep Editing", CloseChoice::KeepEditing, cx.theme().primary),
-        ].into_iter().enumerate() {
+        let theme = appearance::current(cx);
+        let badge_space = jump_mode::jump_badge_height(theme.metrics) + 2.;
+        for choice in CloseChoice::ALL {
+            let index = choice as usize;
+            let (name, label, id) = choice.metadata();
+            let color = if choice == CloseChoice::Discard { cx.theme().danger } else { cx.theme().primary };
             let choose = decide.clone();
-            buttons = buttons.child(prompt::emphasized(
+            let button = prompt::emphasized(
                 Button::new(id)
                     .small()
                     .compact()
@@ -4581,6 +4683,33 @@ impl NoteEditor {
                     .disabled(self.pending)
                     .on_click(move |_, window, app| choose(choice, window, app)),
                 color,
+            );
+            let Some(draft) = draft.clone() else {
+                buttons = buttons.child(button);
+                continue;
+            };
+            let target = jump.id(name);
+            let badge = jump_hint_badge(
+                jump.controller.hint_for(&target), &target, generation, jump.frame.clone(),
+                theme.palette, theme.metrics,
+            );
+            // Measure a strip above the button for its hint. The matching
+            // negative margin keeps the real button and its hitbox in place.
+            let row = div()
+                .id(format!("{CLOSE_JUMP_SURFACE}-jump-{name}"))
+                .relative().mt(px(-badge_space)).pt(px(badge_space))
+                .child(button).children(badge);
+            buttons = buttons.child(JumpGeometryElement::observe(
+                row,
+                TargetMetadata::new(target, label, TargetKind::Button, index as u64),
+                move |target, _, _| {
+                    // The hint strip alone must never expose a clipped action.
+                    if let Some(target) = target
+                        && jump_mode::bounds_are_contained_by(&target.bounds, &target.visible_bounds)
+                    {
+                        draft.borrow_mut().targets.push(target);
+                    }
+                },
             ));
         }
         let body = div()
@@ -4601,6 +4730,8 @@ impl NoteEditor {
             move |window, app| decide(CloseChoice::KeepEditing, window, app),
             cx,
         )
+        .key_context("NoteCloseDecision")
+        .children(publisher)
         .w(px(344.))
         .max_w_full()
         .max_h_full()
@@ -4610,10 +4741,25 @@ impl NoteEditor {
         .border_color(cx.theme().border)
         .bg(cx.theme().background)
         .shadow_md();
-        // An attached editor shares its host with other notes. Keep both
-        // centering and pointer interception inside this editor's own bounds.
-        Some(div().absolute().inset_0().occlude().flex().items_center().justify_center()
-            .overflow_hidden().child(prompt).into_any_element())
+        let shield = div().absolute().inset_0().occlude().overflow_hidden();
+        if self.presentation == note_editor_host::Presentation::Docked {
+            // Deferred paint escapes the floating frame's clip while preserving
+            // this editor's dispatch ancestry. Only the prompt and the editor
+            // shield intercept pointers, never the viewport-sized centering box.
+            let viewport = window.viewport_size();
+            let centered = div()
+                .w(viewport.width)
+                .h(viewport.height)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(prompt.occlude());
+            let layer = deferred(anchored().position(point(px(0.), px(0.))).child(centered))
+                .with_priority(gpui_kit::base::POPUP_PRIORITY - 1);
+            return Some(shield.child(layer).into_any_element());
+        }
+        Some(shield.flex().items_center().justify_center().child(prompt).into_any_element())
     }
 }
 
@@ -4873,7 +5019,7 @@ impl Render for NoteEditor {
         if let Some(message) = &self.message {
             panel = panel.child(Label::new(message.clone()));
         }
-        panel.children(self.render_close_decision(cx)).children(self.render_markdown_menu())
+        panel.children(self.render_close_decision(window, cx)).children(self.render_markdown_menu())
     }
 }
 
@@ -8035,6 +8181,32 @@ mod tests {
         let existing = Destination::existing(note("alpha", "alpha.md"));
         assert!(!same_destination(&destination, &existing));
         assert!(same_destination(&destination, &destination.clone()));
+    }
+
+    #[test]
+    fn close_decision_jump_orders_buttons_and_rejects_stale_or_foreign_hints() {
+        use super::{CLOSE_JUMP_SURFACE, CloseChoice, TargetKind, TargetMetadata, scoped_jump};
+        use multi_launcher::launcher::jump_mode::{HintMap, HintSession, MatchOutcome};
+
+        let generation = 51;
+        let map = HintMap::assign(CloseChoice::ALL.into_iter().rev().map(|choice| {
+            let (name, label, _) = choice.metadata();
+            let id = scoped_jump::target_id(CLOSE_JUMP_SURFACE, generation, name);
+            TargetMetadata::new(id, label, TargetKind::Button, choice as u64)
+        })).unwrap();
+        for (key, expected) in [
+            ('A', CloseChoice::Save),
+            ('B', CloseChoice::Discard),
+            ('C', CloseChoice::KeepEditing),
+        ] {
+            let MatchOutcome::Completed(id) = HintSession::new(map.clone()).push_char(key) else {
+                panic!("expected an exact close decision hint for {key}");
+            };
+            assert_eq!(CloseChoice::from_target(&id, generation), Some(expected));
+            assert_eq!(CloseChoice::from_target(&id, generation + 1), None);
+        }
+        let sibling = scoped_jump::target_id("note-save-conflict", generation, "save");
+        assert_eq!(CloseChoice::from_target(&sibling, generation), None);
     }
 
     #[test]

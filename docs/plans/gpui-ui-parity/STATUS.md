@@ -25,13 +25,15 @@ The Note checkpoint changes [stock save ownership](../../../src/gui/note_panel.r
 
 MUX resumed from GitLab SHA `47b94ab5d064744727787aa8765f07b74336a4f0` on the existing `feat/gpui-ui-parity-gitlab` checkout, which tracks `origin/feat/gpui-ui-parity`. The link-form checkpoint matched first-open attached placement and field dimensions, and corrected native GPUI Escape dismissal. Paired replay confirmed Unicode prefill, empty and synthetic URL insertion, and one Undo. Link New kept a byte-identical target after Undo in both frontends. [Paired evidence](evidence/visual/note-editor/README.md#mux-paired-attached-link-forms)
 
-Checkpoints `7df84c357` and `a8a28656c` remain local. For each checkpoint, the GitLab HTTPS push and readback required credentials. GitLab SSH readback still showed the handoff SHA. GitHub is absent from the configured push destinations and its independent readback required authentication.
+Checkpoints `7df84c357`, `a8a28656c` and `bc1c5d9bc` remain local. For each checkpoint, the GitLab HTTPS push and readback required credentials. GitLab SSH readback still showed the handoff SHA. GitHub is absent from the configured push destinations and its independent readback required authentication.
 
 The image-width checkpoint restored Width and Reset Jump targets, repaired the guarded Reset action, and verified native Reset, one Undo and Dock on MUX. Quick Notes GPUI keyboard dismissal and focus through Pop Out and Dock also passed. [Image and Quick Notes replay](VALIDATION_LOG.md#mux-g12-image-menu-and-quick-notes-baseline)
 
 The compact native Note-parent link forms and Quick Notes draft menu dismissal now have paired Windows evidence. GPUI dirty close uses the stock centered prompt, and native Keep Editing, Escape, title Close and keyboard Save passed. [Compact native and attached replay](VALIDATION_LOG.md#mux-g12-compact-note-child-and-dismissal-baseline)
 
-Continue G12/P0.09 with **dirty-close Jump Mode**, then the remaining Notes Details, Links, Aliases and Backlinks reconciliation. Stock registers Save Changes, Discard Changes and Keep Editing in that order with focus-only hints. Reuse the image-menu `ScopedJump` routing through the exact Note, host, mount and decision epoch, and preserve the existing explicitly activated save/discard pathways. Active Jump Escape clears hints before ordinary Escape returns to the draft. Compare stock in the attached and compact native Note and verify that a stale decision or inactive Note receives no action. Keep the remaining checked recovery and native cancellation criteria open until the consolidated Notes family replay. [Dirty close criteria](gui/note-close-decision.md)
+Dirty-close Jump now matches the stock A/B/C focus-only order and two-stage Escape. The attached prompt centers in the launcher and the native prompt centers in its Note. [Paired Jump replay](VALIDATION_LOG.md#mux-g12-dirty-close-jump-reference)
+
+Continue G12/P0.09 with **Details, Links, Aliases and Backlinks**. Compare live Show/Hide Details sizing on an already-open two-alias Note. Check compact alias field usability, checked alias edits and cold readback, exact valid and missing link behavior, and Backlinks tab/scroll retention across Dock. Use two synthetic Notes with reciprocal links, a mention and a linked Todo. Consolidate the family evidence and carry forward unverified recovery, paired native Discard and fine visual criteria. [Note Editor criteria](gui/note-editor.md)
 
 ## Local setup on MUX
 

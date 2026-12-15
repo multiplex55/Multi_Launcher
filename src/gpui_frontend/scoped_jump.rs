@@ -159,15 +159,16 @@ pub(super) fn dispatch(
     let dialog = context_stack_has_primary(contexts, "Dialog")
         || context_stack_has_primary(contexts, "AlertDialog");
     let popup = context_stack_has_primary(contexts, "PopupMenu");
+    let note_close = context_stack_has_primary(contexts, "NoteCloseDecision");
     let json = context_stack_has_primary(contexts, "JsonUtilityWindow");
     let xml = context_stack_has_primary(contexts, "XmlUtilityWindow");
     let regex = context_stack_has_primary(contexts, "RegexUtilityWindow");
     let image = context_stack_has_primary(contexts, "NoteImageViewer");
-    if !dialog && !popup && !json && !xml && !regex && !image {
+    if !dialog && !popup && !note_close && !json && !xml && !regex && !image {
         return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
             .unwrap_or(false);
     }
-    let mut image_menu = None;
+    let mut note = None;
     let handled = root.update(app, |root, cx| {
         if root.root_window.is_some_and(|owner| owner.window_id() == window.window_handle().window_id())
             && root.retire_dashboard_pinned_jump()
@@ -188,7 +189,11 @@ pub(super) fn dispatch(
             return view.update(cx, |view, cx| view.handle_review_jump(receipt, window, cx));
         }
         if popup {
-            image_menu = root.note_editors.focused_image_menu(window, cx);
+            note = root.note_editors.focused_image_menu(window, cx);
+            return false;
+        }
+        if note_close {
+            note = root.note_editors.focused_editor(window, cx);
             return false;
         }
         if image {
@@ -240,8 +245,14 @@ pub(super) fn dispatch(
     })
     .unwrap_or(false);
     // NoteEditor::current revalidates the root owner outside its update.
-    handled || image_menu.is_some_and(|editor| {
-        editor.update(app, |view, cx| view.handle_image_menu_jump(receipt, window, cx))
+    handled || note.is_some_and(|editor| {
+        editor.update(app, |view, cx| {
+            if popup {
+                view.handle_image_menu_jump(receipt, window, cx)
+            } else {
+                view.handle_close_decision_jump(receipt, window, cx)
+            }
+        })
     })
 }
 pub(super) fn consume_owned_held(
