@@ -457,19 +457,19 @@ fn notes_provider_row_is_current(
     enabled: Option<&HashSet<String>>,
     capabilities: Option<&HashMap<String, Vec<String>>>,
 ) -> bool {
+    if !enabled.is_none_or(|set| set.contains("notes"))
+        || !multi_launcher::settings::provider_search_capability_enabled(capabilities, "notes")
+    {
+        return false;
+    }
+    let effective = multi_launcher::common::query::split_action_filters(query).0;
     quick_notes::current_provider(query, action, enabled, capabilities)
         || unused_note_assets::current_provider(query, action, enabled, capabilities)
-        || (enabled.is_none_or(|set| set.contains("notes"))
-            && multi_launcher::settings::provider_search_capability_enabled(capabilities, "notes")
-            && providers.note_query_row(&multi_launcher::common::query::split_action_filters(query).0, action, true))
+        || providers.note_query_row(&effective, action, true)
+        || providers.note_source(&effective, action).is_some()
+        || providers.note_new_source(&effective, action).is_some()
         || providers
-            .note_source(&multi_launcher::common::query::split_action_filters(query).0, action)
-            .is_some()
-        || providers
-            .note_new_source(&multi_launcher::common::query::split_action_filters(query).0, action)
-            .is_some()
-        || providers
-            .note_remove_source(&multi_launcher::common::query::split_action_filters(query).0, action)
+            .note_remove_source(&effective, action)
             .is_some_and(|(version, note)| {
                 note_remove::current_provider(query, action, version, &note, enabled, capabilities)
             })
@@ -490,10 +490,16 @@ fn cached_unused_note_assets_current(
 fn note_owner_settings(
     provider_settings: Option<&serde_json::Value>,
     note_settings: &multi_launcher::settings::NoteSettings,
-) -> serde_json::Value {
-    multi_launcher::plugins::note::note_plugin_settings_with_backlinks(
-        provider_settings, note_settings.backlinks_enabled, note_settings.aliases_enabled, note_settings.templates_enabled,
-    )
+) -> multi_launcher::plugins::note::NotePluginSettings {
+    // The registered "notes" provider also persists independent feature toggles.
+    // Either opt-out must apply to both command discovery and the worker.
+    let mut settings = provider_settings.cloned()
+        .and_then(|value| serde_json::from_value::<multi_launcher::plugins::note::NotePluginSettings>(value).ok())
+        .unwrap_or_default();
+    settings.backlinks_enabled &= note_settings.backlinks_enabled;
+    settings.aliases_enabled &= note_settings.aliases_enabled;
+    settings.templates_enabled &= note_settings.templates_enabled;
+    settings
 }
 
 impl LauncherSearchCatalog {
@@ -524,7 +530,9 @@ impl LauncherSearchCatalog {
         if let Some(settings) = startup.color_picker_settings.as_ref() {
             multi_launcher::plugin::Plugin::apply_settings(&mut providers.color_picker, settings);
         }
-        providers.configure_note_features(&startup.note_settings);
+        let note_features = note_owner_settings(startup.note_provider_settings.as_ref(), &startup.note_settings);
+        let note_provider_settings = serde_json::to_value(&note_features).ok();
+        providers.configure_note_features(note_features);
         providers.omni.configure(startup.omni_settings.as_ref());
         // Installed command labels and completion fallbacks follow plugin
         // enablement. Search capability gates provider rows at query time.
@@ -548,7 +556,6 @@ impl LauncherSearchCatalog {
             .map(CachedSearchEntry::from_action)
             .collect();
         let completion_index = multi_launcher::completion::build_index(&commands, &actions);
-        let note_provider_settings = Some(note_owner_settings(startup.note_provider_settings.as_ref(), &startup.note_settings));
         Self {
             providers,
             branding: startup.branding,
@@ -3015,6 +3022,7 @@ struct RootWindow {
     tempfile_view: Option<Entity<tempfile_view::TempfileView>>,
     tempfile_alias: Option<Entity<tempfile_alias::AliasView>>,
     tempfile_search: tempfile_search::Owner,
+    note_backlinks_search: search_providers::BacklinksFlight,
     tempfile_clear: tempfile_clear::Owner,
     missing_search: missing_search::Owner,
     snippet_fill: Option<Entity<snippet_fill::SnippetFill>>,
@@ -12073,6 +12081,59 @@ impl RootWindow {
         self.refresh_launcher_results_inner(query, false, true, cx);
     }
 
+    fn start_note_backlinks_search(
+        &mut self,
+        request: search_providers::BacklinksRequest,
+        query: String,
+        scroll_to_search: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let layout = self.search_catalog.resolve_result_layout(&query, self.enabled_plugins.as_ref());
+        self.launcher_results.replace(query.clone(), Vec::new(), layout, self.search_catalog.page_jump);
+        self.reconcile_note_remove_results(&query);
+        self.fresh_search_enter = None;
+        self.launcher_results_scroll = ScrollHandle::new();
+        if scroll_to_search { self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM); }
+        let generation = self.launcher_results.generation;
+        let signal = self.launcher_results.generation_signal.clone();
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if !self.note_backlinks_search.begin(generation, scroll_to_search) { return; }
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            if signal.load(Ordering::Acquire) != generation { return None; }
+            request.project()
+        });
+        cx.spawn(async move |weak, cx| {
+            let projection = task.await;
+            let _ = weak.update(cx, |root, cx| {
+                let next = root.note_backlinks_search.settle(root.launcher_results.generation);
+                if root.restart_admission.is_fenced() { return; }
+                if let Some(scroll) = next {
+                    // Re-evaluate membership and snapshot ownership for the latest
+                    // query only. Intermediate requests never queue a graph build.
+                    let latest = root.launcher_results.query.clone();
+                    if root.query.read(cx).value().as_str() == latest {
+                        root.refresh_launcher_results_with_viewport(latest, scroll, cx);
+                        cx.notify();
+                    }
+                    return;
+                }
+                let Some(projection) = projection else { return; };
+                if root.launcher_results.generation != generation
+                    || root.launcher_results.query != query
+                    || root.query.read(cx).value().as_str() != query
+                    || !root.search_catalog.providers.install_backlinks(projection)
+                {
+                    return;
+                }
+                // Route the completed projection through the usual membership,
+                // action-filter, scoring and generation checks.
+                root.refresh_launcher_results_with_viewport(query, scroll_to_search, cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn refresh_launcher_results_inner(&mut self, query: String, scroll_to_search: bool, preserve_entered_omni: bool, cx: &mut Context<Self>) -> bool {
         self.project_network(&query, cx);
         self.project_layout_preview(&query, cx);
@@ -12131,6 +12192,15 @@ impl RootWindow {
             self.ensure_notes_owner(cx);
         }
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        if effective.as_deref().is_none_or(|enabled| enabled.contains("notes"))
+            && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notes")
+            && let Some(request) = self.search_catalog.providers.backlinks_request(
+                &multi_launcher::common::query::split_action_filters(&query).0,
+            )
+        {
+            self.start_note_backlinks_search(request, query, scroll_to_search, cx);
+            return false;
+        }
         self.search_catalog.providers.prepare_legacy_macro_projection(&query);
         let mut raw_provider_actions = search_providers::search_routed_excluding(
             self.search_catalog.providers.plugins()
@@ -14060,6 +14130,15 @@ impl RootWindow {
             return;
         }
         if let LauncherResultOrigin::Note { version, note } = &result.origin {
+            let effective = multi_launcher::common::query::split_action_filters(&query).0;
+            if search_providers::note_backlinks_query(&effective)
+                && (!self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("notes"))
+                    || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notes")
+                    || !self.search_catalog.providers.note_source(&effective, &result.action)
+                        .is_some_and(|(current, source)| current == *version && Arc::ptr_eq(&source, note)))
+            {
+                return;
+            }
             self.open_checked_note(note.as_ref().clone(), *version, note_editor::OpenOrigin::Search {
                 generation, index, query, action: result.action.clone(),
             }, window, cx);
@@ -22380,6 +22459,7 @@ pub(crate) fn run_foundation_window(
                 tempfile_view: None,
                 tempfile_alias: None,
                 tempfile_search: tempfile_search::Owner::default(),
+                note_backlinks_search: search_providers::BacklinksFlight::default(),
                 tempfile_clear: tempfile_clear::Owner::default(),
                 missing_search: missing_search::Owner::default(),
                 snippet_fill: None,

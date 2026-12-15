@@ -3468,6 +3468,24 @@ fn relationship_entity_action(
     action
 }
 
+/// Project the stock Backlinks command on an owned Note revision. Only the
+/// versioned copy holds the shared cache lock, never index construction or Todo
+/// initialization. Return the exact Notes used to resolve the resulting rows.
+pub fn note_backlinks_search_snapshot(
+    args: &str,
+    backlinks_enabled: bool,
+) -> anyhow::Result<(u64, Vec<Note>, Vec<Action>)> {
+    let (version, notes) = note_cache_snapshot_with_version()?;
+    let resolver = NoteCache::resolution_cache(notes);
+    let rows = relationship_actions(
+        NoteRelationshipCommand::Backlinks,
+        &resolver,
+        args,
+        backlinks_enabled,
+    );
+    Ok((version, resolver.notes, rows))
+}
+
 fn relationship_actions(
     command: NoteRelationshipCommand,
     guard: &NoteCache,
@@ -3767,20 +3785,29 @@ pub fn quick_notes_command() -> Action {
     note_command_action("note", "query:note")
 }
 
+fn note_search_parts(query: &str) -> Option<(&str, &str, &str)> {
+    let trimmed = query.trim();
+    let rest = crate::common::strip_prefix_ci(trimmed, "notes")
+        .or_else(|| crate::common::strip_prefix_ci(trimmed, "note"))?
+        .trim();
+    let (command, args) = rest.split_once(' ').unwrap_or((rest, ""));
+    Some((rest, command, args.trim()))
+}
+
+/// Match the stock command boundary, including its literal space after the verb.
+pub fn note_backlinks_args(query: &str) -> Option<&str> {
+    let (_, command, args) = note_search_parts(query)?;
+    command.eq_ignore_ascii_case("backlinks").then_some(args)
+}
+
 impl Plugin for NotePlugin {
     fn search(&self, query: &str) -> Vec<Action> {
-        let trimmed = query.trim();
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, "notes")
-            .or_else(|| crate::common::strip_prefix_ci(trimmed, "note"))
-        {
-            let rest = rest.trim();
+        if let Some((rest, command, args)) = note_search_parts(query) {
             if rest.is_empty() {
                 return note_root_actions(self.backlinks_enabled, self.templates_enabled);
             }
 
-            let mut parts = rest.splitn(2, ' ');
-            let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
-            let args = parts.next().unwrap_or("").trim();
+            let cmd = command.to_ascii_lowercase();
 
             let guard = match self.data.lock() {
                 Ok(g) => g,

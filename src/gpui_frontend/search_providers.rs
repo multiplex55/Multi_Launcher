@@ -278,6 +278,11 @@ pub(super) struct NoteSnapshot {
     pub version: u64,
     pub by_slug: std::collections::HashMap<String, Arc<multi_launcher::plugins::note::Note>>,
 }
+impl NoteSnapshot {
+    fn new(version: u64, notes: Vec<multi_launcher::plugins::note::Note>) -> Self {
+        Self { version, by_slug: notes.into_iter().map(|note| (note.slug.clone(), Arc::new(note))).collect() }
+    }
+}
 #[derive(Default)]
 pub(super) struct NoteSnapshots(std::sync::Mutex<Option<Arc<NoteSnapshot>>>);
 impl NoteSnapshots {
@@ -287,7 +292,7 @@ impl NoteSnapshots {
         if let Some(snapshot) = slot.as_ref().filter(|snapshot| snapshot.version == version) { return Some(snapshot.clone()); }
         let (version, notes) = multi_launcher::plugins::note::note_cache_snapshot_with_version().ok()?;
         if multi_launcher::plugins::note::note_version() != version { return None; }
-        let snapshot = Arc::new(NoteSnapshot { version, by_slug: notes.into_iter().map(|note| (note.slug.clone(), Arc::new(note))).collect() });
+        let snapshot = Arc::new(NoteSnapshot::new(version, notes));
         *slot = Some(snapshot.clone()); Some(snapshot)
     }
 }
@@ -298,15 +303,96 @@ pub(super) fn bare_notes_query(query: &str) -> bool {
 
 fn installed_note_root_query(row: &Action) -> bool {
     row.args.is_none() && matches!(row.action.as_str(),
-        "query:note search " | "query:note list" | "query:note templates" |
+        "query:note search " | "query:note list" | "query:note backlinks " | "query:note templates" |
         "query:note template list" | "query:note new " | "query:note add " |
         "query:note create " | "query:note alias " | "query:note aliases" |
         "query:note open " | "query:note today" | "query:note rm ")
 }
 
+pub(super) fn note_backlinks_query(effective: &str) -> bool {
+    effective.split_whitespace().next().is_some_and(bare_notes_query)
+        && multi_launcher::plugins::note::note_backlinks_args(effective).is_some()
+}
+
+// The stock resolver builds a relationship index and may initialize Todo data.
+// Only project it on the worker. Publication and activation use the same snapshot.
+#[derive(Default)]
+pub(super) enum BacklinksFlight {
+    #[default]
+    Idle,
+    Running,
+    Queued { generation: u64, scroll: bool },
+}
+
+impl BacklinksFlight {
+    pub(super) fn begin(&mut self, generation: u64, scroll: bool) -> bool {
+        if matches!(self, Self::Idle) {
+            *self = Self::Running;
+            true
+        } else {
+            *self = Self::Queued { generation, scroll };
+            false
+        }
+    }
+
+    pub(super) fn settle(&mut self, current: u64) -> Option<bool> {
+        match std::mem::take(self) {
+            Self::Queued { generation, scroll } if generation == current => Some(scroll),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct BacklinksRequest {
+    query: String,
+    enabled: bool,
+}
+
+pub(super) struct BacklinksProjection {
+    query: String,
+    enabled: bool,
+    snapshot: Arc<NoteSnapshot>,
+    rows: Vec<Action>,
+    // The single guidance row has no args. Each selector has its own slug payload.
+    query_rows: HashMap<Option<String>, usize>,
+}
+
+impl BacklinksRequest {
+    pub(super) fn project(self) -> Option<BacklinksProjection> {
+        let args = multi_launcher::plugins::note::note_backlinks_args(&self.query)?;
+        let (version, notes, mut rows) =
+            multi_launcher::plugins::note::note_backlinks_search_snapshot(args, self.enabled).ok()?;
+        if version != multi_launcher::plugins::note::note_version() { return None; }
+        let snapshot = Arc::new(NoteSnapshot::new(version, notes));
+        rows.retain(|row| {
+            if !self.enabled {
+                return row.action == "query:note" && row.args.is_none();
+            }
+            match row.action.as_str() {
+                "query:note backlinks " => row.args.is_none(),
+                "query:note backlinks" => {
+                    let Some(args) = row.args.as_deref() else { return false; };
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(args) else { return false; };
+                    value.as_object().is_some_and(|object| object.len() == 1)
+                        && value.get("query").and_then(|item| item.as_str())
+                            .and_then(|target| target.strip_prefix("slug:"))
+                            .is_some_and(|slug| !slug.is_empty() && snapshot.by_slug.contains_key(slug))
+                }
+                _ => row.args.is_none() && row.action.strip_prefix("note:open:")
+                    .is_some_and(|slug| snapshot.by_slug.contains_key(slug)),
+            }
+        });
+        let query_rows = rows.iter().enumerate()
+            .filter(|(_, row)| row.action.starts_with("query:"))
+            .map(|(index, row)| (row.args.clone(), index)).collect();
+        Some(BacklinksProjection { query: self.query, enabled: self.enabled, snapshot, rows, query_rows })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct QuickNotesBare {
     features: multi_launcher::plugins::note::NotePluginSettings,
+    backlinks: Option<BacklinksProjection>,
     owner: Arc<std::sync::Mutex<Option<Arc<multi_launcher::plugins::note::NotePlugin>>>>,
     snapshots: Arc<NoteSnapshots>,
     projected: std::sync::Mutex<Option<(String, u64, std::collections::HashMap<String, Vec<(Action, Arc<multi_launcher::plugins::note::Note>)>>)>>,
@@ -321,6 +407,7 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
     fn query_prefixes(&self) -> &[&str] { &["note", "notes"] }
     fn search(&self, query: &str) -> Vec<Action> {
         if let Ok(mut slot) = self.remove_projected.lock() { *slot = None; }
+        if let Ok(mut slot) = self.projected.lock() { *slot = None; }
         if let Ok(mut slot) = self.note_queries_projected.lock() { *slot = None; }
         if let Some(action) = super::unused_note_assets::action(query) {
             return vec![action];
@@ -340,6 +427,21 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
             rows
         } else {
             let command = query.trim().split_whitespace().nth(1).unwrap_or("").to_ascii_lowercase();
+            if note_backlinks_query(query) {
+                let Some(projection) = self.current_backlinks(query) else { return Vec::new(); };
+                let mut projected: HashMap<String, Vec<_>> = HashMap::new();
+                for action in &projection.rows {
+                    if let Some(note) = action.action.strip_prefix("note:open:")
+                        .and_then(|slug| projection.snapshot.by_slug.get(slug))
+                    {
+                        projected.entry(action.action.clone()).or_default().push((action.clone(), note.clone()));
+                    }
+                }
+                if let Ok(mut slot) = self.projected.lock() {
+                    *slot = Some((query.to_owned(), projection.snapshot.version, projected));
+                }
+                return projection.rows.clone();
+            }
             // Stock treats an unfinished command as guidance. Bind the exact
             // canonical rows to this raw query before allowing Query Set.
             if query.split_whitespace().count() == 2 && !matches!(command.as_str(),
@@ -450,6 +552,12 @@ fn template_list_name(action: &Action) -> Option<String> {
 }
 
 impl QuickNotesBare {
+    fn current_backlinks(&self, effective: &str) -> Option<&BacklinksProjection> {
+        self.backlinks.as_ref().filter(|projection| projection.query == effective
+            && projection.enabled == self.features.backlinks_enabled
+            && projection.snapshot.version == multi_launcher::plugins::note::note_version())
+    }
+
     fn note_remove_source(&self, effective: &str, action: &Action) -> Option<(u64, Arc<multi_launcher::plugins::note::Note>)> {
         let projection = self.remove_projected.lock().ok()?;
         let (query, version, rows) = projection.as_ref()?;
@@ -836,10 +944,26 @@ impl Drop for InstalledLauncherProviders {
 }
 
 impl InstalledLauncherProviders {
-    pub(super) fn configure_note_features(&mut self, settings: &multi_launcher::settings::NoteSettings) {
-        self.quick_notes.features.backlinks_enabled = settings.backlinks_enabled;
-        self.quick_notes.features.aliases_enabled = settings.aliases_enabled;
-        self.quick_notes.features.templates_enabled = settings.templates_enabled;
+    pub(super) fn backlinks_request(&self, effective: &str) -> Option<BacklinksRequest> {
+        if !note_backlinks_query(effective) || self.quick_notes.current_backlinks(effective).is_some()
+            || self.quick_notes.owner.lock().ok()?.is_none() {
+            return None;
+        }
+        Some(BacklinksRequest {
+            query: effective.to_owned(),
+            enabled: self.quick_notes.features.backlinks_enabled,
+        })
+    }
+
+    pub(super) fn install_backlinks(&mut self, projection: BacklinksProjection) -> bool {
+        if projection.snapshot.version != multi_launcher::plugins::note::note_version()
+            || projection.enabled != self.quick_notes.features.backlinks_enabled { return false; }
+        self.quick_notes.backlinks = Some(projection);
+        true
+    }
+
+    pub(super) fn configure_note_features(&mut self, settings: multi_launcher::plugins::note::NotePluginSettings) {
+        self.quick_notes.features = settings;
     }
     pub(super) fn apply_calculator_save_on_enter(&mut self, enabled: bool) {
         self.calculator.apply_save_on_enter(enabled);
@@ -915,6 +1039,7 @@ impl InstalledLauncherProviders {
     }
 
     pub(super) fn note_source(&self, effective: &str, action: &Action) -> Option<(u64, Arc<multi_launcher::plugins::note::Note>)> {
+        if note_backlinks_query(effective) { self.quick_notes.current_backlinks(effective)?; }
         let projection = self.quick_notes.projected.lock().ok()?;
         let (query, version, rows) = projection.as_ref()?;
         if query != effective || *version != multi_launcher::plugins::note::note_version() { return None; }
@@ -925,8 +1050,14 @@ impl InstalledLauncherProviders {
         self.quick_notes.note_remove_source(effective, action)
     }
     pub(super) fn note_query_row(&self, effective: &str, action: &Action, templates_enabled: bool) -> bool {
-        if installed_note_root_query(action) {
+        if note_backlinks_query(effective) {
+            let Some(projection) = self.quick_notes.current_backlinks(effective) else { return false; };
+            return projection.query_rows.get(&action.args).is_some_and(|&index| projection.rows[index] == *action)
+                && self.quick_notes.projected.lock().ok().is_some_and(|slot| slot.as_ref()
+                    .is_some_and(|(query, version, _)| query == effective && *version == projection.snapshot.version));
+        } else if installed_note_root_query(action) {
             if ((action.action == "query:note templates" || action.action == "query:note template list") && !templates_enabled)
+                || (action.action == "query:note backlinks " && !self.quick_notes.features.backlinks_enabled)
                 || (matches!(action.action.as_str(), "query:note alias " | "query:note aliases") && !self.quick_notes.features.aliases_enabled) {
                 return false;
             }
@@ -1398,7 +1529,7 @@ mod tests {
         let notes = &providers.quick_notes as &dyn Plugin;
         let mut results = LauncherSearchResults::default();
         let expected = [
-            "note:dialog", "query:note search ", "query:note list", "query:note templates", "query:note new ",
+            "note:dialog", "query:note search ", "query:note list", "query:note backlinks ", "query:note templates", "query:note new ",
             "query:note add ", "query:note open ", "query:note today", "query:note rm ",
             "note:unused_assets",
         ];
@@ -1449,10 +1580,10 @@ mod tests {
         assert!(commands.iter().all(|row| canonical.contains(row)));
         for label in ["note", "note add", "note alias", "note aliases", "note create", "note new",
             "note list", "note open", "note search", "note today", "note rm", "note templates",
-            "note template list", "notes unused"] {
+            "note template list", "note backlinks", "notes unused"] {
             assert!(commands.iter().any(|row| row.label == label), "{label}");
         }
-        assert!(!commands.iter().any(|row| matches!(row.label.as_str(), "note backlinks" | "note link" | "note graph")));
+        assert!(!commands.iter().any(|row| matches!(row.label.as_str(), "note mentions" | "note links" | "note link" | "note graph")));
         assert!(providers.cached_commands(Some(&HashSet::new())).is_empty());
         let denied = HashMap::from([("notes".to_owned(), Vec::new())]);
         assert!(providers.cached_commands_for_search(Some(&enabled), Some(&denied)).is_empty());
@@ -1461,7 +1592,7 @@ mod tests {
         assert_eq!(multi_launcher::completion::suggestions(&index, "note a", 5),
             ["note add", "note alias", "note aliases"]);
         assert_eq!(multi_launcher::completion::suggestions(&index, "notes", 5), ["notes unused"]);
-        for query in ["note add", "notes create", "note alias", "note aliases", "note a"] {
+        for query in ["note add", "notes create", "note alias", "note aliases", "note a", "notes back"] {
             let rows = providers.quick_notes.search(query);
             assert!(!rows.is_empty(), "{query}");
             for row in &rows {
@@ -1486,9 +1617,12 @@ mod tests {
         let owner_settings = super::super::note_owner_settings(Some(&serde_json::json!({
             "external_open": "Notepad", "backlinks_enabled": true, "aliases_enabled": true, "templates_enabled": true
         })), &settings);
-        let owner_settings: multi_launcher::plugins::note::NotePluginSettings = serde_json::from_value(owner_settings).unwrap();
         assert_eq!(owner_settings.external_open, multi_launcher::plugins::note::NoteExternalOpen::Notepad);
         assert!(!owner_settings.backlinks_enabled && !owner_settings.aliases_enabled && !owner_settings.templates_enabled);
+        let opted_out = super::super::note_owner_settings(Some(&serde_json::json!({
+            "external_open": "Wezterm", "backlinks_enabled": false, "aliases_enabled": false, "templates_enabled": false
+        })), &Default::default());
+        assert!(!opted_out.backlinks_enabled && !opted_out.aliases_enabled && !opted_out.templates_enabled);
         let unused = commands.iter().find(|row| row.label == "notes unused").unwrap();
         assert!(super::super::cached_unused_note_assets_current(&commands, unused, Some(&enabled), None));
         assert!(!super::super::cached_unused_note_assets_current(&commands, unused, Some(&HashSet::new()), None));
@@ -1497,14 +1631,145 @@ mod tests {
         let mut forged = unused.clone();
         forged.args = Some("forged".into());
         assert!(!super::super::cached_unused_note_assets_current(&commands, &forged, Some(&enabled), None));
-        providers.configure_note_features(&settings);
+        providers.configure_note_features(opted_out);
         let commands = providers.cached_commands(Some(&enabled));
-        assert!(!commands.iter().any(|row| matches!(row.label.as_str(), "note alias" | "note aliases" | "note templates" | "note template list")));
+        assert!(!commands.iter().any(|row| matches!(row.label.as_str(), "note alias" | "note aliases" | "note templates" | "note template list" | "note backlinks")));
+        assert!(providers.quick_notes.search("note back").is_empty());
         assert!(!providers.quick_notes.search("note").iter().any(|row| row.action == "query:note templates"));
         assert!(providers.quick_notes.search("note alias").is_empty());
         assert!(providers.quick_notes.search("note aliases").is_empty());
         assert!(super::super::unused_note_assets::current_provider("notes unused",
             &providers.quick_notes.search("notes unused")[0], Some(&enabled), None));
+    }
+
+    #[test]
+    fn note_backlinks_single_flight_replays_only_the_latest_live_generation() {
+        let mut flight = super::BacklinksFlight::default();
+        assert!(flight.begin(1, true));
+        assert!(!flight.begin(2, true));
+        assert!(!flight.begin(3, false));
+        assert_eq!(flight.settle(3), Some(false));
+        assert!(flight.begin(4, false));
+        assert!(!flight.begin(5, true));
+        assert_eq!(flight.settle(6), None);
+        assert!(flight.begin(7, true));
+        assert_eq!(flight.settle(7), None);
+    }
+
+    #[test]
+    fn note_backlinks_search_binds_stock_selectors_and_exact_open_receipts() {
+        use super::super::{LauncherResultOrigin, notes_provider_row_is_current};
+        use multi_launcher::commands::{ActivationSource, Command, QueryPolicy, parse_action};
+        use multi_launcher::plugins::note::{self, NotePlugin, NotePluginSettings};
+
+        fn project(providers: &mut super::InstalledLauncherProviders, query: &str) -> Vec<Action> {
+            let effective = multi_launcher::common::query::split_action_filters(query).0;
+            if let Some(request) = providers.backlinks_request(&effective) {
+                assert!(providers.install_backlinks(request.project().unwrap()));
+            }
+            let rows = super::search_routed([&providers.quick_notes as &dyn Plugin], query, None, None);
+            let stock = providers.notes_owner().lock().unwrap().clone().unwrap();
+            assert_eq!(rows, super::search_routed([stock.as_ref() as &dyn Plugin], query, None, None));
+            rows.into_iter().map(|(_, row)| row).collect()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::env::var_os("ML_NOTES_DIR");
+        let old_templates = std::env::var_os("ML_NOTE_TEMPLATES_DIR");
+        unsafe {
+            std::env::set_var("ML_NOTES_DIR", dir.path());
+            std::env::set_var("ML_NOTE_TEMPLATES_DIR", dir.path().join("templates"));
+        }
+        for (name, body) in [
+            ("anchor", "# Anchor"),
+            ("peer", "# Peer\nAliases: Peer Alias, Shared\n\nSee [[Anchor]]."),
+            ("mention", "# Mention\n\nSee [[Anchor]]."),
+            ("parity-decoy", "# Decoy\nAlias: Shared"),
+        ] {
+            std::fs::write(dir.path().join(format!("{name}.md")), body).unwrap();
+        }
+        let mut catalog = super::super::tests::completion_catalog(Vec::new(), true, None);
+        let providers = &mut catalog.providers;
+        *providers.notes_owner().lock().unwrap() = Some(std::sync::Arc::new(NotePlugin::new()));
+        let padded = "  notes   backlinks   slug:parity-decoy";
+        let stock = providers.notes_owner().lock().unwrap().clone().unwrap();
+        let projection = providers.backlinks_request(padded).unwrap().project().unwrap();
+        assert_eq!(projection.rows, stock.search(padded));
+        drop(stock);
+        assert_eq!(projection.rows[0].action, "note:open:parity-decoy");
+        assert!(super::note_backlinks_query("notes\tbacklinks slug:parity-decoy"));
+        assert!(!super::note_backlinks_query("notes backlinks\tslug:parity-decoy"));
+        let routed = project(providers, "notes backlinks\tslug:parity-decoy");
+        assert_eq!(routed, projection.rows);
+        let usage = project(providers, "note backlinks");
+        assert_eq!(usage.len(), 5);
+        assert_eq!(usage[0].label, "Usage: note backlinks <query>");
+        assert!(usage.iter().all(|row| providers.note_query_row("note backlinks", row, true)));
+        let ambiguous = "notes backlinks shared";
+        let choices = project(providers, ambiguous);
+        assert_eq!(choices.len(), 3);
+        assert!(choices[0].label.contains("2 matches"));
+        let decoy = choices.iter().find(|row| row.label == "backlinks for slug:parity-decoy").unwrap();
+        assert!(providers.note_query_row(ambiguous, decoy, true));
+        assert!(!providers.note_query_row("note backlinks shared", decoy, true));
+        let mut forged = decoy.clone();
+        forged.args = Some(r#"{"query":"slug:peer"}"#.into());
+        assert!(!providers.note_query_row(ambiguous, &forged, true));
+        let Ok(Command::Query(command)) = parse_action(decoy) else { panic!("expected selector"); };
+        let outcome = multi_launcher::commands::handlers::handle_query(&command, ActivationSource::Enter);
+        assert!(matches!(outcome.query, QueryPolicy::Set(ref query) if query == "note backlinks slug:parity-decoy"));
+        let empty = project(providers, "note backlinks slug:parity-decoy");
+        assert_eq!(empty[0].label, "No backlinks for Decoy");
+        assert_eq!(providers.note_source("note backlinks slug:parity-decoy", &empty[0]).unwrap().1.slug, "parity-decoy");
+        let missing = project(providers, "note backlinks missing");
+        assert!(missing[0].label.starts_with("No note found"));
+        assert!(providers.note_query_row("note backlinks missing", &missing[0], true));
+        let base = "note backlinks anchor";
+        let related = project(providers, base);
+        assert_eq!(related.len(), 2);
+        assert!(related.iter().all(|row| row.label.starts_with("[backlink]")));
+        let filtered = "id:note:open:peer note backlinks anchor";
+        let rows = project(providers, filtered);
+        assert_eq!(rows.len(), 1);
+        let peer = &rows[0];
+        assert!(peer.label.contains("Peer Alias"));
+        let (version, note) = providers.note_source(base, peer).unwrap();
+        assert_eq!(note.slug, "peer");
+        assert!(notes_provider_row_is_current(providers, filtered, peer, None, None));
+        assert!(!notes_provider_row_is_current(providers, filtered, peer, Some(&HashSet::new()), None));
+        assert!(!notes_provider_row_is_current(providers, filtered, peer, None,
+            Some(&HashMap::from([("notes".into(), Vec::new())]))));
+        let mut forged = peer.clone();
+        forged.label.push('!');
+        assert!(providers.note_source(base, &forged).is_none());
+        let composed = catalog.compose(filtered, vec![("notes".into(), peer.clone())], false);
+        assert!(matches!(&composed[0].origin, LauncherResultOrigin::Note { version: actual, note: source }
+            if *actual == version && std::sync::Arc::ptr_eq(source, &note)));
+        let providers = &mut catalog.providers;
+        let stale = providers.backlinks_request("note backlinks peer").unwrap().project().unwrap();
+        std::fs::write(dir.path().join("peer.md"), "# Peer changed").unwrap();
+        note::refresh_cache().unwrap();
+        assert!(providers.note_source(base, peer).is_none());
+        assert!(!providers.install_backlinks(stale));
+        providers.configure_note_features(NotePluginSettings {
+            backlinks_enabled: false, ..Default::default()
+        });
+        let mut disabled = NotePlugin::new();
+        disabled.apply_settings(&serde_json::to_value(NotePluginSettings {
+            backlinks_enabled: false, ..Default::default()
+        }).unwrap());
+        *providers.notes_owner().lock().unwrap() = Some(std::sync::Arc::new(disabled));
+        let disabled = project(providers, base);
+        assert_eq!(disabled.len(), 1);
+        assert_eq!(disabled[0].action, "query:note");
+        assert!(providers.note_query_row(base, &disabled[0], true));
+        drop(catalog);
+        unsafe {
+            if let Some(old) = old { std::env::set_var("ML_NOTES_DIR", old); }
+            else { std::env::remove_var("ML_NOTES_DIR"); }
+            if let Some(old) = old_templates { std::env::set_var("ML_NOTE_TEMPLATES_DIR", old); }
+            else { std::env::remove_var("ML_NOTE_TEMPLATES_DIR"); }
+        }
     }
 
     #[test]
@@ -1521,8 +1786,9 @@ mod tests {
         let provider = super::QuickNotesBare::default();
         *provider.owner.lock().unwrap() = Some(std::sync::Arc::new(multi_launcher::plugins::note::NotePlugin::new()));
         let root = provider.search("notes");
-        assert_eq!(root[3].action, "query:note templates");
-        assert_eq!(root[4].action, "query:note new ");
+        assert_eq!(root[3].action, "query:note backlinks ");
+        assert_eq!(root[4].action, "query:note templates");
+        assert_eq!(root[5].action, "query:note new ");
         let rows = provider.search("note search needle");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action, "note:open:alpha");
