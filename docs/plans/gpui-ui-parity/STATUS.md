@@ -25,7 +25,7 @@ The Note checkpoint changes [stock save ownership](../../../src/gui/note_panel.r
 
 MUX resumed from GitLab SHA `47b94ab5d064744727787aa8765f07b74336a4f0` on the existing `feat/gpui-ui-parity-gitlab` checkout, which tracks `origin/feat/gpui-ui-parity`. The link-form checkpoint matched first-open attached placement and field dimensions, and corrected native GPUI Escape dismissal. Paired replay confirmed Unicode prefill, empty and synthetic URL insertion, and one Undo. Link New kept a byte-identical target after Undo in both frontends. [Paired evidence](evidence/visual/note-editor/README.md#mux-paired-attached-link-forms)
 
-GitLab accepted checkpoint `cb17ea256` and both HTTPS and SSH readback confirmed `cb17ea25622ded3b635e352a05e98e1ce67dde60` on `feat/gpui-ui-parity`. GitHub is absent from the configured push destinations and its independent readback still requires authentication.
+GitLab accepted checkpoint `c4b3c8c9e` and both HTTPS and SSH readback confirmed `c4b3c8c9e758c2e3c07fc2e5f29b67647bc91c05` on `feat/gpui-ui-parity`. GitHub is absent from the configured push destinations and its independent readback still requires authentication.
 
 The image-width checkpoint restored Width and Reset Jump targets, repaired the guarded Reset action, and verified native Reset, one Undo and Dock on MUX. Quick Notes GPUI keyboard dismissal and focus through Pop Out and Dock also passed. [Image and Quick Notes replay](VALIDATION_LOG.md#mux-g12-image-menu-and-quick-notes-baseline)
 
@@ -65,7 +65,9 @@ Paired Search List evidence now matches stock frame bounds and 32-pixel pitch, c
 
 The Search header now uses the stock placeholder, compact focus frame and weak completion labels. Compact Windows replay matched completion placement and the first two Tab values. At wide light size with launcher branding hidden, both modes retained the same first selected row. [Search header replay](VALIDATION_LOG.md#mux-g05-search-header-and-completion-strip)
 
-Continue G05/P0.01 and LAUNCH-03 with **bounded visible Search result rendering**. Reuse GPUI's variable-height list for List and grouped Grid rows. Verify rendered work scales with the viewport while preserving wrapped rows, exact offscreen reveal and activation, clipped Jump, absolute context-menu identity, and wheel handoff at the viewport edges. The earlier seven-row Grid replay covered navigation and geometry. Broader Note Links, fuzzy and JSON Todo Links, general watcher repaint, physical keypad and foreground acceptance remain open. [Launcher criteria](gui/launcher.md)
+G05/LAUNCH-03 now builds only the visible and nearby List or Grid rows. Paired compact runs verified clipped Jump and exact activation. GPUI also revealed a selected result at 160 pixels, executed exact row 240 after manual scrolling, and kept the checked context owner after it left the viewport. [Bounded result viewport replay](VALIDATION_LOG.md#mux-g05-bounded-search-result-viewport)
+
+Continue P0.02 with **Repair target from a saved App Search row**. Reuse the checked App Editor transaction, preserve the exact clicked or selected saved record, and compare repair, cancel, stale refusal and duplicate destinations with stock. Stock opens Repair Target directly and shows App Editor after Cancel. Remaining G05 command and provider coverage, physical keypad and foreground acceptance stay open. Broader Note Links, fuzzy and JSON Todo Links and general watcher repaint also need evidence. [Launcher criteria](gui/launcher.md)
 
 ## Local setup on MUX
 

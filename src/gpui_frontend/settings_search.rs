@@ -929,7 +929,7 @@ fn apply_root_acknowledgement(
                     &aliases,
                 );
                 root.launcher_results.layout = layout;
-                root.launcher_results_scroll = ScrollHandle::new();
+                root.launcher_results_scroll = Default::default();
             }
             if policy.page_jump {
                 root.launcher_results.page_jump = root.search_catalog.page_jump;

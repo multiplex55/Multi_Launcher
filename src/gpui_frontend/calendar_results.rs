@@ -408,7 +408,7 @@ impl RootWindow {
                     root.calendar_results.marker =
                         Some((next.clone(), root.launcher_results.generation));
                     root.fresh_search_enter = None;
-                    root.launcher_results_scroll = ScrollHandle::new();
+                    root.launcher_results_scroll = Default::default();
                     root.query_history.reset();
                     root.search_completion.clear_for_query_replacement();
                     root.query

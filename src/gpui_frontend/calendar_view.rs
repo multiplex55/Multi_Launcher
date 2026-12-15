@@ -1027,7 +1027,7 @@ impl RootWindow {
                             );
                             root.reconcile_note_remove_results(&query);
                             root.fresh_search_enter = None;
-                            root.launcher_results_scroll = ScrollHandle::new();
+                            root.launcher_results_scroll = Default::default();
                         }
                         let query = root.query.read(cx).value().to_string();
                         let relevant = omni_search::is_omni_query(&query)

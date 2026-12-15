@@ -172,6 +172,7 @@ mod hash_jump_select;
 mod launcher_controls;
 pub(crate) mod launcher_header;
 mod launcher_result;
+mod result_viewport;
 mod jump_mode;
 mod search_providers;
 mod sysinfo_search;
@@ -2866,7 +2867,7 @@ struct RootWindow {
     panel_stack: Vec<Panel>,
     hash_pin: hash_pin::HashPinState,
     structured_pins: structured_pin::StructuredPins,
-    launcher_results_scroll: ScrollHandle,
+    launcher_results_scroll: result_viewport::ResultViewport,
     query_history: QueryHistoryNavigator,
     fresh_search_enter: Option<FreshSearchEnter>,
     search_jump_mode: JumpModeController,
@@ -3505,6 +3506,21 @@ fn launcher_list_text_width(window: &Window, text: &str, font_size: f32) -> f32 
     window.text_system().shape_line(text.to_owned().into(), px(font_size), &[run], None).width.as_f32()
 }
 
+// Jump placement is measured from the target's outer bounds. A framed
+// control positions absolute children from inside its border, shifting the
+// badge outside those bounds. Keep the overlay in the measured coordinate
+// space and leave the original control responsible for focus and input.
+fn framed_search_jump_target(
+    id: impl Into<ElementId>,
+    control: impl IntoElement,
+    badge: Option<AnyElement>,
+    metadata: TargetMetadata,
+    draft: Rc<RefCell<JumpGeometryDraft>>,
+) -> AnyElement {
+    let target = div().id(id).relative().w_full().min_w(px(0.0)).child(control).children(badge);
+    JumpGeometryElement::new(target, metadata, draft).into_any_element()
+}
+
 fn render_launcher_result_cell(
     result: &LauncherSearchResult,
     display_label: &str,
@@ -3713,8 +3729,7 @@ fn render_launcher_result_cell(
                     .text_size(px(metrics.small_text_size))
                     .line_height(px(metrics.line_height))
             }))
-        })
-        .children(hint);
+        });
     let cell = if let Some(draft) = jump_geometry_draft {
         let metadata = TargetMetadata::new(
             target_id,
@@ -3722,7 +3737,14 @@ fn render_launcher_result_cell(
             TargetKind::Action,
             absolute_index.saturating_add(1) as u64,
         );
-        JumpGeometryElement::new(cell, metadata, draft).into_any_element()
+        if compact_list_row {
+            framed_search_jump_target(
+                format!("launcher-search-result-jump-{generation}-{absolute_index}"),
+                cell, hint, metadata, draft,
+            )
+        } else {
+            JumpGeometryElement::new(cell.children(hint), metadata, draft).into_any_element()
+        }
     } else {
         cell.into_any_element()
     };
@@ -12169,7 +12191,7 @@ impl RootWindow {
         self.launcher_results.replace(query.clone(), Vec::new(), layout, self.search_catalog.page_jump);
         self.reconcile_note_remove_results(&query);
         self.fresh_search_enter = None;
-        self.launcher_results_scroll = ScrollHandle::new();
+        self.launcher_results_scroll = Default::default();
         if scroll_to_search { self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM); }
         let generation = self.launcher_results.generation;
         let signal = self.launcher_results.generation_signal.clone();
@@ -12333,7 +12355,7 @@ impl RootWindow {
             self.launcher_results.replace(query.clone(), Vec::new(), layout, self.search_catalog.page_jump);
             self.reconcile_note_remove_results(&query);
             self.fresh_search_enter = None;
-            self.launcher_results_scroll = ScrollHandle::new();
+            self.launcher_results_scroll = Default::default();
             if scroll_to_search { self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM); }
             let names: Vec<_> = self.search_catalog.providers.plugins().map(|plugin| plugin.name().to_owned()).collect();
             let calculator_index = names.iter().position(|name| name == "calculator").unwrap_or(names.len());
@@ -12588,7 +12610,7 @@ impl RootWindow {
             .filter(|(raw, _, snapshot)| raw == &query && self.search_catalog.providers.snippets_owner().is_some_and(|owner| snippets::search_snapshot_current(&owner, snapshot)))
             .map(|(raw, effective, snapshot)| (raw, effective, self.launcher_results.generation, snapshot));
         self.fresh_search_enter = None;
-        self.launcher_results_scroll = ScrollHandle::new();
+        self.launcher_results_scroll = Default::default();
         // Query replacement can change the list height while the root is
         // scrolled near the end. Keep the Search field at the leading edge
         // whenever a tall result set overflows the shared root scroller.
@@ -12929,8 +12951,7 @@ impl RootWindow {
         self.bookmark_authoring.revoke();
         self.external_drop.revoke();
         if let Some(row) = self.launcher_results.selected_scroll_child() {
-            self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
-            self.launcher_results_scroll.scroll_to_item(row);
+            self.reveal_search_result(row);
         }
         cx.notify();
         true
@@ -13202,8 +13223,7 @@ impl RootWindow {
         self.bookmark_authoring.revoke();
         self.external_drop.revoke();
         if let Some(scroll_child) = reveal_row {
-            self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
-            self.launcher_results_scroll.scroll_to_item(scroll_child);
+            self.reveal_search_result(scroll_child);
         }
         cx.notify();
         true
@@ -18198,116 +18218,16 @@ impl Render for RootWindow {
         let jump_target_ids = jump_mode_enabled
             .then(|| Rc::new(self.search_jump_mode.target_ids().to_vec()));
         let jump_session_generation = self.search_jump_mode.session_generation();
-        let result_row_count = result_layout.row_count(result_count);
-        let result_columns = result_layout.columns.max(1);
-        let result_width = (search_width
-            - 2.0 * launcher_snapped_length(metrics.panel_padding, scale))
-            .max(0.0);
-        let (result_gap, grid_cell_width) = launcher_result_grid_geometry(
-            result_width, result_columns, metrics.item_spacing_x, scale,
-        );
-        let grid_padding = metrics
-            .panel_padding
-            .min((grid_cell_width * scale / 2.0).floor() / scale);
-        let list_padding = metrics
-            .panel_padding
-            .min((result_width * scale / 2.0).floor() / scale);
-        let show_full_folder_path = self.enabled_capabilities.as_ref()
-            .and_then(|caps| caps.get("folders"))
-            .is_some_and(|caps| caps.iter().any(|cap| cap == "show_full_path"));
-        let result_rows = (0..result_row_count)
-            .map(|row_index| {
-                let first_index = if result_layout.grid {
-                    row_index * result_columns
-                } else {
-                    row_index
-                };
-                let end_index = if result_layout.grid {
-                    first_index.saturating_add(result_columns).min(result_count)
-                } else {
-                    first_index.saturating_add(1).min(result_count)
-                };
-
-                if result_layout.grid {
-                    let mut row = div()
-                        .id(launcher_result_grid_row_id(result_generation, first_index))
-                        .flex()
-                        .flex_row()
-                        .flex_shrink_0()
-                        .gap_x(px(result_gap))
-                        .w_full()
-                        .min_w(px(0.0));
-                    for absolute_index in first_index..end_index {
-                        let result = &self.launcher_results.actions[absolute_index];
-                        let target_id =
-                            search_jump_result_target_id(result_generation, absolute_index);
-                        let hint = self.search_jump_mode.hint_for(&target_id);
-                        row = row.child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(render_launcher_result_cell(
-                                    result,
-                                    self.launcher_results.actions[absolute_index].label(),
-                                    self.launcher_results.actions[absolute_index].hide_description,
-                                    matches!(&self.launcher_results.actions[absolute_index].origin, LauncherResultOrigin::Provider(name) if name == "folders"),
-                                    false,
-                                    false,
-                                    grid_padding,
-                                    search_width,
-                                    window,
-                                    result_generation,
-                                    absolute_index,
-                                    self.launcher_results.selected == Some(absolute_index),
-                                    hint,
-                                    jump_geometry_draft.as_ref().map(Rc::clone),
-                                    Rc::clone(&jump_geometry_frame),
-                                    palette,
-                                    metrics,
-                                    cx,
-                                )),
-                        );
-                    }
-                    let missing_columns = result_columns.saturating_sub(end_index - first_index);
-                    if missing_columns > 0 {
-                        let omitted_gaps = missing_columns.saturating_sub(1);
-                        row = row.child(
-                            div()
-                                .flex_1()
-                                .flex_grow(missing_columns as f32)
-                                .flex_basis(px(result_gap * omitted_gaps as f32))
-                                .min_w(px(0.0)),
-                        );
-                    }
-                    row.into_any_element()
-                } else {
-                    let result = &self.launcher_results.actions[first_index];
-                    let target_id = search_jump_result_target_id(result_generation, first_index);
-                    let hint = self.search_jump_mode.hint_for(&target_id);
-                    render_launcher_result_cell(
-                        result,
-                        self.launcher_results.actions[first_index].label(),
-                        self.launcher_results.actions[first_index].hide_description,
-                        false,
-                        true,
-                        show_full_folder_path && matches!(&self.launcher_results.actions[first_index].origin, LauncherResultOrigin::Provider(name) if name == "folders"),
-                        list_padding,
-                        search_width,
-                        window,
-                        result_generation,
-                        first_index,
-                        self.launcher_results.selected == Some(first_index),
-                        hint,
-                        jump_geometry_draft.as_ref().map(Rc::clone),
-                        Rc::clone(&jump_geometry_frame),
-                        palette,
-                        metrics,
-                        cx,
-                    )
-                    .into_any_element()
-                }
-            })
-            .collect::<Vec<_>>();
+        let result_viewport = (result_count > 0).then(|| {
+            let full_folder_path = self.enabled_capabilities.as_ref()
+                .and_then(|caps| caps.get("folders"))
+                .is_some_and(|caps| caps.iter().any(|cap| cap == "show_full_path"));
+            self.launcher_results_scroll.element(
+                result_generation, result_layout, result_count, search_width, full_folder_path,
+                jump_geometry_draft.clone(), jump_geometry_frame.clone(), metrics, palette,
+                &self.root_scroll, window, cx,
+            )
+        });
         let mut floating_note_frames: HashMap<_, _> = floating_note_views.iter()
             .map(|(key, view)| (*key, note_editor::attached_frame(cx.weak_entity(), view.clone(), *key, palette, metrics)))
             .collect();
@@ -18668,8 +18588,7 @@ impl Render for RootWindow {
                         .line_height(px(metrics.line_height))
                         .aria_label("Search")
                         .readonly(self.restart_admission.is_fenced()),
-                )
-                .children(search_hint_badge);
+                );
         let search_field = if let Some(draft) = dashboard_jump {
             self.wrap_dashboard_jump_search(search_field, draft, cx)
         } else if let Some(draft) = jump_geometry_draft.as_ref() {
@@ -18679,12 +18598,10 @@ impl Render for RootWindow {
                 TargetKind::TextEntry,
                 0,
             );
-            JumpGeometryElement::new(
-                search_field,
-                search_target_metadata,
-                Rc::clone(draft),
+            framed_search_jump_target(
+                "launcher-search-input-jump", search_field, search_hint_badge,
+                search_target_metadata, Rc::clone(draft),
             )
-            .into_any_element()
         } else {
             search_field.into_any_element()
         };
@@ -18883,7 +18800,10 @@ impl Render for RootWindow {
             .flex_col()
             .flex_shrink_0()
             .when(dashboard_body.is_some(), |body| body.flex_1().min_h(px(0.0)))
-            .max_h_full()
+            // Keep the first result reachable in the outer scroller even if
+            // the completion strip alone fills the remaining launcher height.
+            .when(result_count == 0 || !self.launcher_results_scroll.needs_outer_scroll(),
+                |body| body.max_h_full())
             .gap_y(px(metrics.item_spacing_y))
             .w(px(search_width))
             .max_w_full()
@@ -18931,6 +18851,7 @@ impl Render for RootWindow {
                         .role(Role::Group)
                         .flex()
                         .flex_col()
+                        .when(result_count > 0, |strip| strip.flex_shrink_0())
                         .gap_y(px(metrics.item_spacing_y))
                         .w_full()
                         .when(!dashboard_body_active, |strip| {
@@ -18952,39 +18873,7 @@ impl Render for RootWindow {
                 )
             }))
             .children(dashboard_body)
-            .children((result_count > 0).then(|| {
-                div()
-                    .id("launcher-search-results")
-                    .flex()
-                    .flex_col()
-                    .gap_y(px(metrics.item_spacing_y))
-                    .w_full()
-                    .when(!result_layout.grid, |viewport| {
-                        viewport.w(px(search_width)).ml(px(-metrics.panel_padding))
-                    })
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.launcher_results_scroll)
-                    .on_scroll({
-                        let scroll = self.launcher_results_scroll.clone();
-                        let line_height = px(metrics.line_height);
-                        move |event, _, cx| {
-                            // The built-in scroll listener uses the result element's
-                            // resolved text line height and falls back to x for y=0.
-                            let pixels = event.delta.pixel_delta(line_height);
-                            let delta = if pixels.y.is_zero() { pixels.x } else { pixels.y }.as_f32();
-                            let offset = scroll.offset();
-                            let maximum = scroll.max_offset().y.as_f32();
-                            let previous = (offset.y.as_f32() - delta).clamp(-maximum, 0.0);
-                            scroll.set_offset(point(offset.x, px(offset.y.as_f32().clamp(-maximum, 0.0))));
-                            if inner_results_consumed_scroll(previous, maximum, delta) {
-                                cx.stop_propagation();
-                            }
-                        }
-                    })
-                    .children(result_rows)
-            }))
+            .children(result_viewport)
             .children(launcher_controls::LauncherUtilityControls::visible(self).then(|| {
                 inset_dashboard_search_status(
                     launcher_controls::LauncherUtilityControls::new(self, metrics, palette)
@@ -22429,7 +22318,7 @@ pub(crate) fn run_foundation_window(
                 panel_stack: Vec::new(),
                 hash_pin: hash_pin::HashPinState::new(&saved_pinned_panels),
                 structured_pins: structured_pin::StructuredPins::new(&saved_pinned_panels),
-                launcher_results_scroll: ScrollHandle::new(),
+                launcher_results_scroll: Default::default(),
                 query_history:
                     QueryHistoryNavigator::default(),
                 fresh_search_enter: None,
@@ -24166,7 +24055,7 @@ pub(crate) fn run_foundation_window(
                                     root.launcher_results.replace(current.clone(), Vec::new(), layout, root.search_catalog.page_jump);
                                     root.reconcile_note_remove_results(&current);
                                     root.fresh_search_enter = None;
-                                    root.launcher_results_scroll = ScrollHandle::new();
+                                    root.launcher_results_scroll = Default::default();
                                 }
                                 let query = root.query.read(cx).value().to_string();
                                 if (window_search::query_is_windows(&query)

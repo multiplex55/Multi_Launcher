@@ -166,7 +166,7 @@ impl RootWindow {
         self.launcher_results.replace(query.to_owned(), Vec::new(), layout, self.search_catalog.page_jump);
         self.reconcile_note_remove_results(query);
         self.fresh_search_enter = None;
-        self.launcher_results_scroll = ScrollHandle::new();
+        self.launcher_results_scroll = Default::default();
         if scroll { self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM); }
         let Some(permit) = self.restart_admission.admit() else { return true; };
         let generation = self.launcher_results.generation;

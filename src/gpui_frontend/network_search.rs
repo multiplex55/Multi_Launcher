@@ -319,10 +319,10 @@ impl RootWindow {
             .and_then(|index| self.launcher_results.actions.get(index))
             .filter(|row| passive(row))
             .map(|row| row.action.action.clone());
-        let scroll = self.launcher_results_scroll.clone();
+        let scroll = self.launcher_results_scroll.position();
         self.refresh_launcher_results_with_viewport(ticket.query.clone(), false, cx);
         if self.launcher_results.query == ticket.query {
-            self.launcher_results_scroll = scroll;
+            self.launcher_results_scroll.restore(scroll);
             if let Some(id) = selected {
                 self.launcher_results.selected = self
                     .launcher_results
