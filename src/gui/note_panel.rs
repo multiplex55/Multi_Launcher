@@ -40,11 +40,11 @@ use crate::notes_markdown::{
     task_list::toggle_task_marker,
 };
 use crate::plugins::note::{
-    Note, NoteExternalOpen, NoteTarget, append_note, assets_dir,
+    Note, NoteExternalOpen, NoteTarget, QuickNoteWrite, append_note, assets_dir,
     available_tags, extract_aliases, image_files, load_notes, note_alias_conflict_display_labels,
     note_cache_snapshot, note_cache_snapshot_with_version,
     note_link_menu_targets_snapshot_with_version, note_version, resolve_note_query, save_note,
-    save_note_image_asset, spawn_external, extract_editor_tags as extract_tags,
+    save_note_image_asset, spawn_external, extract_editor_tags as extract_tags, write_plain_new_note_if,
 };
 use crate::plugins::todo::{TODO_FILE, load_todos_or_last_good, todo_version};
 use crate::settings::{NoteSettings, NoteViewMode};
@@ -2875,10 +2875,7 @@ impl NotePanel {
                     self.save_with_overwrite(app, self.note.clone());
                 }
                 ConflictSaveAction::SaveAsNew => {
-                    let mut candidate = self.note.clone();
-                    candidate.slug.clear();
-                    candidate.path = PathBuf::new();
-                    self.save_with_overwrite(app, candidate);
+                    self.save_as_new(app);
                 }
                 ConflictSaveAction::Cancel => {
                     self.overwrite_prompt = false;
@@ -6312,10 +6309,7 @@ impl NotePanel {
                         self.save_with_overwrite(app, candidate);
                     }
                     Some(ConflictSaveAction::SaveAsNew) => {
-                        let mut candidate = self.note.clone();
-                        candidate.slug.clear();
-                        candidate.path = std::path::PathBuf::new();
-                        self.save_with_overwrite(app, candidate);
+                        self.save_as_new(app);
                     }
                     Some(ConflictSaveAction::Cancel) if self.pending_close_after_save => {
                         self.overwrite_prompt = false;
@@ -9412,6 +9406,30 @@ impl NotePanel {
                 NoteSaveOutcome::Failed
             }
         }
+    }
+
+    fn save_as_new(&mut self, app: &mut LauncherApp) -> NoteSaveOutcome {
+        let mut draft = self.note.clone();
+        draft.slug.clear();
+        draft.path.clear();
+        // A name missing from the index can still be occupied on disk. Only
+        // the canonical no-clobber writer may choose and publish a new name.
+        let (saved, warning) = match write_plain_new_note_if(&draft, &draft.content, || true) {
+            Ok(QuickNoteWrite::Published(note)) => (note, None),
+            Ok(QuickNoteWrite::Committed { note, cache_error }) => (note, Some(cache_error)),
+            Err(error) => {
+                app.report_error("ui operation", format!("Failed to save note: {error:#}"));
+                return NoteSaveOutcome::Failed;
+            }
+        };
+        // Keep the editor's source as typed, even if persistence supplied a
+        // heading or alias. A cache warning must never re-offer creation.
+        self.note = Note { content: draft.content, ..saved };
+        self.finish_successful_save(app);
+        if let Some(error) = warning {
+            app.report_error("note cache", format!("Note saved, but the notes list could not refresh: {error:#}"));
+        }
+        NoteSaveOutcome::Saved
     }
 
     fn save_with_overwrite(
@@ -15813,6 +15831,49 @@ mod tests {
         assert!(!panel.pending_close_after_save && !panel.overwrite_prompt);
         assert_eq!(panel.note.slug, original_slug);
         assert_eq!(panel.note.path, original_path);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn studio_usability_note_close_save_as_new_preserves_case_variant_in_both_hosts() {
+        for hosted in [false, true] {
+            let temp = TempNotesDir::new();
+            let original = temp.dir.path().join("alpha.MD");
+            let sentinel = b"# Alpha\r\n\r\nkeep this file";
+            fs::write(&original, sentinel).unwrap();
+            temp.refresh_cache();
+            assert!(crate::plugins::note::load_notes().unwrap().is_empty());
+            let ctx = egui::Context::default();
+            let mut app = new_app_in_dir(&ctx, temp.dir.path());
+            app.note_save_on_close = true;
+            app.note_always_overwrite = false;
+            let mut panel = NotePanel::from_note(note_with_slug("Draft", ""));
+            let source = "# Alpha\n\nsecond draft";
+            panel.replace_content_from_mutation(source.into(), 1.0);
+            panel.request_close(&mut app);
+            assert!(panel.open && panel.overwrite_prompt && panel.pending_close_after_save);
+            if hosted {
+                for _ in 0..3 {
+                    hosted_note_panel_frame(&ctx, &mut panel, &mut app, Vec::new(), Vec::new());
+                }
+                let button = panel.test_conflict_save_as_new_rect.unwrap();
+                for pressed in [true, false] {
+                    hosted_note_panel_frame(
+                        &ctx, &mut panel, &mut app, note_panel_pointer_events(button, pressed), Vec::new(),
+                    );
+                }
+            } else {
+                rendered_note(&ctx, &mut panel, &mut app);
+                let button = panel.test_conflict_save_as_new_rect.unwrap();
+                click_panel_response(&ctx, &mut panel, &mut app, button);
+            }
+            assert_eq!(fs::read(&original).unwrap(), sentinel);
+            assert_eq!(panel.note.slug, "alpha-1");
+            assert_eq!(panel.note.path, temp.dir.path().join("alpha-1.md"));
+            assert_eq!(fs::read_to_string(&panel.note.path).unwrap(), source);
+            assert!(!panel.open && !panel.overwrite_prompt && !panel.pending_close_after_save);
+            assert!(!panel.has_unsaved_changes());
+        }
     }
 
     #[test]
