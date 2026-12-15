@@ -2,11 +2,13 @@
 
 ## One fact, one authoritative record
 
-Use the supplied documents as an execution ledger. Avoid copying full checklists into every goal. Link source facts, GUI records, evidence and decisions by stable ID.
+Follow [EXECUTION.md](EXECUTION.md) for operations. Maintain the compact continuation, affected acceptance rows and actual verification receipts. Update supporting records when their own facts change. Preserve historical checkpoints, specifications, captures and evidence. Retrieve relevant sections by stable ID or source reference and avoid copying checklists or replaying entire histories.
 
 | Record | Required maintained content |
 | --- | --- |
-| README | Active goal/checkpoint, next action, links, last checkpoint |
+| EXECUTION | Primary operational policy and role-specific recovery |
+| STATUS | Single compact current continuation, active ownership, unfinished work, blockers and next action |
+| README | Navigation and links to current records |
 | REQUIREMENTS | User scope, controlling clarifications, explicit changes |
 | DAILY_DRIVER_WINDOWING | User’s ordinary window and workspace contract and its acceptance scenarios |
 | SOURCE_BASELINE | Planning reference and actual execution baseline; source/env differences |
@@ -17,14 +19,14 @@ Use the supplied documents as an execution ledger. Avoid copying full checklists
 | DESIGN_SYSTEM | Recorded visual decisions, density, text/theme scales and visual acceptance |
 | COMPONENT_MAPPING | Kit mappings, custom components, accessibility/input ownership |
 | GOAL_REGISTER | Goal dependencies, ownership, checkpoint IDs and actual stage |
-| EXECUTION_STRATEGY | Required implementation methodology, infrastructure priorities, batching, and verification cadence |
-| PROGRESS | Correct counts, denominators, current work, pending native checks and revalidation |
+| EXECUTION_STRATEGY | Supporting guidance for matching work to roles, infrastructure and verification |
+| PROGRESS | Historical reports and scope context. Derive current counts and denominators from the matrix |
 | VALIDATION_STRATEGY | Relevant targets/filters, native requirements, broader-run triggers |
 | VALIDATION_LOG | Exact commands, selected tests/counts, timings, binary/commit and real result |
 | PERFORMANCE | Equivalent baseline/candidate measurements, practical budgets, differences |
 | KNOWN_ISSUES | Baseline defects vs migration regressions; evidence and owner |
 | DECISIONS | Rationale, alternatives where material, implications, date/owner |
-| CHECKPOINTS | Git state, work completed, evidence applicability, exact continuation |
+| CHECKPOINTS | Retained checkpoint history and evidence references |
 | BLOCKERS | Proven blocker, attempts, available independent work, smallest next step |
 | FINAL_ACCEPTANCE | Every original criterion against final candidate and actual delivered state |
 | gui/<id>.md | Complete individual GUI spec and acceptance |
@@ -50,7 +52,9 @@ Later core/focus/component/theme/toolkit/persistence changes require impact anal
 
 ## Session and commit boundaries
 
-At a meaningful checkpoint record exact next action, current branch/HEAD, current working-tree state, changed files, partial work, tests actually run, pending checks, dependencies and blockers. Commit natural coherent changes with stage tags. Record one push attempt/result; local progress remains valid after push failure.
+At meaningful checkpoints or before interruption, refresh [STATUS.md](STATUS.md) with the current branch and checkpoint, working-tree changes, owners, exact next action, dependencies, blockers and checks still owed. Keep acceptance decisions in [PARITY_MATRIX.md](PARITY_MATRIX.md) and append actual commands, results, candidate identities and applicable measurements once in [VALIDATION_LOG.md](VALIDATION_LOG.md). Link these records from the continuation. Avoid a new entry for an unchanged handoff or compaction.
+
+Delegate bounded documentation and evidence preparation where useful. Give each canonical file a single writer. The coordinator confirms evidence and acceptance, integrates the changes and records separate GitLab and GitHub publication outcomes under the [checkpoint procedure](EXECUTION.md#verification-and-checkpoints). Keep allocation, accepted outcomes, material rework and available usage evidence in the same receipts under the [measurement policy](EXECUTION.md#efficiency-measurement).
 
 Do not create endless commits to store a commit's own hash in itself. A tracked checkpoint can identify its predecessor and label; resolve its actual resulting SHA in the next record/final report.
 

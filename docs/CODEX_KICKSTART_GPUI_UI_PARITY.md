@@ -1,32 +1,16 @@
 # Codex Kickstart: complete Multi Launcher GPUI UI parity
 
-**Required execution contract.** Every role must read [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) before planning, implementing, reviewing, verifying, or continuing this migration. The [Master Goal](CODEX_GOAL_GPUI_UI_PARITY.md) defines the objectives, full scope, and final acceptance. This Kickstart defines initialization and resumption. [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) governs scheduling, batching, role routing and verification. [AGENTS.md](../AGENTS.md) governs repository-wide engineering and agent conventions.
-
-You are executing the complete GPUI UI parity program for `multiplex55/Multi_Launcher`. Read `docs/CODEX_GOAL_GPUI_UI_PARITY.md` and its linked goal package in full before broad implementation. These files define the approved scope: a complete native GPUI Kit frontend, GUI-by-GUI parity, one shared engine, and the complete egui fallback. Continue across all G00–G26 goals and any necessary discovered child work.
+The [master goal](CODEX_GOAL_GPUI_UI_PARITY.md) retains complete G00–G26 coverage, including discovered child interfaces, the shared engine, native GPUI Kit frontend and egui fallback. Follow [AGENTS.md](../AGENTS.md) and applicable nested instructions. [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) is the operational authority.
 
 ## Mandatory startup and resumption
 
-Use these steps at startup, resumption, plan reconstruction, after compaction, agent restart or model change, before any new Planner, Implementer or Reviewer assignment, before choosing or reorganizing milestones, and when recovering an interrupted checkpoint.
-
-1. Read the [Execution Directive](plans/gpui-ui-parity/EXECUTION_DIRECTIVE.md), then read the [Master Goal](CODEX_GOAL_GPUI_UI_PARITY.md).
-2. Read this Kickstart, [AGENTS.md](../AGENTS.md), nested instructions, `.codex/config.toml`, and configured role definitions.
-3. Read [USER_PRIORITIES.md](plans/gpui-ui-parity/USER_PRIORITIES.md), [DAILY_DRIVER_WINDOWING.md](plans/gpui-ui-parity/DAILY_DRIVER_WINDOWING.md), and [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md).
-4. Inspect `git status -sb`, branch, HEAD, index, working tree, `git remote -v`, and `git branch -vv`. Preserve existing changes and continue on the existing migration branch.
-5. Read [STATUS.md](plans/gpui-ui-parity/STATUS.md) and reconcile it with the actual source, [PARITY_MATRIX.md](plans/gpui-ui-parity/PARITY_MATRIX.md), relevant [VALIDATION_LOG.md](plans/gpui-ui-parity/VALIDATION_LOG.md) receipts, and any relevant feature specification or goal packet.
-6. Select the highest-priority eligible batch and record any dependency-driven resequencing in the current status. Include the Windowing contract in native-interface handoffs.
-
-Use the G00–G26 goal register for ownership, dependencies and original acceptance. User priorities govern the implementation order.
+Use the [role-specific recovery procedure](plans/gpui-ui-parity/EXECUTION.md#mandatory-startup-and-resumption) for starts, resumes, compaction, handoffs and interruptions. Resume from [STATUS.md](plans/gpui-ui-parity/STATUS.md) on the existing migration branch. Include the [Windowing contract](plans/gpui-ui-parity/DAILY_DRIVER_WINDOWING.md) for native-interface work. Retain prior discovery and refresh relevant changes only.
 
 ## 1. Establish source, authority, and the dedicated branch
 
-1. Read current `AGENTS.md` and applicable nested instructions, `.codex/config.toml`, and actual planner/implementer/reviewer definitions. Use the configured roles/settings; do not invent old model choices or change agent instructions.
-2. Inspect `git status -sb`, active branch, HEAD, index, unstaged and untracked work, and any existing migration continuation record. Run `git remote -v`, `git remote get-url --push --all origin` and `git branch -vv`. Use `origin` for GitLab fetches and both GitLab and GitHub pushes. Preserve the remote configuration. Use the existing checkout for every role.
-3. At first program initialization, fetch `origin/master` and resolve its exact SHA. Keep `f7bc610a86bcad1c14b69dce65b1d804df1b7934` as the historical planning reference. Inspect subsequent changes that affect the program.
-4. At first program initialization, create the dedicated migration branch from the fetched master SHA. Preserve existing work and report any unsafe checkout transition precisely.
-5. If this is a resumed migration, reconcile the recorded branch/HEAD and unfinished changes, then continue that branch. Do not create a fresh branch from master or lose prior GUI acceptance.
-6. Materialize this package’s `docs/` files on the migration branch if they were attached instead of already present. Preserve existing repository files; do not overwrite unrelated plans. Inspect the package as task input, then update its execution fields from actual observations.
-7. At first program initialization, record the `G00-A` parent, branch, environment, tool versions, source deltas, and status. Commit the baseline record and retain its separate SHA.
-8. Attempt one `git push origin HEAD` and verify the current branch SHA separately against each configured push URL. Follow the [repository checkpoint push procedure](../AGENTS.md#best-effort-push-after-commits) for partial failures.
+This program has already initialized. Preserve the existing checkout and accepted work across all roles. Never recreate the branch on resume.
+
+At first initialization only, establish the configured roles and repository state using the recovery procedure, fetch `origin/master`, record its exact SHA and create the dedicated branch from that SHA when safe. Keep `f7bc610a86bcad1c14b69dce65b1d804df1b7934` as the historical planning reference. Materialize any supplied goal package without overwriting existing files. Record G00-A’s parent, branch, environment, tool versions, source deltas and status. Commit and publish the baseline through the [checkpoint procedure](plans/gpui-ui-parity/EXECUTION.md#verification-and-checkpoints).
 
 Do not implement on master. All goals and agents stay on this same migration branch. A goal boundary does not authorize a branch change.
 
@@ -64,16 +48,7 @@ As dependencies become ready, execute G02–G04 for shared-engine boundaries, se
 
 ## 5. Execute the full product conversion
 
-Use `GOAL_REGISTER.md` and the per-goal packets for dependencies, ownership and coverage. Apply [User Priorities](plans/gpui-ui-parity/USER_PRIORITIES.md) and the [Execution Strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md) to choose a batch and its verification. Document dependencies and owners for any departure from the preferred user order.
-
-For each checkpoint:
-
-1. Planner confirms the actual owner, source/callers, invariants, concrete changes, narrow tests, native/visual needs, and done criteria.
-2. One implementer performs the coherent changes, extracting shared operations instead of duplicating them.
-3. Check the diff and verify the affected behavior at the stage required by the Execution Strategy.
-4. Review the completed scope when the architecture/risk or goal requires it; resolve concrete findings.
-5. Update the GUI/goal/evidence records, commit a coherent checkpoint, run `git push origin HEAD`, and verify its SHA on the corresponding branches on GitLab and GitHub.
-6. Continue to the next eligible checkpoint without asking for routine permission.
+Use the [goal register](plans/gpui-ui-parity/GOAL_REGISTER.md) and applicable goal packets for coverage, dependencies and ownership. The coordinator selects each coherent package under [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md). Reuse an approved handoff when it covers the source, invariants, checks and done criteria. Keep the assigned worker through related corrections and verify at the required boundaries. Resolve material findings and continue to the next eligible package after publication.
 
 Include all ordinary, nested, complex and optional GUIs: launcher/Jump Mode, settings/authoring/recovery, file tools, Notes/Markdown/export/print, Clipboard Modify/snippets, JSON/XML/Regex, Calculation Pad and every companion, tables/converters, Diagram Studio, image tools, MkMacro/recording, radial interfaces, automation, native overlays, dashboard/organizers, and system/window tools. All other discovered baseline interfaces are also in scope.
 
@@ -89,7 +64,7 @@ A frontend switch is a controlled restart: resolve unsaved edits and active jobs
 
 ## 7. Validate proportionately
 
-Read the Execution Strategy and `VALIDATION_STRATEGY.md` before commands. Select affected Cargo targets and meaningful Nextest filters. Reuse existing tests and fixtures, confirm nonzero intended selection, and record actual commands and results.
+Apply the relevant [validation requirements](plans/gpui-ui-parity/VALIDATION_STRATEGY.md) and [grouped verification guidance](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#grouped-verification-refinement-and-acceptance). Select affected Cargo targets and meaningful Nextest filters. Reuse existing tests and fixtures, confirm nonzero intended selection, and record actual commands and results.
 
 Keep the current Nextest wrapper/stack policy and disable Paste Sequence Next/Cancel shortcuts in app fixtures before app construction, while preserving production defaults. Use the inspected profiles/helpers only where applicable and revalidate configuration against the execution baseline.
 
@@ -107,9 +82,7 @@ Track the stages Not started → Specified → In implementation → Implemented
 
 A window that opens is not automatically implemented; an implemented GUI is not automatically accepted. No placeholders, Unsupported buttons, TODO routes, suppressed errors or automatic egui handoffs may be counted as complete GPUI parity.
 
-Keep the linked documents authoritative. At each context or session boundary record the branch, HEAD, working tree, active checkpoint, partial changes, evidence, unrun checks, blockers and next action. Use the mandatory startup and resumption sequence and link it in each continuation record and role handoff.
-
-Apply the [usage-efficiency-first routing and source ownership policy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation). Use one shared heavy build/test process and one native desktop controller. Keep parallel planning and review snapshot-safe.
+Keep [STATUS.md](plans/gpui-ui-parity/STATUS.md) sufficient for continuation under the [documentation protocol](plans/gpui-ui-parity/DOCUMENTATION_PROTOCOL.md). Update changed facts at meaningful boundaries and before interruption. Reuse linked acceptance and verification records across handoffs.
 
 ## 9. Handle real blockers and finish correctly
 

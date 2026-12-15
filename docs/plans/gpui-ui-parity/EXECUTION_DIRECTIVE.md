@@ -1,10 +1,10 @@
 # GPUI parity execution directive
 
-This directive governs sequencing, replication, verification and continuation on `feat/gpui-ui-parity`. It supersedes earlier latitude to redesign, reinterpret, simplify or reorganize the egui presentation. The [Master Goal](../../CODEX_GOAL_GPUI_UI_PARITY.md), [goal register](GOAL_REGISTER.md), and [final acceptance contract](FINAL_ACCEPTANCE.md) retain original scope, ownership and acceptance. Preserve completed work, valid evidence and outstanding blockers.
+This directive governs egui replication and the evidence required on the existing GPUI migration branch. It supersedes earlier latitude to redesign, reinterpret, simplify or reorganize the egui presentation. The [Master Goal](../../CODEX_GOAL_GPUI_UI_PARITY.md), [goal register](GOAL_REGISTER.md), and [final acceptance contract](FINAL_ACCEPTANCE.md) retain original scope, ownership and acceptance. Preserve completed work, valid evidence and outstanding blockers.
 
 ## Startup and resumption
 
-Follow the [mandatory startup and resumption sequence](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) before planning, implementation, delegation, verification or edits. Repeat it after compaction, restart, model or role changes, and interruption. Read root and applicable nested AGENTS, actual Codex configuration and role definitions, [EXECUTION.md](EXECUTION.md), [USER_PRIORITIES.md](USER_PRIORITIES.md), [STATUS.md](STATUS.md), and relevant matrix rows, validation receipts and feature specifications. Reconcile branch, HEAD, index, working tree and actual source with the latest checkpoint. Every assigned role repeats the applicable initialization. Use the configured role routing and concurrency limits from [EXECUTION.md](EXECUTION.md).
+Apply [EXECUTION.md](EXECUTION.md) for all operational decisions, including [role-specific recovery](EXECUTION.md#mandatory-startup-and-resumption), priorities, delegation, resource limits and verification scheduling. These procedures preserve every replication, safety and acceptance requirement below.
 
 ## Replicate egui
 
@@ -34,4 +34,4 @@ Use `target/fast-dev/multi_launcher_test_fixture.exe` for synthetic windows. Bui
 
 ## Checkpoints and continuation
 
-Maintain one current entry in [STATUS.md](STATUS.md), checkpoint receipts, affected goal and matrix rows, and concise validation and blocker records. Derive aggregate counts from [PARITY_MATRIX.md](PARITY_MATRIX.md). Commit coherent checkpoints and attempt one `git push origin HEAD` per checkpoint. Verify the current branch SHA separately on GitLab and GitHub and record each provider outcome. Follow the [repository checkpoint push procedure](../../../AGENTS.md#best-effort-push-after-commits). Continue automatically to the highest-priority eligible work after each checkpoint. Preserve exact continuation instructions when interrupted. Suspend only on user request, an execution environment limit, or a genuine external blocker that prevents all independent progress. Completion requires the full original acceptance and the egui criteria here.
+Follow the [checkpoint and continuation policy](EXECUTION.md#verification-and-checkpoints) and [documentation protocol](DOCUMENTATION_PROTOCOL.md). Completion requires full original acceptance and the egui criteria here.

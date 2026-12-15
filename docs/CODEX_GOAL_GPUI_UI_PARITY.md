@@ -18,9 +18,9 @@ This is one implementation program with **27 initial work goals, G00–G26**, on
 
 The interim [Daily-Driver Readiness milestone](plans/gpui-ui-parity/DAILY_DRIVER_READINESS.md) requires ordinary P0 workflows and the applicable attached-window and native host behavior defined in the [daily-driver windowing contract](plans/gpui-ui-parity/DAILY_DRIVER_WINDOWING.md). The [maturity register](plans/gpui-ui-parity/PLUGIN_MATURITY_REGISTER.md) records progress by feature. The original matrix and final acceptance remain the delivery authority.
 
-## 1. Read these contracts first
+## 1. Applicable contracts
 
-Read this document, [the Kickstart](CODEX_KICKSTART_GPUI_UI_PARITY.md), current repository `AGENTS.md`, applicable nested instructions, current `.codex/config.toml` and `.codex/agents/*`, then:
+Follow [role-specific recovery](plans/gpui-ui-parity/EXECUTION.md#mandatory-startup-and-resumption), the [Kickstart](CODEX_KICKSTART_GPUI_UI_PARITY.md), repository `AGENTS.md` and applicable nested instructions. At cold start check the trusted `.codex/config.toml` and relevant `.codex/agents/*` definitions. Use the following contracts for the affected scope and recover missing sections as needed.
 
 - [Requirements](plans/gpui-ui-parity/REQUIREMENTS.md).
 - [Source baseline](plans/gpui-ui-parity/SOURCE_BASELINE.md).
@@ -142,7 +142,7 @@ Switching uses a restart. Account for unsaved documents, pending writes, active 
 
 Use the [goal register](plans/gpui-ui-parity/GOAL_REGISTER.md). G00 reconciles source and inventory; G01 resolves major feasibility; G02–G04 establish reusable ownership, selection, and one complete real GUI. G05–G24 cover the actual product. G25 reconciles cross-feature behavior. G26 closes the production acceptance.
 
-Read the next goal and relevant GUI records. Reuse an approved checkpoint packet where it still applies. Otherwise the planner creates one from real source. Each packet names objective, owner, source paths/symbols, requested changes, invariants, dependencies, non-goals, targeted tests, evidence, and an objective exit condition. Hand that packet to one implementer.
+Use the affected goal and GUI records to confirm an approved package. Reuse an applicable handoff or adapt it from current source for established work. Ask the configured planner to resolve material architectural questions or unclear dependencies. Each packet names objective, owner, source paths/symbols, requested changes, invariants, dependencies, non-goals, targeted tests, evidence, and an objective exit condition. Keep one implementer responsible for the package through related corrections.
 
 Complete coherent vertical slices: retained state, all controls, domain operations, modes, errors/cancellation, persistence, and interaction verification. Do not spread empty shells across the application to inflate progress.
 

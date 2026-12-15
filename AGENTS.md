@@ -1,6 +1,6 @@
 # AGENTS.md
 
-[The mandatory GPUI-only execution directive](docs/plans/gpui-ui-parity/EXECUTION_DIRECTIVE.md) governs this migration.
+The [GPUI execution policy](docs/plans/gpui-ui-parity/EXECUTION.md) governs migration operations. The [replication directive](docs/plans/gpui-ui-parity/EXECUTION_DIRECTIVE.md) governs egui parity and its evidence.
 
 ## Purpose
 
@@ -70,7 +70,7 @@ Prefer the interpretation that preserves the requested behavior while fitting th
 
 The current user request, current implementation goal, and current milestone instructions define the active scope.
 
-For the GPUI parity migration only, follow the [mandatory startup and resumption sequence](docs/CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) before beginning, resuming, recovering or choosing work, including after compaction, model changes and new role assignments. Read the [authoritative user priorities](docs/plans/gpui-ui-parity/USER_PRIORITIES.md) and associated registers. Apply the user's order while preserving original goal ownership and acceptance.
+For GPUI parity, follow [role-specific startup and recovery](docs/plans/gpui-ui-parity/EXECUTION.md#mandatory-startup-and-resumption). The coordinator applies the [user priorities](docs/plans/gpui-ui-parity/USER_PRIORITIES.md) and reconciles current Git state on starts and resumes. Workers recover the assigned scope, relevant instructions, source and criteria. Preserve original goal ownership, applicable Windowing requirements and acceptance.
 
 Historical plans, milestone documents, acceptance matrices, reports, logs, test methodologies, candidate procedures, and prior initiative-specific instructions are reference material only unless the current task explicitly adopts them.
 
@@ -324,7 +324,7 @@ It is complete when its acceptance criteria and required scoped verification hav
 
 # Sequential Write Rule
 
-For the GPUI parity migration, the primary agent orchestrates and delegates substantive source changes and regression fixes to the configured implementation roles. Use the configured planner for architectural decisions when warranted and a configured reviewer for independent checkpoint review. Confirm delegation by collecting actual agent results. The primary agent owns integration, checkpoints and serialized Windows Computer Use. Limit direct source edits to trivial integration or record a verified delegation blocker before taking on substantive implementation.
+For GPUI parity, the coordinator delegates substantive investigation, implementation, diagnostics, regression fixes, verification preparation and evidence or documentation work to the [configured roles](docs/plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation). Retain one owner for the approved package through related corrections. Use the planner for material architectural decisions and the reviewer for independent checkpoint review, earlier where required. Collect actual results and avoid repeating delegated work without concrete risk or contrary evidence. The coordinator owns priority, routing, source and resource coordination, serialized Windows Computer Use, acceptance and Git integration. Limit direct source edits to trivial integration unless a verified delegation blocker is recorded.
 
 Write-heavy implementation milestones affecting the same repository state must execute sequentially.
 
@@ -535,7 +535,7 @@ Do not silently incorporate unrelated pre-existing changes into a milestone comm
 
 The agent responsible for Git commits (normally the parent/orchestration agent) is authorized to push commits for the current task without requesting separate user approval, unless the current task explicitly forbids pushing. This does not change agent ownership, branch discipline, or the existing commit cadence.
 
-Use `origin` for fetches, pulls and checkpoint pushes. GitLab is the fetch source. The intended push destinations are GitLab and GitHub. Inspect `git remote -v`, `git remote get-url --push --all origin` and `git branch -vv` when starting or resuming. Report a missing destination and preserve the remote configuration.
+Use `origin` for fetches, pulls and checkpoint pushes. GitLab is the fetch source. The intended push destinations are GitLab and GitHub. The coordinator must inspect `git remote -v`, `git remote get-url --push --all origin` and `git branch -vv` when starting or resuming. Report a missing destination and preserve the remote configuration.
 
 After each required milestone or checkpoint commit, attempt one non-force `git push origin HEAD` from the current task branch. Verify GitLab and GitHub separately with `git ls-remote --exit-code <url> refs/heads/<current-branch>` and compare the returned SHA to the local checkpoint. Use each configured push URL for these checks. If GitHub is absent from the push list, use the existing `github` alias for the read-only check. If a branch has advanced, verify that its reported tip contains the checkpoint. Record push and verification outcomes independently for each provider, including partial failures. Never push unrelated branches or use force-push.
 
@@ -1100,7 +1100,7 @@ When operating as the parent/orchestration agent:
 
 * use specialized planning, implementation, and review agents when they materially improve the task;
 * do not create extra agents or stages merely because the capability exists;
-* hand each implementation agent one explicit milestone packet containing its objective, scope, required changes, invariants, non-goals, tests, verification, and done criteria;
+* give each implementation agent one bounded milestone packet covering related corrections, objective, scope, required changes, invariants, non-goals, tests, verification and done criteria;
 * do not make the implementation agent reconstruct the planner's intent from a broad project narrative;
 * preserve the planner's scope boundaries when delegating;
 * add clarification only when current repository state materially differs from the plan;
@@ -1109,7 +1109,7 @@ When operating as the parent/orchestration agent:
 * delegate coherent, bounded work packages and retain concise handoffs in the current checkpoint.
 * batch related planning, implementation, review, and verification when their dependencies allow it.
 * use completion notifications where available and avoid duplicate exploration, redundant coordination, and repeated polling.
-* close completed subagents after collecting their handoff when the session supports closing them.
+* retain workers through the approved package and close completed subagents after collecting their handoff when the session supports it.
 * execute overlapping write-heavy work sequentially;
 * do not allow multiple agents to make overlapping source changes concurrently;
 * use targeted milestone verification;
@@ -1131,10 +1131,10 @@ Those workflows are appropriate only when explicitly required by the current tas
 
 ## Codex model and speed defaults
 
-The trusted project configures Sol 6.2 Low for the orchestrator, planner, reviewer and unnamed defaults, Luna High for exploration and bulk implementation, Luna Max for bounded nontrivial implementation, Astra 6.3 Medium for structural and complex implementation, and Astra 6.3 High for bounded escalation with prior diagnostics. Prefer Luna for eligible established-pattern work without an allocation quota. Use the default service tier, High reasoning in explicit Plan mode and up to six concurrent subagents in addition to the orchestrator. Follow the [routing and measurement policy](docs/plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation) for GPUI parity.
+The trusted project configures Sol 6.2 Low for the orchestrator, planner, reviewer and unnamed defaults, Luna High for exploration and bulk implementation, Luna Max for bounded nontrivial implementation, Astra 6.3 Medium for structural and complex implementation, and Astra 6.3 High for bounded escalation with prior diagnostics. Prefer Luna for eligible established-pattern work without an allocation quota. Use the default service tier, High reasoning in explicit Plan mode and up to six concurrent subagents in addition to the orchestrator. Follow the [execution policy](docs/plans/gpui-ui-parity/EXECUTION.md) for GPUI parity.
 
 
-Start a fresh thread to use updated root defaults. If resuming an existing thread, check its saved model, reasoning, and speed selections, then spawn fresh subagents. Restart the client if a fresh thread still shows stale configuration. [Configuration precedence](https://learn.chatgpt.com/docs/config-file/config-basic#configuration-precedence) · [Custom agent settings](https://learn.chatgpt.com/docs/agent-configuration/subagents#custom-agents)
+After a configuration change, verify actual runtime support and saved selections. Use fresh workers only where changed settings require them. Start a fresh thread to apply updated root defaults if necessary. Restart the client only if that thread still shows stale configuration. Preserve the clean checkpoint and exact continuation instructions for any required restart. [Configuration precedence](https://learn.chatgpt.com/docs/config-file/config-basic#configuration-precedence) · [Custom agent settings](https://learn.chatgpt.com/docs/agent-configuration/subagents#custom-agents)
 
 ## Planner Agent
 
