@@ -2,7 +2,7 @@ mod external_open;
 mod editor_save;
 pub mod find;
 
-pub use editor_save::{EditorFirstSave, EditorSaveChoice, NoteSaveConflict, RefreshNoteConflict, write_editor_first_note_if};
+pub use editor_save::{EditorDestinationOccupied, EditorFirstSave, EditorSaveChoice, NoteSaveConflict, RefreshNoteConflict, write_editor_first_note_if};
 pub use external_open::{build_nvim_command, build_wezterm_command, spawn_external};
 
 use crate::actions::Action;
@@ -2243,7 +2243,11 @@ fn create_note_noclobber_with_reservation(
     anyhow::ensure!(!slugify(title).is_empty(), "Note title must produce a file name");
     reset_slug_lookup();
     for existing in notes { register_slug(&existing.slug); }
-    create_note_from_registered_slugs(title, content, is_current, check_after_reservation, before_publish)
+    create_note_from_registered_slugs(
+        title, content, is_current, check_after_reservation, &mut |slug, path| {
+            before_publish(slug, path).map(|()| CandidateReservation::Reserved)
+        },
+    )
 }
 
 fn stage_new_note(dir: &std::path::Path, content: &str) -> anyhow::Result<tempfile::NamedTempFile> {
@@ -2254,12 +2258,17 @@ fn stage_new_note(dir: &std::path::Path, content: &str) -> anyhow::Result<tempfi
     Ok(staged)
 }
 
+enum CandidateReservation {
+    Reserved,
+    Occupied,
+}
+
 fn create_note_from_registered_slugs(
     title: &str,
     content: &str,
     is_current: &dyn Fn() -> bool,
     check_after_reservation: bool,
-    before_publish: &mut dyn FnMut(&str, &std::path::Path) -> anyhow::Result<()>,
+    before_publish: &mut dyn FnMut(&str, &std::path::Path) -> anyhow::Result<CandidateReservation>,
 ) -> anyhow::Result<(PathBuf, String)> {
     let dir = notes_dir();
     let mut staged = stage_new_note(&dir, content)?;
@@ -2267,7 +2276,9 @@ fn create_note_from_registered_slugs(
         let slug = unique_slug(title);
         let path = dir.join(format!("{slug}.md"));
         anyhow::ensure!(is_current(), "Note write superseded");
-        before_publish(&slug, &path)?;
+        if let CandidateReservation::Occupied = before_publish(&slug, &path)? {
+            continue;
+        }
         if check_after_reservation {
             anyhow::ensure!(is_current(), "Note write superseded");
         }
@@ -6759,6 +6770,90 @@ Body",
         assert_eq!(saved.slug, "alpha-1");
         assert_eq!(std::fs::read_to_string(&saved.path).unwrap(), content);
         assert_eq!(std::fs::read(&target).unwrap(), b"changed in place");
+    }
+
+    #[test]
+    fn editor_first_save_as_new_reuses_vacated_slug_and_retries_late_occupants() {
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let _cache = publish_note_cache_for_test(Vec::new());
+        for late_occupant in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let notes = dir.path().join("notes");
+            let _env = NotesDirEnvGuard::set(&notes);
+            let draft = prepare_new_note("fresh", None, Local::now()).into_draft();
+            let content = "# Alpha\n\nmy draft";
+            let target = notes.join("alpha.md");
+            // Create the original conflict after the inventory scan so this
+            // exercises the actual no-clobber path on any filesystem.
+            let EditorFirstSave::Conflict(review) = write_editor_first_note_if(
+                &draft, content, EditorSaveChoice::Ask, || true, |_, path| {
+                    std::fs::write(path, b"reviewed")?;
+                    Ok(())
+                },
+            ).unwrap() else { panic!("expected conflict") };
+            let moved = dir.path().join("reviewed.md");
+            std::fs::rename(&target, &moved).unwrap();
+            let mut reserved = Vec::new();
+            let EditorFirstSave::Written(QuickNoteWrite::Published(saved)) = write_editor_first_note_if(
+                &draft, content, EditorSaveChoice::SaveAsNew(review), || true, |slug, path| {
+                    reserved.push(slug.to_owned());
+                    if late_occupant && path == target {
+                        std::fs::write(path, b"new occupant")?;
+                    }
+                    Ok(())
+                },
+            ).unwrap() else { panic!("expected published note") };
+            assert_eq!(std::fs::read(&moved).unwrap(), b"reviewed");
+            assert_eq!(std::fs::read(&saved.path).unwrap(), content.as_bytes());
+            if late_occupant {
+                assert_eq!(reserved, ["alpha", "alpha-1"]);
+                assert_eq!(saved.slug, "alpha-1");
+                assert_eq!(std::fs::read(&target).unwrap(), b"new occupant");
+            } else {
+                assert_eq!(reserved, ["alpha"]);
+                assert_eq!(saved.slug, "alpha");
+                assert_eq!(saved.path, target);
+            }
+        }
+    }
+
+    #[test]
+    fn editor_first_save_as_new_retries_only_an_occupied_editor_destination() {
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let _cache = publish_note_cache_for_test(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let _env = NotesDirEnvGuard::set(dir.path());
+        let draft = prepare_new_note("fresh", None, Local::now()).into_draft();
+        let content = "# Alpha\n\nmy draft";
+        let target = dir.path().join("alpha.md");
+        let EditorFirstSave::Conflict(review) = write_editor_first_note_if(
+            &draft, content, EditorSaveChoice::Ask, || true, |_, path| {
+                std::fs::write(path, b"reviewed")?;
+                Ok(())
+            },
+        ).unwrap() else { panic!("expected conflict") };
+        std::fs::remove_file(&target).unwrap();
+        let failed = write_editor_first_note_if(
+            &draft, content, EditorSaveChoice::SaveAsNew(review.clone()), || true, |slug, _| {
+                assert_eq!(slug, "alpha");
+                anyhow::bail!("draft ownership lost")
+            },
+        );
+        assert!(failed.is_err_and(|error| error.to_string() == "draft ownership lost"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let mut reserved = Vec::new();
+        let EditorFirstSave::Written(QuickNoteWrite::Published(saved)) = write_editor_first_note_if(
+            &draft, content, EditorSaveChoice::SaveAsNew(review), || true, |slug, _| {
+                reserved.push(slug.to_owned());
+                anyhow::ensure!(slug != "alpha", EditorDestinationOccupied(slug.to_owned()));
+                Ok(())
+            },
+        ).unwrap() else { panic!("expected published note") };
+        assert_eq!(reserved, ["alpha", "alpha-1"]);
+        assert!(!target.exists());
+        assert_eq!(saved.slug, "alpha-1");
+        assert_eq!(std::fs::read(&saved.path).unwrap(), content.as_bytes());
     }
 
     #[test]

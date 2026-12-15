@@ -2141,7 +2141,11 @@ impl Render for ChildForm {
                     .flex_1()
                     .overflow_y_scroll()
                     .child(controls)
-                    .children(self.error.as_ref().map(|error| Label::new(error.clone()))),
+                    .children(self.error.as_ref().map(|error| {
+                        Label::new(error.clone()).when(self.kind == ChildKind::LinkNew, |label| {
+                            label.text_color(cx.theme().danger).whitespace_normal().max_w_full()
+                        })
+                    })),
             )
             .child(
                 div()

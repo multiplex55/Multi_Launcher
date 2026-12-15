@@ -710,10 +710,7 @@ fn reserve_save_destination(
             && (identity_slug(&entry.identity) == slug
                 || entry.save.as_ref().is_some_and(|save| save.slug.as_str() == slug))
     });
-    anyhow::ensure!(
-        !another_owner,
-        "Another Note Editor already owns or reserves the canonical slug '{slug}'"
-    );
+    anyhow::ensure!(!another_owner, note::EditorDestinationOccupied(slug.to_owned()));
     let Some(entry) = entries.get_mut(&key) else {
         anyhow::bail!("The new note editor no longer owns its draft identity");
     };
@@ -8092,7 +8089,10 @@ mod tests {
                 path: beta_path.clone(),
             },
         );
-        assert!(attempted.is_err());
+        assert!(attempted.is_err_and(|error| {
+            error.downcast_ref::<super::note::EditorDestinationOccupied>()
+                .is_some_and(|occupied| occupied.0 == "beta")
+        }));
         assert!(!beta_path.exists());
         let entries = owner
             .save_reservations

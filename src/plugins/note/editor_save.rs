@@ -26,6 +26,18 @@ impl std::fmt::Display for RefreshNoteConflict {
 
 impl std::error::Error for RefreshNoteConflict {}
 
+/// A live editor owns this candidate even if its file has disappeared.
+#[derive(Debug)]
+pub struct EditorDestinationOccupied(pub String);
+
+impl std::fmt::Display for EditorDestinationOccupied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Another Note Editor already owns or reserves the canonical slug '{}'", self.0)
+    }
+}
+
+impl std::error::Error for EditorDestinationOccupied {}
+
 #[derive(Clone)]
 pub enum EditorSaveChoice {
     Ask,
@@ -293,10 +305,16 @@ pub fn write_editor_first_note_if(
             )?;
             return overwrite(conflict, &current);
         }
-        // Reserve the occupied name even if the other file has since disappeared.
-        register_slug(&conflict.slug);
-        let (path, slug) =
-            create_note_from_registered_slugs(&title, &content, &current, true, &mut reserve)?;
+        // Save as New uses the current inventory. Publication still retries
+        // without clobbering an unindexed or newly arrived occupant.
+        let (path, slug) = create_note_from_registered_slugs(
+            &title, &content, &current, true, &mut |slug, path| match reserve(slug, path) {
+                Ok(()) => Ok(CandidateReservation::Reserved),
+                Err(error) if error.downcast_ref::<EditorDestinationOccupied>()
+                    .is_some_and(|occupied| occupied.0 == slug) => Ok(CandidateReservation::Occupied),
+                Err(error) => Err(error),
+            },
+        )?;
         return publish_created_note(path, slug, content, publish_note_cache)
             .map(EditorFirstSave::Written);
     }
