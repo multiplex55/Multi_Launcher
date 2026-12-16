@@ -10,6 +10,92 @@ use multi_launcher::plugins::folders::{self, FolderEntry};
 use multi_launcher::plugins::omni_search::OmniSource;
 use std::time::Instant;
 
+/// A result card's full typed settings are part of its publication authority.
+/// Query List has no engine selector, Fill behavior or Omni document route.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Spec {
+    Pinned(PinnedQueryResultsConfig),
+    QueryList(QueryListConfig),
+}
+
+impl Spec {
+    pub(super) fn from_widget(widget: &Widget) -> Option<Self> {
+        match widget {
+            Widget::PinnedResults(config) => Some(Self::Pinned(config.clone())),
+            Widget::QueryList(config) => Some(Self::QueryList(config.clone())),
+            _ => None,
+        }
+    }
+
+    fn matches(&self, widget: &Widget) -> bool {
+        match (self, widget) {
+            (Self::Pinned(config), Widget::PinnedResults(live)) => live == config,
+            (Self::QueryList(config), Widget::QueryList(live)) => live == config,
+            _ => false,
+        }
+    }
+
+    fn engine(&self) -> &str {
+        match self {
+            Self::Pinned(config) => config.engine.trim(),
+            Self::QueryList(_) => "folders",
+        }
+    }
+
+    fn query(&self) -> &str {
+        match self {
+            Self::Pinned(config) => &config.query,
+            Self::QueryList(config) => &config.query,
+        }
+    }
+
+    fn click(&self) -> ClickBehavior {
+        match self {
+            Self::Pinned(config) => config.click_behavior,
+            Self::QueryList(_) => ClickBehavior::RunAction,
+        }
+    }
+
+    fn visible_rows(&self, count: usize) -> usize {
+        match self {
+            Self::Pinned(_) => count,
+            Self::QueryList(config) => count.min(config.count),
+        }
+    }
+
+    fn interval(&self) -> Duration {
+        match self {
+            Self::Pinned(config) => config.interval(),
+            Self::QueryList(config) => config.interval(),
+        }
+    }
+
+    fn refresh_wait(&self, elapsed: Duration, requested: bool) -> Option<Duration> {
+        match self {
+            Self::Pinned(config) => config.refresh_wait(elapsed, requested),
+            Self::QueryList(config) => config.refresh_wait(elapsed, requested),
+        }
+    }
+
+    fn refresh_tooltip(&self) -> String {
+        match self {
+            Self::Pinned(config) => config.refresh_tooltip(),
+            Self::QueryList(config) => config.refresh_tooltip(),
+        }
+    }
+
+    fn query_results<T>(
+        &self,
+        enabled: bool,
+        search: impl FnOnce(&str, &str) -> Result<(Vec<Action>, T), &'static str>,
+    ) -> Result<(Vec<Action>, T), String> {
+        match self {
+            Self::Pinned(config) => config.query_results(enabled, search),
+            Self::QueryList(config) => query_list::read(config, enabled, search),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Engine {
     Omni(Arc<omni_search::Provider>),
@@ -42,9 +128,9 @@ struct Provider {
 }
 
 impl Provider {
-    fn installed(root: &RootWindow, cfg: &PinnedQueryResultsConfig) -> Self {
+    fn installed(root: &RootWindow, cfg: &Spec) -> Self {
         let providers = &root.search_catalog.providers;
-        let id = cfg.engine.trim();
+        let id = cfg.engine();
         let enabled = plugin_editor::effective_membership(
             root.enabled_plugins.as_ref(),
             root.plugin_membership_pending,
@@ -102,15 +188,11 @@ impl Provider {
         }
     }
 
-    fn query(&self, config: &PinnedQueryResultsConfig) -> Result<Vec<Arc<Row>>, String> {
+    fn query(&self, config: &Spec) -> Result<Vec<Arc<Row>>, String> {
         self.query_with_folder_store(config, folders::FOLDERS_FILE)
     }
 
-    fn query_with_folder_store(
-        &self,
-        config: &PinnedQueryResultsConfig,
-        store: &str,
-    ) -> Result<Vec<Arc<Row>>, String> {
+    fn query_with_folder_store(&self, config: &Spec, store: &str) -> Result<Vec<Arc<Row>>, String> {
         // Keep the raw records from the very same provider read. An alias can
         // conceal a changed label even before the catalog watcher catches up.
         let mut folders = None;
@@ -121,7 +203,7 @@ impl Provider {
                     Ok((actions, Some(projection)))
                 }
                 Engine::Folders(owner) if owner.name() == id => {
-                    let rows = if config.click_behavior == ClickBehavior::RunAction {
+                    let rows = if config.click() == ClickBehavior::RunAction {
                         let (rows, page) = owner.search_with_folder_page(query);
                         // Missing/empty stores expose Search defaults, and a failed
                         // reload can leave old rows visible. Only persisted matches
@@ -153,7 +235,7 @@ impl Provider {
                     .or_insert(0);
                 let key = opaque_dashboard_action_identity(&jump_action_identity(
                     &action,
-                    Some(&config.query),
+                    Some(config.query()),
                     Some(&action.label),
                     None,
                     *occurrence,
@@ -209,6 +291,7 @@ struct Row {
 }
 
 struct Publication {
+    config: Arc<Spec>,
     provider: Provider,
     stamp: Stamp,
     rows: Result<Vec<Arc<Row>>, String>,
@@ -222,7 +305,7 @@ struct Ticket {
 
 struct Card {
     generation: u64,
-    config: Arc<PinnedQueryResultsConfig>,
+    config: Arc<Spec>,
     last: Instant,
     requested: bool,
     pending: Option<Arc<Ticket>>,
@@ -232,7 +315,7 @@ struct Card {
 }
 
 impl Card {
-    fn new(generation: u64, config: &PinnedQueryResultsConfig) -> Self {
+    fn new(generation: u64, config: &Spec) -> Self {
         let now = Instant::now();
         Self {
             generation,
@@ -254,7 +337,7 @@ impl Card {
         }
     }
 
-    fn apply_layout(&mut self, generation: u64, config: &PinnedQueryResultsConfig, stamp: Stamp) {
+    fn apply_layout(&mut self, generation: u64, config: &Spec, stamp: Stamp) {
         if self.config.as_ref() != config {
             // A reused slot receives stock on_config_updated, even for Manual.
             // A newly mounted slot instead starts with Card::new and no demand.
@@ -291,7 +374,8 @@ impl Card {
         self.pending = None;
         // Membership and capability live on the root; the worker's enabled
         // bit is frozen. Only an equivalent interrupted request can retry.
-        if installed != ticket.stamp
+        if !Arc::ptr_eq(&self.config, &result.config)
+            || installed != ticket.stamp
             || result.stamp != ticket.stamp
             || result.provider.stamp() != installed
         {
@@ -324,6 +408,33 @@ impl UiState {
             card.retire();
         }
     }
+    pub(super) fn heartbeat(&self, active: bool, now: Instant) -> Duration {
+        let ordinary = Duration::from_secs(1);
+        if !active {
+            return ordinary;
+        }
+        self.cards
+            .values()
+            .filter_map(|card| {
+                let Spec::QueryList(list) = card.config.as_ref() else {
+                    return None;
+                };
+                if card.pending.is_some() {
+                    return None;
+                }
+                let elapsed = now.saturating_duration_since(card.last);
+                let wait = list.refresh_wait(elapsed, card.requested || card.retry.is_some())?;
+                // A due refresh is issued by the next foreground render. While
+                // blocked by a prompt or another operation, never spin on zero.
+                if wait.is_zero() {
+                    list.refresh_wait(Duration::ZERO, false)
+                } else {
+                    Some(wait.max(Duration::from_millis(16)))
+                }
+            })
+            .fold(ordinary, Duration::min)
+    }
+
     pub(super) fn needs_tick(&self) -> bool {
         self.cards.values().any(|card| {
             card.pending.is_none()
@@ -339,7 +450,7 @@ impl UiState {
 pub(super) struct Scope {
     source: Arc<Source>,
     slot: SlotIdentity,
-    config: Arc<PinnedQueryResultsConfig>,
+    config: Arc<Spec>,
     generation: u64,
     epoch: u64,
     revision: u64,
@@ -347,10 +458,9 @@ pub(super) struct Scope {
 
 impl Scope {
     fn contains(&self, slots: &[Slot]) -> bool {
-        slots.iter().any(|slot| {
-            slot.identity == self.slot
-                && matches!(&slot.widget, Widget::PinnedResults(cfg) if cfg == self.config.as_ref())
-        })
+        slots
+            .iter()
+            .any(|slot| slot.identity == self.slot && self.config.matches(&slot.widget))
     }
     fn live(&self) -> bool {
         self.source
@@ -403,6 +513,7 @@ impl Origin {
     }
     pub(in crate::gpui_frontend) fn layout_current(&self) -> bool {
         self.authority.load(Ordering::Acquire)
+            && Arc::ptr_eq(&self.publication.config, &self.scope.config)
             && self.publication.provider.stamp() == self.publication.stamp
             && self.scope.live()
     }
@@ -414,6 +525,7 @@ impl Origin {
     ) -> bool {
         self.scope.current(root, window, cx)
             && self.authority.load(Ordering::Acquire)
+            && Arc::ptr_eq(&self.publication.config, &self.scope.config)
             && Provider::installed(root, &self.scope.config).stamp() == self.publication.stamp
             && root
                 .dashboard_ui
@@ -422,12 +534,15 @@ impl Origin {
                 .get(&self.scope.slot)
                 .and_then(|card| card.publication.as_ref())
                 .is_some_and(|live| Arc::ptr_eq(live, &self.publication))
-            && (self.scope.config.click_behavior == ClickBehavior::FillQuery
+            && (self.scope.config.click() == ClickBehavior::FillQuery
                 || self.folder_command().is_some()
                 || self.document(root).is_some())
     }
 
     fn document(&self, root: &RootWindow) -> Option<multi_launcher::commands::ExternalCommand> {
+        if !matches!(self.scope.config.as_ref(), Spec::Pinned(_)) {
+            return None;
+        }
         let RowSource::Omni(OmniSource::App {
             generation,
             ordinal,
@@ -448,13 +563,16 @@ impl Origin {
         let RowSource::Folder { command, .. } = self.row.source.as_ref()? else {
             return None;
         };
-        (self.scope.config.engine.trim() == "folders"
-            && self.scope.config.click_behavior == ClickBehavior::RunAction
+        (Arc::ptr_eq(&self.publication.config, &self.scope.config)
+            && self.scope.config.engine() == "folders"
+            && self.scope.config.click() == ClickBehavior::RunAction
             && matches!(self.publication.provider.engine, Engine::Folders(_))
             && matches!(self.publication.stamp, Stamp::Folders(_))
             && self.publication.rows.as_ref().is_ok_and(|rows| {
-                rows.get(self.index)
-                    .is_some_and(|row| Arc::ptr_eq(row, &self.row))
+                self.index < self.scope.config.visible_rows(rows.len())
+                    && rows
+                        .get(self.index)
+                        .is_some_and(|row| Arc::ptr_eq(row, &self.row))
             }))
         .then_some(command)
     }
@@ -524,7 +642,8 @@ impl Origin {
         let saved =
             multi_launcher::actions::load_actions(crate::gpui_frontend::add_action::ACTIONS_FILE)?;
         anyhow::ensure!(
-            self.scope.config.click_behavior == ClickBehavior::RunAction
+            matches!(self.scope.config.as_ref(), Spec::Pinned(_))
+                && self.scope.config.click() == ClickBehavior::RunAction
                 && self.scope.contains(&super::project(&layout))
                 && saved.as_slice() == expected
                 && saved.contains(self.action())
@@ -550,7 +669,11 @@ fn checked_document(
 
 impl RootWindow {
     pub(in crate::gpui_frontend) fn has_dashboard_pinned_results(&self) -> bool {
-        !self.dashboard_ui.pinned_results.cards.is_empty()
+        self.dashboard_ui
+            .pinned_results
+            .cards
+            .values()
+            .any(|card| matches!(card.config.as_ref(), Spec::Pinned(_)))
     }
 
     fn issue_pinned_request(
@@ -568,7 +691,7 @@ impl RootWindow {
         }
         // A manual click during the initial catalog build remains a request for this slot.
         if provider.enabled
-            && !scope.config.query.trim().is_empty()
+            && !scope.config.query().trim().is_empty()
             && let Engine::Omni(owner) = &provider.engine
             && owner.settings().include_apps
             && !owner.catalog_ready()
@@ -587,6 +710,7 @@ impl RootWindow {
         let work = cx.background_executor().spawn(async move {
             let rows = provider.query(&config);
             Publication {
+                config,
                 provider,
                 stamp,
                 rows,
@@ -596,12 +720,17 @@ impl RootWindow {
         cx.spawn(async move |root, cx| {
             let publication = work.await;
             let _ = root.update(cx, |root, cx| {
-                if root.restart_admission.is_fenced()
-                    || root.dashboard_epoch != scope.epoch
-                    || !scope.live()
-                {
-                    return;
-                }
+                let live = !root.restart_admission.is_fenced()
+                    && Arc::ptr_eq(&root.dashboard_source, &scope.source)
+                    && root.dashboard_epoch == scope.epoch
+                    && root
+                        .root_visibility
+                        .request_revision
+                        .load(Ordering::Acquire)
+                        == scope.revision
+                    && root.root_visibility.visible.load(Ordering::Acquire)
+                    && root.dashboard_body_owned(cx)
+                    && scope.live();
                 let installed = Provider::installed(root, &scope.config).stamp();
                 let Some(card) = root.dashboard_ui.pinned_results.cards.get_mut(&scope.slot) else {
                     return;
@@ -613,17 +742,21 @@ impl RootWindow {
                 {
                     return;
                 }
-                card.publish(&ticket, publication, installed);
+                if !live {
+                    card.retire();
+                } else {
+                    card.publish(&ticket, publication, installed);
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    pub(super) fn dashboard_pinned_results_tile(
+    pub(super) fn dashboard_query_results_tile(
         &mut self,
         slot: &Slot,
-        config: &PinnedQueryResultsConfig,
+        config: &Spec,
         generation: u64,
         epoch: u64,
         revision: u64,
@@ -631,6 +764,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
+        let jump = jump.filter(|_| matches!(config, Spec::Pinned(_)));
         let provider = Provider::installed(self, config);
         let stamp = provider.stamp();
         let card = self
@@ -703,6 +837,23 @@ impl RootWindow {
             .flex_shrink_0()
             .min_w_0()
             .gap_y(px(appearance::current(cx).metrics.item_spacing_y));
+        if let Spec::QueryList(list) = config {
+            let caption =
+                query_list::caption(list, stamp != Stamp::Disabled, stamp != Stamp::Unavailable);
+            if stamp == Stamp::Disabled
+                || stamp == Stamp::Unavailable
+                || list.query.trim().is_empty()
+                || publication
+                    .as_ref()
+                    .is_none_or(|page| page.rows.as_ref().map_or(true, Vec::is_empty))
+            {
+                return (
+                    refresh,
+                    body.child(Label::new(caption).id("query-list-caption"))
+                        .into_any_element(),
+                );
+            }
+        }
         if let Some(Err(error)) = publication.as_ref().map(|p| &p.rows) {
             body = body.child(
                 Label::new(error.clone())
@@ -726,7 +877,11 @@ impl RootWindow {
                 .into_any_element(),
             );
         };
-        for (index, row) in rows.iter().enumerate() {
+        for (index, row) in rows
+            .iter()
+            .take(config.visible_rows(rows.len()))
+            .enumerate()
+        {
             let origin = Origin {
                 scope: scope.clone(),
                 publication: publication.clone(),
@@ -736,22 +891,29 @@ impl RootWindow {
             };
             let supported = enabled
                 && publication.stamp == stamp
-                && (config.click_behavior == ClickBehavior::FillQuery
+                && (config.click() == ClickBehavior::FillQuery
                     || origin.folder_command().is_some()
                     || origin.document(self).is_some());
             let click = origin.clone();
-            let button = Button::new(("pinned-result", index))
-                .small()
-                .h(px(28.))
-                .w_full()
-                .label(row.action.label.clone())
-                .accessibility_label(row.action.label.clone())
-                .disabled(!supported)
-                .tab_stop(supported)
-                .on_click(cx.listener(move |root, _, window, cx| {
-                    root.activate_pinned_result(click.clone(), window, cx);
-                }));
-            body = if let Some(draft) = jump.clone().filter(|_| supported) {
+            let button = match config {
+                Spec::Pinned(_) => Button::new(("pinned-result", index)),
+                Spec::QueryList(_) => {
+                    Button::new(SharedString::from(format!("query-list-result-{}", row.key)))
+                }
+            }
+            .small()
+            .h(px(28.))
+            .when(matches!(config, Spec::Pinned(_)), |button| button.w_full())
+            .label(row.action.label.clone())
+            .accessibility_label(row.action.label.clone())
+            .disabled(!supported)
+            .tab_stop(supported)
+            .on_click(cx.listener(move |root, _, window, cx| {
+                root.activate_pinned_result(click.clone(), window, cx);
+            }));
+            body = if let Spec::QueryList(list) = config {
+                body.child(query_list::result_row(list, index, &row.action, button))
+            } else if let Some(draft) = jump.clone().filter(|_| supported) {
                 body.child(self.dashboard_ui.pinned_commands.wrap_result(
                     button,
                     &slot.identity,
@@ -780,7 +942,7 @@ impl RootWindow {
         {
             return;
         }
-        match origin.scope.config.click_behavior {
+        match origin.scope.config.click() {
             ClickBehavior::RunAction => {
                 if let Some(command) = origin.folder_command().cloned() {
                     self.start_dashboard_pinned_folder(command, origin, window, cx);
@@ -820,7 +982,7 @@ fn fill_query(action: &Action) -> CommandOutcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        Card, Engine, Provider, Publication, Stamp, Ticket, checked_document, fill_query,
+        Card, Engine, Provider, Publication, Spec, Stamp, Ticket, checked_document, fill_query,
         omni_search, query_set_outcome_text,
     };
     use multi_launcher::actions::Action;
@@ -879,7 +1041,7 @@ mod tests {
             limit: 1,
             ..Config::default()
         };
-        let filtered = provider.query(&config).unwrap();
+        let filtered = provider.query(&Spec::Pinned(config.clone())).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].action, second);
         assert_eq!(
@@ -889,7 +1051,7 @@ mod tests {
                 ordinal: 1
             }))
         );
-        let other = provider.query(&Config::default()).unwrap();
+        let other = provider.query(&Spec::Pinned(Config::default())).unwrap();
         assert!(other.iter().any(|row| row.action == first));
         assert_eq!(filtered[0].action, second);
         assert!(Arc::ptr_eq(
@@ -907,7 +1069,7 @@ mod tests {
             manual_refresh_only: true,
             ..Config::default()
         };
-        let mut card = Card::new(7, &config);
+        let mut card = Card::new(7, &Spec::Pinned(config.clone()));
         let stamp = Stamp::Unavailable;
         assert!(!card.due(stamp));
         card.requested = true;
@@ -922,7 +1084,9 @@ mod tests {
         });
         card.pending = Some(own.clone());
         card.requested = false;
+        let issued = card.config.clone();
         let result = || Publication {
+            config: issued.clone(),
             provider: provider(),
             stamp,
             rows: Ok(Vec::new()),
@@ -959,17 +1123,17 @@ mod tests {
             refresh_mode: RefreshMode::Manual,
             ..Config::default()
         };
-        let mut card = Card::new(1, &config);
+        let mut card = Card::new(1, &Spec::Pinned(config.clone()));
         let stamp = Stamp::Unavailable;
-        card.apply_layout(2, &config, stamp);
+        card.apply_layout(2, &Spec::Pinned(config.clone()), stamp);
         assert!(!card.due(stamp));
         let changed = Config {
             query: "o list changed".into(),
             ..config
         };
-        card.apply_layout(3, &changed, stamp);
+        card.apply_layout(3, &Spec::Pinned(changed.clone()), stamp);
         assert!(card.due(stamp));
-        assert!(!Card::new(3, &changed).due(stamp));
+        assert!(!Card::new(3, &Spec::Pinned(changed.clone())).due(stamp));
 
         let ticket = Arc::new(Ticket {
             generation: 3,
@@ -978,6 +1142,7 @@ mod tests {
         card.pending = Some(ticket.clone());
         card.requested = false;
         let old = Publication {
+            config: card.config.clone(),
             provider: provider(),
             stamp,
             rows: Ok(Vec::new()),
@@ -989,8 +1154,109 @@ mod tests {
         card.pending = Some(ticket);
         card.retire();
         assert!(card.due(stamp));
-        card.apply_layout(4, &changed, Stamp::Disabled);
+        card.apply_layout(4, &Spec::Pinned(changed.clone()), Stamp::Disabled);
         assert!(!card.due(Stamp::Disabled) && !card.due(stamp));
+    }
+
+    #[test]
+    fn query_list_heartbeat_only_shortens_for_an_eligible_clock() {
+        use super::{Instant, QueryListConfig, SlotIdentity, UiState};
+        let mut state = UiState::default();
+        let slot = SlotIdentity::Id {
+            id: "test".into(),
+            widget: "query_list".into(),
+            occurrence: 0,
+        };
+        let now = Instant::now();
+        let ordinary = Duration::from_secs(1);
+        assert_eq!(state.heartbeat(true, now), ordinary);
+        let spec = Spec::QueryList(QueryListConfig {
+            refresh_ms: 1,
+            query: "f list".into(),
+            ..Default::default()
+        });
+        let mut card = Card::new(1, &spec);
+        card.last = now;
+        state.cards.insert(slot.clone(), card);
+        assert_eq!(state.heartbeat(false, now), ordinary);
+        assert_eq!(state.heartbeat(true, now), Duration::from_millis(250));
+        assert_eq!(
+            state.heartbeat(true, now + Duration::from_millis(150)),
+            Duration::from_millis(100)
+        );
+        assert!(state.heartbeat(true, now + ordinary) >= Duration::from_millis(250));
+        state.cards.get_mut(&slot).unwrap().pending = Some(Arc::new(Ticket {
+            stamp: Stamp::Unavailable,
+            generation: 1,
+        }));
+        assert_eq!(state.heartbeat(true, now), ordinary);
+        let manual = Spec::QueryList(QueryListConfig {
+            refresh_mode: RefreshMode::Manual,
+            ..Default::default()
+        });
+        state.cards.insert(slot.clone(), Card::new(1, &manual));
+        assert_eq!(state.heartbeat(true, now), ordinary);
+        state
+            .cards
+            .insert(slot, Card::new(1, &Spec::Pinned(Config::default())));
+        assert_eq!(state.heartbeat(true, now), ordinary);
+    }
+
+    #[test]
+    fn query_list_cards_keep_demand_publications_and_retirement_independent() {
+        use super::QueryListConfig;
+        let spec = Spec::QueryList(QueryListConfig {
+            query: "f list alpha".into(),
+            refresh_mode: RefreshMode::Manual,
+            count: 0,
+            ..Default::default()
+        });
+        assert_eq!(spec.visible_rows(2), 0);
+        assert_eq!(spec.click(), ClickBehavior::RunAction);
+        let stamp = Stamp::Unavailable;
+        let mut first = Card::new(2, &spec);
+        let mut other = Card::new(2, &spec);
+        assert!(!first.due(stamp));
+        first.requested = true;
+        assert!(first.due(stamp) && !other.due(stamp));
+        let request = || {
+            Arc::new(Ticket {
+                stamp,
+                generation: 2,
+            })
+        };
+        let ticket = request();
+        first.pending = Some(ticket.clone());
+        first.requested = false;
+        other.pending = Some(request());
+        let result = |config| Publication {
+            config,
+            provider: provider(),
+            stamp,
+            rows: Ok(Vec::new()),
+        };
+        assert!(!other.publish(&ticket, result(first.config.clone()), stamp));
+        assert!(other.pending.is_some());
+        assert!(!first.publish(&ticket, result(other.config.clone()), stamp));
+        first.pending = Some(ticket.clone());
+        assert!(first.publish(&ticket, result(first.config.clone()), stamp));
+        assert!(!first.due(stamp));
+        let authority = first.authority.clone();
+        let changed = Spec::QueryList(QueryListConfig {
+            query: "f list beta".into(),
+            manual_refresh_only: true,
+            ..Default::default()
+        });
+        first.apply_layout(3, &changed, stamp);
+        assert!(!authority.load(Ordering::Acquire));
+        assert!(first.due(stamp) && first.publication.is_none());
+        assert!(!first.publish(&ticket, result(first.config.clone()), stamp));
+        assert_eq!(changed.visible_rows(20), 6);
+        assert!(!Card::new(3, &changed).due(stamp));
+        let old = other.pending.clone().unwrap();
+        other.retire();
+        assert!(!other.publish(&old, result(other.config.clone()), stamp));
+        assert!(other.due(stamp));
     }
 
     #[test]
@@ -1027,16 +1293,19 @@ mod tests {
             ..provider()
         };
         assert_eq!(
-            disabled.query(&config).err().unwrap(),
+            disabled.query(&Spec::Pinned(config.clone())).err().unwrap(),
             "Engine 'folders' is disabled in plugin settings."
         );
         assert_eq!(
-            provider().query(&config).err().unwrap(),
+            provider()
+                .query(&Spec::Pinned(config.clone()))
+                .err()
+                .unwrap(),
             "plugin unavailable"
         );
         config.query.clear();
         assert_eq!(
-            disabled.query(&config).err().unwrap(),
+            disabled.query(&Spec::Pinned(config.clone())).err().unwrap(),
             "Set a query in the widget settings."
         );
     }
@@ -1084,7 +1353,10 @@ mod tests {
         };
         let write_layout = |cfg: &Config| {
             let data = serde_json::json!({
-                "slots": [{"id":"run","widget":"pinned_query_results","row":0,"col":0,"settings":cfg}]
+                "slots": [
+                    {"id":"run","widget":"pinned_query_results","row":0,"col":0,"settings":cfg},
+                    {"id":"list","widget":"query_list","row":0,"col":1,"settings":{"query":"F LIST MuxFolderRun","count":1}}
+                ]
             });
             std::fs::write(&layout, data.to_string()).unwrap();
         };
@@ -1116,7 +1388,11 @@ mod tests {
             ))),
             ..provider()
         };
-        let query = |config: &Config| provider.query_with_folder_store(config, store).unwrap();
+        let query = |config: &Config| {
+            provider
+                .query_with_folder_store(&Spec::Pinned(config.clone()), store)
+                .unwrap()
+        };
         let rows = query(&config);
         assert_eq!(rows.len(), 1);
         let row = rows[0].clone();
@@ -1124,13 +1400,13 @@ mod tests {
         // target when the durable store no longer backs this page.
         let missing = directory.path().join("missing.json");
         let unsupported = provider
-            .query_with_folder_store(&config, missing.to_str().unwrap())
+            .query_with_folder_store(&Spec::Pinned(config.clone()), missing.to_str().unwrap())
             .unwrap();
         assert_eq!(unsupported[0].action, row.action);
         assert!(unsupported[0].source.is_none());
         assert_eq!(row.action.label, "mux-folder-alpha");
         let stamp = provider.stamp();
-        let mut card = Card::new(snapshot.generation, &config);
+        let mut card = Card::new(snapshot.generation, &Spec::Pinned(config.clone()));
         let origin = Origin {
             scope: Scope {
                 source,
@@ -1141,6 +1417,7 @@ mod tests {
                 revision: 1,
             },
             publication: Arc::new(Publication {
+                config: card.config.clone(),
                 provider: provider.clone(),
                 stamp,
                 rows: Ok(rows),
@@ -1151,11 +1428,43 @@ mod tests {
         };
         assert_eq!(origin.folder_command().unwrap().target, entry.path);
         assert!(origin.durable_folder_at(store));
+        let list_slot = &snapshot.slots[1];
+        let list_spec = Spec::from_widget(&list_slot.widget).unwrap();
+        assert!(matches!(&list_spec, Spec::QueryList(_)));
+        assert!(!list_spec.matches(&slot.widget));
+        let mut list_card = Card::new(snapshot.generation, &list_spec);
+        let list_rows = provider.query_with_folder_store(&list_spec, store).unwrap();
+        assert_eq!(list_rows[0].action, row.action);
+        let list = Origin {
+            scope: Scope {
+                slot: list_slot.identity.clone(),
+                config: list_card.config.clone(),
+                ..origin.scope.clone()
+            },
+            row: list_rows[0].clone(),
+            publication: Arc::new(Publication {
+                config: list_card.config.clone(),
+                provider: provider.clone(),
+                stamp,
+                rows: Ok(list_rows),
+            }),
+            authority: list_card.authority.clone(),
+            index: 0,
+        };
+        list_card.publication = Some(list.publication.clone());
+        assert_eq!(list.folder_command().unwrap().target, entry.path);
+        assert!(list.durable_folder_at(store));
+        assert!(list.folder_handoff_page(&list_card, 1, true));
+        assert!(!list.folder_handoff_page(&card, 1, true));
+        let mut mixed = list.clone();
+        mixed.publication = origin.publication.clone();
+        mixed.row = origin.row.clone();
+        assert!(mixed.folder_command().is_none());
         let mut stale = origin.clone();
-        stale.scope.config = Arc::new(Config {
+        stale.scope.config = Arc::new(Spec::Pinned(Config {
             engine: "omni_search".into(),
             ..config.clone()
-        });
+        }));
         assert!(stale.folder_command().is_none());
         stale.scope.config = card.config.clone();
         stale.index = 1;
@@ -1179,7 +1488,7 @@ mod tests {
             ..config.clone()
         };
         let mut wrong_action = origin.clone();
-        wrong_action.scope.config = Arc::new(fill.clone());
+        wrong_action.scope.config = Arc::new(Spec::Pinned(fill.clone()));
         assert!(wrong_action.folder_command().is_none());
         let fill_rows = query(&fill);
         assert!(fill_rows[0].source.is_none());
@@ -1208,6 +1517,7 @@ mod tests {
             ..entry.clone()
         });
         assert!(!origin.durable_folder_at(store));
+        assert!(!list.durable_folder_at(store));
         write(&entry);
         card.publication = Some(origin.publication.clone());
         assert!(origin.folder_handoff_page(&card, 1, true));
@@ -1228,6 +1538,7 @@ mod tests {
             .fetch_add(1, Ordering::AcqRel);
         assert!(!origin.folder_handoff_page(&card, 2, false));
         assert!(!origin.layout_current());
+        assert!(!list.layout_current());
         provider
             .watch
             .folders_revision
@@ -1235,6 +1546,11 @@ mod tests {
         let mut next = origin.clone();
         next.authority = card.authority.clone();
         assert!(next.durable_folder_at(store));
+        assert!(list.durable_folder_at(store));
+        list_card.retire();
+        assert!(!list.layout_current());
+        assert!(list.folder_handoff_page(&list_card, 2, false));
+        assert!(!list.folder_handoff_page(&list_card, 2, true));
         write_layout(&fill);
         assert!(!next.durable_folder_at(store));
     }

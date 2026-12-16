@@ -4938,3 +4938,19 @@ Intentional seconds edits use the stock canonical millisecond conversion with f3
 ~~~text
 cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/dashboard::checked_editor::tests::(query_list_|pinned_results_|tempfiles_)|dashboard::widgets::query_list::|gpui_frontend::dashboard_editor::/)'
 ~~~
+
+## P1.03 Dashboard Query List runtime Stage 2
+
+The typed Dashboard worker owns a per-slot result projection. The exact stock `f list` grammar and action filters select the installed Folders read path under the same lock. The full filtered page is computed before Count is applied. Count zero produces no rows even with a nonempty cache. Descriptions are optional. Blank, empty, unsupported and disabled cases remain distinct.
+
+Explicit activation is limited to canonical unique saved Folder rows through the existing checked Pinned Folder one-shot path. Read-only describes the provider invocation. Broader commands, providers, actions and Jump remain open. Independent review validated the shared Pinned scope and receipt after reconciling the expressly assigned activation scope.
+
+The stock schedule retains its 250 ms floor. Manual refresh runs on request or relevant configuration change. Automatic and throttled modes use the existing heartbeat, adjusted only for a nearer eligible deadline.
+
+**Native gate pending.** Prepared profiles in target/mux-dashboard-query-list-runtime-20261216/{egui,gpui} contain a 2×2 layout with Manual, Auto, unsupported Omni and blank cases, and persisted Unicode Alpha alias and Beta folders. Layout SHA-256 is 901A27430A01E0AF411677A7C8C5BCD09B8C0E37B1CBE5C6E74A955AF692B2C6. Both Paste shortcuts are null. Foreground control remains unavailable. No candidate build, action or paired Windows evidence was produced.
+
+**Focused verification.** Grouped Nextest 3fc937cb-287b-4760-999d-87a47b99ef22 passed 20/20 with exit 0 after 6m40s compilation and 1.327s execution. The next scoped package is explicit Omni `o list` for saved local documents only. No stable candidate build or paired native action was attempted.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/dashboard::widgets::(query_list|pinned_query_results)::|gpui_frontend::dashboard::(query_list|pinned_query_results)::|gpui_frontend::external_launch::tests::(guarded_folder_rechecks|dashboard_folder_handoff|os_deactivation_preserves)|plugins::folders::tests::(folder_query_projection|current_folder_search_row)/)'
+~~~

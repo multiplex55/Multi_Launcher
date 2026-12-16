@@ -17,3 +17,9 @@ The selected-slot Dashboard Editor uses the shared Query List configuration for 
 Intentional seconds edits use the stock canonical millisecond conversion. Unrelated edits preserve the existing stored interval, avoiding repeated float conversion drift. Unique objects retain opaque siblings. Malformed scalar or array settings produce diagnostics, and ambiguous duplicates require reviewed Reset.
 
 The [Properties receipt](../VALIDATION_LOG.md#p102-dashboard-editor-query-list-properties) covers this editor scope and the 87/87 grouped focused result. Provider queries, runtime results, actions and Jump registration remain separate. Paired Windows verification of text, fractional values, mode, descriptions, host transfer, Save and Reset Cancel remains pending while foreground control is unavailable.
+
+## Runtime Stage 2
+
+The [runtime receipt](../VALIDATION_LOG.md#p103-dashboard-query-list-runtime-stage-2) passed 20/20 grouped focused tests and covers the typed per-slot worker and exact stock `f list` read subset. Full filtered results precede Count, including zero. Descriptions are optional. Manual, automatic and throttled scheduling retain the stock policy.
+
+Explicit activation is limited to an exact canonical unique saved Folder through the shared checked one-shot path. Provider invocation is read-only. Other commands, providers, actions and Jump remain open. Paired Windows verification remains pending while foreground control is unavailable.

@@ -42,6 +42,35 @@ pub struct QueryListConfig {
 }
 
 impl QueryListConfig {
+    pub fn interval(&self) -> Duration {
+        Duration::from_millis(self.refresh_ms.max(250))
+    }
+
+    fn schedule(&self) -> RefreshSchedule {
+        refresh_schedule(self.interval(), self.refresh_mode, self.manual_refresh_only, self.refresh_throttle_secs)
+    }
+
+    pub fn refresh_wait(&self, elapsed: Duration, requested: bool) -> Option<Duration> {
+        self.schedule().wait(elapsed, requested)
+    }
+
+    pub fn refresh_tooltip(&self) -> String {
+        let schedule = self.schedule();
+        match schedule.mode {
+            RefreshMode::Manual => "Manual refresh only.".to_string(),
+            RefreshMode::Throttled => {
+                format!(
+                    "Minimum refresh interval {:.0}s.",
+                    schedule.throttle.as_secs_f32()
+                )
+            }
+            RefreshMode::Auto => format!(
+                "Cached for {:.1}s. Refresh to query immediately.",
+                self.interval().as_secs_f32()
+            ),
+        }
+    }
+
     pub fn refresh_seconds(&self) -> f32 {
         self.refresh_ms as f32 / 1000.0
     }
@@ -76,7 +105,7 @@ pub struct QueryListWidget {
 
 impl QueryListWidget {
     pub fn new(cfg: QueryListConfig) -> Self {
-        let interval = Duration::from_millis(cfg.refresh_ms.max(250));
+        let interval = cfg.interval();
         let last_query = cfg.query.clone();
         Self {
             cfg,
@@ -145,10 +174,6 @@ impl QueryListWidget {
         })
     }
 
-    fn refresh_interval(&self) -> Duration {
-        Duration::from_millis(self.cfg.refresh_ms.max(250))
-    }
-
     fn refresh(&mut self, ctx: &DashboardContext<'_>) -> Vec<(&'static str, u64)> {
         let query = self.cfg.query.trim();
         let (actions, tickets) = if query.is_empty() {
@@ -185,13 +210,8 @@ impl QueryListWidget {
     }
 
     fn maybe_refresh(&mut self, ctx: &DashboardContext<'_>) {
-        self.cache.set_interval(self.refresh_interval());
-        let schedule = refresh_schedule(
-            self.refresh_interval(),
-            self.cfg.refresh_mode,
-            self.cfg.manual_refresh_only,
-            self.cfg.refresh_throttle_secs,
-        );
+        self.cache.set_interval(self.cfg.interval());
+        let schedule = self.cfg.schedule();
         self.observe_search_updates(
             schedule,
             ctx.plugins.search_generation(),
@@ -229,7 +249,7 @@ mod tests {
         let updates = PluginSearchUpdates::default();
         updates.notify("windows");
         let schedule = refresh_schedule(
-            widget.refresh_interval(),
+            widget.cfg.interval(),
             widget.cfg.refresh_mode,
             widget.cfg.manual_refresh_only,
             widget.cfg.refresh_throttle_secs,
@@ -248,7 +268,7 @@ mod tests {
         let mut widget = QueryListWidget::new(cfg);
         widget.awaiting_tickets = vec![("windows", 7), ("browser_tabs", 9)];
         let schedule = refresh_schedule(
-            widget.refresh_interval(),
+            widget.cfg.interval(),
             widget.cfg.refresh_mode,
             widget.cfg.manual_refresh_only,
             widget.cfg.refresh_throttle_secs,
@@ -279,7 +299,7 @@ mod tests {
         cfg.refresh_mode = RefreshMode::Manual;
         let mut widget = QueryListWidget::new(cfg);
         let schedule = refresh_schedule(
-            widget.refresh_interval(),
+            widget.cfg.interval(),
             widget.cfg.refresh_mode,
             widget.cfg.manual_refresh_only,
             widget.cfg.refresh_throttle_secs,
@@ -386,32 +406,14 @@ impl Widget for QueryListWidget {
     fn on_config_updated(&mut self, settings: &serde_json::Value) {
         if let Ok(cfg) = serde_json::from_value::<QueryListConfig>(settings.clone()) {
             self.cfg = cfg;
-            self.cache.set_interval(self.refresh_interval());
+            self.cache.set_interval(self.cfg.interval());
             self.cache.invalidate();
             self.refresh_pending = true;
         }
     }
 
     fn header_ui(&mut self, ui: &mut egui::Ui, ctx: &DashboardContext<'_>) -> Option<WidgetAction> {
-        let schedule = refresh_schedule(
-            self.refresh_interval(),
-            self.cfg.refresh_mode,
-            self.cfg.manual_refresh_only,
-            self.cfg.refresh_throttle_secs,
-        );
-        let tooltip = match schedule.mode {
-            RefreshMode::Manual => "Manual refresh only.".to_string(),
-            RefreshMode::Throttled => {
-                format!(
-                    "Minimum refresh interval {:.0}s.",
-                    schedule.throttle.as_secs_f32()
-                )
-            }
-            RefreshMode::Auto => format!(
-                "Cached for {:.1}s. Refresh to query immediately.",
-                self.refresh_interval().as_secs_f32()
-            ),
-        };
+        let tooltip = self.cfg.refresh_tooltip();
         let response = ui.small_button("Refresh").on_hover_text(tooltip);
         if jump_response_clicked(
             ui,

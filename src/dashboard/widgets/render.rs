@@ -373,6 +373,16 @@ pub(crate) struct RefreshSchedule {
 }
 
 impl RefreshSchedule {
+    pub(crate) fn wait(&self, elapsed: Duration, requested: bool) -> Option<Duration> {
+        let interval = match (requested, self.mode) {
+            (true, RefreshMode::Throttled) => self.throttle,
+            (true, _) => Duration::ZERO,
+            (false, RefreshMode::Manual) => return None,
+            (false, _) => self.effective_interval(),
+        };
+        Some(interval.saturating_sub(elapsed))
+    }
+
     pub fn effective_interval(&self) -> Duration {
         match self.mode {
             RefreshMode::Throttled => self.interval.max(self.throttle),

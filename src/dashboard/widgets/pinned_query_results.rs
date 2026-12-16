@@ -97,14 +97,7 @@ impl PinnedQueryResultsConfig {
     }
 
     pub fn refresh_wait(&self, elapsed: Duration, requested: bool) -> Option<Duration> {
-        let schedule = self.schedule();
-        let interval = match (requested, schedule.mode) {
-            (true, RefreshMode::Throttled) => schedule.throttle,
-            (true, _) => Duration::ZERO,
-            (false, RefreshMode::Manual) => return None,
-            (false, _) => schedule.effective_interval(),
-        };
-        Some(interval.saturating_sub(elapsed))
+        self.schedule().wait(elapsed, requested)
     }
 
     pub fn refresh_tooltip(&self) -> String {
