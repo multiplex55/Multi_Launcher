@@ -5028,3 +5028,17 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_l
 ~~~
 
 **Native gate pending.** Isolated profiles in target/mux-dashboard-pinned-saved-folder-20261216/{egui,gpui} contain Unicode Alpha, Beta, repeated Alpha, an unrelated document and a timer neighbor. Paste shortcuts are null. Dashboard SHA-256 is 044CEA59780CCAB8CE5C6EC59B87410F4537D8A4EC35F4794C63847F34D5F2E2 for stock and 4B7027562F322E33BBA24A7C8FD1952009FC4672D9B1875F09FAA39C6F176BE7 for GPUI due to profile-local action IDs. Actions SHA-256 is 35302D62B6111CD9DE29CB124DDA259C9F26FF7FFA76C56A5F61ED3FE4E55F35 for stock and 975723D3122473AD1A7A78B303EF2C18DEAC687BF0D1D68D2D0ADF67FFFEE433 for GPUI. Foreground remains unavailable. No candidate native build or paired replay was performed. Continue with checked saved HTTP(S) URL pins through the existing strict literal URL path.
+
+## P1.03 Dashboard Pinned Commands saved HTTP URLs
+
+The shared typed SavedPin path checks exact nonfavorite canonical Folder and URL Actions. URL pins use the existing strict literal HTTP(S) validator and pass the original value without parameters. One post-COM claim checks the durable pin, catalog and layout before the effect. Actual arguments, malformed URLs and credentials are rejected under the existing validator. The stock label alias is audited on success. URLs require no directory verification.
+
+Existing saved folder, document, Fill, History-origin and provider routes were reviewed. Independent source review found no blocker.
+
+**Focused verification.** Grouped Nextest 1af9dc0d-fab6-4c67-8734-084af8a3153c passed 35/35 after 1m16s compilation and 2.181s execution.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::dashboard::(pinned_commands|pinned_query_results)::|gpui_frontend::saved_folder::tests::|gpui_frontend::external_launch::tests::(dashboard_document_claim|dashboard_pinned_saved_|saved_url|saved_association_dispatch|saved_document|guarded_folder_rechecks|dashboard_folder_handoff|os_deactivation_preserves)/)'
+~~~
+
+**Native gate pending.** Foreground access remains unavailable. No candidate native build, paired replay or network request was attempted. A future pair should use only an owned loopback endpoint, preserve exact percent escapes and query, and verify the browser request and one exact Action History and Usage entry. Continue with canonical saved local executable pins through guarded application launch with authored arguments. Broader command expansion remains open.

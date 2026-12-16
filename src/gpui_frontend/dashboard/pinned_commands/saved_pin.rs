@@ -3,27 +3,41 @@ use super::{
     Action, ActionIdLookup, App, Arc, AtomicU64, Ordering, Origin, PinActivation, PinnedRow,
     RootWindow, Window, row_is_current,
 };
-use crate::gpui_frontend::saved_folder;
+use crate::gpui_frontend::{external_launch, saved_folder};
 use multi_launcher::commands::ExternalCommand;
 
-pub(super) fn command(row: &PinnedRow, actions: &ActionIdLookup) -> Option<ExternalCommand> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpui_frontend) enum SavedPinKind {
+    Folder,
+    Url,
+}
+
+pub(super) fn command(
+    row: &PinnedRow,
+    actions: &ActionIdLookup,
+) -> Option<(SavedPinKind, ExternalCommand)> {
     if row.key.starts_with("fav:") || actions.get(&row.key) != Some(&row.action) {
         return None;
     }
-    saved_folder::candidate(&row.action)
+    if let Some(url) = external_launch::saved_url(&row.action) {
+        return Some((SavedPinKind::Url, url));
+    }
+    saved_folder::candidate(&row.action).map(|folder| (SavedPinKind::Folder, folder))
 }
 
 #[derive(Clone)]
-pub(in crate::gpui_frontend) struct PinnedSavedFolderOrigin {
+pub(in crate::gpui_frontend) struct SavedPinOrigin {
     pin: Origin,
+    pub(in crate::gpui_frontend) kind: SavedPinKind,
     canonical: Arc<[Action]>,
     catalog_epoch: Arc<AtomicU64>,
 }
 
-impl PinnedSavedFolderOrigin {
-    pub(super) fn new(pin: Origin, root: &RootWindow) -> Self {
+impl SavedPinOrigin {
+    pub(super) fn new(pin: Origin, kind: SavedPinKind, root: &RootWindow) -> Self {
         Self {
             pin,
+            kind,
             canonical: root.search_catalog.canonical_saved.clone(),
             catalog_epoch: root.search_catalog.canonical_epoch.clone(),
         }
@@ -46,18 +60,18 @@ impl PinnedSavedFolderOrigin {
         self.pin.current(root, window, cx)
             && matches!(
                 self.pin.activation(root),
-                Some(PinActivation::SavedFolder(_))
+                Some(PinActivation::Saved(kind, _)) if kind == self.kind
             )
     }
 
     pub(in crate::gpui_frontend) fn layout_current(&self) -> bool {
         self.catalog_epoch.load(Ordering::Acquire) == self.pin.catalog_revision
-            && self.pin.folder_favorites_current()
+            && self.pin.saved_favorites_current()
             && self.pin.layout_current()
     }
 
     // Only for entering the label after a successful, already-entered shell
-    // handoff. Explorer may have deactivated the launcher in the meantime.
+    // handoff. The associated application may have deactivated the launcher in the meantime.
     pub(in crate::gpui_frontend) fn handoff_current(
         &self,
         root: &RootWindow,
@@ -71,19 +85,20 @@ impl PinnedSavedFolderOrigin {
             && self.layout_current()
             && matches!(
                 self.pin.activation(root),
-                Some(PinActivation::SavedFolder(_))
+                Some(PinActivation::Saved(kind, _)) if kind == self.kind
             )
     }
 
-    pub(in crate::gpui_frontend) fn durable_folder(
+    pub(in crate::gpui_frontend) fn durable_association(
         &self,
         expected: &ExternalCommand,
     ) -> anyhow::Result<()> {
         let (actions, favorites) = self.pin.durable_catalog(&self.canonical)?;
         anyhow::ensure!(
             row_is_current(&self.pin.row, &self.pin.config, &actions, &favorites)
-                && command(&self.pin.row, &actions).as_ref() == Some(expected),
-            "Pinned saved folder changed."
+                && command(&self.pin.row, &actions)
+                    .is_some_and(|(kind, cmd)| kind == self.kind && &cmd == expected),
+            "Pinned saved action changed."
         );
         Ok(())
     }
@@ -99,7 +114,7 @@ mod tests {
         Action, ActionIdLookup, FavEntry, Origin, PinActivation, PinnedCommandsConfig,
         PinnedLayout, Source, pin_activation, project, row_is_current,
     };
-    use super::{PinnedSavedFolderOrigin, handoff_epoch};
+    use super::{SavedPinKind, SavedPinOrigin, handoff_epoch};
     use crate::gpui_frontend::{saved_folder, wake::HashWakeSignal};
     use std::sync::{Arc, atomic::AtomicU64};
 
@@ -118,9 +133,74 @@ mod tests {
         };
         let first = folder("Café Alpha");
         let second = folder("Beta");
+        check_saved_pins(temp, first, second, SavedPinKind::Folder);
+    }
+
+    #[test]
+    fn saved_url_pins_require_exact_occurrence_and_live_persisted_catalog() {
+        let url = |name: &str| Action {
+            label: name.into(),
+            desc: "URL".into(),
+            action: format!("http://127.0.0.1:38123/fixture%20path?probe={name}%2fTag"),
+            args: None,
+        };
+        check_saved_pins(
+            tempfile::tempdir().unwrap(),
+            url("Alpha"),
+            url("Beta"),
+            SavedPinKind::Url,
+        );
+    }
+
+    #[test]
+    fn saved_pin_uses_strict_http_literals_without_directory_membership() {
+        let classify = |raw: &str, args: Option<&str>| {
+            let action = Action {
+                label: "fixture".into(),
+                desc: String::new(),
+                action: raw.into(),
+                args: args.map(str::to_owned),
+            };
+            let lookup = ActionIdLookup::new(Arc::new(vec![action.clone()]));
+            let row = super::PinnedRow {
+                index: 0,
+                occurrence: 0,
+                key: raw.into(),
+                action,
+            };
+            pin_activation(&row, &lookup, &[])
+        };
+        let literal = "HTTPS://Example.COM:443/a.txt?query=Mixed%2fValue#Part";
+        assert!(matches!(classify(literal, Some("  ")),
+            Some(PinActivation::Saved(SavedPinKind::Url, command)) if command.target == literal));
+        assert!(classify(literal, Some("--extra")).is_none());
+        for invalid in [
+            "https://example.com/a b",
+            "http://example.com/%2G",
+            "https://user:password@example.com/",
+            "https:///example.com",
+            "ftp://example.com/file.txt",
+            "file:///C:/fixture.txt",
+        ] {
+            assert!(classify(invalid, None).is_none(), "{invalid}");
+        }
+    }
+
+    fn check_saved_pins(
+        temp: tempfile::TempDir,
+        first: Action,
+        second: Action,
+        kind: SavedPinKind,
+    ) {
         let catalog = vec![first.clone(), second.clone()];
-        let verified = saved_folder::verified_actions(&catalog);
-        assert_eq!(verified, catalog);
+        let verified = match kind {
+            SavedPinKind::Folder => {
+                let rows = saved_folder::verified_actions(&catalog);
+                assert_eq!(rows, catalog);
+                rows
+            }
+            SavedPinKind::Url => vec![],
+        };
         let actions = ActionIdLookup::new(Arc::new(catalog.clone()));
         let favorites = vec![FavEntry {
             label: first.label.clone(),
@@ -140,9 +220,11 @@ mod tests {
         let row = &rows[2];
         assert_eq!((row.index, row.occurrence), (2, 1));
         assert!(
-            matches!(pin_activation(row, &actions, &verified), Some(PinActivation::SavedFolder(command)) if command.target == first.action)
+            matches!(pin_activation(row, &actions, &verified), Some(PinActivation::Saved(actual, command)) if actual == kind && command.target == first.action)
         );
-        assert!(pin_activation(row, &actions, &[]).is_none());
+        if kind == SavedPinKind::Folder {
+            assert!(pin_activation(row, &actions, &[]).is_none());
+        }
         assert!(pin_activation(&rows[3], &actions, &[rows[3].action.clone()]).is_none());
         let missing = ActionIdLookup::new(Arc::new(vec![]));
         let fallback = project(&config, &missing, &favorites);
@@ -178,7 +260,8 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         };
-        let origin = PinnedSavedFolderOrigin {
+        let origin = SavedPinOrigin {
+            kind,
             pin: Origin {
                 source: source.clone(),
                 slot: snapshot.slots[0].identity.clone(),

@@ -1,7 +1,7 @@
 //! Ordered projection and checked activation for the Pinned Commands card.
 use super::*;
-mod saved_folder_pin;
-pub(in crate::gpui_frontend) use saved_folder_pin::PinnedSavedFolderOrigin;
+mod saved_pin;
+pub(in crate::gpui_frontend) use saved_pin::{SavedPinKind, SavedPinOrigin};
 use crate::gpui_frontend::scoped_jump::{self, ScopedJump};
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 use std::{cell::RefCell, rc::Rc};
@@ -371,7 +371,7 @@ fn saved_document_for_row(
 enum PinActivation {
     Query,
     Document(multi_launcher::commands::ExternalCommand),
-    SavedFolder(multi_launcher::commands::ExternalCommand),
+    Saved(SavedPinKind, multi_launcher::commands::ExternalCommand),
 }
 
 fn pin_activation(row: &PinnedRow, actions: &ActionIdLookup, verified: &[Action]) -> Option<PinActivation> {
@@ -381,8 +381,11 @@ fn pin_activation(row: &PinnedRow, actions: &ActionIdLookup, verified: &[Action]
     if query_invocation(&row.action).is_some() {
         return Some(PinActivation::Query);
     }
-    verified.contains(&row.action).then(|| saved_folder_pin::command(row, actions))
-        .flatten().map(PinActivation::SavedFolder)
+    let (kind, command) = saved_pin::command(row, actions)?;
+    if kind == SavedPinKind::Folder && !verified.contains(&row.action) {
+        return None;
+    }
+    Some(PinActivation::Saved(kind, command))
 }
 
 impl Origin {
@@ -392,15 +395,15 @@ impl Origin {
             return None;
         }
         let activation = pin_activation(&self.row, lookup, &root.search_catalog.verified_folders)?;
-        if matches!(activation, PinActivation::SavedFolder(_))
-            && !self.folder_favorites_current()
+        if matches!(activation, PinActivation::Saved(..))
+            && !self.saved_favorites_current()
         {
             return None;
         }
         Some(activation)
     }
 
-    fn folder_favorites_current(&self) -> bool {
+    fn saved_favorites_current(&self) -> bool {
         self.favorites_revision.is_some() && self.favorites_revision == self.source.pinned_choice_revision()
     }
 
@@ -820,9 +823,9 @@ impl RootWindow {
                 self.start_dashboard_document(command, origin, window, cx);
                 return;
             }
-            Some(PinActivation::SavedFolder(command)) => {
-                let origin = PinnedSavedFolderOrigin::new(origin, self);
-                self.start_dashboard_pinned_saved_folder(command, origin, window, cx);
+            Some(PinActivation::Saved(kind, command)) => {
+                let origin = SavedPinOrigin::new(origin, kind, self);
+                self.start_dashboard_saved_pin(command, origin, window, cx);
                 return;
             }
             Some(PinActivation::Query) => {}

@@ -15,3 +15,9 @@ Paired Windows replay verified exact query pins, saved document activation and n
 The [saved folder receipt](../VALIDATION_LOG.md#p103-dashboard-pinned-commands-saved-local-folder) passed 30/30 focused tests. Exact nonfavorite saved Actions and duplicate configured occurrences retain checked row authority. Literal directory, ancestor and reparse checks precede one effect. Nonempty arguments are rejected. Existing document, Fill, History-origin and provider Folder paths remain separate.
 
 The handoff checks the literal directory path without establishing physical identity across replacement. Paired native verification remains pending while foreground access is unavailable.
+
+## Saved HTTP(S) URL activation
+
+The [saved URL receipt](../VALIDATION_LOG.md#p103-dashboard-pinned-commands-saved-http-urls) passed 35/35 focused tests. The shared typed SavedPin path validates the exact nonfavorite canonical URL Action and sends the original literal value without parameters. The existing strict validator rejects malformed URLs and credentials. A post-COM claim checks the durable pin, catalog and layout before the effect. Success retains the stock label alias for auditing.
+
+Paired native verification remains pending. Use only an owned loopback endpoint to check percent escapes, query and one exact History and Usage entry. Saved local executable pins remain separate.
