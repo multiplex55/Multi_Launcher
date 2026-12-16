@@ -629,6 +629,51 @@ pub(super) enum DiagnosticKind {
     Unit,
 }
 
+/// Both associations share launcher admission and completion. Only saved documents
+/// have a catalog receipt, and only Weather can supply a layout-authored HTTP URL.
+#[derive(Clone)]
+pub(super) enum DashboardAssociation {
+    Document(super::dashboard::DocumentOrigin),
+    Weather(super::dashboard::WeatherOrigin),
+}
+
+impl DashboardAssociation {
+    fn revision(&self) -> u64 {
+        match self {
+            Self::Document(origin) => origin.revision(),
+            Self::Weather(origin) => origin.revision,
+        }
+    }
+
+    fn action(&self) -> &Action {
+        match self {
+            Self::Document(origin) => origin.action(),
+            Self::Weather(origin) => &origin.projected.action,
+        }
+    }
+
+    fn query_override(&self) -> Option<&str> {
+        match self {
+            Self::Document(origin) => Some(&origin.action().label),
+            Self::Weather(origin) => origin.projected.query_override.as_deref(),
+        }
+    }
+
+    fn current(&self, root: &RootWindow, window: &Window, cx: &gpui_kit::App) -> bool {
+        match self {
+            Self::Document(origin) => origin.current(root, window, cx),
+            Self::Weather(origin) => origin.current(root, window, cx),
+        }
+    }
+
+    fn layout_current(&self) -> bool {
+        match self {
+            Self::Document(origin) => origin.layout_current(),
+            Self::Weather(origin) => origin.layout_current(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum RunCommand {
     GestureExternal { command: ExternalCommand, guard: super::gesture_query::Request, visibility: super::RootVisibility, admission: Arc<RestartAdmission>, gate: Arc<EffectGate> },
@@ -671,7 +716,7 @@ pub(super) enum RunCommand {
     },
     DashboardDocument {
         command: ExternalCommand,
-        origin: super::dashboard::DocumentOrigin,
+        origin: DashboardAssociation,
         guard: OmniGuard,
     },
     External { command: ExternalCommand, association: Option<AssociationKind> },
@@ -874,7 +919,7 @@ impl Request {
             RunCommand::DashboardClipboardCopy { .. } => return Some("cb list"),
             RunCommand::SnippetRun { dashboard: Some(_), history_query, .. } => return Some(history_query),
             RunCommand::HistoryReplay { receipt, dashboard: Some(_), .. } => return Some(&receipt.entry.query),
-            RunCommand::DashboardDocument { .. } => true,
+            RunCommand::DashboardDocument { origin, .. } => return origin.query_override(),
             RunCommand::TempfileOpen { dashboard, .. } => dashboard.is_some(),
             RunCommand::TempfileClear { origin, .. } => matches!(origin, super::tempfile_clear::Origin::Dashboard { .. }),
             RunCommand::TempfileMutation { dashboard, .. } => dashboard.is_some(),
@@ -1241,7 +1286,7 @@ struct SavedGestureHost<'a> {
 struct DashboardDocumentHost<'a> {
     host: &'a Host,
     guard: &'a OmniGuard,
-    origin: &'a super::dashboard::DocumentOrigin,
+    origin: &'a DashboardAssociation,
 }
 
 fn claim_dashboard_document(
@@ -1259,15 +1304,41 @@ fn claim_dashboard_document(
     })
 }
 
+fn dashboard_weather_with(
+    action: &Action,
+    expected: &Action,
+    command: &ExternalCommand,
+    claim: impl Fn() -> bool,
+    launch: impl FnOnce(&str, &dyn Fn() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(action == expected && command.target == action.action
+        && command.namespace.is_none() && command.args.is_none() && action.args.is_none(),
+        "Dashboard Weather action changed.");
+    // The stock Google query includes literal city text. Preserve the action for
+    // history and valid authored escapes for the shell, encoding only transport.
+    let target = command.target.replace(' ', "%20");
+    let parsed = parse_http_target(&target, true)
+        .ok_or_else(|| anyhow::anyhow!("Weather requires a valid HTTP or HTTPS URL."))?;
+    launch(if target.is_ascii() { &target } else { parsed.as_str() }, &claim)
+}
+
 impl ExternalCommandHost for DashboardDocumentHost<'_> {
     fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
+        let origin = match self.origin {
+            DashboardAssociation::Weather(weather) => {
+                return dashboard_weather_with(action, &weather.projected.action, command,
+                    || weather.claim(|| self.guard.effect_current()),
+                    |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify));
+            }
+            DashboardAssociation::Document(origin) => origin,
+        };
         // Validate after shell preparation, immediately before the association handoff.
         let mut admission = Ok(());
         let launched = multi_launcher::actions::exec::launch_association_if_current(&command.target, || {
             admission = claim_dashboard_document(
                 action, command, &self.guard.effect_gate,
-                || self.guard.current() && self.origin.layout_current(),
-                || self.origin.durable_document(action, command),
+                || self.guard.current() && origin.layout_current(),
+                || origin.durable_document(action, command),
             );
             admission.is_ok()
         });
@@ -1626,7 +1697,7 @@ fn execute_request(
             command, &request.action, request.source, None, host,
         ),
         RunCommand::DashboardDocument { command, origin, guard } => CommandBus.dispatch_external(
-            command, &request.action, request.source, Some(&request.action.label),
+            command, &request.action, request.source, origin.query_override(),
             &mut DashboardDocumentHost { host, guard, origin },
         ),
         RunCommand::Omni { command, target, guard } => CommandBus.dispatch_external(
@@ -2656,6 +2727,30 @@ impl RootWindow {
         &mut self,
         command: ExternalCommand,
         origin: super::dashboard::DocumentOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_dashboard_association(command, DashboardAssociation::Document(origin), window, cx);
+    }
+
+    pub(super) fn start_dashboard_weather(
+        &mut self,
+        origin: super::dashboard::WeatherOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = ExternalCommand {
+            target: origin.projected.action.action.clone(),
+            args: None,
+            namespace: None,
+        };
+        self.start_dashboard_association(command, DashboardAssociation::Weather(origin), window, cx);
+    }
+
+    fn start_dashboard_association(
+        &mut self,
+        command: ExternalCommand,
+        origin: DashboardAssociation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4623,6 +4718,62 @@ mod tests {
         for path in [r"C:\Docs.txt\item", r"C:\Docs\a.txt.exe", r"C:\Docs\a", r"C:\Docs\a.", r"C:\Docs\a.lnk"] {
             assert!(!super::document_extension_supported(path), "{path}");
         }
+    }
+
+    #[test]
+    fn dashboard_weather_association_preserves_history_and_checked_transport() {
+        use multi_launcher::dashboard::widgets::WeatherSiteConfig;
+        for (url, transport) in [
+            (None, "https://www.google.com/search?q=weather+S%C3%A3o%20Paulo"),
+            (Some("HTTPS://Example.COM:443/a?q=New%20York%2f"), "HTTPS://Example.COM:443/a?q=New%20York%2f"),
+        ] {
+            let projected = WeatherSiteConfig {
+                location: Some("São Paulo".into()), url: url.map(str::to_owned),
+            }.widget_action(None);
+            let action = &projected.action;
+            let command = ExternalCommand { target: action.action.clone(), args: None, namespace: None };
+            let gate = EffectGate::default();
+            let live = std::cell::Cell::new(true);
+            let mut calls = Vec::new();
+            let mut attempt = |retire: bool| dashboard_weather_with(action, action, &command,
+                || gate.claim(|| live.get()),
+                |target, verify| {
+                    live.set(!retire);
+                    anyhow::ensure!(verify(), "stale");
+                    calls.push(target.to_owned());
+                    Ok(())
+                });
+            assert!(attempt(true).is_err());
+            assert!(!gate.is_entered());
+            attempt(false).unwrap();
+            assert!(attempt(false).is_err());
+            assert_eq!(calls, [transport]);
+            assert_eq!(action.action, url.unwrap_or("https://www.google.com/search?q=weather+São Paulo"));
+            assert_eq!(projected.query_override.as_deref(), Some("weather São Paulo"));
+        }
+    }
+
+    #[test]
+    fn dashboard_weather_rejects_non_http_changed_and_malformed_actions_before_launch() {
+        let mut action = Action { label: "Weather: here".into(), desc: "Weather".into(), action: String::new(), args: None };
+        let reject = |action: &Action, expected: &Action, command: &ExternalCommand| {
+            assert!(dashboard_weather_with(action, expected, command, || panic!("invalid claim"),
+                |_, _| panic!("invalid shell target")).is_err());
+        };
+        for raw in ["", "queryexec:danger", "file:///a.txt", r"C:\a.exe", "https:///path", "https://example.invalid/%ZZ", "https://example.invalid/\n"] {
+            action.action = raw.into();
+            reject(&action, &action, &ExternalCommand { target: raw.into(), args: None, namespace: None });
+        }
+        action.action = "https://example.invalid/".into();
+        let mut command = ExternalCommand { target: action.action.clone(), args: None, namespace: None };
+        let mut changed = action.clone();
+        changed.label.push('x');
+        reject(&action, &changed, &command);
+        command.target.push('x');
+        reject(&action, &action, &command);
+        command.target = action.action.clone();
+        command.args = Some("--unexpected".into());
+        reject(&action, &action, &command);
     }
 
     #[test]

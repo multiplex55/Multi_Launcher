@@ -13,6 +13,32 @@ pub struct WeatherSiteConfig {
 }
 
 impl WeatherSiteConfig {
+    pub const CAPTION: &str = "Opens weather for the configured location.";
+
+    pub fn widget_action(&self, default_location: Option<&str>) -> WidgetAction {
+        let location = self
+            .location
+            .as_deref()
+            .or(default_location)
+            .unwrap_or("your city");
+        WidgetAction {
+            action: Action {
+                label: format!("Weather: {location}"),
+                desc: "Weather".into(),
+                action: self
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| Self::google_url(location)),
+                args: None,
+            },
+            query_override: Some(format!("weather {location}")),
+        }
+    }
+
+    fn google_url(location: &str) -> String {
+        format!("https://www.google.com/search?q=weather+{location}")
+    }
+
     /// The URL is seeded once. Later location changes leave the literal template intact.
     pub(crate) fn materialize(&mut self, default_location: Option<&str>) -> bool {
         let mut changed = false;
@@ -25,9 +51,7 @@ impl WeatherSiteConfig {
         if self.url.is_none()
             && let Some(location) = &self.location
         {
-            self.url = Some(format!(
-                "https://www.google.com/search?q=weather+{location}"
-            ));
+            self.url = Some(Self::google_url(location));
             changed = true;
         }
         changed
@@ -109,10 +133,6 @@ impl WeatherSiteWidget {
             changed
         })
     }
-
-    fn effective_location<'a>(&'a self, ctx: &'a DashboardContext<'_>) -> Option<&'a str> {
-        self.cfg.location.as_deref().or(ctx.default_location)
-    }
 }
 
 impl Widget for WeatherSiteWidget {
@@ -122,26 +142,57 @@ impl Widget for WeatherSiteWidget {
         ctx: &DashboardContext<'_>,
         _activation: WidgetActivation,
     ) -> Option<WidgetAction> {
-        let loc = self.effective_location(ctx).unwrap_or("your city");
-        let url = self
-            .cfg
-            .url
-            .clone()
-            .unwrap_or_else(|| format!("https://www.google.com/search?q=weather+{loc}"));
-        let label = format!("Weather: {loc}");
-        let clicked = ui.button(&label).clicked();
-        ui.label("Opens weather for the configured location.");
-        if clicked {
-            return Some(WidgetAction {
-                action: Action {
-                    label,
-                    desc: "Weather".into(),
-                    action: url,
-                    args: None,
-                },
-                query_override: Some(format!("weather {loc}")),
-            });
+        let action = self.cfg.widget_action(ctx.default_location);
+        let clicked = ui.button(&action.action.label).clicked();
+        ui.label(WeatherSiteConfig::CAPTION);
+        clicked.then_some(action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WeatherSiteConfig;
+
+    #[test]
+    fn weather_site_projection_preserves_literal_location_and_query() {
+        for (configured, default, expected) in [
+            (None, None, "your city"),
+            (None, Some(""), ""),
+            (None, Some("New York"), "New York"),
+            (Some(""), Some("London"), ""),
+            (Some("  São Paulo  "), Some("London"), "  São Paulo  "),
+        ] {
+            let config = WeatherSiteConfig {
+                location: configured.map(str::to_owned),
+                url: None,
+            };
+            let projected = config.widget_action(default);
+            assert_eq!(projected.action.label, format!("Weather: {expected}"));
+            assert_eq!(projected.action.desc, "Weather");
+            assert_eq!(projected.action.args, None);
+            assert_eq!(
+                projected.action.action,
+                format!("https://www.google.com/search?q=weather+{expected}")
+            );
+            assert_eq!(
+                projected.query_override,
+                Some(format!("weather {expected}"))
+            );
         }
-        None
+    }
+
+    #[test]
+    fn weather_site_projection_never_rewrites_an_explicit_target() {
+        for url in [
+            "",
+            "https://example.invalid/?q=New%20York",
+            "queryexec:other",
+        ] {
+            let config = WeatherSiteConfig {
+                location: None,
+                url: Some(url.into()),
+            };
+            assert_eq!(config.widget_action(Some("London")).action.action, url);
+        }
     }
 }

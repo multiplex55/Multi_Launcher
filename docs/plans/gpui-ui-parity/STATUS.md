@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The preceding Dashboard Editor parent Jump status checkpoint `4b1e21009b0a7db6ac2f21cb328451a0b26192fe` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- The preceding Dashboard Editor child Jump status checkpoint `c348b23478a1ceeb9c55ff95962b376294fffc07` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -44,7 +44,9 @@ P0.19/G05 and P1.02/G23 [Tempfiles Properties and mode chooser Jump](VALIDATION_
 
 P0.19/G05 [Dashboard Editor parent Jump status](VALIDATION_LOG.md#p019-dashboard-editor-parent-jump-status) passed 74/74 focused tests and paired Windows verification. Both editors displayed viewport-relative prompts, retained an invalid prefix for correction and cleared feedback on Escape, focus transfer and Dock. Empty-frame input ownership and badge styling still differ.
 
-P0.19/G05 [Dashboard Editor child Jump status](VALIDATION_LOG.md#p019-dashboard-editor-child-jump-status) passed 76/76 focused tests. Paired Windows replay verified Widget, Remove, Pinned Layout, Reset and Tempfiles mode feedback. Both Dashboard files stayed unchanged. The second Escape dismissed the GPUI Remove review and left stock open. Other child routes, scroll behavior and exact styling remain open. P1.01 default Dashboard Weather remains a candidate for the next priority review.
+P0.19/G05 [Dashboard Editor child Jump status](VALIDATION_LOG.md#p019-dashboard-editor-child-jump-status) passed 76/76 focused tests. Paired Windows replay verified Widget, Remove, Pinned Layout, Reset and Tempfiles mode feedback. Both Dashboard files stayed unchanged. The second Escape dismissed the GPUI Remove review and left stock open. Other child routes, scroll behavior and exact styling remain open.
+
+P1.01/G23 [Weather Site runtime](VALIDATION_LOG.md#p101-dashboard-weather-site-runtime) passed 10/10 focused tests. Both Windows frontends showed the explicit and default locations, preserved the authored URL through Save and showed the edited location on cold reopen. GPUI refreshed immediately after Save. Stock retained its prior live label. Windows blocked both explicit URL attempts and neither loopback listener received a request. Successful browser activation and native history remain open.
 
 Continue independently actionable work in user-priority order. Cross-widget color cache sharing, exact scrub deltas, compact layout, IME, visual dimensions, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
 

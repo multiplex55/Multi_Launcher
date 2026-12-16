@@ -1,5 +1,18 @@
 # Dashboard visual baseline
 
+## P1.01 Weather Site runtime
+
+The [Weather replay](../../../VALIDATION_LOG.md#p101-dashboard-weather-site-runtime) used one locked launcher for both frontends. The 1518×969 Dashboard views show Local Harbor and the inherited Fixture City with matching captions and minor theme and spacing differences.
+
+| State | Stock | GPUI |
+| --- | --- | --- |
+| Initial Dashboard | [egui](egui/p101-weather-default-dashboard.jpg) | [GPUI](gpui/p101-weather-default-dashboard.jpg) |
+| Native Properties after editing | [egui](egui/p101-weather-properties-edited.jpg) | [GPUI](gpui/p101-weather-properties-edited.jpg) |
+| Live Dashboard after Save | [egui](egui/p101-weather-after-save.jpg) | [GPUI](gpui/p101-weather-after-save.jpg) |
+| Cold reopen | [egui](egui/p101-weather-cold-reopen.jpg) | [GPUI](gpui/p101-weather-cold-reopen.jpg) |
+
+GPUI showed `edited harbor` immediately after Save. Stock kept Local Harbor until cold reopen. The [stock Windows error](egui/p101-weather-association-error.jpg) shows the authored loopback URL. The [GPUI after-Save view](gpui/p101-weather-after-save.jpg) shows shell code 31. Neither listener received a request. These captures document failed activation only.
+
 ## Idle rails and focused Fill Escape
 
 The `43FB3B` GPUI launcher rendered both System cards without idle scroll rails. Escape from the focused Name field after typing Élan closed Fill and restored focus to the unchanged `cs parity prompt` query. No Copy action was invoked. [System idle](gpui/dec11-dashboard-gpui-system-idle-rails.jpg) [Focused field](gpui/dec11-dashboard-gpui-fill-escape-before.jpg) [Restored query](gpui/dec11-dashboard-gpui-fill-escape-after.jpg)

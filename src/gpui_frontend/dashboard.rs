@@ -3,7 +3,7 @@ use super::*;
 use multi_launcher::dashboard::config::{DashboardConfig, OverflowMode};
 use multi_launcher::dashboard::widgets::{
     ClipboardSnippetsConfig, FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, QuickToolsWidget, RecentCommandsConfig, RecentNoteRow, RecentNotesConfig,
-    TempfilesConfig, project_recent_notes,
+    TempfilesConfig, WeatherSiteConfig, project_recent_notes,
     recent_note_modified_ts,
 };
 use multi_launcher::plugins::note::{self, Note};
@@ -16,6 +16,8 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 mod todo;
 mod tempfiles;
+mod weather;
+pub(super) use weather::WeatherOrigin;
 mod recent_commands;
 mod pinned_commands;
 mod quick_tools;
@@ -55,6 +57,7 @@ pub(super) enum Widget {
     FrequentCommands(FrequentCommandsConfig),
     Todo(multi_launcher::dashboard::widgets::TodoWidgetConfig),
     Tempfiles(TempfilesConfig),
+    Weather(WeatherSiteConfig),
     QuickTools {
         config: QuickToolsConfig,
         actions: Vec<QuickTool>,
@@ -282,6 +285,9 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                 "frequent_commands" => Widget::FrequentCommands(frequent_commands::configured(&slot.settings)),
                 "todo" => Widget::Todo(todo::configured_card(&slot.settings)),
                 "tempfiles" => Widget::Tempfiles(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "weather_site" => Widget::Weather(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
                 "quick_tools" => {
@@ -1097,7 +1103,7 @@ impl RootWindow {
             let framed_card = matches!(
                 &slot.widget,
                 Widget::RecentCommands(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
-                    | Widget::ClipboardSnippets(_) | Widget::QuickTools { .. }
+                    | Widget::ClipboardSnippets(_) | Widget::QuickTools { .. } | Widget::Weather(_)
             );
             let card_heading = framed_card.then(|| match &slot.identity {
                 SlotIdentity::Id { id, .. } => id.clone(),
@@ -1165,6 +1171,13 @@ impl RootWindow {
                 Widget::RecentNotes(config) => {
                     live_slots.insert(slot.identity.clone());
                     card = card.child(self.dashboard_recent_notes_tile(slot, config, snapshot.generation, epoch, revision, cx));
+                }
+                Widget::Weather(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    let viewport = command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_weather_tile(slot, config, generation, epoch, revision, cx));
+                    card = card.child(viewport);
                 }
                 Widget::RecentCommands(config) => {
                     live_slots.insert(slot.identity.clone());
