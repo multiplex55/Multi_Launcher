@@ -42,15 +42,15 @@ impl Editor {
     }
 }
 
-pub(super) struct ChoiceRows<'a> {
+pub(in crate::gpui_frontend) struct ChoiceRows<'a> {
     jump: &'a scoped_jump::ScopedJump,
     theme: ResolvedTheme,
-    pub(super) draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
-    pub(super) badges: Vec<AnyElement>,
+    pub(in crate::gpui_frontend) draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+    pub(in crate::gpui_frontend) badges: Vec<AnyElement>,
 }
 
 impl<'a> ChoiceRows<'a> {
-    pub(super) fn new(jump: &'a scoped_jump::ScopedJump, theme: ResolvedTheme) -> Self {
+    pub(in crate::gpui_frontend) fn new(jump: &'a scoped_jump::ScopedJump, theme: ResolvedTheme) -> Self {
         Self {
             jump,
             theme,
@@ -68,6 +68,20 @@ impl<'a> ChoiceRows<'a> {
         focus: &FocusHandle,
         cx: &Context<Editor>,
         activate: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
+    ) -> AnyElement {
+        self.row_with_kind(index, label, name, checked, focus, TargetKind::Selectable, cx, activate)
+    }
+
+    pub(in crate::gpui_frontend) fn row_with_kind<T: 'static>(
+        &mut self,
+        index: usize,
+        label: &str,
+        name: String,
+        checked: bool,
+        focus: &FocusHandle,
+        kind: TargetKind,
+        cx: &Context<T>,
+        activate: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> AnyElement {
         let theme = self.theme;
         let palette = theme.palette;
@@ -125,7 +139,7 @@ impl<'a> ChoiceRows<'a> {
                     .into_any_element(),
             );
         }
-        let meta = TargetMetadata::new(id, label.to_owned(), TargetKind::Selectable, index as u64);
+        let meta = TargetMetadata::new(id, label.to_owned(), kind, index as u64);
         let height = px(jump_mode::jump_badge_height(theme.metrics));
         let inset = px(jump_mode::jump_badge_width(4, theme.metrics) + 2.);
         JumpGeometryElement::observe(row, meta, move |target, window, _| {

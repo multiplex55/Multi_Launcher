@@ -1,9 +1,9 @@
 use super::*;
+mod chooser;
 mod jump;
 mod priority;
 use jump::{Bindings, Header};
 pub(super) use jump::JumpTarget;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use multi_launcher::dashboard::widgets::{TodoStatusFilter, TodoWidget, TodoWidgetConfig};
 use multi_launcher::plugins::todo::{CheckedTodoSnapshot, TodoEntry};
 
@@ -11,6 +11,7 @@ use multi_launcher::plugins::todo::{CheckedTodoSnapshot, TodoEntry};
 pub(super) struct UiState {
     slots: HashMap<SlotIdentity, CardState>,
     pending: Option<Pending>,
+    chooser: Option<chooser::Menu>,
 }
 
 struct CardState {
@@ -21,6 +22,7 @@ struct CardState {
     edit_epoch: u64,
     focuses: jump::Focuses,
     priority: priority::Priority,
+    popups: [FocusHandle; 2],
 }
 
 impl CardState {
@@ -33,6 +35,7 @@ impl CardState {
             edit_epoch: 0,
             focuses: jump::Focuses::new(cx),
             priority: priority::Priority::new(origin, config.min_priority, window, cx),
+            popups: [cx.focus_handle(), cx.focus_handle()],
         }
     }
 }
@@ -44,7 +47,7 @@ struct Pending {
     _activation: Subscription,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Origin {
     slot: SlotIdentity,
     generation: u64,
@@ -98,6 +101,28 @@ enum Filter {
     Priority(u8),
     ToggleTag(String),
     ClearTags,
+}
+
+impl Filter {
+    fn apply(self, config: &mut TodoWidgetConfig) {
+        match self {
+            Filter::Status(status) => config.status = status,
+            Filter::Priority(priority) => config.min_priority = priority,
+            Filter::ClearTags => config.filter_tags.clear(),
+            Filter::ToggleTag(tag) => {
+                let tags = &mut config.filter_tags;
+                if tags
+                    .iter()
+                    .any(|selected| selected.eq_ignore_ascii_case(&tag))
+                {
+                    tags.retain(|selected| !selected.eq_ignore_ascii_case(&tag));
+                } else {
+                    tags.push(tag);
+                    tags.sort_by_key(|tag| tag.to_lowercase());
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn configured_card(settings: &serde_json::Value) -> TodoWidgetConfig {
@@ -171,81 +196,14 @@ impl UiState {
         self.slots.retain(|identity, _| active.contains(identity));
     }
 
-    pub(super) fn cancel_pending(&self) {
+    pub(super) fn cancel_pending(&mut self) {
+        self.chooser = None;
         if let Some(pending) = &self.pending {
             pending.lease.store(false, Ordering::Release);
         }
     }
 }
 
-fn defer_filter(
-    root: WeakEntity<RootWindow>,
-    origin: Origin,
-    filter: Filter,
-    window: &mut Window,
-    app: &mut App,
-) {
-    let menu_focus = window.focused(app);
-    window.on_next_frame(move |window, app| {
-        deliver_menu_filter(root, origin, filter, menu_focus, 2, window, app);
-    });
-}
-
-fn deliver_menu_filter(
-    root: WeakEntity<RootWindow>,
-    origin: Origin,
-    filter: Filter,
-    menu_focus: Option<FocusHandle>,
-    retries: u8,
-    window: &mut Window,
-    app: &mut App,
-) {
-    let mut filter = Some(filter);
-    let waiting = root
-        .update(app, |root, cx| {
-            if !root.dashboard_scope_current(
-                origin.generation,
-                &origin.slot,
-                origin.epoch,
-                origin.revision,
-                window,
-                cx,
-            ) || window.has_active_dialog(cx)
-            {
-                return false;
-            }
-            let contexts = window.context_stack();
-            if context_stack_has_primary(&contexts, "PopupMenu") {
-                return menu_focus.is_some() && window.focused(cx) == menu_focus;
-            }
-            if window.focused(cx).is_none()
-                && !root.file_menu_open
-                && !root.settings_menu_open
-                && !root.help_menu_open
-                && root.action_sheet.is_none()
-                && root.context_favorite_popup.is_none()
-                && !context_stack_has_primary(&contexts, "AlertDialog")
-                && !context_stack_has_primary(&contexts, "Dialog")
-                && let Some(card) = root.dashboard_ui.todo.slots.get(&origin.slot)
-                && card.generation == origin.generation
-            {
-                card.focus.focus(window, cx);
-            }
-            if let Some(filter) = filter.take() {
-                root.filter_dashboard_todos(&origin, filter, window, cx);
-            }
-            false
-        })
-        .unwrap_or(false);
-    if waiting
-        && retries > 0
-        && let Some(filter) = filter
-    {
-        window.on_next_frame(move |window, app| {
-            deliver_menu_filter(root, origin, filter, menu_focus, retries - 1, window, app);
-        });
-    }
-}
 
 impl RootWindow {
     fn todo_card_current(&self, origin: &Origin, window: &Window, cx: &App) -> bool {
@@ -369,11 +327,16 @@ impl RootWindow {
         &mut self,
         origin: &Origin,
         filter: Filter,
+        popup: Option<chooser::Stamp>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if window.has_active_dialog(cx) || !self.todo_card_current(origin, window, cx) {
-            return;
+    ) -> bool {
+        let authorized = match popup {
+            Some(stamp) => self.todo_filter_popup_current(stamp, origin, window, cx),
+            None => !window.has_active_dialog(cx) && self.todo_card_current(origin, window, cx),
+        };
+        if !authorized {
+            return false;
         }
         if let Some(pending) = &self.dashboard_ui.todo.pending
             && pending.slot == origin.slot
@@ -381,27 +344,12 @@ impl RootWindow {
             pending.lease.store(false, Ordering::Release);
         }
         let Some(card) = self.dashboard_ui.todo.slots.get_mut(&origin.slot) else {
-            return;
+            return false;
         };
         card.feedback = None;
-        match filter {
-            Filter::Status(status) => card.config.status = status,
-            Filter::Priority(priority) => card.config.min_priority = priority,
-            Filter::ClearTags => card.config.filter_tags.clear(),
-            Filter::ToggleTag(tag) => {
-                let tags = &mut card.config.filter_tags;
-                if tags
-                    .iter()
-                    .any(|selected| selected.eq_ignore_ascii_case(&tag))
-                {
-                    tags.retain(|selected| !selected.eq_ignore_ascii_case(&tag));
-                } else {
-                    tags.push(tag);
-                    tags.sort_by_key(|tag| tag.to_lowercase());
-                }
-            }
-        }
+        filter.apply(&mut card.config);
         cx.notify();
+        true
     }
 
     fn toggle_dashboard_todo(
@@ -564,11 +512,15 @@ impl RootWindow {
         let feedback = card_state.feedback.clone();
         let priority = card_state.priority.render(&origin, config.min_priority, cx, cx.weak_entity());
         let priority_focus = card_state.priority.input.focus_handle(cx);
+        let triggers = chooser::triggers(
+            &origin, card_state, owner.as_ref(), snapshot.as_ref(),
+            self.dashboard_ui.todo.chooser.as_ref(), cx,
+        );
         let mut bindings = Bindings::new(
             &mut self.dashboard_ui.pinned_commands, jump, &origin, card_state,
             owner.clone(), snapshot.clone(), priority_focus,
         );
-        card = card.child(todo_filters(&origin, &config, entries, priority, &mut bindings, cx));
+        card = card.child(todo_filters(triggers, priority, &mut bindings, cx));
         card = card.child(todo_summary(&origin, &config, done, total, &mut bindings, cx));
         if let Some(status) = owner_status.or(feedback) {
             card = card.child(Label::new(status));
@@ -617,9 +569,7 @@ impl Source {
 
 #[inline(never)]
 fn todo_filters(
-    origin: &Origin,
-    config: &TodoWidgetConfig,
-    entries: &[TodoEntry],
+    [status, tags]: [AnyElement; 2],
     priority: AnyElement,
     bindings: &mut Bindings<'_>,
     cx: &mut Context<RootWindow>,
@@ -627,14 +577,6 @@ fn todo_filters(
     let status_focus = bindings.focus(Header::Status).clone();
     let tags_focus = bindings.focus(Header::Tags).clone();
     let priority_focus = bindings.focus(Header::Priority).clone();
-    let status = todo_status_filter(cx.weak_entity(), origin.clone(), config.status, &status_focus);
-    let tags = todo_tags_filter(
-        cx.weak_entity(),
-        origin.clone(),
-        TodoWidget::available_tags(entries),
-        config.filter_tags.clone(),
-        &tags_focus,
-    );
     div()
         .flex()
         .items_center()
@@ -646,95 +588,6 @@ fn todo_filters(
         .into_any_element()
 }
 
-#[inline(never)]
-fn todo_status_filter(
-    status_root: WeakEntity<RootWindow>,
-    status_origin: Origin,
-    status: TodoStatusFilter,
-    focus: &FocusHandle,
-) -> AnyElement {
-    Button::new("todo-status")
-        .track_focus(focus)
-        .h(px(26.))
-        .small()
-        .label(status_label(status))
-        .accessibility_label("Todo status filter")
-        .dropdown_menu(move |mut menu, _, _| {
-            for choice in [
-                TodoStatusFilter::All,
-                TodoStatusFilter::Open,
-                TodoStatusFilter::Done,
-            ] {
-                let weak = status_root.clone();
-                let origin = status_origin.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(status_label(choice))
-                        .checked(choice == status)
-                        .on_click(move |_, window, app| {
-                            defer_filter(
-                                weak.clone(),
-                                origin.clone(),
-                                Filter::Status(choice),
-                                window,
-                                app,
-                            );
-                        }),
-                );
-            }
-            menu
-        })
-        .into_any_element()
-}
-
-#[inline(never)]
-fn todo_tags_filter(
-    tags_root: WeakEntity<RootWindow>,
-    tags_origin: Origin,
-    tags: Vec<String>,
-    selected: Vec<String>,
-    focus: &FocusHandle,
-) -> AnyElement {
-    Button::new("todo-tags")
-        .track_focus(focus)
-        .h(px(26.))
-        .small()
-        .label(if selected.is_empty() {
-            "Tag: any".into()
-        } else {
-            format!("Tags: {}", selected.join(","))
-        })
-        .accessibility_label("Todo tag filter")
-        .dropdown_menu(move |mut menu, _, _| {
-            let weak = tags_root.clone();
-            let origin = tags_origin.clone();
-            menu = menu.item(
-                PopupMenuItem::new("Clear tags").on_click(move |_, window, app| {
-                    defer_filter(weak.clone(), origin.clone(), Filter::ClearTags, window, app);
-                }),
-            );
-            for tag in &tags {
-                let weak = tags_root.clone();
-                let origin = tags_origin.clone();
-                let tag = tag.clone();
-                let checked = selected
-                    .iter()
-                    .any(|value| value.eq_ignore_ascii_case(&tag));
-                menu = menu.item(PopupMenuItem::new(tag.clone()).checked(checked).on_click(
-                    move |_, window, app| {
-                        defer_filter(
-                            weak.clone(),
-                            origin.clone(),
-                            Filter::ToggleTag(tag.clone()),
-                            window,
-                            app,
-                        );
-                    },
-                ));
-            }
-            menu
-        })
-        .into_any_element()
-}
 
 #[inline(never)]
 fn todo_summary(

@@ -8,6 +8,8 @@ use multi_launcher::dashboard::widgets::WidgetRegistry;
 use multi_launcher::plugin::Plugin;
 use jump::{Control, SlotControl};
 mod chooser_rows;
+pub(super) use chooser_rows::ChoiceRows;
+pub(super) use jump::Status as DashboardJumpStatus;
 mod mode_chooser;
 mod jump;
 mod layout_warnings;

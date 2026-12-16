@@ -38,6 +38,10 @@ fn current(
 }
 
 impl Priority {
+    pub(super) fn dragging(&self) -> bool {
+        self.drag.borrow().is_some()
+    }
+
     pub(super) fn bound_to(&self, origin: &Origin) -> bool {
         self.epoch == origin.epoch && self.revision == origin.revision
     }
@@ -75,7 +79,7 @@ impl Priority {
                 let focus = card.focus.clone();
                 let next = parse(&text).unwrap_or(prior);
                 if next != prior {
-                    root.filter_dashboard_todos(&binding, Filter::Priority(next), window, cx);
+                    root.filter_dashboard_todos(&binding, Filter::Priority(next), None, window, cx);
                 }
                 if settle && text.as_str() != next.to_string() {
                     source.update(cx, |field, cx| {
@@ -160,6 +164,7 @@ impl Priority {
                         root.filter_dashboard_todos(
                             &origin,
                             Filter::Priority(next as u8),
+                            None,
                             window,
                             cx,
                         );

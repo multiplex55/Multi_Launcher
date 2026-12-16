@@ -12,8 +12,8 @@ pub(super) enum Header {
 }
 
 pub(super) struct Focuses {
-    status: FocusHandle,
-    tags: FocusHandle,
+    pub(super) status: FocusHandle,
+    pub(super) tags: FocusHandle,
     open: FocusHandle,
     rows: HashMap<String, [FocusHandle; 2]>,
 }

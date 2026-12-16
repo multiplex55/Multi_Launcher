@@ -1,5 +1,24 @@
 # Dashboard visual baseline
 
+## P1.01 Todo runtime filter chooser Jump
+
+The [paired filter chooser replay](../../../VALIDATION_LOG.md#p101-dashboard-todo-runtime-filter-chooser-jump) showed child hints alone. Keyboard selection kept each popup open. Pointer selection dismissed it. Neither frontend changed the three profile files.
+
+| State | Stock | GPUI |
+| --- | --- | --- |
+| Status hints | [egui](egui/p101-todo-filter-status-hints.jpg) | [GPUI](gpui/p101-todo-filter-status-hints.jpg) |
+| Done focused | [egui](egui/p101-todo-filter-status-focus.jpg) | [GPUI](gpui/p101-todo-filter-status-focus.jpg) |
+| Done applied | [egui](egui/p101-todo-filter-status-done.jpg) | [GPUI](gpui/p101-todo-filter-status-done.jpg) |
+| Tags hints | [egui](egui/p101-todo-filter-tag-hints.jpg) | [GPUI](gpui/p101-todo-filter-tag-hints.jpg) |
+| Invalid hint | [egui](egui/p101-todo-filter-tag-invalid.jpg) | [GPUI](gpui/p101-todo-filter-tag-invalid.jpg) |
+| Home applied | [egui](egui/p101-todo-filter-tag-home.jpg) | [GPUI](gpui/p101-todo-filter-tag-home.jpg) |
+| Tags cleared | [egui](egui/p101-todo-filter-tag-clear.jpg) | [GPUI](gpui/p101-todo-filter-tag-clear.jpg) |
+| First Escape | [egui](egui/p101-todo-filter-tag-first-escape.jpg) | [GPUI](gpui/p101-todo-filter-tag-first-escape.jpg) |
+| Second Escape | [egui](egui/p101-todo-filter-tag-second-escape.jpg) | [GPUI](gpui/p101-todo-filter-tag-second-escape.jpg) |
+| Pointer dismissal | [egui](egui/p101-todo-filter-tag-pointer-dismissal.jpg) | [GPUI](gpui/p101-todo-filter-tag-pointer-dismissal.jpg) |
+
+In the separate GPUI live-update run, [Work had focus](gpui/p101-todo-filter-tag-live-old-focus.jpg) before the external edit. The watcher [closed the stale popup](gpui/p101-todo-filter-tag-live-retired.jpg). Return [reopened the revised list](gpui/p101-todo-filter-tag-live-reopened.jpg) without activating a replacement. Stock tag checkboxes and GPUI checked menu items differ, as do caption and status widths and progress rendering.
+
 ## P1.01 Todo runtime parent Jump
 
 The [paired Windows replay](../../../VALIDATION_LOG.md#p101-dashboard-todo-runtime-parent-jump) used the same task label for Work (priority 6) and Home (priority 3). Both frontends matched A–I, opened Home on fresh Enter and completed only Home on fresh Space.

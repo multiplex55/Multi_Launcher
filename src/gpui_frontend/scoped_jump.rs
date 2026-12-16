@@ -223,6 +223,12 @@ pub(super) fn dispatch(
     let dialog = context_stack_has_primary(contexts, "Dialog")
         || context_stack_has_primary(contexts, "AlertDialog");
     let popup = context_stack_has_primary(contexts, "PopupMenu");
+    if popup && !dialog && context_stack_has_primary(contexts, "DashboardTodoFilter") {
+        return root.update(app, |root, cx| {
+            exact_host(root, None, false, receipt, window)
+                && root.handle_todo_filter_key(receipt, window, cx)
+        }).unwrap_or(false);
+    }
     let timer_sound = popup && context_stack_has_primary(contexts, "TimerSoundChooser");
     let slot_chooser = popup && context_stack_has_primary(contexts, "DashboardSlotChooser");
     let pinned_chooser = popup && context_stack_has_primary(contexts, "DashboardPinnedChooser");

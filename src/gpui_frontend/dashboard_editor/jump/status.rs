@@ -6,7 +6,7 @@ use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::gui::theme::ThemeMetrics;
 
 #[derive(Default)]
-pub(in crate::gpui_frontend::dashboard_editor) struct Status {
+pub(in crate::gpui_frontend) struct Status {
     warning: Option<JumpFeedback>,
 }
 
@@ -155,14 +155,14 @@ impl Editor {
     }
 }
 
-pub(in crate::gpui_frontend::dashboard_editor) struct ChildResult<T> {
-    pub(in crate::gpui_frontend::dashboard_editor) consumed: bool,
-    pub(in crate::gpui_frontend::dashboard_editor) repaint: bool,
-    pub(in crate::gpui_frontend::dashboard_editor) selection: Option<T>,
+pub(in crate::gpui_frontend) struct ChildResult<T> {
+    pub(in crate::gpui_frontend) consumed: bool,
+    pub(in crate::gpui_frontend) repaint: bool,
+    pub(in crate::gpui_frontend) selection: Option<T>,
 }
 
 impl Status {
-    pub(in crate::gpui_frontend::dashboard_editor) fn retire_child(
+    pub(in crate::gpui_frontend) fn retire_child(
         &mut self,
         core: &mut scoped_jump::ScopedJump,
     ) -> bool {
@@ -170,7 +170,7 @@ impl Status {
         self.clear() || retired
     }
 
-    pub(in crate::gpui_frontend::dashboard_editor) fn child_frame(
+    pub(in crate::gpui_frontend) fn child_frame(
         &mut self,
         core: &mut scoped_jump::ScopedJump,
         frame: &JumpGeometryFrame,
@@ -191,7 +191,7 @@ impl Status {
 
     /// Called only after the child's normal input and opening checks. Resolve a
     /// completed target against the same measured frame before recording success.
-    pub(in crate::gpui_frontend::dashboard_editor) fn child_key<T>(
+    pub(in crate::gpui_frontend) fn child_key<T>(
         &mut self,
         core: &mut scoped_jump::ScopedJump,
         receipt: PhysicalKeydown,
@@ -236,12 +236,12 @@ impl Status {
 
     /// Popovers and dialogs paint independently. Re-check the same live owner
     /// that admits input, including the frame lease after a checked rebind.
-    pub(in crate::gpui_frontend::dashboard_editor) fn child_overlay(
+    pub(in crate::gpui_frontend) fn child_overlay<T: 'static>(
         &self,
         core: &scoped_jump::ScopedJump,
-        cx: &Context<Editor>,
+        cx: &Context<T>,
         current: impl for<'a> FnOnce(
-            &'a Editor,
+            &'a T,
             &mut Window,
             &mut App,
         ) -> Option<(&'a Status, &'a scoped_jump::ScopedJump)>

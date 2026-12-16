@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The preceding Dashboard Weather Site runtime checkpoint `1d8eb606bdd72ef3edc1b2ca62a5a15b61466c99` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- The preceding Dashboard Todo runtime parent Jump checkpoint `8ee3a75b7b299ba5c344d158fdc23e9227f3c1b5` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -48,7 +48,9 @@ P0.19/G05 [Dashboard Editor child Jump status](VALIDATION_LOG.md#p019-dashboard-
 
 P1.01/G23 [Weather Site runtime](VALIDATION_LOG.md#p101-dashboard-weather-site-runtime) passed 10/10 focused tests. Both Windows frontends showed the explicit and default locations, preserved the authored URL through Save and showed the edited location on cold reopen. GPUI refreshed immediately after Save. Stock retained its prior live label. Windows blocked both explicit URL attempts and neither loopback listener received a request. Successful browser activation and native history remain open.
 
-P1.01/G23 and P0.19/G05 [Todo runtime parent Jump](VALIDATION_LOG.md#p101-dashboard-todo-runtime-parent-jump) passed 15/15 focused tests. Both Windows frontends matched A–I, filtered by priority, opened the exact lower duplicate in both hosts and completed only Home on fresh Space. The 10 px priority drag, prompt and focus styling differ. Runtime Status and Tag popup item hints are next.
+P1.01/G23 and P0.19/G05 [Todo runtime parent Jump](VALIDATION_LOG.md#p101-dashboard-todo-runtime-parent-jump) passed 15/15 focused tests. Both Windows frontends matched A–I, filtered by priority, opened the exact lower duplicate in both hosts and completed only Home on fresh Space. The 10 px priority drag, prompt and focus styling differ.
+
+P0.19/G05 and P1.01/G23 [Todo runtime filter chooser Jump](VALIDATION_LOG.md#p101-dashboard-todo-runtime-filter-chooser-jump) passed 79/79 focused tests. Both Windows modes verified exclusive Status and Tags hints, focus before activation, keyboard and pointer selection and two-stage Escape. All three profile files stayed unchanged. GPUI also retired a focused Work option after an external tag change. Tag presentation, multiple cards and long clipped lists remain open.
 
 Continue independently actionable work in user-priority order. Cross-widget color cache sharing, exact scrub deltas, compact layout, IME, visual dimensions, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
 

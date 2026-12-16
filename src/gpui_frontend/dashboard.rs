@@ -985,6 +985,7 @@ impl RootWindow {
         window: &Window,
         cx: &Context<Self>,
     ) -> (Option<AnyElement>, Option<DashboardJumpDraft>) {
+        self.prune_todo_filter_popup(window, cx);
         let body_owned = self.dashboard_body_owned(cx);
         if !body_owned || !self.root_visibility.visible.load(Ordering::Acquire) {
             self.retire_clipboard_scrollbar_drags();

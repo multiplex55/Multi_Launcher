@@ -4711,4 +4711,26 @@ cargo build --locked --profile fast-dev --bin multi_launcher
 
 The same 10 px drag changed GPUI priority from 0 to 10 while stock stayed at 0. A concurrent drag and Jump chord remains untested. Only stock displayed the ordinary Dashboard top-right prompt. Badge and checkbox focus appearance and progress geometry differ.
 
-**Next child scope, stock calibration only.** Status assigned A All, B Open and C Done. C then Enter selected Done, and B then Space restored Open. Both left the menu open until ordinary Escape. Tags assigned A Clear, B Home, C Reference and D Work. B then Space selected Home and A then Return cleared it after rearming. Both kept the popup open. With hints active, the first Escape removed hints and the second closed the popup. GPUI popup item Jump remains pending.
+**Next child scope, stock calibration only.** Status assigned A All, B Open and C Done. C then Enter selected Done, and B then Space restored Open. Both left the menu open until ordinary Escape. Tags assigned A Clear, B Home, C Reference and D Work. B then Space selected Home and A then Return cleared it after rearming. Both kept the popup open. With hints active, the first Escape removed hints and the second closed the popup.
+
+### P1.01 Dashboard Todo runtime filter chooser Jump
+
+The Status and Tags popups own separate Jump openings. Each receipt checks the card, root host, current configuration, canonical Todo snapshot and ordered choices. Measured options use the Dashboard chooser rows and viewport status overlay. Hints focus a row. A fresh keyboard selection updates the session filter, retires the old frame and retains the opening. A pointer selection applies the filter and dismisses the popup. Changes to the source, slot or owner invalidate the opening.
+
+**Focused verification.** Independent review found no blocking issue. Nextest `1dc5f20b-4671-4b80-bf48-09e3e29a9f28` passed **79/79** with 1,593 skipped after 1m24s compilation and 6.328s execution. Coverage includes exact option order, case-insensitive tag handling, changed membership, opening identity, visible rows, held keys and Dashboard Editor regression tests for shared rendering and status.
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::dashboard::(todo::|pinned_commands::tests::dashboard_)|gpui_frontend::dashboard_editor::|gpui_frontend::scoped_jump::/)'
+```
+
+**Stock calibration.** The [parent receipt](#p101-dashboard-todo-runtime-parent-jump) records keyboard selection, rearming, Clear tags and Escape. The separate stock pointer calibration (PID 34584) selected Home and then Clear tags in a reopened popup. Both clicks applied the filter and closed the popup. Clicking a Status choice also closed it.
+
+**Paired Windows replay.** The locked fast-dev build took 1m55s and produced `target/fast-dev/multi_launcher.exe` SHA-256 `F18E09CD3C96505D9474E2B954D824B5324329176A32EE2B17A47237A62F3413`. The [capture index](evidence/visual/dashboard/README.md#p101-todo-runtime-filter-chooser-jump) contains ten matched pairs and three GPUI live-update captures. GPUI PID 2220 and stock PID 21432 exited 0.
+
+- Both modes showed only the child's hints, with no Dashboard parent or Search hint. Status assigned A All, B Open and C Done. C alone left Open checked with two visible rows. Fresh Return selected Done, showed Reference and kept the popup open. Rearming and pressing B then Space restored Open.
+- Tags assigned A Clear tags, B Home, C Reference and D Work. Z showed an amber invalid hint and Backspace restored the prompt. B then Space selected Home. After rearming, A then Enter cleared the selection. Both keyboard edits kept the menu open. The first Escape while armed removed hints and status. The second closed the popup. GPUI visibly restored focus to the Tags trigger. Pointer selection of Home applied and closed. Clear tags in the reopened popup closed it and restored both rows.
+- Both profiles retained the exact Dashboard SHA-256 `50BB733DA399111717D7F8EE11FDE1112071C5BAAD1AD7F47D9ABAB7F863A495`, Todo `402E9DCDDB5A9E3ABD93D42B0BC8EDB64F4BD6A5F81E39C7F27B6FE3DC05A528` and Settings `FCD6C2CE606ABD99E806ABFBE7B42B889D5405E6FB9F665964DE0358028A2DDA`.
+
+**GPUI live source replay.** D focused Work. An external fixture edit replaced Work on the priority-6 row with `studio` and `HOME`. The watcher dismissed the stale opening and restored the trigger before the next Return. Return reopened the menu with Tag: any and did not select a replacement row. Fresh hints showed A Clear tags, B HOME, C Reference and D studio, combining HOME and Home. The externally edited Todo SHA-256 `030A2D164255E470324FFB1AAAB616ECE9E8E9EA045521DAA3B913282FAD600D` persisted unchanged through exit. Dashboard and Settings retained the paired hashes. GPUI PID 30572 exited 0.
+
+Caption and status widths and progress rendering still differ. Stock uses checkboxes for tag choices. GPUI shows check marks on accessible menu items. Multiple runtime cards and long clipped tag lists still need native replay.
