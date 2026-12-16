@@ -26,14 +26,14 @@ impl Number {
         }
     }
 
-    fn text(self, value: f64) -> String {
+    pub(super) fn text(self, value: f64) -> String {
         match self {
             Self::Limit => (value as usize).to_string(),
             _ => format!("{:?}", value as f32),
         }
     }
 
-    fn parse(self, text: &str, fallback: f64) -> f64 {
+    pub(super) fn parse(self, text: &str, fallback: f64) -> f64 {
         if self == Self::Limit {
             return placement_fields::parse_dimension(text)
                 .map(|limit| limit.clamp(1, 50) as f64)
@@ -72,7 +72,7 @@ fn edit(config: &TempfilesConfig, mode: RefreshMode, values: [f64; 3]) -> Tempfi
     }
 }
 
-struct ActiveDrag {
+pub(super) struct ActiveDrag {
     gesture: NumberDrag,
     revision: u64,
     accepted: f64,
@@ -529,45 +529,25 @@ impl<T: PartialEq> ControlReceipt<T> {
     }
 }
 
-fn numeric_row(
-    editor: &Editor,
-    fields: &Fields,
+pub(super) fn refresh_number_capture(
     number: Number,
+    input: Entity<InputState>,
+    drag: Rc<RefCell<Option<ActiveDrag>>>,
     value: f64,
     revision: u64,
+    limit_max: f64,
     disabled: bool,
+    current: impl Fn(&Editor, u64, f64, &mut Window, &mut Context<Editor>) -> bool + Clone + 'static,
+    update: impl Fn(&mut Editor, f64, &mut Context<Editor>) -> Option<f64> + 'static,
     cx: &Context<Editor>,
 ) -> AnyElement {
-    let index = number as usize;
-    let input = fields.inputs[index].clone();
-    let token = fields.token;
-    let mount = fields.mount.clone();
-    let origin = input.clone();
-    let current = move |view: &Editor,
-                        revision: u64,
-                        accepted: f64,
-                        window: &mut Window,
-                        cx: &mut Context<Editor>| {
-        view.revision == revision
-            && view.tempfiles_edit_allowed(window, cx)
-            && !view.tempfiles_composing(cx)
-            && view.current_tempfiles_fields().is_some_and(|fields| {
-                fields.token == token
-                    && fields.mount.matches(&mount)
-                    && fields.inputs[index] == origin
-            })
-            && view.tempfiles_config(token).is_some_and(|config| {
-                number.visible(config.refresh_mode) && number.value(&config) == accepted
-            })
-    };
     let weak = cx.weak_entity();
-    let drag = fields.drags[index].clone();
     let (press, motion, release) = (
         (weak.clone(), current.clone(), drag.clone(), input.clone()),
         (weak.clone(), current.clone(), drag.clone(), input.clone()),
         (weak, current, drag, input.clone()),
     );
-    let capture = number_drag_area(
+    number_drag_area(
         move |event, window, app| {
             let (weak, current, drag, input) = &press;
             if disabled
@@ -588,7 +568,7 @@ fn numeric_row(
                     } else {
                         Precision::Fractional
                     },
-                    1. ..=if number == Number::Limit { 50. } else { 300. },
+                    1. ..=if number == Number::Limit { limit_max } else { 300. },
                 ),
                 revision,
                 accepted: value,
@@ -616,16 +596,8 @@ fn numeric_row(
                         return false;
                     }
                     if let Some(next) = next {
-                        let Some(config) = view.tempfiles_config(token) else {
-                            return false;
-                        };
-                        let mut values = NUMBERS.map(|field| field.value(&config));
-                        values[index] = next;
-                        let property = edit(&config, config.refresh_mode, values);
-                        let Some(updated) = view.set_tempfiles_property(token, property, cx) else {
-                            return false;
-                        };
-                        active.accepted = number.value(&updated);
+                        let Some(accepted) = update(view, next, cx) else { return false; };
+                        active.accepted = accepted;
                         active.revision = view.revision;
                         input.update(cx, |input, cx| {
                             input.set_value(number.text(active.accepted), window, cx)
@@ -657,6 +629,50 @@ fn numeric_row(
             window.prevent_default();
             app.stop_propagation();
         },
+    ).into_any_element()
+}
+
+fn numeric_row(
+    editor: &Editor,
+    fields: &Fields,
+    number: Number,
+    value: f64,
+    revision: u64,
+    disabled: bool,
+    cx: &Context<Editor>,
+) -> AnyElement {
+    let index = number as usize;
+    let input = fields.inputs[index].clone();
+    let token = fields.token;
+    let mount = fields.mount.clone();
+    let origin = input.clone();
+    let current = move |view: &Editor,
+                        revision: u64,
+                        accepted: f64,
+                        window: &mut Window,
+                        cx: &mut Context<Editor>| {
+        view.revision == revision
+            && view.tempfiles_edit_allowed(window, cx)
+            && !view.tempfiles_composing(cx)
+            && view.current_tempfiles_fields().is_some_and(|fields| {
+                fields.token == token
+                    && fields.mount.matches(&mount)
+                    && fields.inputs[index] == origin
+            })
+            && view.tempfiles_config(token).is_some_and(|config| {
+                number.visible(config.refresh_mode) && number.value(&config) == accepted
+            })
+    };
+    let capture = refresh_number_capture(
+        number, input.clone(), fields.drags[index].clone(), value, revision, 50., disabled, current,
+        move |view, next, cx| {
+            let config = view.tempfiles_config(token)?;
+            let mut values = NUMBERS.map(|field| field.value(&config));
+            values[index] = next;
+            let property = edit(&config, config.refresh_mode, values);
+            view.set_tempfiles_property(token, property, cx).map(|updated| number.value(&updated))
+        },
+        cx,
     );
     let (caption, name, unit) = number.labels();
     let field = placement_fields::numeric_input(name, &input, disabled, capture)

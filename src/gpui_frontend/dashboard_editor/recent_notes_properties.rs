@@ -67,6 +67,7 @@ enum PropertyKind {
     RecentNotes,
     Weather,
     Tempfiles,
+    PinnedResults,
     Todo,
     RecentCommands,
     FrequentCommands,
@@ -109,6 +110,7 @@ impl Editor {
             self.recent_notes_fields = None;
             self.weather_fields = None;
             self.tempfiles_fields = None;
+            self.pinned_results_fields = None;
             self.todo_fields = None;
             self.recent_commands_fields = None;
             return;
@@ -119,6 +121,7 @@ impl Editor {
             .is_some_and(|fields| fields.token == token && self.mount_is_current(&fields.mount))
             || self.current_weather_fields().is_some()
             || self.current_tempfiles_fields().is_some()
+            || self.current_pinned_results_fields().is_some()
             || self.todo_fields.as_ref()
                 .is_some_and(|fields| fields.token == token && self.mount_is_current(&fields.mount))
             || self.recent_commands_fields.as_ref()
@@ -155,6 +158,7 @@ impl Editor {
         self.recent_notes_fields = None;
         self.sync_weather_fields(window, cx);
         self.sync_tempfiles_fields(window, cx);
+        self.sync_pinned_results_fields(window, cx);
         self.sync_todo_fields(window, cx);
         self.sync_timers_fields(window, cx);
         self.sync_clipboard_snippets_fields(window, cx);
@@ -667,6 +671,13 @@ impl Editor {
             input.focus_handle(cx).focus(window, cx);
             return;
         }
+        if let Some(index) = self.pinned_results_focused_field.take()
+            && let Some(fields) = self.current_pinned_results_fields()
+            && let Some(input) = fields.inputs.get(index)
+        {
+            input.focus_handle(cx).focus(window, cx);
+            return;
+        }
         if let Some(index) = self.recent_notes_focused_field.take()
             && let Some(fields) = self.current_recent_notes_fields()
             && let Some(input) = fields.inputs.get(index)
@@ -714,6 +725,8 @@ impl Editor {
             (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.weather_focused_field, PropertyKind::Weather, None, None)
         } else if let Some(fields) = self.current_tempfiles_fields().filter(|fields| fields.valid) {
             (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.tempfiles_focused_field, PropertyKind::Tempfiles, None, None)
+        } else if let Some(fields) = self.current_pinned_results_fields().filter(|fields| fields.valid) {
+            (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.pinned_results_focused_field, PropertyKind::PinnedResults, None, None)
         } else if let Some(fields) = notes {
             if !self.recent_notes_config(fields.token).is_some_and(|config| config.is_ok()) {
                 return Ok(None);
@@ -828,6 +841,10 @@ impl Editor {
                             .and_then(|token| self.tempfiles_fields.as_ref().filter(|fields| fields.token == token))
                             .is_some_and(|fields| fields.valid && fields.mount.matches(source)
                                 && fields.inputs.as_slice() == transfer.inputs.as_slice()),
+                        PropertyKind::PinnedResults => self.selected == transfer.token && transfer.token
+                            .and_then(|token| self.pinned_results_fields.as_ref().filter(|fields| fields.token == token))
+                            .is_some_and(|fields| fields.valid && fields.mount.matches(source)
+                                && fields.inputs.as_slice() == transfer.inputs.as_slice()),
                         PropertyKind::RecentNotes => self.selected == transfer.token && transfer.token
                             .and_then(|token| self.recent_notes_fields.as_ref().filter(|fields| fields.token == token))
                             .is_some_and(|fields| fields.mount.matches(source)
@@ -918,6 +935,8 @@ impl Editor {
                 .map(|fields| fields.inputs.to_vec()),
             PropertyKind::Tempfiles => self.tempfiles_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| fields.inputs.to_vec()),
+            PropertyKind::PinnedResults => self.pinned_results_fields.as_ref().filter(|fields| Some(fields.token) == token)
+                .map(|fields| fields.inputs.to_vec()),
             PropertyKind::RecentNotes => self.recent_notes_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| fields.inputs.to_vec()),
             PropertyKind::RecentCommands => self.recent_commands_fields.as_ref().filter(|fields| Some(fields.token) == token)
@@ -1006,6 +1025,14 @@ impl Editor {
                 let inputs = fields.try_into()
                     .map_err(|_| "The prepared Tempfiles fields changed.".to_owned())?;
                 self.install_tempfiles_fields(token, inputs, true, window, cx);
+            }
+            PropertyKind::PinnedResults => {
+                let token = slot()?;
+                self.pinned_results_config(token)
+                    .ok_or_else(|| "The selected Pinned Query Results slot changed.".to_owned())?;
+                let inputs = fields.try_into()
+                    .map_err(|_| "The prepared Pinned Query Results fields changed.".to_owned())?;
+                self.install_pinned_results_fields(token, inputs, true, window, cx);
             }
             PropertyKind::RecentNotes => {
                 let token = slot()?;
@@ -1096,6 +1123,7 @@ impl Editor {
             .is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.current_weather_fields().is_some()
             || self.current_tempfiles_fields().is_some()
+            || self.current_pinned_results_fields().is_some()
             || self.todo_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.recent_commands_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.timers_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))

@@ -371,3 +371,22 @@ The [paired Windows replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-chi
 | Throttled selected with chooser open | [Stock](egui/p019-jump-dashboard-child-status-tempfiles-commit.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-tempfiles-commit.jpg) |
 
 The second Escape left the stock Remove review open and dismissed only the GPUI review. The Pinned and Tempfiles choices cleared the banner while the chooser stayed open. Both Dashboard files remained unchanged. The remaining child routes, scrolling and native special warnings need separate verification.
+
+## P1.02 Dashboard Editor Pinned Query Results Properties
+
+The first paired run used the locked launcher at SHA-256 `2036D20B6293CC1BC5CF4C1E6F0166D123F199F0089A9B1A79DD3F4D14EE8C7F`. The [validation receipt](../../../VALIDATION_LOG.md#p102-dashboard-editor-pinned-query-results-properties) records the selected slot edits and saved layouts. The corrected suggestion repeat used SHA-256 `9F3D7B968C34B8FE662A9E4FC93C0E9AC2DC28F7ABB921FD3008DBDD40E8B93C`.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Attached after Dock | [Stock](egui/p102-pinned-results-attached-dock.jpg) | [GPUI](gpui/p102-pinned-results-attached-dock.jpg) |
+| Native initial Properties | [Stock](egui/p102-pinned-results-native-initial.jpg) | [GPUI](gpui/p102-pinned-results-native-initial.jpg) |
+| Native pending input | [Stock](egui/p102-pinned-results-native-pending.jpg) | [GPUI](gpui/p102-pinned-results-native-pending.jpg) |
+| Native suggestions | [Stock](egui/p102-pinned-results-native-suggestions.jpg) | [GPUI](gpui/p102-pinned-results-native-suggestions.jpg) |
+| Native transferred fields | [Stock](egui/p102-pinned-results-native-transferred.jpg) | [GPUI](gpui/p102-pinned-results-native-transferred.jpg) |
+| Runtime after Save | [Stock](egui/p102-pinned-results-runtime-after-save.jpg) | [GPUI](gpui/p102-pinned-results-runtime-after-save.jpg) |
+| Runtime after cold reopen | [Stock](egui/p102-pinned-results-runtime-cold.jpg) | [GPUI](gpui/p102-pinned-results-runtime-cold.jpg) |
+| Pointer Fill to Search | [Stock](egui/p102-pinned-results-runtime-fill.jpg) | [GPUI](gpui/p102-pinned-results-runtime-fill.jpg) |
+| Corrected native suggestions | [Stock](egui/p102-pinned-results-corrected-suggestions.jpg) | [GPUI](gpui/p102-pinned-results-corrected-suggestions.jpg) |
+| Corrected `foldersize` selection | [Stock](egui/p102-pinned-results-corrected-suggestion-picked.jpg) | [GPUI](gpui/p102-pinned-results-corrected-suggestion-picked.jpg) |
+
+The attached Dock view clips some settings at the available geometry. The native transferred view shows the retained values. GPUI restores the input ring and cursor while stock shows no equivalent ring. The first suggestion captures show the mismatch that prompted a correction. The corrected lists match in order and selecting `foldersize` changes only Query. The first run verified saved selected settings and Fill to Search without History or a launch. The corrected repeat closed without Save.

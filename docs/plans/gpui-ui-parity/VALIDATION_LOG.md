@@ -4789,3 +4789,35 @@ cargo build --locked --profile fast-dev --bin multi_launcher
 **GPUI catalog removal.** D focused Recent Alpha. After the external Actions edit removed Alpha, the watcher removed Pinned Alpha and focus returned to Search. Fresh Return caused no launch or append. History retained SHA-256 `E8868136EF81DCD88CA79BC92F4BF9A07500B23AF618BFE18FA33DFEC6F834D2`. An immediate subsequent chord did not draw hints, so a fresh session after retirement remains unverified. PID 29528 exited 0.
 
 Native scrolling in Jump, shared root status and styling, direct viewer observation and broader action families remain open. This replay did not add Frequent Commands targets or Pinned Query Results.
+
+## P1.02 Dashboard Editor Pinned Query Results Properties
+
+The selected slot exposes provider, query, limit, refresh interval, refresh mode, the conditional minimum interval and the action choice. The checked draft retains the selected slot and its opaque members. The editor carries pending numeric and text input through Dock and Pop Out. Saving applies the settings through the Dashboard transaction.
+
+**First verification run.** The locked fast-dev build took 6m23s. The stable launcher `target/fast-dev/multi_launcher.exe` was checked before launch at SHA-256 `2036D20B6293CC1BC5CF4C1E6F0166D123F199F0089A9B1A79DD3F4D14EE8C7F`. Grouped Nextest `715741dc-85b1-40a4-9337-6131c1d6a0b7` passed **81/81** after 7m11s compilation and 5.316s execution.
+
+```text
+cargo build --locked --profile fast-dev --jobs 1 --bin multi_launcher
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/dashboard::checked_editor::tests::(pinned_results|tempfiles)|dashboard::widgets::(pinned_query_results|query_suggestions)::|gpui_frontend::dashboard_editor::|gpui_frontend::dashboard::pinned_query_results::/)'
+```
+
+**First paired Windows replay.** Separate profiles under `target/mux-dashboard-pinned-results-20261216/properties-{egui,gpui}` used the same 2 × 2 seed and disabled both Paste Sequence shortcuts. The operator started attached, opened the native editor, collapsed the slots and selected the folder Fill slot. Choosing `folders list`, switching from folders to Omni and back retained the query. The operator set `f list muxpinnedwitness beta`, limit 3, interval 12.5 seconds and Throttled, then switched Run and back to Fill. GPUI also replaced an earlier dirty `draft before suggestion` through the ordinary suggestion menu.
+
+Typing 7.5 into Minimum interval without Return, then Dock and Pop Out, retained the value and all other fields in both modes. GPUI restored the input ring and cursor. Stock showed no equivalent ring. The attached Dock view clipped some settings at the available geometry. The native transferred view showed the retained values.
+
+Stock suggestions included `foldersize`, `folders list` and `folders`. GPUI initially showed `folders list` and `folders`. Source review identified an installed-versus-enabled suggestion source mismatch. The correction uses installed suggestion sources and passed the focused and Windows checks recorded below. Stock also listed emoji and timer engines. GPUI scopes installed folders and Omni and preserves configured enabled unsupported engines.
+
+Both cards were initially empty after Save. Stock showed Beta later after Refresh. On cold reopen, stock showed Beta after target Refresh and an 8.2-second wait. GPUI showed Beta automatically before target Refresh on cold reopen after waiting, and the captured state followed target Refresh. Both pointer Fill actions placed the Beta label in launcher Search without creating `history.json` or launching a result.
+
+Both decoded Dashboard files contained the exact selected settings and preserved every other slot and unknown witness. The saved Dashboard SHA-256 was `5086AB7F9850CB5E4931D34BCF4F6DF9C339E87C180475EC403066D473401070` for stock and `7FB09AF8AA2EA7BDAFD9C365507CB1C19EDBCD5C9C220A880F6A266FDFDDC689` for GPUI. Stock serialized `row_span: 1`, `col_span: 1` and `overflow: "scroll"` explicitly while GPUI retained their omission. Settings key order also differed. The full decoded layouts matched after applying those stock defaults. Both Settings files had SHA-256 `501D522F28F20165FA53942EDE62EC6DAC61CE869FD7582D64B4428183FDD17F` after remembering Pop Out. Source files and action data were unchanged.
+
+**Focused correction.** Nextest `85476c6c-4f7b-4955-a2b3-7cf7deec115f` passed **4/4** after 45.78s compilation and 0.343s execution. Independent review found no blocker. The locked fast-dev build took 1m43s. Both Windows modes verified the stable launcher at SHA-256 `9F3D7B968C34B8FE662A9E4FC93C0E9AC2DC28F7ABB921FD3008DBDD40E8B93C` before launch.
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::dashboard_editor::pinned_results_properties::/)'
+cargo build --locked --profile fast-dev --jobs 1 --bin multi_launcher
+```
+
+**Corrected Windows repeat.** Fresh `suggestions-{egui,gpui}` profiles used the same seed. In each native editor, the operator selected folder Fill, entered `draft before suggestion` and opened the menu. Both lists showed `foldersize`, `folders list` and `folders` in that order. Selecting `foldersize` replaced only Query visually. The provider remained folders and the mode remained Manual. Stock closed without Save. GPUI confirmed Discard Dashboard draft. Both processes exited 0. Both Dashboard files retained SHA-256 `E9D9484D9FAB75C6FA801660EEDE03600FC24D9011DA971B6A3C465135D04DF4` and neither profile had `history.json`.
+
+The [20 captures](evidence/visual/dashboard-editor/README.md#p102-dashboard-editor-pinned-query-results-properties) include 16 from the first run and four from the corrected suggestion repeat. The first-run SHA applies to the main Save and readback. The corrected repeat covers suggestions only. No standalone suite ran on the corrected candidate beyond the scoped rerun. Live invalidation and re-enable, IME, Reset and destructive witness scenarios were not exercised natively in this package. The scoped live eligibility correction has helper coverage only.

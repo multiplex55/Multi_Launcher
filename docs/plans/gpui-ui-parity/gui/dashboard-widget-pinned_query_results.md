@@ -18,4 +18,10 @@ Jump hints focus the Refresh button and supported rows. Fill sets the exact resu
 
 The [runtime receipt](../VALIDATION_LOG.md#p103-dashboard-pinned-query-results) records 30/30 focused tests and [paired Windows evidence](../evidence/visual/dashboard/README.md#p103-pinned-query-results). Both modes populated Auto after 4.5 seconds in the foreground and left Manual empty until Refresh. Beta filled Search without creating History. The filtered Omni document produced a single Dashboard entry with its original description, local target and label query. Viewer titles were not independently verified. Stock enabled the direct folder Run row, shifting later hint letters. The Refresh position and focus styling also differed.
 
-Stale publication and Throttled timing have automated coverage only. The editor provider selector and other Properties, further provider and Run families, hardware-dependent cases and full visual acceptance remain open.
+Stale publication and Throttled timing have automated coverage only. Further provider and Run families, hardware-dependent cases and full visual acceptance remain open.
+
+## Ordinary Properties
+
+The Dashboard Editor retains the selected slot's provider, query, limit, refresh interval, mode, conditional minimum interval and Run or Fill choice. Checked edits preserve opaque settings and apply only through Dashboard Save. Numeric and text drafts transfer through Dock and Pop Out.
+
+The [paired replays](../VALIDATION_LOG.md#p102-dashboard-editor-pinned-query-results-properties) verified the folder Fill configuration, query retention across provider changes, fractional intervals and matching decoded saves. The first GPUI suggestion list omitted `foldersize` because it used enabled sources where stock used installed sources. The correction passed focused tests and the Windows repeat. Both menus then listed `foldersize`, `folders list` and `folders` in order and replaced only Query on selection. Wider provider and action parity remains open.

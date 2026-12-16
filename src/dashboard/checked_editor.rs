@@ -256,6 +256,18 @@ pub struct DashboardDraft {
     committed_unverified: bool,
 }
 
+pub enum PinnedResultsProperty {
+    Materialize { fallback: Option<String> },
+    Edit(super::widgets::PinnedQueryResultsConfig),
+    Reset,
+}
+
+pub struct PinnedResultsEdit {
+    pub changed: bool,
+    pub config: super::widgets::PinnedQueryResultsConfig,
+    pub parse_error: Option<String>,
+}
+
 pub enum TempfilesProperty {
     Materialize,
     /// Settle all currently visible fields against one checked slot, including a
@@ -466,6 +478,79 @@ impl DashboardDraft {
         self.set_grid(proposed);
         self.publish_placements(updates);
         Ok(true)
+    }
+
+    pub fn set_pinned_results_property(
+        &mut self,
+        token: SlotToken,
+        expected: &SlotConfig,
+        property: PinnedResultsProperty,
+    ) -> anyhow::Result<PinnedResultsEdit> {
+        use super::widgets::{PinnedQueryResultsConfig, RefreshMode};
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "pinned_query_results", "Pinned query slot changed");
+        let mut parse_error = None;
+        let (mut config, mut raw) = if matches!(property, PinnedResultsProperty::Reset) || slot.slot.settings.is_null() {
+            (PinnedQueryResultsConfig::default(), RawObject::new())
+        } else {
+            let value = slot.raw.get("settings", 6).ok_or_else(|| anyhow::anyhow!("Pinned query settings changed"))?;
+            let raw = unique_object(value.get().as_bytes())?;
+            let config = match serde_json::from_value::<PinnedQueryResultsConfig>(slot.slot.settings.clone()) {
+                Ok(config) => config,
+                Err(error) if matches!(property, PinnedResultsProperty::Materialize { .. }) => {
+                    parse_error = Some(format!("Failed to parse settings: {error}"));
+                    PinnedQueryResultsConfig::default()
+                }
+                Err(error) => return Err(error.into()),
+            };
+            (config, raw)
+        };
+        match property {
+            PinnedResultsProperty::Materialize { fallback: Some(engine) } => config.engine = engine,
+            PinnedResultsProperty::Edit(mut edit) => {
+                anyhow::ensure!((1..=30).contains(&edit.limit)
+                    && (1.0..=300.0).contains(&edit.refresh_interval_secs),
+                    "Pinned result limit or refresh interval is out of range.");
+                if config.refresh_mode == RefreshMode::Throttled {
+                    anyhow::ensure!((1.0..=300.0).contains(&edit.refresh_throttle_secs),
+                        "Minimum interval must be 1 to 300 seconds.");
+                } else {
+                    edit.refresh_throttle_secs = config.refresh_throttle_secs;
+                }
+                edit.manual_refresh_only = config.manual_refresh_only;
+                config = edit;
+            }
+            _ => {}
+        }
+        if config.manual_refresh_only && config.refresh_mode == RefreshMode::Auto {
+            config.refresh_mode = RefreshMode::Manual;
+        }
+        config.manual_refresh_only = config.refresh_mode == RefreshMode::Manual;
+        config.limit = config.limit.clamp(1, 30);
+        config.refresh_interval_secs = config.refresh_interval_secs.clamp(1., 300.);
+        if config.refresh_mode == RefreshMode::Throttled {
+            config.refresh_throttle_secs = config.refresh_throttle_secs.clamp(1., 300.);
+        }
+        anyhow::ensure!(config.refresh_interval_secs.is_finite() && config.refresh_throttle_secs.is_finite(),
+            "Pinned result refresh values must be finite");
+        raw.insert("engine".into(), to_raw_value(&config.engine)?);
+        raw.insert("query".into(), to_raw_value(&config.query)?);
+        raw.insert("limit".into(), to_raw_value(&config.limit)?);
+        raw.insert("refresh_interval_secs".into(), to_raw_value(&config.refresh_interval_secs)?);
+        raw.insert("refresh_mode".into(), to_raw_value(&config.refresh_mode)?);
+        raw.insert("refresh_throttle_secs".into(), to_raw_value(&config.refresh_throttle_secs)?);
+        raw.insert("manual_refresh_only".into(), to_raw_value(&config.manual_refresh_only)?);
+        raw.insert("click_behavior".into(), to_raw_value(&config.click_behavior)?);
+        let updated = to_raw_value(&raw)?;
+        let settings = serde_json::from_str(updated.get())?;
+        let changed = slot.slot.settings != settings;
+        if changed {
+            slot.slot.settings = settings;
+            slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+            self.slots_changed = true;
+        }
+        Ok(PinnedResultsEdit { changed, config, parse_error })
     }
 
     pub fn set_tempfiles_property(
@@ -1700,6 +1785,71 @@ mod tests {
     use super::{DashboardDraft, FrequentCommandsProperty, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
     use super::DashboardPlacementProblem;
     use super::{ClipboardSnippetsProperty, QuickToolsProperty, TimersProperty};
+
+    #[test]
+    fn pinned_results_preserve_raw_siblings_and_checked_refresh_policy() {
+        use super::PinnedResultsProperty as Prop;
+        use crate::dashboard::widgets::{ClickBehavior, RefreshMode};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let seed = br#"{"slots":[{"widget":"pinned_query_results","row":0,"col":0,"settings":{"engine":"emoji","query":"original","manual_refresh_only":true,"opaque":{ "v": [1,2] }}},{"widget":"pinned_query_results","row":0,"col":1,"settings":{"engine":"absent","witness":true}}]}"#;
+        std::fs::write(&path, seed).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+        let sibling = draft.slots()[1].raw.raw().unwrap();
+        let apply = |draft: &mut DashboardDraft, property| {
+            let live = draft.slots()[0].slot.clone();
+            draft.set_pinned_results_property(token, &live, property).unwrap().config
+        };
+        let mut cfg = apply(&mut draft, Prop::Materialize { fallback: None });
+        assert_eq!(cfg.refresh_mode, RefreshMode::Manual);
+        assert!(draft.set_pinned_results_property(token, &expected, Prop::Reset).is_err());
+        cfg.refresh_mode = RefreshMode::Auto;
+        let mut cfg = apply(&mut draft, Prop::Edit(cfg));
+        assert_eq!(cfg.refresh_mode, RefreshMode::Manual);
+        cfg.refresh_mode = RefreshMode::Throttled;
+        cfg.refresh_throttle_secs = 19.;
+        let mut cfg = apply(&mut draft, Prop::Edit(cfg));
+        assert!(!cfg.manual_refresh_only);
+        assert_eq!(cfg.refresh_throttle_secs, 5.);
+        cfg.refresh_throttle_secs = 7.5;
+        cfg.limit = 30;
+        cfg.query = "  literal query  ".into();
+        cfg.refresh_interval_secs = 12.5;
+        cfg.click_behavior = ClickBehavior::FillQuery;
+        let mut invalid = cfg.clone();
+        invalid.limit = 31;
+        let live = draft.slots()[0].slot.clone();
+        assert!(draft.set_pinned_results_property(token, &live, Prop::Edit(invalid)).is_err());
+        assert_eq!(apply(&mut draft, Prop::Edit(cfg.clone())), cfg);
+        assert_eq!(cfg.engine, "emoji");
+        assert_eq!(sibling.get(), draft.slots()[1].raw.raw().unwrap().get());
+        assert_eq!(std::fs::read(&path).unwrap(), seed);
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r#"{ "v": [1,2] }"#));
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(serde_json::from_value::<crate::dashboard::widgets::PinnedQueryResultsConfig>(
+            saved["slots"][0]["settings"].clone()).unwrap(), cfg);
+    }
+
+    #[test]
+    fn pinned_results_malformed_object_merges_but_array_requires_reviewed_reset() {
+        use super::PinnedResultsProperty as Prop;
+        use crate::dashboard::widgets::PinnedQueryResultsConfig;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        std::fs::write(&path, r#"{"slots":[{"widget":"pinned_query_results","row":0,"col":0,"settings":{"query":4,"opaque":true}},{"widget":"pinned_query_results","row":0,"col":1,"settings":[1]}]}"#).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+        let edit = draft.set_pinned_results_property(token, &expected, Prop::Materialize { fallback: Some("folders".into()) }).unwrap();
+        assert!(edit.parse_error.is_some());
+        assert_eq!(edit.config.engine, "folders");
+        assert_eq!(draft.slots()[0].slot.settings["opaque"], true);
+        let (token, expected) = (draft.slots()[1].token, draft.slots()[1].slot.clone());
+        assert!(draft.set_pinned_results_property(token, &expected, Prop::Materialize { fallback: None }).is_err());
+        assert_eq!(draft.set_pinned_results_property(token, &expected, Prop::Reset).unwrap().config, PinnedQueryResultsConfig::default());
+    }
 
     #[test]
     fn tempfiles_checked_edits_preserve_opaque_settings_sibling_and_legacy_mode() {

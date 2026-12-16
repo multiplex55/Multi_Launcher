@@ -72,6 +72,16 @@ impl Default for PinnedQueryResultsConfig {
 }
 
 impl PinnedQueryResultsConfig {
+    pub fn suggestions(&self, ctx: &WidgetSettingsContext<'_>) -> Vec<String> {
+        let prefixes = PinnedQueryResultsWidget::suggestion_prefixes(&self.engine);
+        let defaults = PinnedQueryResultsWidget::default_queries(&self.engine);
+        query_suggestions(
+            ctx,
+            &prefixes.iter().map(String::as_str).collect::<Vec<_>>(),
+            &defaults.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    }
+
     pub fn interval(&self) -> Duration {
         Duration::try_from_secs_f32(self.refresh_interval_secs.max(1.0))
             .unwrap_or(Duration::MAX)
@@ -261,12 +271,7 @@ impl PinnedQueryResultsWidget {
                     ui.colored_label(egui::Color32::YELLOW, warn);
                 }
 
-                let prefix_candidates = Self::suggestion_prefixes(&cfg.engine);
-                let prefix_refs: Vec<&str> = prefix_candidates.iter().map(|s| s.as_str()).collect();
-                let default_suggestions = Self::default_queries(&cfg.engine);
-                let default_refs: Vec<&str> =
-                    default_suggestions.iter().map(|s| s.as_str()).collect();
-                let suggestions = query_suggestions(ctx, &prefix_refs, &default_refs);
+                let suggestions = cfg.suggestions(ctx);
 
                 ui.horizontal(|ui| {
                     ui.label("Query");
