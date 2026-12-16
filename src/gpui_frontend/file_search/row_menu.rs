@@ -200,6 +200,7 @@ impl CopyField {
 
 #[derive(Clone, Copy)]
 enum Choice {
+    AllMatches,
     Editor,
     Preview,
     Explorer,
@@ -295,6 +296,11 @@ impl FileSearchView {
         let plain_file = receipt.row.kind == FileKind::File && receipt.row.content_key.is_none();
         let directory = receipt.row.kind == FileKind::Directory;
         let choices = [
+            (
+                "Show all matches in this file",
+                Choice::AllMatches,
+                receipt.row.content_key.is_some(),
+            ),
             ("Open in configured editor", Choice::Editor, true),
             ("Preview", Choice::Preview, true),
             ("Open file or directory", Choice::Explorer, true),
@@ -461,27 +467,52 @@ impl FileSearchView {
         cx: &mut Context<Self>,
     ) {
         match choice {
-            Choice::Nested(kind) => {
+            Choice::Nested(_) | Choice::AllMatches => {
                 let term = self.term.read(cx);
                 if term.has_active_composition() || self.filter.read(cx).has_active_composition() {
                     return;
                 }
-                let Some(source) =
-                    SearchSource::nested(&receipt.row, kind, term.value().to_string())
-                else {
-                    let message = format!(
-                        "Cannot search beneath {} because it has no containing directory.",
-                        receipt.row.path.display()
-                    );
-                    self.row_menu.feedback = Some((receipt, message));
-                    cx.notify();
-                    return;
+                let term = term.value().to_string();
+                let source = if let Choice::Nested(kind) = choice {
+                    let Some(source) = SearchSource::nested(&receipt.row, kind, term) else {
+                        let message = format!(
+                            "Cannot search beneath {} because it has no containing directory.",
+                            receipt.row.path.display()
+                        );
+                        self.row_menu.feedback = Some((receipt, message));
+                        cx.notify();
+                        return;
+                    };
+                    source
+                } else {
+                    if self.kind != SearchKind::Content {
+                        return;
+                    }
+                    if term.trim().is_empty() {
+                        self.row_menu.feedback = Some((
+                            receipt,
+                            "Enter search text before searching this file.".into(),
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                    let Some(source) = SearchSource::all_matches(
+                        &receipt.row,
+                        &self.content_rows,
+                        term,
+                        self.form.scope,
+                        self.directory_draft(cx),
+                    ) else {
+                        return;
+                    };
+                    source
                 };
                 if self.settle_request_filter_inputs(cx)
-                    && self.metadata_allows_search(kind, cx)
+                    && (matches!(choice, Choice::AllMatches)
+                        || self.metadata_allows_search(source.kind, cx))
                     && self.row_menu_current(&receipt, cx.entity_id())
                 {
-                    let Some(owner) = search_source::NestedOwner::capture(
+                    let Some(owner) = search_source::RowSearchOwner::capture(
                         self, &source, receipt, row_focus, window, cx,
                     ) else {
                         return;

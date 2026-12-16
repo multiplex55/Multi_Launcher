@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The verified preceding checkpoint is `5a2d9ebd985d4ab863b5a2c2212d9ef63d4bece6`. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- The verified preceding checkpoint is `ae39516d9eae6584330f112aac729a9536c9406f`. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -99,3 +99,5 @@ P1.04/G07 [File Search configured editor](VALIDATION_LOG.md#p104-file-search-con
 P1.04/G07 [File Search configured terminal](VALIDATION_LOG.md#p104-file-search-configured-terminal) passed 50/50 focused tests. Exact row and settings checks protect terminal launch with the stock containing directory and arguments. Fake-backend verification passed. Paired native launch remains pending under the foreground blocker. Other actions and original acceptance gates remain open.
 
 P1.04/G07 [File Search nested Filename and Content](VALIDATION_LOG.md#p104-file-search-nested-filename-and-content) passed 60/60 corrected focused tests. Exact checked roots and persistent host and focus revocation protect delayed completion. Native paired verification remains pending under the foreground blocker. Other actions and original acceptance gates remain open.
+
+P1.04/G07 [File Search Show All Matches](VALIDATION_LOG.md#p104-file-search-show-all-matches) passed 65/65 focused tests. The exact checked Content file reruns with the current nonmetadata draft and prior accepted metadata. The real backend algorithm returned all selected hits. Paired native verification and original acceptance gates remain open.

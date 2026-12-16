@@ -87,3 +87,9 @@ Native paired verification remains pending while foreground access is unavailabl
 The [nested search receipt](../VALIDATION_LOG.md#p104-file-search-nested-filename-and-content) covers checked row actions with the current term and filter draft. Directory rows use the directory itself. File and Content rows use the containing directory. The validated single root and mode are installed only while the originating host and focus remain current.
 
 Blur, native deactivation and newer generations revoke old admissions. Show All and File Operations remain separate. Paired native verification remains pending.
+
+## Show All Matches
+
+The [Show All Matches receipt](../VALIDATION_LOG.md#p104-file-search-show-all-matches) passed 65/65 focused tests. The exact Content occurrence and checked file constrain the action to one file. Ordinary semantic form validation remains in force. The current nonmetadata draft is retained with the prior accepted metadata preferences and resolved time. The content cap warning is recomputed.
+
+A backend algorithm test verified all three exact case hits in the selected file without truncation. Paired Windows UI verification remains pending.

@@ -5141,3 +5141,20 @@ $env:TEMP = $tempRoot
 $env:TMP = $tempRoot
 cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(/file_search::(actions|request)::tests::|gpui_frontend::file_search::(typed_tests::|row_menu::|search_source::|request_filters::|refinement::)/)'
 ~~~
+
+## P1.04 File Search Show All Matches
+
+Show All Matches retains the exact Content occurrence and sticky row owner. The checked file and ordinary semantic form validation constrain execution to one file. The current nonmetadata draft is retained. Prior accepted metadata preferences and resolved time are frozen for this rerun, with the content cap warning recomputed.
+
+The real backend algorithm test uses two files and an ordinary cap of one. The one selected file returns all three exact case hits without truncation. This is backend evidence and does not exercise the Windows UI. Independent review found no blocker.
+
+**Focused verification.** Grouped Nextest fd42e4cf-7352-4c87-ab4e-22c8d38705a0 passed 65/65, with 11151 skipped. Compilation took 1m02s and execution 4.685s.
+
+~~~text
+$tempRoot = (Resolve-Path target/mux-file-search-editor-20261216/nextest-temp).Path
+$env:TEMP = $tempRoot
+$env:TMP = $tempRoot
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(/file_search::(actions|request)::tests::|file_search::native::tests::(explicit_file_scopes|per_file_truncation|metadata_rejected_file_does_not_consume_content_cap)|gpui_frontend::file_search::(typed_tests::|row_menu::|search_source::|request_filters::|refinement::)/)'
+~~~
+
+**Native gate pending.** Prepared profiles in target/mux-file-search-all-matches-20261216/{egui,gpui} contain Café Selected.txt with five paritymatch lines and Other.txt as a decoy. The ordinary cap is two. No native UI attempt was made.
