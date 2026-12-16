@@ -4867,3 +4867,32 @@ After Dock and scrolling, parent G opened Mode. Child C and fresh Space applied 
 **GPUI live replacement.** In the separate `childstale-gpui` profile, watched actions added and then removed `folders Mux Stale Witness`. B focused the added row before removal. The watcher retired the exact opening, preserving `f list muxpinnedwitness beta`. Fresh Return reopened three valid current rows without committing the stale row. The layout stayed identical and no History file was created.
 
 The [36 captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-pinned-query-results-child-chooser-jump) include 16 paired states and four GPUI live replacement states. Menu placement, tint and accessibility presentation differ. Attached clipping, stock pointer opening scope and broader provider, action and visual acceptance remain open.
+
+
+## P1.03 Dashboard Pinned Query Results direct Folder Run
+
+The scoped Folder Run path uses the existing guarded association to the exact saved canonical folder row. The provider row and durable saved source must agree before the external handoff. Implicit defaults remain disabled until persisted. A Manual card needs Refresh if the defaults become persisted without a projection bump.
+
+**Review and verification.** The initial grouped compile was deliberately stopped after review found that fallback defaults could appear eligible while the durable source rejected them. The corrected authority run passed **17/17** with Nextest `03ee8a3e-bc55-4de3-91ea-20fa3b9d596b` after 7m28s compilation and 1.190s execution. Independent review cleared the scoped saved canonical rows. The locked fast-dev build took 6m19s and used SHA-256 `B8E7251FE443C344521DAA50E290B18EA1FC8F18B781460FE5BCC339D5545FEC`.
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/gpui_frontend::dashboard::pinned_query_results::|gpui_frontend::external_launch::tests::(dashboard_|guarded_folder_|provider_association_revalidates)|legacy_macro_accepts_exact_final_saved_folder|plugins::folders::tests::(folder_query_projection|current_folder_search_row)|jump_mode_pinned_result_focus_then_enter/)'
+cargo build --locked --profile fast-dev --jobs 1 --bin multi_launcher
+```
+
+**First paired Windows replay.** Stock's sandbox calibration reached an unresponsive Windows permission dialog for the direct path. The owned launcher was closed. An ordinary Explorer handoff succeeded outside the command sandbox, so the paired `folderrun-{egui,gpui}` profiles ran there with the same stable launcher and unset Paste Sequence shortcuts. The fixture lives under `target/mux-dashboard-pinned-results-20261216`.
+
+Both modes showed the same five hints across two cards and Search. A was alias Run, B right Refresh, C Beta Fill, D left Refresh and E Search. C and Return filled literal `MuxFolderRun Beta` without Explorer, History or usage. After clearing Search, A focused the alias row with a ring and no Explorer. GPUI UI Automation still reported Search while stock reported the alias row. Fresh Return handed off to a newly enumerated Explorer window titled `MuxFolderRun Café Alpha replay-{egui,gpui} - File Explorer`. The incidental stock view showed the alpha witness. Direct Explorer inspection and cleanup timed out, so no raw Explorer screenshot is retained.
+
+Each History file gained exactly one `mux-folder-alpha` entry with query and label `dashboard`, the exact mode-local Unicode path, no arguments and usage count 1. Dashboard SHA-256 `A230A34F6D39781A6B71BB2A0358F8122906B1F3B1BA1214ACCCC1CBAD4CB967` and Settings SHA-256 `EB003BCF9E8671AF8FFEFFF86DE94EC7920DE7D9D27A2C9E7030815AFC4F1E35` remained byte exact. The folder catalogs stayed unchanged at `4F9B5C09169C58D74BBD751ADA8389A3CB08568EA39A762882DC0762520D9987` for stock and `01FA156E8312A6D2F90D54734D00144DF349215F63551ABB52380ED6DBCDBE43` for GPUI. All launcher sessions closed.
+
+Stock Search showed the alias after Run with clear and hide both false. GPUI initially remained blank. The Search correction is recorded below. The [eight first-run captures](evidence/visual/dashboard/README.md#p103-pinned-folder-run) cover hints, Fill, focus and Run. Other providers, action families and visual acceptance remain open. The next eligible package is P0.19/G05 and P1.03/G23 Tempfiles runtime Jump.
+
+**Search correction.** Independent source review cleared the scoped correction. Expanded Nextest `5176c8e0-b7df-4115-b04a-dd1db23b7a46` passed **19/19** after 48.59s compilation and 1.512s execution. The locked build took 1m32s and produced SHA-256 `68C4BF6C68EAF72E68E768C4D8240C32245F36FF637666859C87185E46F8B491`. The expanded checks cover the shell handoff during OS deactivation and retirement of stale external tickets. Corrected native alias readback remains pending.
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/gpui_frontend::dashboard::pinned_query_results::|gpui_frontend::external_launch::tests::(dashboard_|guarded_folder_|provider_association_revalidates)|legacy_macro_accepts_exact_final_saved_folder|plugins::folders::tests::(folder_query_projection|current_folder_search_row)|jump_mode_pinned_result_focus_then_enter|os_deactivation_preserves_only_entered_shell_handoff|external_ticket_retires_once_and_stale_presentation_cannot_apply/)'
+cargo build --locked --profile fast-dev --jobs 1 --bin multi_launcher
+```
+
+**Corrected native repeat blocked.** Two matched fixture launches and one maximized GPUI retry created windows, but Computer Use returned `failed to activate captured window` while another application owned the foreground. All three owned launcher processes stopped. Neither `folderquery` profile gained History or changed its layout. No corrected alias action or new capture was observed. A final read-only inventory found none of the three fixture-specific Explorer titles or IDs. The earlier paired Explorer, History and Fill evidence applies to the earlier hash. Retry the corrected paired Search alias witness when foreground is available. Continue independently with Tempfiles runtime Jump.

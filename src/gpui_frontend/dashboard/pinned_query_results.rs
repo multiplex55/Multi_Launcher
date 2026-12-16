@@ -1,9 +1,12 @@
 //! Each card owns its request and immutable results. Search keeps its own projection.
 use super::*;
+use multi_launcher::commands::ExternalCommand;
+use multi_launcher::common::persistence::LoadState;
 use multi_launcher::dashboard::widgets::{
     ClickBehavior, jump_action_identity, opaque_dashboard_action_identity,
 };
 use multi_launcher::plugin::Plugin;
+use multi_launcher::plugins::folders::{self, FolderEntry};
 use multi_launcher::plugins::omni_search::OmniSource;
 use std::time::Instant;
 
@@ -100,13 +103,36 @@ impl Provider {
     }
 
     fn query(&self, config: &PinnedQueryResultsConfig) -> Result<Vec<Arc<Row>>, String> {
+        self.query_with_folder_store(config, folders::FOLDERS_FILE)
+    }
+
+    fn query_with_folder_store(
+        &self,
+        config: &PinnedQueryResultsConfig,
+        store: &str,
+    ) -> Result<Vec<Arc<Row>>, String> {
+        // Keep the raw records from the very same provider read. An alias can
+        // conceal a changed label even before the catalog watcher catches up.
+        let mut folders = None;
         let (actions, projection) =
             config.query_results(self.enabled, |id, query| match &self.engine {
                 Engine::Omni(owner) if owner.name() == id => {
                     let (actions, projection) = owner.project_isolated(query);
                     Ok((actions, Some(projection)))
                 }
-                Engine::Folders(owner) if owner.name() == id => Ok((owner.search(query), None)),
+                Engine::Folders(owner) if owner.name() == id => {
+                    let rows = if config.click_behavior == ClickBehavior::RunAction {
+                        let (rows, page) = owner.search_with_folder_page(query);
+                        // Missing/empty stores expose Search defaults, and a failed
+                        // reload can leave old rows visible. Only persisted matches
+                        // may advertise Run. Keep the original provider snapshot.
+                        folders = page.filter(|page| persisted_page_matches(store, page));
+                        rows
+                    } else {
+                        owner.search(query)
+                    };
+                    Ok((rows, None))
+                }
                 _ => Err("plugin unavailable"),
             })?;
         let mut occurrences = HashMap::new();
@@ -115,7 +141,9 @@ impl Provider {
             .map(|action| {
                 let source = projection
                     .as_ref()
-                    .and_then(|view| view.source_for(&action));
+                    .and_then(|view| view.source_for(&action))
+                    .map(RowSource::Omni)
+                    .or_else(|| direct_folder_source(folders.as_ref()?, &action));
                 let occurrence = occurrences
                     .entry((
                         action.action.clone(),
@@ -141,9 +169,42 @@ impl Provider {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RowSource {
+    Omni(OmniSource),
+    Folder {
+        page: Arc<[FolderEntry]>,
+        command: ExternalCommand,
+    },
+}
+
+fn persisted_page_matches(store: &str, page: &[FolderEntry]) -> bool {
+    matches!(folders::load_folders_typed(store), Ok(LoadState::Loaded(rows)) if rows == page)
+}
+
+fn direct_folder_source(page: &Arc<[FolderEntry]>, action: &Action) -> Option<RowSource> {
+    let (external_launch::AssociationKind::Folder, command) =
+        external_launch::provider_association_by_name("folders", action)?
+    else {
+        return None;
+    };
+    let mut matches = page.iter().filter(|entry| entry.path == action.action);
+    let entry = matches.next()?;
+    if matches.next().is_some()
+        || entry.alias.as_ref().unwrap_or(&entry.label) != &action.label
+        || entry.path != action.desc
+    {
+        return None;
+    }
+    Some(RowSource::Folder {
+        page: page.clone(),
+        command,
+    })
+}
+
 struct Row {
     action: Action,
-    source: Option<OmniSource>,
+    source: Option<RowSource>,
     key: String,
 }
 
@@ -325,26 +386,32 @@ impl Target {
 }
 
 #[derive(Clone)]
-pub(super) struct Origin {
+pub(in crate::gpui_frontend) struct Origin {
     scope: Scope,
     publication: Arc<Publication>,
     authority: Arc<AtomicBool>,
+    index: usize,
     row: Arc<Row>,
 }
 
 impl Origin {
-    pub(super) fn revision(&self) -> u64 {
+    pub(in crate::gpui_frontend) fn revision(&self) -> u64 {
         self.scope.revision
     }
-    pub(super) fn action(&self) -> &Action {
+    pub(in crate::gpui_frontend) fn action(&self) -> &Action {
         &self.row.action
     }
-    pub(super) fn layout_current(&self) -> bool {
+    pub(in crate::gpui_frontend) fn layout_current(&self) -> bool {
         self.authority.load(Ordering::Acquire)
             && self.publication.provider.stamp() == self.publication.stamp
             && self.scope.live()
     }
-    pub(super) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+    pub(in crate::gpui_frontend) fn current(
+        &self,
+        root: &RootWindow,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
         self.scope.current(root, window, cx)
             && self.authority.load(Ordering::Acquire)
             && Provider::installed(root, &self.scope.config).stamp() == self.publication.stamp
@@ -356,14 +423,15 @@ impl Origin {
                 .and_then(|card| card.publication.as_ref())
                 .is_some_and(|live| Arc::ptr_eq(live, &self.publication))
             && (self.scope.config.click_behavior == ClickBehavior::FillQuery
+                || self.folder_command().is_some()
                 || self.document(root).is_some())
     }
 
     fn document(&self, root: &RootWindow) -> Option<multi_launcher::commands::ExternalCommand> {
-        let OmniSource::App {
+        let RowSource::Omni(OmniSource::App {
             generation,
             ordinal,
-        } = self.row.source.as_ref()?
+        }) = self.row.source.as_ref()?
         else {
             return None;
         };
@@ -374,6 +442,76 @@ impl Origin {
             root.search_catalog.saved_actions(),
             &root.search_catalog.canonical_saved,
         )
+    }
+
+    pub(in crate::gpui_frontend) fn folder_command(&self) -> Option<&ExternalCommand> {
+        let RowSource::Folder { command, .. } = self.row.source.as_ref()? else {
+            return None;
+        };
+        (self.scope.config.engine.trim() == "folders"
+            && self.scope.config.click_behavior == ClickBehavior::RunAction
+            && matches!(self.publication.provider.engine, Engine::Folders(_))
+            && matches!(self.publication.stamp, Stamp::Folders(_))
+            && self.publication.rows.as_ref().is_ok_and(|rows| {
+                rows.get(self.index)
+                    .is_some_and(|row| Arc::ptr_eq(row, &self.row))
+            }))
+        .then_some(command)
+    }
+
+    // Explorer deactivation retires input authority, including this card's
+    // pre-effect lease. A successful entered handoff may still present its
+    // result on the same page. This never authorizes an association effect.
+    pub(in crate::gpui_frontend) fn folder_handoff_current(
+        &self,
+        root: &RootWindow,
+        window: &Window,
+    ) -> bool {
+        Arc::ptr_eq(&root.dashboard_source, &self.scope.source)
+            && Provider::installed(root, &self.scope.config).stamp() == self.publication.stamp
+            && root
+                .dashboard_ui
+                .pinned_results
+                .cards
+                .get(&self.scope.slot)
+                .is_some_and(|card| {
+                    self.folder_handoff_page(card, root.dashboard_epoch, window.is_window_active())
+                })
+    }
+
+    fn folder_handoff_page(&self, card: &Card, epoch: u64, active: bool) -> bool {
+        let current = self.authority.load(Ordering::Acquire);
+        let same_session = if current {
+            epoch == self.scope.epoch
+        } else {
+            !active && epoch == self.scope.epoch.wrapping_add(1)
+        };
+        same_session
+            && self.folder_command().is_some()
+            && card.generation == self.scope.generation
+            && card.config == self.scope.config
+            && card
+                .publication
+                .as_ref()
+                .is_some_and(|page| Arc::ptr_eq(page, &self.publication))
+            && self.publication.provider.stamp() == self.publication.stamp
+            && self.scope.live()
+    }
+
+    pub(in crate::gpui_frontend) fn durable_folder(&self) -> bool {
+        self.durable_folder_at(folders::FOLDERS_FILE)
+    }
+
+    fn durable_folder_at(&self, store: &str) -> bool {
+        let Some(RowSource::Folder { page, .. }) = &self.row.source else {
+            return false;
+        };
+        self.folder_command().is_some()
+            && self.layout_current()
+            && DashboardLayout::reload(self.scope.source.path(), &WidgetRegistry::with_defaults())
+                .is_ok_and(|layout| self.scope.contains(&super::project(&layout)))
+            && persisted_page_matches(store, page)
+            && self.layout_current()
     }
 
     pub(super) fn durable_document(
@@ -593,11 +731,13 @@ impl RootWindow {
                 scope: scope.clone(),
                 publication: publication.clone(),
                 authority: authority.clone(),
+                index,
                 row: row.clone(),
             };
             let supported = enabled
                 && publication.stamp == stamp
                 && (config.click_behavior == ClickBehavior::FillQuery
+                    || origin.folder_command().is_some()
                     || origin.document(self).is_some());
             let click = origin.clone();
             let button = Button::new(("pinned-result", index))
@@ -642,7 +782,9 @@ impl RootWindow {
         }
         match origin.scope.config.click_behavior {
             ClickBehavior::RunAction => {
-                if let Some(command) = origin.document(self) {
+                if let Some(command) = origin.folder_command().cloned() {
+                    self.start_dashboard_pinned_folder(command, origin, window, cx);
+                } else if let Some(command) = origin.document(self) {
                     self.start_dashboard_document(
                         command,
                         DocumentOrigin::result(origin, self),
@@ -742,10 +884,10 @@ mod tests {
         assert_eq!(filtered[0].action, second);
         assert_eq!(
             filtered[0].source,
-            Some(OmniSource::App {
+            Some(super::RowSource::Omni(OmniSource::App {
                 generation: 31,
                 ordinal: 1
-            })
+            }))
         );
         let other = provider.query(&Config::default()).unwrap();
         assert!(other.iter().any(|row| row.action == first));
@@ -897,6 +1039,204 @@ mod tests {
             disabled.query(&config).err().unwrap(),
             "Set a query in the widget settings."
         );
+    }
+
+    #[test]
+    fn folder_run_distinguishes_fallback_rows_from_explicitly_persisted_defaults() {
+        use super::{folders, persisted_page_matches};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("folders.json");
+        let store = path.to_str().unwrap();
+        let defaults = folders::default_folders();
+        assert!(!persisted_page_matches(store, &defaults));
+        std::fs::write(store, " \r\n\t").unwrap();
+        assert!(!persisted_page_matches(store, &defaults));
+        std::fs::write(store, "{bad").unwrap();
+        assert!(!persisted_page_matches(store, &defaults));
+        std::fs::write(store, serde_json::to_vec(&defaults).unwrap()).unwrap();
+        assert!(persisted_page_matches(store, &defaults));
+    }
+
+    #[test]
+    fn direct_folder_run_requires_the_published_row_raw_page_and_current_layout() {
+        use super::{Origin, Row, RowSource, Scope, Source, Widget, folders};
+        use crate::gpui_frontend::wake::HashWakeSignal;
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("folders.json");
+        let store = store.to_str().unwrap();
+        let path = directory.path().join("Café Alpha");
+        std::fs::create_dir(&path).unwrap();
+        let entry = folders::FolderEntry {
+            label: "MuxFolderRun Alpha".into(),
+            alias: Some("mux-folder-alpha".into()),
+            path: path.to_str().unwrap().into(),
+        };
+        let write = |entry: &folders::FolderEntry| {
+            std::fs::write(store, serde_json::to_vec(&[entry]).unwrap()).unwrap();
+        };
+        write(&entry);
+        let layout = directory.path().join("dashboard.json");
+        let config = Config {
+            engine: "folders".into(),
+            query: "f list MuxFolderRun".into(),
+            limit: 1,
+            ..Default::default()
+        };
+        let write_layout = |cfg: &Config| {
+            let data = serde_json::json!({
+                "slots": [{"id":"run","widget":"pinned_query_results","row":0,"col":0,"settings":cfg}]
+            });
+            std::fs::write(&layout, data.to_string()).unwrap();
+        };
+        write_layout(&config);
+        let mut settings = multi_launcher::settings::DashboardSettings::default();
+        settings.config_path = Some(layout.to_str().unwrap().into());
+        let source = Arc::new(Source::start(
+            settings,
+            true,
+            directory.path().join("clipboard.json"),
+            Arc::new(HashWakeSignal::default()),
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let snapshot = loop {
+            if let Some(snapshot) = source.snapshot() {
+                break snapshot;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Dashboard worker did not publish"
+            );
+            std::thread::yield_now();
+        };
+        let slot = &snapshot.slots[0];
+        assert!(matches!(&slot.widget, Widget::PinnedResults(live) if live == &config));
+        let provider = Provider {
+            engine: Engine::Folders(Arc::new(folders::FoldersPlugin::new_for_path_with_wake(
+                store, None,
+            ))),
+            ..provider()
+        };
+        let query = |config: &Config| provider.query_with_folder_store(config, store).unwrap();
+        let rows = query(&config);
+        assert_eq!(rows.len(), 1);
+        let row = rows[0].clone();
+        // A retained provider row still renders, but without a selectable Run
+        // target when the durable store no longer backs this page.
+        let missing = directory.path().join("missing.json");
+        let unsupported = provider
+            .query_with_folder_store(&config, missing.to_str().unwrap())
+            .unwrap();
+        assert_eq!(unsupported[0].action, row.action);
+        assert!(unsupported[0].source.is_none());
+        assert_eq!(row.action.label, "mux-folder-alpha");
+        let stamp = provider.stamp();
+        let mut card = Card::new(snapshot.generation, &config);
+        let origin = Origin {
+            scope: Scope {
+                source,
+                slot: slot.identity.clone(),
+                config: card.config.clone(),
+                generation: snapshot.generation,
+                epoch: 1,
+                revision: 1,
+            },
+            publication: Arc::new(Publication {
+                provider: provider.clone(),
+                stamp,
+                rows: Ok(rows),
+            }),
+            authority: card.authority.clone(),
+            index: 0,
+            row: row.clone(),
+        };
+        assert_eq!(origin.folder_command().unwrap().target, entry.path);
+        assert!(origin.durable_folder_at(store));
+        let mut stale = origin.clone();
+        stale.scope.config = Arc::new(Config {
+            engine: "omni_search".into(),
+            ..config.clone()
+        });
+        assert!(stale.folder_command().is_none());
+        stale.scope.config = card.config.clone();
+        stale.index = 1;
+        assert!(stale.folder_command().is_none());
+        stale.index = 0;
+        for source in [Some(RowSource::Omni(OmniSource::Folder)), None] {
+            stale.row = Arc::new(Row {
+                action: row.action.clone(),
+                key: row.key.clone(),
+                source,
+            });
+            assert!(stale.folder_command().is_none());
+        }
+        stale.row = query(&config)[0].clone();
+        assert!(
+            stale.folder_command().is_none(),
+            "an identical row from a different page"
+        );
+        let fill = Config {
+            click_behavior: ClickBehavior::FillQuery,
+            ..config.clone()
+        };
+        let mut wrong_action = origin.clone();
+        wrong_action.scope.config = Arc::new(fill.clone());
+        assert!(wrong_action.folder_command().is_none());
+        let fill_rows = query(&fill);
+        assert!(fill_rows[0].source.is_none());
+        assert_eq!(fill_rows[0].action, row.action);
+        for text in ["f add C:\\Folder", "f rm MuxFolderRun"] {
+            let rows = query(&Config {
+                query: text.into(),
+                ..config.clone()
+            });
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].source.is_none());
+        }
+        let page = Arc::from([entry.clone()]);
+        assert!(
+            super::direct_folder_source(
+                &page,
+                &Action {
+                    args: Some("--bad".into()),
+                    ..row.action.clone()
+                }
+            )
+            .is_none()
+        );
+        write(&folders::FolderEntry {
+            label: "hidden label changed".into(),
+            ..entry.clone()
+        });
+        assert!(!origin.durable_folder_at(store));
+        write(&entry);
+        card.publication = Some(origin.publication.clone());
+        assert!(origin.folder_handoff_page(&card, 1, true));
+        card.retire();
+        assert!(
+            !origin.layout_current(),
+            "deactivation must revoke the launch"
+        );
+        assert!(origin.folder_handoff_page(&card, 2, false));
+        assert!(!origin.folder_handoff_page(&card, 2, true));
+        assert!(!origin.folder_handoff_page(&card, 3, false));
+        card.publication = None;
+        assert!(!origin.folder_handoff_page(&card, 2, false));
+        card.publication = Some(origin.publication.clone());
+        provider
+            .watch
+            .folders_revision
+            .fetch_add(1, Ordering::AcqRel);
+        assert!(!origin.folder_handoff_page(&card, 2, false));
+        assert!(!origin.layout_current());
+        provider
+            .watch
+            .folders_revision
+            .fetch_sub(1, Ordering::AcqRel);
+        let mut next = origin.clone();
+        next.authority = card.authority.clone();
+        assert!(next.durable_folder_at(store));
+        write_layout(&fill);
+        assert!(!next.durable_folder_at(store));
     }
 
     #[cfg(windows)]

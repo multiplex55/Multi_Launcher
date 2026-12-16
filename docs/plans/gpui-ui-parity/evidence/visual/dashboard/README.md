@@ -460,3 +460,17 @@ Native GPUI Reset began with neutral focus, and bare Enter left it open. GPUI Es
 The stable GPUI Fill path revealed Field 16 after 15 Tabs and kept its typed value. Seven more Tabs wrapped to Field 1 and retained the first value. Reverse Tab reached Cancel and Enter closed the frame, leaving the alias query. Stock centers its newly focused long-form row and plain Escape dismisses while editing. GPUI minimally scrolls and Escape from the focused field did not dismiss in this build. [Field 16](gpui/dec11-dashboard-gpui-fill-long-stable-typed.jpg) · [Wrapped first value](gpui/dec11-dashboard-gpui-fill-long-stable-wrap.jpg) · [Cancel returned](gpui/dec11-dashboard-gpui-fill-long-stable-closed.jpg) · [Stock Escape](egui/dec11-dashboard-egui-fill-long-escape.jpg)
 
 Both modes exposed New Timer before the three common query pins and Search last. Hint A focused New Timer with blank Search. A separate Space opened authoring. The Search hint accepted immediate typing and retired Dashboard Jump. Stock initially has three pins because its Dashboard Favorites cache starts empty, even though Search sees the saved Favorite. GPUI loads the fourth at startup, consistent with the earlier receipt after a stock Favorites refresh. Preserve that GPUI availability. Remaining Jump target coverage, badge placement, and status strip stay open. [egui hints](egui/dec11-dashboard-egui-jump-expanded-hints.jpg) · [GPUI hints](gpui/dec11-dashboard-gpui-jump-expanded-hints.jpg) · [egui New Timer focus](egui/dec11-dashboard-egui-jump-expanded-timer-focus.jpg) · [GPUI New Timer focus](gpui/dec11-dashboard-gpui-jump-expanded-timer-focus.jpg) · [GPUI separate Space](gpui/dec11-dashboard-gpui-jump-expanded-timer-activate.jpg) · [egui typing](egui/dec11-dashboard-egui-jump-expanded-search-focused.jpg) · [GPUI typing](gpui/dec11-dashboard-gpui-jump-expanded-search-focused.jpg)
+
+
+## P103 Pinned Folder Run
+
+The [first paired Windows replay](../../../VALIDATION_LOG.md#p103-dashboard-pinned-query-results-direct-folder-run) used the locked launcher at SHA-256 `B8E7251FE443C344521DAA50E290B18EA1FC8F18B781460FE5BCC339D5545FEC` outside the command sandbox. Both modes matched A through E and focused the Alpha row before fresh activation. The exact Explorer titles were observed through window enumeration. Direct Explorer inspection timed out and no raw Explorer screenshot is retained.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Initial Jump hints | [Stock](egui/p103-pinned-folder-run-initial-hints.jpg) | [GPUI](gpui/p103-pinned-folder-run-initial-hints.jpg) |
+| Beta Fill | [Stock](egui/p103-pinned-folder-run-fill-beta.jpg) | [GPUI](gpui/p103-pinned-folder-run-fill-beta.jpg) |
+| Alpha focused | [Stock](egui/p103-pinned-folder-run-focus-alpha.jpg) | [GPUI](gpui/p103-pinned-folder-run-focus-alpha.jpg) |
+| Alpha Run | [Stock](egui/p103-pinned-folder-run-run-alpha.jpg) | [GPUI](gpui/p103-pinned-folder-run-run-alpha.jpg) |
+
+The first run verified the exact saved folder and one History entry in each profile. Stock Search showed the alias after Run while GPUI remained blank. The Search correction passed 19/19 focused tests. Corrected native alias readback remains pending after foreground activation failed. No corrected replay captures were produced.

@@ -536,8 +536,8 @@ fn checked_folder_effect_with(
         // Called by the platform association immediately before opening the literal path.
         let result = launch(target, &mut || {
             let admitted = current()
-                && canonical()
                 && multi_launcher::plugins::folders::folder_search_result_is_current(store_path, row).unwrap_or(false)
+                && canonical()
                 && std::path::Path::new(target).is_dir()
                 && claim();
             refused |= !admitted;
@@ -629,11 +629,12 @@ pub(super) enum DiagnosticKind {
     Unit,
 }
 
-/// Both associations share launcher admission and completion. Only saved documents
-/// have a catalog receipt, and only Weather can supply a layout-authored HTTP URL.
+/// Dashboard associations share launcher admission and completion. Each
+/// variant validates its own catalog, provider page or layout provenance.
 #[derive(Clone)]
 pub(super) enum DashboardAssociation {
     Document(super::dashboard::DocumentOrigin),
+    PinnedFolder(super::dashboard::PinnedResultOrigin),
     Weather(super::dashboard::WeatherOrigin),
 }
 
@@ -641,6 +642,7 @@ impl DashboardAssociation {
     fn revision(&self) -> u64 {
         match self {
             Self::Document(origin) => origin.revision(),
+            Self::PinnedFolder(origin) => origin.revision(),
             Self::Weather(origin) => origin.revision,
         }
     }
@@ -648,6 +650,7 @@ impl DashboardAssociation {
     fn action(&self) -> &Action {
         match self {
             Self::Document(origin) => origin.action(),
+            Self::PinnedFolder(origin) => origin.action(),
             Self::Weather(origin) => &origin.projected.action,
         }
     }
@@ -655,6 +658,7 @@ impl DashboardAssociation {
     fn query_override(&self) -> Option<&str> {
         match self {
             Self::Document(origin) => Some(&origin.action().label),
+            Self::PinnedFolder(origin) => Some(&origin.action().label),
             Self::Weather(origin) => origin.projected.query_override.as_deref(),
         }
     }
@@ -662,13 +666,15 @@ impl DashboardAssociation {
     fn current(&self, root: &RootWindow, window: &Window, cx: &gpui_kit::App) -> bool {
         match self {
             Self::Document(origin) => origin.current(root, window, cx),
+            Self::PinnedFolder(origin) => origin.folder_command().is_some() && origin.current(root, window, cx),
             Self::Weather(origin) => origin.current(root, window, cx),
         }
     }
 
-    fn layout_current(&self) -> bool {
+    fn handoff_current(&self, root: &RootWindow, window: &Window) -> bool {
         match self {
             Self::Document(origin) => origin.layout_current(),
+            Self::PinnedFolder(origin) => origin.folder_handoff_current(root, window),
             Self::Weather(origin) => origin.layout_current(),
         }
     }
@@ -1329,6 +1335,14 @@ impl ExternalCommandHost for DashboardDocumentHost<'_> {
                 return dashboard_weather_with(action, &weather.projected.action, command,
                     || weather.claim(|| self.guard.effect_current()),
                     |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify));
+            }
+            DashboardAssociation::PinnedFolder(origin) => {
+                anyhow::ensure!(origin.action() == action && origin.folder_command() == Some(command)
+                    && origin.layout_current() && self.guard.current(), "Pinned Folder result changed.");
+                let folder = GuardedFolder::prepare(
+                    multi_launcher::plugins::folders::FOLDERS_FILE, action.clone(),
+                )?;
+                return folder.run(self.guard, || origin.durable_folder());
             }
             DashboardAssociation::Document(origin) => origin,
         };
@@ -2733,6 +2747,16 @@ impl RootWindow {
         self.start_dashboard_association(command, DashboardAssociation::Document(origin), window, cx);
     }
 
+    pub(super) fn start_dashboard_pinned_folder(
+        &mut self,
+        command: ExternalCommand,
+        origin: super::dashboard::PinnedResultOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_dashboard_association(command, DashboardAssociation::PinnedFolder(origin), window, cx);
+    }
+
     pub(super) fn start_dashboard_weather(
         &mut self,
         origin: super::dashboard::WeatherOrigin,
@@ -3366,7 +3390,7 @@ impl RootWindow {
                 if receipt.result.outcome.is_ok()
                     && guard.effect_gate.is_entered()
                     && guard.visible_lease_current()
-                    && origin.layout_current());
+                    && origin.handoff_current(self, window));
         let switch_current = match &receipt.request.command {
             RunCommand::GestureSaved { guard, receipt, .. } => receipt.current(guard)
                 && window.is_window_active(),
@@ -4960,6 +4984,38 @@ mod tests {
             assert_eq!(error, if revoke == "none" { "fake ShellExecute failure" } else { "Saved Folder launch is no longer current" });
         }
         assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn dashboard_folder_handoff_claims_once_and_rejects_missing_or_file_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("folders.json");
+        let target = dir.path().join("Café Alpha");
+        let literal = target.to_str().unwrap();
+        let row = Action { label: "mux-folder-alpha".into(), desc: literal.into(), action: literal.into(), args: None };
+        std::fs::write(&store, serde_json::json!([{
+            "label": "Folder Alpha", "path": literal, "alias": row.label,
+        }]).to_string()).unwrap();
+        let prepare = || GuardedFolder::prepare(store.to_str().unwrap(), row.clone());
+        assert!(prepare().is_err());
+        std::fs::write(&target, "not a directory").unwrap();
+        assert!(prepare().is_err());
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let prepared = prepare().unwrap();
+        let gate = EffectGate::default();
+        let calls = std::cell::Cell::new(0);
+        let run = || checked_folder_effect_with(
+            &row, &prepared.command, &prepared.store_path, || true, || true, || gate.claim(|| true),
+            |path, verify| {
+                anyhow::ensure!(verify(), "stale folder receipt");
+                assert_eq!(path, literal);
+                calls.set(calls.get() + 1);
+                Ok(())
+            });
+        run().unwrap();
+        assert!(run().is_err());
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

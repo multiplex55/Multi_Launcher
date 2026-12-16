@@ -21,6 +21,7 @@ pub(super) use weather::WeatherOrigin;
 mod recent_commands;
 mod pinned_commands;
 mod pinned_query_results;
+pub(super) use pinned_query_results::Origin as PinnedResultOrigin;
 use multi_launcher::dashboard::widgets::PinnedQueryResultsConfig;
 mod quick_tools;
 pub(super) use pinned_commands::Draft as DashboardJumpDraft;

@@ -421,6 +421,21 @@ pub struct FoldersPlugin {
 }
 
 impl FoldersPlugin {
+    /// Capture the backing records and the read-only results under one lock.
+    /// Mutating pseudo-rows have no association authority.
+    pub fn search_with_folder_page(&self, query: &str) -> (Vec<Action>, Option<Arc<[FolderEntry]>>) {
+        let parsed = parse_folder_query(query);
+        if !matches!(parsed, FolderQuery::List(_)) {
+            return (self.search(query), None);
+        }
+        let Ok(entries) = self.data.lock() else {
+            return (Vec::new(), None);
+        };
+        let rows = project_folder_query(parsed, &entries, &self.matcher);
+        let page = (!rows.is_empty()).then(|| Arc::from(entries.as_slice()));
+        (rows, page)
+    }
+
     /// Snapshot current aliases for the requested Search targets.
     pub fn search_aliases_lc(
         &self,
@@ -832,6 +847,13 @@ mod tests {
         ] {
             let borrowed = query_folder_entries(query, &entries);
             let live = plugin.search(query);
+            let (captured, page) = plugin.search_with_folder_page(query);
+            assert_eq!(captured, live);
+            if matches!(parse_folder_query(query), FolderQuery::List(_)) && !live.is_empty() {
+                assert_eq!(page.as_deref(), Some(entries.as_slice()));
+            } else {
+                assert!(page.is_none());
+            }
             let fields = |actions: Vec<Action>| {
                 actions
                     .into_iter()
