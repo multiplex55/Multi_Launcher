@@ -279,7 +279,7 @@ impl Editor {
             || self.slot_chooser.is_some()
             || self.pinned_chooser.is_some()
             || self.todo_chooser.is_some()
-            || self.notes_chooser.is_some()
+            || self.mode_chooser.is_some()
         {
             return;
         }

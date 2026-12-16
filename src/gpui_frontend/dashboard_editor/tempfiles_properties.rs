@@ -1,17 +1,12 @@
 //! Numeric Tempfiles settings belong to the selected checked Dashboard draft.
+use super::jump::TempfilesControl;
 use super::*;
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use multi_launcher::dashboard::checked_editor::TempfilesProperty;
 use multi_launcher::dashboard::widgets::{RefreshMode, TempfilesConfig};
 
-const MODES: [RefreshMode; 3] = [
-    RefreshMode::Auto,
-    RefreshMode::Manual,
-    RefreshMode::Throttled,
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Number {
+pub(super) enum Number {
     Limit,
     Interval,
     Throttle,
@@ -19,7 +14,7 @@ enum Number {
 const NUMBERS: [Number; 3] = [Number::Limit, Number::Interval, Number::Throttle];
 
 impl Number {
-    fn visible(self, mode: RefreshMode) -> bool {
+    pub(super) fn visible(self, mode: RefreshMode) -> bool {
         self != Self::Throttle || mode == RefreshMode::Throttled
     }
 
@@ -77,13 +72,6 @@ fn edit(config: &TempfilesConfig, mode: RefreshMode, values: [f64; 3]) -> Tempfi
     }
 }
 
-fn mode_index(mode: RefreshMode) -> Option<IndexPath> {
-    MODES
-        .iter()
-        .position(|candidate| *candidate == mode)
-        .map(IndexPath::new)
-}
-
 struct ActiveDrag {
     gesture: NumberDrag,
     revision: u64,
@@ -95,9 +83,11 @@ pub(super) struct Fields {
     pub(super) mount: utility_mount::MountReceipt,
     pub(super) inputs: [Entity<InputState>; 3],
     pub(super) valid: bool,
-    mode: Entity<SelectState<Vec<String>>>,
+    pub(super) mode_focus: FocusHandle,
+    pub(super) mode_popup: FocusHandle,
+    pub(super) mode_above: Rc<std::cell::Cell<bool>>,
     drags: [Rc<RefCell<Option<ActiveDrag>>>; 3],
-    settled: Option<(u64, u64)>,
+    pub(super) settled: Option<(u64, u64)>,
     _events: Vec<Subscription>,
 }
 
@@ -220,28 +210,19 @@ impl Editor {
                 InputState::new(window, cx).default_value(number.text(number.value(&config)))
             })
         });
-        self.install_tempfiles_fields(token, inputs, &config, valid, window, cx);
+        self.install_tempfiles_fields(token, inputs, valid, window, cx);
     }
 
     pub(super) fn install_tempfiles_fields(
         &mut self,
         token: SlotToken,
         inputs: [Entity<InputState>; 3],
-        config: &TempfilesConfig,
         valid: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mount = self.mount.clone();
-        let mode = cx.new(|cx| {
-            SelectState::new(
-                MODES.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                mode_index(config.refresh_mode),
-                window,
-                cx,
-            )
-        });
-        let mut events: Vec<_> = inputs
+        let events: Vec<_> = inputs
             .iter()
             .enumerate()
             .map(|(index, input)| {
@@ -278,46 +259,13 @@ impl Editor {
                 )
             })
             .collect();
-        let mode_mount = mount.clone();
-        events.push(cx.subscribe_in(
-            &mode,
-            window,
-            move |view, source, event: &SelectEvent<Vec<String>>, window, cx| {
-                if !view.current_tempfiles_fields().is_some_and(|fields| {
-                    fields.valid
-                        && fields.token == token
-                        && fields.mount.matches(&mode_mount)
-                        && &fields.mode == source
-                }) {
-                    return;
-                }
-                let SelectEvent::Confirm(Some(label)) = event else {
-                    return;
-                };
-                if source.read(cx).selected_value() != Some(label) {
-                    return;
-                }
-                let Some(selected) = MODES.into_iter().find(|mode| mode.to_string() == *label)
-                else {
-                    return;
-                };
-                view.apply_tempfiles_fields(Some(selected), window, cx);
-                // The checked projection may retain Manual for a direct Auto attempt.
-                if let Some(live) = view.tempfiles_config(token)
-                    && live.refresh_mode != selected
-                {
-                    source.update(cx, |select, cx| {
-                        select.set_selected_index(mode_index(live.refresh_mode), window, cx);
-                        cx.notify();
-                    });
-                }
-            },
-        ));
         self.tempfiles_fields = Some(Fields {
             token,
             mount,
             inputs,
-            mode,
+            mode_focus: cx.focus_handle(),
+            mode_popup: cx.focus_handle(),
+            mode_above: Default::default(),
             valid,
             drags: Default::default(),
             settled: None,
@@ -333,7 +281,7 @@ impl Editor {
         self.apply_tempfiles_fields(None, window, cx)
     }
 
-    fn apply_tempfiles_fields(
+    pub(super) fn apply_tempfiles_fields(
         &mut self,
         selected: Option<RefreshMode>,
         window: &mut Window,
@@ -357,7 +305,14 @@ impl Editor {
         if selected.is_none() && !self.tempfiles_pending(cx) {
             return true;
         }
-        if !self.tempfiles_edit_allowed(window, cx) {
+        // A controlled popup owns input while applying a mode. The same
+        // field and draft checks apply, with its exact opening as authority.
+        let allowed = if selected.is_some() {
+            self.tempfiles_mode_owns_input(window, cx)
+        } else {
+            self.tempfiles_edit_allowed(window, cx)
+        };
+        if !allowed {
             return false;
         }
         let inputs = fields.inputs.clone();
@@ -477,6 +432,19 @@ impl Editor {
         let mount = fields.mount.clone();
         let receipt = fields.receipt(self.revision);
         let disabled = disabled || self.busy || self.unverified || self.rehosting;
+        let reset = Button::new("dashboard-tempfiles-reset")
+            .small()
+            .label("Reset to defaults")
+            .disabled(disabled)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.current_tempfiles_fields().is_some_and(|fields| {
+                    fields.token == token
+                        && fields.mount.matches(&mount)
+                        && receipt.accepts(fields.receipt(view.revision), fields.settled)
+                }) {
+                    view.review_tempfiles_reset(token, window, cx);
+                }
+            }));
         let panel = div()
             .id("dashboard-tempfiles-settings")
             .flex()
@@ -491,22 +459,7 @@ impl Editor {
                     .gap_2()
                     .child(Label::new("Widget: tempfiles"))
                     .child(settings_available(cx))
-                    .child(
-                        Button::new("dashboard-tempfiles-reset")
-                            .small()
-                            .label("Reset to defaults")
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if view.current_tempfiles_fields().is_some_and(|fields| {
-                                    fields.token == token
-                                        && fields.mount.matches(&mount)
-                                        && receipt
-                                            .accepts(fields.receipt(view.revision), fields.settled)
-                                }) {
-                                    view.review_tempfiles_reset(token, window, cx);
-                                }
-                            })),
-                    ),
+                    .child(self.jump_reset(token, "tempfiles", disabled, reset, cx)),
             );
         if !fields.valid {
             return Some(
@@ -518,8 +471,11 @@ impl Editor {
             );
         }
         let config = self.tempfiles_config(token)?;
+        let mode_button = self.tempfiles_mode_menu(fields, config.refresh_mode, disabled, cx);
+        let jump = self.tempfiles_bindings(token, disabled);
         let numeric = |number: Number| {
             numeric_row(
+                self,
                 fields,
                 number,
                 number.value(&config),
@@ -538,13 +494,7 @@ impl Editor {
                         .items_center()
                         .gap_2()
                         .child(Label::new("Refresh mode").text_sm())
-                        .child(
-                            div().w(px(100.)).child(
-                                Select::new(&fields.mode)
-                                    .accessibility_label("Refresh mode")
-                                    .disabled(disabled),
-                            ),
-                        ),
+                        .child(jump.tempfiles_control(TempfilesControl::Mode, mode_button, cx)),
                 )
                 .when(Number::Throttle.visible(config.refresh_mode), |panel| {
                     panel.child(numeric(Number::Throttle))
@@ -555,9 +505,9 @@ impl Editor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ControlReceipt {
+struct ControlReceipt<T = FocusHandle> {
     inputs: [EntityId; 3],
-    mode: EntityId,
+    mode: T,
     revision: u64,
 }
 
@@ -565,14 +515,14 @@ impl Fields {
     fn receipt(&self, revision: u64) -> ControlReceipt {
         ControlReceipt {
             inputs: self.inputs.each_ref().map(|input| input.entity_id()),
-            mode: self.mode.entity_id(),
+            mode: self.mode_focus.clone(),
             revision,
         }
     }
 }
 
-impl ControlReceipt {
-    fn accepts(self, live: Self, settled: Option<(u64, u64)>) -> bool {
+impl<T: PartialEq> ControlReceipt<T> {
+    fn accepts(&self, live: Self, settled: Option<(u64, u64)>) -> bool {
         self.inputs == live.inputs
             && self.mode == live.mode
             && (self.revision == live.revision || settled == Some((self.revision, live.revision)))
@@ -580,6 +530,7 @@ impl ControlReceipt {
 }
 
 fn numeric_row(
+    editor: &Editor,
     fields: &Fields,
     number: Number,
     value: f64,
@@ -716,6 +667,12 @@ fn numeric_row(
                 "Tempfile listing is cached. The widget will skip refreshing until this many seconds have passed. Use Refresh to update immediately."
             )).into()
         }));
+    let role = match number {
+        Number::Limit => TempfilesControl::Limit,
+        Number::Interval => TempfilesControl::Interval,
+        Number::Throttle => TempfilesControl::Throttle,
+    };
+    let jump = editor.tempfiles_bindings(token, disabled);
     div()
         .flex()
         .items_center()
@@ -725,7 +682,7 @@ fn numeric_row(
                 .id(("tempfiles-caption", index))
                 .text_sm(),
         )
-        .child(field)
+        .child(jump.tempfiles_control(role, field, cx))
         .child(Label::new(unit).id(("tempfiles-unit", index)).text_sm())
         .into_any_element()
 }
@@ -770,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_accepts_only_local_settlement_on_the_same_inputs_and_select() {
+    fn reset_accepts_only_local_settlement_on_the_same_inputs_and_trigger() {
         let start = ControlReceipt {
             inputs: [1u64, 2, 3].map(EntityId::from),
             mode: EntityId::from(4),

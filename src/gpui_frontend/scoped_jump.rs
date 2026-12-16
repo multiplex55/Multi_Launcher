@@ -227,7 +227,7 @@ pub(super) fn dispatch(
     let slot_chooser = popup && context_stack_has_primary(contexts, "DashboardSlotChooser");
     let pinned_chooser = popup && context_stack_has_primary(contexts, "DashboardPinnedChooser");
     let todo_chooser = popup && context_stack_has_primary(contexts, "DashboardTodoChooser");
-    let notes_chooser = popup && context_stack_has_primary(contexts, "DashboardNotesChooser");
+    let mode_chooser = popup && context_stack_has_primary(contexts, "DashboardModeChooser");
     let note_close = context_stack_has_primary(contexts, "NoteCloseDecision");
     let note_pane = context_stack_has_primary(contexts, "NoteEditorPane");
     let json = context_stack_has_primary(contexts, "JsonUtilityWindow");
@@ -275,7 +275,7 @@ pub(super) fn dispatch(
             }
             return view.update(cx, |view, cx| view.handle_review_jump(receipt, window, cx));
         }
-        if popup && !timer_sound && !slot_chooser && !pinned_chooser && !todo_chooser && !notes_chooser {
+        if popup && !timer_sound && !slot_chooser && !pinned_chooser && !todo_chooser && !mode_chooser {
             note = root.note_editors.focused_image_menu(window, cx);
             return false;
         }
@@ -286,7 +286,7 @@ pub(super) fn dispatch(
         if image {
             return root.handle_note_image_jump(receipt, window, cx);
         }
-        if dashboard || slot_chooser || pinned_chooser || todo_chooser || notes_chooser {
+        if dashboard || slot_chooser || pinned_chooser || todo_chooser || mode_chooser {
             if let Some(view) = &root.dashboard_editor
                 && exact_host(root, root.dashboard_editor_popup.as_ref(), view.read(cx).popout, receipt, window)
             {
@@ -352,8 +352,8 @@ pub(super) fn dispatch(
         return view.update(app, |view, cx| {
             if dashboard_review {
                 view.handle_review_jump(receipt, window, cx)
-            } else if notes_chooser {
-                view.handle_notes_chooser_key(receipt, window, cx)
+            } else if mode_chooser {
+                view.handle_mode_chooser_key(receipt, window, cx)
             } else if todo_chooser {
                 view.handle_todo_chooser_key(receipt, window, cx)
             } else if pinned_chooser {

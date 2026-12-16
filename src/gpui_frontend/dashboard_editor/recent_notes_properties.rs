@@ -4,21 +4,18 @@ use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, numb
 use std::cell::RefCell;
 use gpui_kit::component::{Sizable as _, Size};
 use multi_launcher::dashboard::checked_editor::RecentNotesProperty;
-use multi_launcher::dashboard::widgets::{NoteOpenMode, RecentNotesConfig};
-
-mod chooser;
-pub(super) use chooser::NotesChooser;
+use multi_launcher::dashboard::widgets::RecentNotesConfig;
 
 pub(super) const TAG: usize = 0;
 pub(super) const COUNT: usize = 1;
 
 pub(super) struct Fields {
     pub(super) token: SlotToken,
-    mount: utility_mount::MountReceipt,
+    pub(super) mount: utility_mount::MountReceipt,
     pub(super) inputs: [Entity<InputState>; 2],
     pub(super) mode_focus: FocusHandle,
-    mode_popup: FocusHandle,
-    mode_above: Rc<std::cell::Cell<bool>>,
+    pub(super) mode_popup: FocusHandle,
+    pub(super) mode_above: Rc<std::cell::Cell<bool>>,
     drag: Rc<RefCell<Option<NumberDrag>>>,
     count_settlement: Option<(u64, u64)>,
     _count_event: Subscription,
@@ -268,7 +265,7 @@ impl Editor {
         self.set_recent_notes_property(token, property, cx);
     }
 
-    fn set_recent_notes_property(
+    pub(super) fn set_recent_notes_property(
         &mut self,
         token: SlotToken,
         property: RecentNotesProperty,
@@ -497,7 +494,7 @@ impl Editor {
         })
     }
 
-    fn notes_control_current(
+    pub(super) fn notes_control_current(
         &self,
         mount: &utility_mount::MountReceipt,
         revision: u64,
@@ -1004,11 +1001,11 @@ impl Editor {
             }
             PropertyKind::Tempfiles => {
                 let token = slot()?;
-                let config = self.tempfiles_config(token)
+                self.tempfiles_config(token)
                     .ok_or_else(|| "The selected Tempfiles slot changed.".to_owned())?;
                 let inputs = fields.try_into()
                     .map_err(|_| "The prepared Tempfiles fields changed.".to_owned())?;
-                self.install_tempfiles_fields(token, inputs, &config, true, window, cx);
+                self.install_tempfiles_fields(token, inputs, true, window, cx);
             }
             PropertyKind::RecentNotes => {
                 let token = slot()?;

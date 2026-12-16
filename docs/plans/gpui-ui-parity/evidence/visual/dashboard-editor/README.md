@@ -316,3 +316,20 @@ Both modes used the stable launcher with SHA-256 `F485A2F090D4323FBD1C0ACECF07E6
 | Live tile after Save | [Stock](egui/p019-jump-tempfiles-properties-tile.jpg) | [GPUI](gpui/p019-jump-tempfiles-properties-tile.jpg) |
 
 The tile captures show the same-process difference. GPUI showed only alpha and stock retained three rows after Save and Refresh. A separate cold stock reopen showed only alpha. Live update timing and styling remain open. The filename prefix follows the existing evidence series. These captures cover ordinary editing, with Jump verification reserved for a separate package.
+
+## P0.19 Dashboard Editor Tempfiles Jump
+
+The [paired Windows replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-tempfiles-jump) used SHA-256 `87E5C96E7D13E18E306ECCD3D233778CB2566F5AE509C7BB476657535D01029B`. The native Throttled panel exposed H Minimum interval and ZG Reset. Auto omitted the minimum and showed ZF Reset. The popup exposed A Auto, B Manual and C Throttled in both hosts. GPUI used a 136 px list and stock used 100 px. Banner and badge styling still differ.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Native Auto without minimum | [Stock](egui/p019-jump-tempfiles-mode-jump-auto.jpg) | [GPUI](gpui/p019-jump-tempfiles-mode-jump-auto.jpg) |
+| Native Throttled parent | [Stock](egui/p019-jump-tempfiles-mode-jump-native.jpg) | [GPUI](gpui/p019-jump-tempfiles-mode-jump-native.jpg) |
+| Native mode options | [Stock](egui/p019-jump-tempfiles-mode-jump-choices.jpg) | [GPUI](gpui/p019-jump-tempfiles-mode-jump-choices.jpg) |
+| Manual focused before activation | [Stock](egui/p019-jump-tempfiles-mode-jump-focus.jpg) | [GPUI](gpui/p019-jump-tempfiles-mode-jump-focus.jpg) |
+| Manual retained after direct Auto attempt | [Stock](egui/p019-jump-tempfiles-mode-jump-manual-noop.jpg) | [GPUI](gpui/p019-jump-tempfiles-mode-jump-manual-noop.jpg) |
+| Attached parent with minimum 8.5 | [Stock](egui/p019-jump-tempfiles-mode-jump-docked.jpg) | [GPUI](gpui/p019-jump-tempfiles-mode-jump-docked.jpg) |
+| Attached mode options | [Stock](egui/p019-jump-tempfiles-mode-jump-attached-choices.jpg) | [GPUI](gpui/p019-jump-tempfiles-mode-jump-attached-choices.jpg) |
+| Native after keyboard Pop Out | [Stock](egui/p019-jump-tempfiles-mode-jump-rehost.jpg) | [GPUI](gpui/p019-jump-tempfiles-mode-jump-rehost.jpg) |
+
+The shared chooser also passed a GPUI Recent Notes check in the [native](gpui/p019-jump-tempfiles-mode-jump-notes-native.jpg) and [attached](gpui/p019-jump-tempfiles-mode-jump-notes-attached.jpg) editor. Keyboard selection applied Fill query only and then Open note panel without launching a note. No Dashboard Save or file action ran.

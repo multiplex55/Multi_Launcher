@@ -6,11 +6,13 @@ use recent_commands_properties::CountWidget;
 mod pinned;
 mod quick_tools;
 mod recent_notes;
+mod tempfiles;
 mod todo;
 mod weather;
 pub(in crate::gpui_frontend::dashboard_editor) use pinned::PinnedControl;
 pub(in crate::gpui_frontend::dashboard_editor) use quick_tools::{QuickBindings, QuickControl};
 pub(in crate::gpui_frontend::dashboard_editor) use recent_notes::NotesControl;
+pub(in crate::gpui_frontend::dashboard_editor) use tempfiles::TempfilesControl;
 pub(in crate::gpui_frontend::dashboard_editor) use todo::{TodoBindings, TodoControl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,6 +333,7 @@ pub(super) struct PropertyTargets {
     pinned: Option<pinned::Targets>,
     todo: Option<todo::Targets>,
     notes: Option<recent_notes::Targets>,
+    tempfiles: Option<tempfiles::Targets>,
     weather: Option<weather::Targets>,
     reset: FocusHandle,
     draft: std::rc::Weak<RefCell<JumpGeometryDraft>>,
@@ -348,6 +351,7 @@ impl PropertyTargets {
         let pinned = pinned::Targets::new(editor, &owner, cx);
         let todo = todo::Targets::new(editor, &owner, cx);
         let notes = recent_notes::Targets::new(editor, &owner, cx);
+        let tempfiles = tempfiles::Targets::new(editor, &owner, cx);
         let weather = weather::Targets::new(editor, &owner, cx);
         let retained = editor.jump.properties.as_ref().filter(|previous| {
             previous.owner.token == owner.token && previous.owner.widget == owner.widget
@@ -359,6 +363,7 @@ impl PropertyTargets {
             pinned,
             todo,
             notes,
+            tempfiles,
             weather,
             toggle: cx.focus_handle(),
             reset: retained
@@ -373,6 +378,7 @@ impl PropertyTargets {
             || self.pinned.is_some()
             || self.todo.is_some()
             || self.notes.is_some()
+            || self.tempfiles.is_some()
             || self.weather.is_some()
     }
 
@@ -408,6 +414,11 @@ impl PropertyTargets {
                         .and_then(|p| p.controls.resolve(core, frame, id))
                 })
                 .or_else(|| {
+                    self.tempfiles
+                        .as_ref()
+                        .and_then(|p| p.controls.resolve(core, frame, id))
+                })
+                .or_else(|| {
                     self.weather
                         .as_ref()
                         .and_then(|p| p.controls.resolve(core, frame, id))
@@ -439,6 +450,10 @@ impl PropertyTargets {
                 .as_ref()
                 .is_some_and(|p| p.controls.action_focused(window))
             || self
+                .tempfiles
+                .as_ref()
+                .is_some_and(|p| p.controls.action_focused(window))
+            || self
                 .todo
                 .as_ref()
                 .is_some_and(|p| p.controls.action_focused(window))
@@ -459,6 +474,7 @@ impl Editor {
             && self.pinned_targets_current(cx)
             && self.todo_targets_current()
             && self.notes_targets_current()
+            && self.tempfiles_targets_current()
             && self.weather_targets_current(cx)
     }
 
@@ -641,6 +657,10 @@ impl ToolbarJump {
             && let Some(notes) = &targets.notes
         {
             order = notes.controls.reset_order;
+        } else if property == Property::Reset
+            && let Some(tempfiles) = &targets.tempfiles
+        {
+            order = tempfiles.controls.reset_order;
         } else if property == Property::Reset
             && let Some(weather) = &targets.weather
         {
@@ -916,6 +936,7 @@ mod tests {
         for widget in [
             "timers",
             "recent_notes",
+            "tempfiles",
             "weather_site",
             "todo",
             "quick_tools",

@@ -1,9 +1,11 @@
-//! Open Mode edits only the selected Recent Notes draft. Each opening owns
-//! its option focus handles, checked edit receipt and measured Jump frame.
+//! Dashboard mode menus share one controlled three-row popup. A typed
+//! input receipt keeps each widget's checked edits and identities separate.
 use super::*;
 use gpui_kit::base::actions::{Confirm, SelectDown, SelectUp};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Icon, IconName};
+use multi_launcher::dashboard::checked_editor::RecentNotesProperty;
+use multi_launcher::dashboard::widgets::{NoteOpenMode, RefreshMode};
 use multi_launcher::launcher::jump_mode::TargetId;
 
 const MODES: [(NoteOpenMode, &str, &str); 3] = [
@@ -24,18 +26,59 @@ const MODES: [(NoteOpenMode, &str, &str); 3] = [
     ),
 ];
 
-fn caption(mode: NoteOpenMode) -> &'static str {
-    match mode {
-        NoteOpenMode::Panel => MODES[0].1,
-        NoteOpenMode::Dialog => MODES[1].1,
-        NoteOpenMode::Query => MODES[2].1,
-    }
-}
-
 fn choice(index: usize) -> Option<RecentNotesProperty> {
     MODES
         .get(index)
         .map(|&(mode, _, _)| RecentNotesProperty::OpenMode(mode))
+}
+
+const REFRESH_MODES: [(RefreshMode, &str, &str); 3] = [
+    (
+        RefreshMode::Auto,
+        "Auto",
+        "tempfiles/refresh-mode-option/auto",
+    ),
+    (
+        RefreshMode::Manual,
+        "Manual",
+        "tempfiles/refresh-mode-option/manual",
+    ),
+    (
+        RefreshMode::Throttled,
+        "Throttled",
+        "tempfiles/refresh-mode-option/throttled",
+    ),
+];
+
+#[derive(Clone, PartialEq, Eq)]
+enum Inputs {
+    Notes([Entity<InputState>; 2]),
+    Tempfiles([Entity<InputState>; 3]),
+}
+
+type Options = [(&'static str, &'static str); 3];
+
+impl Inputs {
+    fn options(&self) -> Options {
+        match self {
+            Self::Notes(_) => MODES.map(|(_, label, id)| (label, id)),
+            Self::Tempfiles(_) => REFRESH_MODES.map(|(_, label, id)| (label, id)),
+        }
+    }
+
+    fn pending(&self, editor: &Editor, cx: &App) -> bool {
+        match self {
+            Self::Notes(_) => editor.recent_notes_pending(cx),
+            Self::Tempfiles(_) => editor.tempfiles_pending(cx),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Notes(_) => "Open mode",
+            Self::Tempfiles(_) => "Refresh mode",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -43,7 +86,7 @@ struct Receipt {
     token: SlotToken,
     mount: utility_mount::MountReceipt,
     revision: u64,
-    inputs: [Entity<InputState>; 2],
+    inputs: Inputs,
     trigger: FocusHandle,
     popup: FocusHandle,
 }
@@ -55,16 +98,31 @@ impl Receipt {
             && !editor.unverified
             && !editor.rehosting
             && self.revision == editor.revision
-            && editor.current_recent_notes_fields().is_some_and(|fields| {
-                fields.token == self.token
-                    && fields.mount.matches(&self.mount)
-                    && fields.inputs == self.inputs
-                    && fields.mode_focus == self.trigger
-                    && fields.mode_popup == self.popup
-            })
-            && !editor.recent_notes_composing(cx)
-            && !editor.recent_notes_drag_active()
-            && matches!(editor.recent_notes_config(self.token), Some(Ok(_)))
+            && match &self.inputs {
+                Inputs::Notes(inputs) => {
+                    editor.current_recent_notes_fields().is_some_and(|fields| {
+                        fields.token == self.token
+                            && fields.mount.matches(&self.mount)
+                            && &fields.inputs == inputs
+                            && fields.mode_focus == self.trigger
+                            && fields.mode_popup == self.popup
+                    }) && !editor.recent_notes_composing(cx)
+                        && !editor.recent_notes_drag_active()
+                        && matches!(editor.recent_notes_config(self.token), Some(Ok(_)))
+                }
+                Inputs::Tempfiles(inputs) => {
+                    editor.current_tempfiles_fields().is_some_and(|fields| {
+                        fields.valid
+                            && fields.token == self.token
+                            && fields.mount.matches(&self.mount)
+                            && &fields.inputs == inputs
+                            && fields.mode_focus == self.trigger
+                            && fields.mode_popup == self.popup
+                    }) && !editor.tempfiles_composing(cx)
+                        && !editor.tempfiles_drag_active()
+                        && editor.tempfiles_config(self.token).is_some()
+                }
+            }
     }
 }
 
@@ -74,7 +132,7 @@ struct Stamp {
     revision: u64,
 }
 
-pub(in crate::gpui_frontend::dashboard_editor) struct NotesChooser {
+pub(in crate::gpui_frontend::dashboard_editor) struct ModeChooser {
     receipt: Receipt,
     host: HostAuthority,
     jump: scoped_jump::ScopedJump,
@@ -84,7 +142,7 @@ pub(in crate::gpui_frontend::dashboard_editor) struct NotesChooser {
     _activation: Subscription,
 }
 
-impl NotesChooser {
+impl ModeChooser {
     fn stamp(&self) -> Stamp {
         Stamp {
             opening: self.jump.generation,
@@ -105,65 +163,98 @@ impl NotesChooser {
     }
 }
 
+// A direct Manual -> Auto request is an intentional stock no-op.
+// Any actual mode change must advance exactly this checked draft edit.
+fn refresh_rebind(
+    before: RefreshMode,
+    requested: RefreshMode,
+    after: RefreshMode,
+    revision: u64,
+    live: u64,
+) -> bool {
+    if before == requested || (before == RefreshMode::Manual && requested == RefreshMode::Auto) {
+        before == after && live == revision
+    } else {
+        after == requested && live == revision.wrapping_add(1)
+    }
+}
+
 fn selected_option(
     core: &scoped_jump::ScopedJump,
     frame: &JumpGeometryFrame,
     id: &TargetId,
+    options: &Options,
 ) -> Option<usize> {
     if frame.generation != core.generation {
         return None;
     }
     let index = frame.target_geometry(id)?.metadata.visual_order() as usize;
-    (core.id(MODES.get(index)?.2) == *id).then_some(index)
+    (core.id(options.get(index)?.1) == *id).then_some(index)
 }
 
 impl Editor {
-    pub(in crate::gpui_frontend::dashboard_editor) fn prune_notes_chooser(&mut self, cx: &App) {
-        if self
-            .notes_chooser
-            .as_ref()
-            .is_some_and(|menu| !menu.receipt.current(self, cx) || self.recent_notes_pending(cx))
-        {
-            self.notes_chooser = None;
+    pub(in crate::gpui_frontend::dashboard_editor) fn prune_mode_chooser(&mut self, cx: &App) {
+        if self.mode_chooser.as_ref().is_some_and(|menu| {
+            !menu.receipt.current(self, cx) || menu.receipt.inputs.pending(self, cx)
+        }) {
+            self.mode_chooser = None;
         }
     }
 
-    fn dismiss_notes_chooser(&mut self, opening: u64, cx: &mut Context<Self>) {
+    fn dismiss_mode_chooser(&mut self, opening: u64, cx: &mut Context<Self>) {
         if self
-            .notes_chooser
+            .mode_chooser
             .as_ref()
             .is_some_and(|menu| menu.jump.generation == opening)
         {
-            self.notes_chooser = None;
+            self.mode_chooser = None;
             cx.notify();
         }
     }
 
-    fn notes_chooser_current(&self, stamp: Stamp, window: &mut Window, cx: &mut App) -> bool {
-        self.notes_chooser.as_ref().is_some_and(|menu| {
+    fn mode_chooser_current(&self, stamp: Stamp, window: &mut Window, cx: &mut App) -> bool {
+        self.mode_chooser.as_ref().is_some_and(|menu| {
             menu.stamp() == stamp
                 && menu.receipt.current(self, cx)
-                && !self.recent_notes_pending(cx)
+                && !menu.receipt.inputs.pending(self, cx)
                 && self.chooser_owns_input(
                     &menu.host,
                     &menu.receipt.trigger,
                     &menu.receipt.popup,
-                    "DashboardNotesChooser",
+                    "DashboardModeChooser",
                     window,
                     cx,
                 )
         })
     }
 
-    fn open_notes_chooser(
+    pub(super) fn tempfiles_mode_owns_input(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.mode_chooser.as_ref().is_some_and(|menu| {
+            matches!(menu.receipt.inputs, Inputs::Tempfiles(_))
+                && self.mode_chooser_current(menu.stamp(), window, cx)
+        })
+    }
+
+    fn open_mode_chooser(
         &mut self,
         mut receipt: Receipt,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A pointer press can blur Count before the Popover announces open.
-        // Accept only that exact field settlement, never a different draft edit.
-        if !self.notes_control_current(&receipt.mount, receipt.revision, &receipt.inputs) {
+        // Pointer press can blur a number before Popover announces opening.
+        // Accept only the settlement of these exact retained fields.
+        let current = match &receipt.inputs {
+            Inputs::Notes(inputs) => {
+                self.notes_control_current(&receipt.mount, receipt.revision, inputs)
+            }
+            Inputs::Tempfiles(inputs) => self.current_tempfiles_fields().is_some_and(|fields| {
+                fields.mount.matches(&receipt.mount)
+                    && &fields.inputs == inputs
+                    && (receipt.revision == self.revision
+                        || fields.settled == Some((receipt.revision, self.revision)))
+            }),
+        };
+        if !current {
             return;
         }
         receipt.revision = self.revision;
@@ -175,7 +266,7 @@ impl Editor {
             || self.slot_chooser.is_some()
             || self.pinned_chooser.is_some()
             || self.todo_chooser.is_some()
-            || self.notes_chooser.is_some()
+            || self.mode_chooser.is_some()
         {
             return;
         }
@@ -185,13 +276,16 @@ impl Editor {
         else {
             return;
         };
-        // Settle Tag and Count while the same mounted inputs still own the edit.
-        if !self.settle_recent_notes_fields(window, cx) {
+        let settled = match &receipt.inputs {
+            Inputs::Notes(_) => self.settle_recent_notes_fields(window, cx),
+            Inputs::Tempfiles(_) => self.settle_tempfiles_fields(window, cx),
+        };
+        if !settled {
             return;
         }
         receipt.revision = self.revision;
         if !receipt.current(self, cx)
-            || self.recent_notes_pending(cx)
+            || receipt.inputs.pending(self, cx)
             || !host.owns(self, window)
             || !receipt.popup.is_focused(window)
         {
@@ -199,18 +293,18 @@ impl Editor {
         }
         self.jump.retire();
         let jump =
-            scoped_jump::ScopedJump::new("dashboard-notes-chooser", self.jump.fresh_controller());
+            scoped_jump::ScopedJump::new("dashboard-mode-chooser", self.jump.fresh_controller());
         let opening = jump.generation;
         let rows = (0..MODES.len()).map(|_| cx.focus_handle()).collect();
         let blur = cx.on_focus_out(&receipt.popup, window, move |view, _, _, cx| {
-            view.dismiss_notes_chooser(opening, cx);
+            view.dismiss_mode_chooser(opening, cx);
         });
         let activation = cx.observe_window_activation(window, move |view, window, cx| {
             if !window.is_window_active() {
-                view.dismiss_notes_chooser(opening, cx);
+                view.dismiss_mode_chooser(opening, cx);
             }
         });
-        self.notes_chooser = Some(NotesChooser {
+        self.mode_chooser = Some(ModeChooser {
             receipt,
             host,
             jump,
@@ -224,39 +318,80 @@ impl Editor {
 
     pub(super) fn notes_mode_menu(
         &self,
-        fields: &Fields,
+        fields: &recent_notes_properties::Fields,
         mode: NoteOpenMode,
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let id = "dashboard-recent-notes-mode";
-        let trigger = &fields.mode_focus;
         let receipt = Receipt {
             token: fields.token,
             mount: fields.mount.clone(),
             revision: self.revision,
-            inputs: fields.inputs.clone(),
-            trigger: trigger.clone(),
+            inputs: Inputs::Notes(fields.inputs.clone()),
+            trigger: fields.mode_focus.clone(),
             popup: fields.mode_popup.clone(),
         };
-        let menu = self.notes_chooser.as_ref().filter(|menu| {
-            menu.receipt.token == fields.token
-                && menu.receipt.revision == self.revision
-                && menu.receipt.trigger == *trigger
-                && menu.receipt.popup == fields.mode_popup
-                && menu.receipt.inputs == fields.inputs
+        let Some(index) = MODES.iter().position(|(value, _, _)| *value == mode) else {
+            return Empty.into_any_element();
+        };
+        self.mode_menu(receipt, fields.mode_above.clone(), index, disabled, cx)
+    }
+
+    pub(super) fn tempfiles_mode_menu(
+        &self,
+        fields: &tempfiles_properties::Fields,
+        mode: RefreshMode,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let receipt = Receipt {
+            token: fields.token,
+            mount: fields.mount.clone(),
+            revision: self.revision,
+            inputs: Inputs::Tempfiles(fields.inputs.clone()),
+            trigger: fields.mode_focus.clone(),
+            popup: fields.mode_popup.clone(),
+        };
+        let Some(index) = REFRESH_MODES
+            .iter()
+            .position(|(value, _, _)| *value == mode)
+        else {
+            return Empty.into_any_element();
+        };
+        self.mode_menu(receipt, fields.mode_above.clone(), index, disabled, cx)
+    }
+
+    fn mode_menu(
+        &self,
+        receipt: Receipt,
+        above: Rc<std::cell::Cell<bool>>,
+        selected: usize,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (id, width) = match &receipt.inputs {
+            Inputs::Notes(_) => ("dashboard-recent-notes-mode", 190.),
+            Inputs::Tempfiles(_) => ("dashboard-tempfiles-mode", 100.),
+        };
+        let menu = self.mode_chooser.as_ref().filter(|menu| {
+            menu.receipt.token == receipt.token
+                && menu.receipt.revision == receipt.revision
+                && menu.receipt.mount.matches(&receipt.mount)
+                && menu.receipt.trigger == receipt.trigger
+                && menu.receipt.popup == receipt.popup
+                && menu.receipt.inputs == receipt.inputs
         });
         let opening = menu.map(|m| m.jump.generation);
-        let content = menu.map(|m| self.notes_choice_rows(m, mode, cx));
+        let content = menu.map(|m| self.mode_choice_rows(m, selected, cx));
         let button = Button::new(id)
             .small()
-            .w(px(190.))
+            .w(px(width))
             .h(px(28.))
             .px(px(6.))
-            .track_focus(trigger)
+            .track_focus(&receipt.trigger)
             .tab_stop(true)
             .disabled(disabled)
-            .accessibility_label("Open mode")
+            .accessibility_label(receipt.inputs.name())
             .child(
                 div()
                     .flex()
@@ -266,7 +401,7 @@ impl Editor {
                     .justify_between()
                     .gap(px(3.))
                     .child(
-                        Label::new(caption(mode))
+                        Label::new(receipt.inputs.options()[selected].0)
                             .id(format!("{id}-caption"))
                             .text_sm()
                             .min_w_0()
@@ -279,27 +414,26 @@ impl Editor {
                     ),
             );
         let editor = cx.weak_entity();
-        let above = fields.mode_above.clone();
         let pressed = receipt.clone();
         let owner = editor.clone();
         let popover = Popover::new(SharedString::from(format!(
             "{id}-{:?}-{}",
-            fields.token,
-            fields.mount.generation()
+            receipt.token,
+            receipt.mount.generation()
         )))
         .appearance(false)
         .when(above.get(), |popover| {
             popover.anchor(gpui::Anchor::BottomLeft)
         })
         .trigger(button)
-        .track_focus(&fields.mode_popup)
+        .track_focus(&receipt.popup)
         .open(opening.is_some() && !disabled)
         .on_open_change(move |open, window, app| {
             let _ = editor.update(app, |view, cx| {
                 if *open && !disabled && opening.is_none() {
-                    view.open_notes_chooser(receipt.clone(), window, cx);
+                    view.open_mode_chooser(receipt.clone(), window, cx);
                 } else if let Some(opening) = opening {
-                    view.dismiss_notes_chooser(opening, cx);
+                    view.dismiss_mode_chooser(opening, cx);
                 }
             });
         })
@@ -332,7 +466,7 @@ impl Editor {
         trigger.into_any_element()
     }
 
-    fn activate_notes_choice(
+    fn activate_mode_choice(
         &mut self,
         stamp: Stamp,
         index: usize,
@@ -340,39 +474,55 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.notes_chooser_current(stamp, window, cx) {
+        if !self.mode_chooser_current(stamp, window, cx) {
             return;
         }
-        let Some(menu) = &self.notes_chooser else {
+        let Some(menu) = &self.mode_chooser else {
             return;
         };
         if !pointer && menu.focused(window) != Some(index) {
             return;
         }
         let mut receipt = menu.receipt.clone();
-        let Some(property) = choice(index) else {
-            return;
+        // The exact popup owner authorizes the widget's existing checked edit.
+        // Only the accepted effective value may rebind this opening.
+        let accepted = match &receipt.inputs {
+            Inputs::Notes(_) => {
+                let Some(property) = choice(index) else {
+                    return;
+                };
+                self.set_recent_notes_property(receipt.token, property, cx)
+                    && self
+                        .recent_notes_config(receipt.token)
+                        .and_then(Result::ok)
+                        .is_some_and(|config| config.open_mode == MODES[index].0)
+            }
+            Inputs::Tempfiles(_) => {
+                let Some(&(requested, _, _)) = REFRESH_MODES.get(index) else {
+                    return;
+                };
+                let Some(before) = self.tempfiles_config(receipt.token) else {
+                    return;
+                };
+                self.apply_tempfiles_fields(Some(requested), window, cx)
+                    && self.tempfiles_config(receipt.token).is_some_and(|after| {
+                        refresh_rebind(
+                            before.refresh_mode,
+                            requested,
+                            after.refresh_mode,
+                            stamp.revision,
+                            self.revision,
+                        )
+                    })
+            }
         };
-        // The parent refuses edits while PopupMenu owns input. The exact
-        // child authority above gates the same checked draft setter.
-        if !self.set_recent_notes_property(receipt.token, property, cx) {
-            self.dismiss_notes_chooser(stamp.opening, cx);
-            return;
-        }
         receipt.revision = self.revision;
-        if pointer
-            || !receipt.current(self, cx)
-            || self.recent_notes_pending(cx)
-            || !self
-                .recent_notes_config(receipt.token)
-                .and_then(Result::ok)
-                .is_some_and(|config| config.open_mode == MODES[index].0)
-        {
-            self.dismiss_notes_chooser(stamp.opening, cx);
+        if pointer || !accepted || !receipt.current(self, cx) || receipt.inputs.pending(self, cx) {
+            self.dismiss_mode_chooser(stamp.opening, cx);
             return;
         }
         if let Some(menu) = self
-            .notes_chooser
+            .mode_chooser
             .as_mut()
             .filter(|menu| menu.stamp() == stamp)
         {
@@ -382,15 +532,15 @@ impl Editor {
             cx.notify();
         }
     }
-    fn move_notes_choice(
+    fn move_mode_choice(
         &self,
         stamp: Stamp,
         down: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.notes_chooser_current(stamp, window, cx)
-            && let Some(menu) = &self.notes_chooser
+        if self.mode_chooser_current(stamp, window, cx)
+            && let Some(menu) = &self.mode_chooser
             && !menu.rows.is_empty()
         {
             let count = menu.rows.len();
@@ -404,21 +554,21 @@ impl Editor {
         }
     }
 
-    fn confirm_notes_choice(&mut self, stamp: Stamp, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_mode_choice(&mut self, stamp: Stamp, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self
-            .notes_chooser
+            .mode_chooser
             .as_ref()
             .and_then(|menu| menu.focused(window))
         {
-            self.activate_notes_choice(stamp, index, false, window, cx);
+            self.activate_mode_choice(stamp, index, false, window, cx);
         }
     }
 
     #[inline(never)]
-    fn notes_choice_rows(
+    fn mode_choice_rows(
         &self,
-        menu: &NotesChooser,
-        mode: NoteOpenMode,
+        menu: &ModeChooser,
+        selected: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = appearance::current(cx);
@@ -426,28 +576,29 @@ impl Editor {
         let stamp = menu.stamp();
         let mut options = chooser_rows::ChoiceRows::new(&menu.jump, theme);
         let mut list = div()
-            .id("dashboard-notes-options")
+            .id("dashboard-mode-options")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&menu.scroll);
+        let choices = menu.receipt.inputs.options();
         for (index, focus) in menu.rows.iter().enumerate() {
-            let (value, label, id) = MODES[index];
+            let (label, id) = choices[index];
             list = list.child(options.row(
                 index,
                 label,
                 id.to_owned(),
-                value == mode,
+                index == selected,
                 focus,
                 cx,
                 move |view, window, cx| {
-                    view.activate_notes_choice(stamp, index, true, window, cx);
+                    view.activate_mode_choice(stamp, index, true, window, cx);
                 },
             ));
         }
         let publisher = options.draft.map(|draft| {
             menu.jump
                 .publish(draft, cx, move |view, frame, window, cx, changed| {
-                    let Some(menu) = view.notes_chooser.as_mut().filter(|menu| {
+                    let Some(menu) = view.mode_chooser.as_mut().filter(|menu| {
                         menu.stamp() == stamp
                             && menu.receipt.mount.is_current()
                             && menu.receipt.mount.matches(&view.mount)
@@ -469,32 +620,35 @@ impl Editor {
                 })
         });
         div()
-            .id("dashboard-notes-chooser")
+            .id("dashboard-mode-chooser")
             .key_context("PopupMenu")
             .role(Role::Menu)
-            .aria_label("Open mode")
+            .aria_label(menu.receipt.inputs.name())
             .on_action(cx.listener(move |view, _: &SelectUp, window, cx| {
                 if window.default_prevented() {
                     return;
                 }
                 cx.stop_propagation();
-                view.move_notes_choice(stamp, false, window, cx);
+                view.move_mode_choice(stamp, false, window, cx);
             }))
             .on_action(cx.listener(move |view, _: &SelectDown, window, cx| {
                 if window.default_prevented() {
                     return;
                 }
                 cx.stop_propagation();
-                view.move_notes_choice(stamp, true, window, cx);
+                view.move_mode_choice(stamp, true, window, cx);
             }))
             .on_action(cx.listener(move |view, _: &Confirm, window, cx| {
                 if window.default_prevented() {
                     return;
                 }
                 cx.stop_propagation();
-                view.confirm_notes_choice(stamp, window, cx);
+                view.confirm_mode_choice(stamp, window, cx);
             }))
-            .w(px(200.))
+            .w(px(match &menu.receipt.inputs {
+                Inputs::Notes(_) => 200.,
+                Inputs::Tempfiles(_) => 136.,
+            }))
             .p(px(4.))
             .rounded(px(5.))
             .bg(appearance::to_hsla(palette.panel_surface))
@@ -502,9 +656,9 @@ impl Editor {
             .border_color(appearance::to_hsla(palette.control_border))
             .child(
                 div()
-                    .id("dashboard-notes-viewport")
+                    .id("dashboard-mode-viewport")
                     .track_focus(&menu.receipt.popup)
-                    .key_context("DashboardNotesChooser")
+                    .key_context("DashboardModeChooser")
                     .relative()
                     .w_full()
                     .h(px(32. * MODES.len() as f32))
@@ -515,21 +669,22 @@ impl Editor {
             .into_any_element()
     }
 
-    pub(in crate::gpui_frontend) fn handle_notes_chooser_key(
+    pub(in crate::gpui_frontend) fn handle_mode_chooser_key(
         &mut self,
         receipt: PhysicalKeydown,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(stamp) = self.notes_chooser.as_ref().map(NotesChooser::stamp) else {
+        let Some(stamp) = self.mode_chooser.as_ref().map(ModeChooser::stamp) else {
             return false;
         };
-        if window.default_prevented() || !self.notes_chooser_current(stamp, window, cx) {
+        if window.default_prevented() || !self.mode_chooser_current(stamp, window, cx) {
             return false;
         }
-        let Some(menu) = self.notes_chooser.as_mut() else {
+        let Some(menu) = self.mode_chooser.as_mut() else {
             return false;
         };
+        let choices = menu.receipt.inputs.options();
         let core = &mut menu.jump;
         if core.controller.should_process_key_down(receipt) {
             let slot = core.frame.clone();
@@ -541,7 +696,7 @@ impl Editor {
             let selection = result
                 .selected_target
                 .as_ref()
-                .and_then(|id| selected_option(core, frame.as_ref()?, id));
+                .and_then(|id| selected_option(core, frame.as_ref()?, id, &choices));
             drop(frame);
             if let Some(index) = selection {
                 menu.focus(index, window, cx);
@@ -559,12 +714,12 @@ impl Editor {
         match receipt.virtual_key {
             0x0d | 0x20 => {
                 if !receipt.held {
-                    self.confirm_notes_choice(stamp, window, cx);
+                    self.confirm_mode_choice(stamp, window, cx);
                 }
             }
             0x1b => {
                 if !receipt.held {
-                    self.dismiss_notes_chooser(stamp.opening, cx);
+                    self.dismiss_mode_chooser(stamp.opening, cx);
                 }
             }
             _ => return false,
@@ -575,7 +730,10 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{MODES, NoteOpenMode, RecentNotesProperty, caption, choice, selected_option};
+    use super::{
+        MODES, NoteOpenMode, Options, REFRESH_MODES, RecentNotesProperty, RefreshMode, choice,
+        refresh_rebind, selected_option,
+    };
     use crate::gpui_frontend::{
         JumpGeometryDraft, JumpGeometryFrame, JumpModeController, JumpTargetGeometry,
         PhysicalKeydown,
@@ -586,7 +744,7 @@ mod tests {
     use multi_launcher::launcher::jump_mode::{TargetKind, TargetMetadata};
     fn core() -> ScopedJump {
         ScopedJump::new(
-            "dashboard-notes-chooser",
+            "dashboard-mode-chooser",
             JumpModeController::new(true, Default::default(), Default::default()),
         )
     }
@@ -601,7 +759,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            assert_eq!(caption(mode), label);
+            assert_eq!(MODES[index].1, label);
             assert_eq!(MODES[index].2, format!("recent-notes/open-mode/{path}"));
             assert!(
                 matches!(choice(index), Some(RecentNotesProperty::OpenMode(actual)) if actual == mode)
@@ -610,10 +768,10 @@ mod tests {
         assert!(choice(3).is_none());
     }
 
-    fn measured(jump: &ScopedJump, height: f32) -> JumpGeometryFrame {
+    fn measured(jump: &ScopedJump, options: &Options, height: f32) -> JumpGeometryFrame {
         let mut draft = JumpGeometryDraft::new(jump.generation);
         let viewport = Bounds::new(point(px(0.), px(0.)), size(px(184.), px(height)));
-        for index in (0..MODES.len()).rev() {
+        for index in (0..options.len()).rev() {
             let bounds = Bounds::new(
                 point(px(0.), px((index * 32) as f32)),
                 size(px(184.), px(32.)),
@@ -622,8 +780,8 @@ mod tests {
                 continue;
             };
             let metadata = TargetMetadata::new(
-                jump.id(MODES[index].2),
-                MODES[index].1.to_owned(),
+                jump.id(options[index].1),
+                options[index].0.to_owned(),
                 TargetKind::Selectable,
                 index as u64,
             );
@@ -643,17 +801,52 @@ mod tests {
 
     #[test]
     fn notes_mode_hints_require_a_measured_row_in_the_same_opening_and_fresh_activation() {
+        check_hints(MODES.map(|(_, label, id)| (label, id)));
+    }
+
+    #[test]
+    fn tempfiles_mode_hints_require_same_opening_and_fresh_activation() {
+        for (index, (mode, path)) in [
+            (RefreshMode::Auto, "auto"),
+            (RefreshMode::Manual, "manual"),
+            (RefreshMode::Throttled, "throttled"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (value, label, id) = REFRESH_MODES[index];
+            assert_eq!(mode, value);
+            assert_eq!(label, mode.to_string());
+            assert_eq!(id, format!("tempfiles/refresh-mode-option/{path}"));
+        }
+        check_hints(REFRESH_MODES.map(|(_, label, id)| (label, id)));
+    }
+
+    #[test]
+    fn tempfiles_rebind_only_accepts_the_checked_mode_or_same_revision_manual_noop() {
+        use RefreshMode::{Auto, Manual, Throttled};
+        assert!(refresh_rebind(Manual, Auto, Manual, 7, 7));
+        assert!(!refresh_rebind(Manual, Auto, Auto, 7, 7));
+        assert!(!refresh_rebind(Manual, Auto, Manual, 7, 8));
+        assert!(refresh_rebind(Manual, Throttled, Throttled, 7, 8));
+        assert!(refresh_rebind(Throttled, Auto, Auto, 8, 9));
+        assert!(refresh_rebind(Throttled, Throttled, Throttled, 8, 8));
+        assert!(!refresh_rebind(Throttled, Manual, Manual, 8, 10));
+        assert!(!refresh_rebind(Throttled, Manual, Auto, 8, 9));
+    }
+
+    fn check_hints(options: Options) {
         let mut jump = core();
-        let clipped = measured(&jump, 64.);
+        let clipped = measured(&jump, &options, 64.);
         assert_eq!(clipped.targets.len(), 2);
-        assert!(selected_option(&jump, &clipped, &jump.id(MODES[2].2)).is_none());
-        let frame = measured(&jump, 96.);
+        assert!(selected_option(&jump, &clipped, &jump.id(options[2].1), &options).is_none());
+        let frame = measured(&jump, &options, 96.);
         assert_eq!(frame.targets.len(), 3);
         assert!(jump.controller.start(&frame));
         for (index, letter) in ["A", "B", "C"].into_iter().enumerate() {
             assert_eq!(
                 jump.controller
-                    .hint_for(&jump.id(MODES[index].2))
+                    .hint_for(&jump.id(options[index].1))
                     .unwrap()
                     .as_str(),
                 letter
@@ -671,8 +864,8 @@ mod tests {
             .controller
             .process_key_down(event, Some(&frame), jump.generation);
         let id = result.selected_target.unwrap();
-        assert_eq!(selected_option(&jump, &frame, &id), Some(2));
-        assert_eq!(selected_option(&core(), &frame, &id), None);
+        assert_eq!(selected_option(&jump, &frame, &id, &options), Some(2));
+        assert_eq!(selected_option(&core(), &frame, &id, &options), None);
         let held = jump.controller.process_key_down(
             PhysicalKeydown {
                 held: true,

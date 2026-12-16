@@ -4,7 +4,7 @@ use super::*;
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 mod properties;
 pub(super) use properties::{
-    NotesControl, PinnedControl, QuickBindings, QuickControl, TodoBindings, TodoControl,
+    NotesControl, TempfilesControl, PinnedControl, QuickBindings, QuickControl, TodoBindings, TodoControl,
 };
 mod slots;
 pub(super) use slots::SlotControl;
@@ -372,7 +372,7 @@ impl Editor {
             || self.slot_chooser.is_some()
             || self.pinned_chooser.is_some()
             || self.todo_chooser.is_some()
-            || self.notes_chooser.is_some()
+            || self.mode_chooser.is_some()
         {
             return false;
         }
