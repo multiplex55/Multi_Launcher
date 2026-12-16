@@ -123,4 +123,10 @@ Direct Save after a transfer exposed a focus loss when the editor became busy. S
 
 Jump measures Count, Filter by tag, Show snippet and the existing Open Mode trigger. In the [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-recent-notes-parent-jump-mode), both native editors assigned B/C/F/H and both scrolled attached editors assigned B/C/D/E. Snippet changed only on fresh Space. Return opened the three modes and Escape retained Dialog.
 
-Dock clamped a pending 59 to 50. GPUI restored Count focus after Dock and Tag focus after Pop Out. Stock preserved the values without an equivalent visible Tag focus ring on Pop Out. Direct GPUI Save from restored Tag focus succeeded. Both saved layouts decoded to the expected three changes and retained the Timers sibling and opaque witness. Open Mode option hints remain separate.
+Dock clamped a pending 59 to 50. GPUI restored Count focus after Dock and Tag focus after Pop Out. Stock preserved the values without an equivalent visible Tag focus ring on Pop Out. Direct GPUI Save from restored Tag focus succeeded. Both saved layouts decoded to the expected three changes and retained the Timers sibling and opaque witness.
+
+## Recent Notes Open Mode Jump
+
+The Open Mode trigger and its popup have separate focus handles on each mount. Opening the chooser settles Tag and Count against the captured inputs and binds the resulting draft revision. Active composition, a replaced input or an unrelated revision prevents adoption. A child hint focuses a measured option. Fresh Return or Space updates only the selected slot’s Open Mode and keeps the chooser open. Pointer selection applies and closes. No note opens and no query runs through this settings path.
+
+The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-recent-notes-open-mode-jump) verified the pending Count clamp and retained Tag when opening the list, focus before activation, keyboard and pointer selection, and transfer without the popup. In both native editors the first Escape cleared active hints and the second closed the list. With no hints active in the attached list, Escape closed the stock editor and lost the unsaved edits. GPUI closed only the list. The stock transfer replay repeated the edits and clicked outside the list before Pop Out. GPUI’s list and trigger are wider in both hosts.

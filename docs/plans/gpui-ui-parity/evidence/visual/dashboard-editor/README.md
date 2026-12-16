@@ -245,3 +245,17 @@ All 18 captures use SHA-256 `1B7494A5892EF3D4EEB429C316AB1942826447D6855E62790D1
 | Saved layout | [Stock](egui/p019-jump-recent-notes-properties-saved.jpg) | [GPUI](gpui/p019-jump-recent-notes-properties-saved.jpg) |
 
 All 16 captures use SHA-256 `FA884BA05FCA4D6F31E40E127B1C511847106DFB22DF75A7A546745444B4EABB`. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-recent-notes-parent-jump-mode) matched the four parent hints in each host. GPUI capped Tag at 280 px and displayed the checked snippet tick. Both retained Count 50 and `fixture-tagxy` after Pop Out. GPUI showed restored Tag focus and accepted a direct Save. Stock preserved the values without the same visible focus ring. Control styling, badge placement, the stock instruction banner and attached dimensions still differ.
+
+## P019 Dashboard Editor Recent Notes Open Mode Jump
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Native options | [Stock](egui/p019-jump-recent-notes-mode-native.jpg) | [GPUI](gpui/p019-jump-recent-notes-mode-native.jpg) |
+| Fill query only focused with Dialog still selected | [Stock](egui/p019-jump-recent-notes-mode-focus.jpg) | [GPUI](gpui/p019-jump-recent-notes-mode-focus.jpg) |
+| Fill query only after Return | [Stock](egui/p019-jump-recent-notes-mode-return.jpg) | [GPUI](gpui/p019-jump-recent-notes-mode-return.jpg) |
+| Open note panel after Space | [Stock](egui/p019-jump-recent-notes-mode-space.jpg) | [GPUI](gpui/p019-jump-recent-notes-mode-space.jpg) |
+| Open note dialog after pointer selection | [Stock](egui/p019-jump-recent-notes-mode-pointer.jpg) | [GPUI](gpui/p019-jump-recent-notes-mode-pointer.jpg) |
+| Attached options | [Stock](egui/p019-jump-recent-notes-mode-attached.jpg) | [GPUI](gpui/p019-jump-recent-notes-mode-attached.jpg) |
+| Pop Out with the edited draft | [Stock](egui/p019-jump-recent-notes-mode-rehost.jpg) | [GPUI](gpui/p019-jump-recent-notes-mode-rehost.jpg) |
+
+All 14 captures use SHA-256 `6CF47E068FBA821E6A2F2B3AC5959D8A7F20DB5F82D0F7816ACDFCA03887B117`. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-recent-notes-open-mode-jump) matched A/B/C, focus before selection and the separate keyboard and pointer outcomes. GPUI has a wider trigger and list in both hosts. Badge styling and the stock instruction banner differ. The stock Pop Out capture follows a repeat of the edits after Escape closed the attached editor.

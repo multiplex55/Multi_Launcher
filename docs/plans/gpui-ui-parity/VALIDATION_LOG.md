@@ -4466,3 +4466,24 @@ Both editors accepted a pending 59, then Dock settled it to 50. The scrolled att
 A direct physical GPUI click on Save from restored Tag focus succeeded without a preliminary click. Stock also saved after Pop Out. A further Return in GPUI stayed on Save and was not counted as a separately verified write. Both Dashboard files started at SHA-256 `63E6C01429ACC93F30D547643986F005A0325432360FD99C5D1E2452A4609ED7`. The complete decoded layouts matched the baseline with exactly three edits, `count = 50`, `filter_tag = "fixture-tagxy"` and `show_snippet = true`. Dialog mode, the opaque witness, the Timers sibling and all other fields remained intact. Serialization order differed. Stock saved SHA-256 `06C2CC7D4D5CF39E1631491C8213C61C4B9A106141BEA66846ED249FE0D088E6` and GPUI saved `9F2E56015084613F6E9FE59C9C530918F01D193BF70A82D20054CAB17C37440F`.
 
 Both ended with the Pop Out preference and settings SHA-256 `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. Todo retained `A5338D955B09046EC0B16F3A9625B7955C763AAE07DC722E474E6078745F932F`. No note opened. GPUI PID 33488 and stock PID 32076 both exited 0. Control styling, badge placement, the stock instruction banner, attached dimensions and Open Mode option hints remain open.
+
+## P019 Dashboard Editor Recent Notes Open Mode Jump
+
+P0.19/G05 and P1.02/G23 extend Recent Notes to the Open Mode options. The controlled popup uses the Dashboard chooser rows and the selected slot’s checked Open Mode setter. It captures both mounted text inputs, the trigger, popup, host, opening and post-settlement draft revision. A checked keyboard edit refreshes the receipt for that opening. Rehosting or replacing the fields invalidates it.
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::|dashboard::checked_editor::tests::recent_notes_/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+The first compile reported E0433 for missing `Icon` and `IconName` imports. Importing both from `gpui_kit::component` corrected the build. Nextest run `c227cc6d-f99b-4612-8823-a43464f7c878` passed 54/54. The focused checks cover exact field settlement, typed options, ordering, clipped geometry, stale openings, held keys and fresh activation. Independent review found no blocking issue.
+
+Earlier native stock calibration assigned A Open note panel, B Open note dialog and C Fill query only. C followed by Return applied Fill query only and kept the list open. A followed by Space applied Open note panel and kept the list open. Clicking Open note dialog applied it and closed the chooser.
+
+**Final paired Windows replay.** The [14 captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-recent-notes-open-mode-jump) use the same `target/fast-dev/multi_launcher.exe` with SHA-256 `6CF47E068FBA821E6A2F2B3AC5959D8A7F20DB5F82D0F7816ACDFCA03887B117`. In both 982 × 752 native editors with the first row expanded, C and fresh text appended `x` to Tag. B and fresh text entered 59 in Count. Clicking Open Mode directly settled Count to 50 and retained `fixture-tagx`. GPUI accepted the Jump chord after pointer opening. Stock reopened by keyboard before showing hints.
+
+Both lists showed only A Open note panel, B Open note dialog and C Fill query only. C focused Fill query only while Dialog remained selected. A fresh Return applied Fill query only and kept the chooser open. Reentering Jump and pressing A then a separate Space applied Open note panel and kept it open. Clicking Open note dialog applied it and closed the list. In both native editors the first Escape cleared armed hints and left the chooser open. The next Escape closed only the chooser.
+
+With rows collapsed and the attached editor scrolled, E and a separate Return opened the same three options. C then Return applied Fill query only and left the chooser open. With hints inactive, Escape closed the stock editor. Reopening showed Count 7, Tag `fixture-tag` and Dialog. GPUI closed only the chooser. The stock replay repeated Count 50, Tag `fixture-tagx` and Fill query only, then clicked outside the list to dismiss it. Both Pop Out routes retained the edited draft without reopening the chooser. The GPUI trigger and list were wider in each host. Badge styling and the stock instruction banner differed.
+
+No note opened, no command ran and neither editor saved the Dashboard. Both profiles retained Dashboard SHA-256 `63E6C01429ACC93F30D547643986F005A0325432360FD99C5D1E2452A4609ED7`, Todo `A5338D955B09046EC0B16F3A9625B7955C763AAE07DC722E474E6078745F932F` and settings `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. GPUI PID 7980 and stock PID 24372 both exited 0.

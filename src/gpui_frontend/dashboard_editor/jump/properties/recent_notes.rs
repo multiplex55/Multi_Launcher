@@ -25,10 +25,10 @@ impl NotesControl {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Identity {
+struct Identity<T = FocusHandle> {
     token: SlotToken,
     inputs: [EntityId; 2],
-    mode: EntityId,
+    mode: T,
 }
 
 impl Identity {
@@ -38,7 +38,7 @@ impl Identity {
         Some(Self {
             token: fields.token,
             inputs: fields.inputs.each_ref().map(|input| input.entity_id()),
-            mode: fields.mode.entity_id(),
+            mode: fields.mode_focus.clone(),
         })
     }
 }
@@ -104,7 +104,8 @@ impl Editor {
             return true;
         };
         properties.owner.widget != "recent_notes"
-            || properties.notes.as_ref().map(|targets| targets.identity) == Identity::current(self)
+            || properties.notes.as_ref().map(|targets| &targets.identity)
+                == Identity::current(self).as_ref()
     }
 
     pub(in crate::gpui_frontend::dashboard_editor) fn notes_bindings(
@@ -265,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_notes_requires_the_exact_tag_count_and_select_and_visible_valid_controls() {
+    fn recent_notes_requires_exact_inputs_and_mode_trigger_and_visible_valid_controls() {
         let core = mounted();
         let (scope, _, _) = collapsed_pair(&core, 0);
         let identity = Identity {

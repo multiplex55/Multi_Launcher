@@ -6,11 +6,8 @@ use gpui_kit::component::{Sizable as _, Size};
 use multi_launcher::dashboard::checked_editor::RecentNotesProperty;
 use multi_launcher::dashboard::widgets::{NoteOpenMode, RecentNotesConfig};
 
-const MODES: [(NoteOpenMode, &str); 3] = [
-    (NoteOpenMode::Panel, "Open note panel"),
-    (NoteOpenMode::Dialog, "Open note dialog"),
-    (NoteOpenMode::Query, "Fill query only"),
-];
+mod chooser;
+pub(super) use chooser::NotesChooser;
 
 pub(super) const TAG: usize = 0;
 pub(super) const COUNT: usize = 1;
@@ -19,13 +16,13 @@ pub(super) struct Fields {
     pub(super) token: SlotToken,
     mount: utility_mount::MountReceipt,
     pub(super) inputs: [Entity<InputState>; 2],
-    pub(super) mode: Entity<SelectState<Vec<String>>>,
     pub(super) mode_focus: FocusHandle,
+    mode_popup: FocusHandle,
+    mode_above: Rc<std::cell::Cell<bool>>,
     drag: Rc<RefCell<Option<NumberDrag>>>,
     count_settlement: Option<(u64, u64)>,
     _count_event: Subscription,
     _tag_event: Subscription,
-    _mode_event: Subscription,
 }
 
 #[derive(IntoElement)]
@@ -162,35 +159,19 @@ impl Editor {
             let config = config.unwrap_or_default();
             let tag = new_property_input(config.filter_tag.unwrap_or_default(), window, cx);
             let count = new_property_input(config.count.to_string(), window, cx);
-            self.install_recent_notes_fields(token, config.open_mode, [tag, count], window, cx);
+            self.install_recent_notes_fields(token, [tag, count], window, cx);
         }
     }
 
     fn install_recent_notes_fields(
         &mut self,
         token: SlotToken,
-        open_mode: NoteOpenMode,
         inputs: [Entity<InputState>; 2],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mount = self.mount.clone();
         let tag_mount = mount.clone();
-        let mode_mount = mount.clone();
-        let mode = cx.new(|cx| {
-            SelectState::new(
-                MODES
-                    .iter()
-                    .map(|(_, text)| (*text).to_owned())
-                    .collect::<Vec<_>>(),
-                MODES
-                    .iter()
-                    .position(|(mode, _)| *mode == open_mode)
-                    .map(IndexPath::new),
-                window,
-                cx,
-            )
-        });
         let tag_event = cx.subscribe_in(
             &inputs[TAG],
             window,
@@ -243,39 +224,17 @@ impl Editor {
                 }
             },
         );
-        let mode_event = cx.subscribe_in(
-            &mode,
-            window,
-            move |view, source, event: &SelectEvent<Vec<String>>, window, cx| {
-                if matches!(event, SelectEvent::Confirm(_))
-                    && view
-                        .recent_notes_fields
-                        .as_ref()
-                        .is_some_and(|fields| fields.mode == *source)
-                    && let Some(label) = source.read(cx).selected_value()
-                    && let Some((mode, _)) = MODES.iter().find(|(_, text)| *text == label.as_str())
-                {
-                    view.apply_recent_notes_property(
-                        token,
-                        &mode_mount,
-                        RecentNotesProperty::OpenMode(*mode),
-                        window,
-                        cx,
-                    );
-                }
-            },
-        );
         self.recent_notes_fields = Some(Fields {
             token,
             mount,
             inputs,
-            mode_focus: mode.focus_handle(cx),
-            mode,
+            mode_focus: cx.focus_handle(),
+            mode_popup: cx.focus_handle(),
+            mode_above: Default::default(),
             drag: Default::default(),
             count_settlement: None,
             _count_event: count_event,
             _tag_event: tag_event,
-            _mode_event: mode_event,
         });
     }
 
@@ -517,11 +476,7 @@ impl Editor {
                         }), cx,
                 ))
                 .child(jump.notes_control(NotesControl::Mode,
-                    div().w(px(190.0)).child(
-                        Select::new(&fields.mode)
-                            .accessibility_label("Open mode")
-                            .disabled(disabled),
-                    ), cx,
+                    self.notes_mode_menu(fields, config.open_mode, disabled, cx), cx,
                 ))
                 .into_any_element(),
         )
@@ -541,8 +496,7 @@ impl Editor {
     ) -> bool {
         self.current_recent_notes_fields().is_some_and(|fields| {
             fields.mount.matches(mount) && &fields.inputs == inputs
-                && (self.revision == revision
-                    || fields.count_settlement == Some((revision, self.revision)))
+                && notes_revision_current(revision, self.revision, fields.count_settlement)
         })
     }
 
@@ -988,11 +942,11 @@ impl Editor {
             }
             PropertyKind::RecentNotes => {
                 let token = slot()?;
-                let config = self.recent_notes_config(token).and_then(Result::ok)
+                self.recent_notes_config(token).and_then(Result::ok)
                     .ok_or_else(|| "The selected Recent Notes slot changed.".to_owned())?;
                 let inputs = fields.try_into()
                     .map_err(|_| "The prepared Recent Notes fields changed.".to_owned())?;
-                self.install_recent_notes_fields(token, config.open_mode, inputs, window, cx);
+                self.install_recent_notes_fields(token, inputs, window, cx);
             }
             PropertyKind::RecentCommands => {
                 let token = slot()?;
@@ -1104,6 +1058,10 @@ fn transfer_fields(
         }).map_err(transfer_error)?;
         Ok(target)
     }).collect()
+}
+
+fn notes_revision_current(rendered: u64, current: u64, settlement: Option<(u64, u64)>) -> bool {
+    rendered == current || settlement == Some((rendered, current))
 }
 
 fn notes_pending(config: &RecentNotesConfig, tag: &str, count: &str) -> bool {
@@ -1222,7 +1180,16 @@ fn count_input(fields: &Fields, value: usize, disabled: bool, cx: &Context<Edito
 
 #[cfg(test)]
 mod tests {
-    use super::{RecentNotesConfig, normalized_count, notes_pending};
+    use super::{RecentNotesConfig, normalized_count, notes_pending, notes_revision_current};
+
+    #[test]
+    fn recent_notes_control_accepts_only_its_exact_text_settlement_before_open() {
+        assert!(notes_revision_current(5, 5, None));
+        assert!(notes_revision_current(5, 7, Some((5, 7))));
+        assert!(!notes_revision_current(5, 7, None));
+        assert!(!notes_revision_current(5, 7, Some((6, 7))));
+        assert!(!notes_revision_current(5, 8, Some((5, 7))));
+    }
 
     #[test]
     fn recent_notes_count_clamps_stock_numbers_and_restores_invalid_text() {
