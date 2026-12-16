@@ -14,6 +14,7 @@ enum JumpOrigin {
     Recent(super::recent_commands::JumpRow),
     Todo(super::todo::JumpTarget),
     Tempfile(super::tempfiles::JumpTarget),
+    Timer(super::active_timers::Target),
     QuickTool(QuickToolOrigin),
     NewTimer(SlotIdentity, JumpScope),
     Search(JumpScope),
@@ -38,6 +39,7 @@ impl JumpOrigin {
             Self::Recent(row) => row.current(root, window, cx),
             Self::Todo(target) => target.current(root, window, cx),
             Self::Tempfile(target) => target.current(root, window, cx),
+            Self::Timer(target) => target.current(root, window, cx),
             Self::QuickTool(origin) => {
                 root.dashboard_action_current(
                     origin.generation,
@@ -99,6 +101,7 @@ struct PinnedJump {
     blur: Option<Subscription>,
     rows: HashMap<TargetId, (JumpOrigin, FocusHandle)>,
     timer_focuses: HashMap<SlotIdentity, FocusHandle>,
+    timer_cards: HashMap<SlotIdentity, Rc<super::active_timers::Projection>>,
     focuses: HashMap<TargetId, FocusHandle>,
     history: Option<super::recent_commands::History>,
     favorites_stamp: Option<(u64, u64)>,
@@ -181,6 +184,42 @@ impl UiState {
         let Some(state) = self.jump.as_mut() else { return button.into_any_element(); };
         state.command_button(button, stock_target_name(slot, "body", &local), "Recent command",
             index, JumpOrigin::Recent(row), draft, cx)
+    }
+
+    pub(super) fn bind_timer_card(
+        &mut self, slot: &SlotIdentity, card: Rc<super::active_timers::Projection>, cx: &mut Context<RootWindow>,
+    ) {
+        let Some(state) = self.jump.as_mut() else { return; };
+        if let Some(old) = state.timer_cards.insert(slot.clone(), card.clone())
+            && !old.same(&card)
+        {
+            // Stock IDs omit occurrence generations. Do not transfer a live hint
+            // or a mounted button's focus to a replacement with the same ID.
+            for name in old.retired_names(&card, slot) {
+                state.focuses.remove(&state.core.id(name));
+            }
+            *state.core.frame.borrow_mut() = None;
+            if state.retire() { cx.notify(); }
+        }
+    }
+
+    pub(super) fn wrap_timer_action(
+        &mut self, button: Button, name: String, label: &'static str, order: usize,
+        target: super::active_timers::Target, draft: Option<Draft>, cx: &App,
+    ) -> AnyElement {
+        let Some((state, draft)) = self.jump.as_mut().zip(draft) else {
+            return button.into_any_element();
+        };
+        if !target.projection.available {
+            // Keep a pending action's original focus owner mounted through receipt
+            // delivery, without offering a cached listing as a live Jump target.
+            let id = state.core.id(name);
+            if let Some(focus) = state.focuses.get(&id) {
+                return button.track_focus(focus).into_any_element();
+            }
+            return button.into_any_element();
+        }
+        state.command_button(button, name, label, order, JumpOrigin::Timer(target), draft, cx)
     }
 
     pub(super) fn wrap_tempfile(
@@ -443,7 +482,7 @@ impl RootWindow {
             *jump = Some(PinnedJump {
                 core: ScopedJump::new("dashboard-pinned", controller),
                 scope, opening_focus: None, blur: None, rows: HashMap::new(), focuses: HashMap::new(), timer_focuses: HashMap::new(),
-                history: None, favorites_stamp: None,
+                history: None, favorites_stamp: None, timer_cards: HashMap::new(),
             });
         }
         let state = jump.as_mut()?;
@@ -562,7 +601,8 @@ impl RootWindow {
             || state.rows.values().any(|(origin, row_focus)| match origin {
                 JumpOrigin::Todo(target) => (*row_focus == focus || target.card_focused(&focus))
                     && target.current(self, window, cx),
-                JumpOrigin::Recent(_) | JumpOrigin::Pin(_) | JumpOrigin::Result(_) | JumpOrigin::Tempfile(_) => *row_focus == focus
+                JumpOrigin::Recent(_) | JumpOrigin::Pin(_) | JumpOrigin::Result(_)
+                | JumpOrigin::Timer(_) | JumpOrigin::Tempfile(_) => *row_focus == focus
                     && origin.current(self, window, cx),
                 _ => *row_focus == focus,
             });

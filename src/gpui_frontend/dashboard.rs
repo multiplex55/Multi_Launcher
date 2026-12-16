@@ -14,6 +14,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
+mod active_timers;
 mod todo;
 mod tempfiles;
 mod weather;
@@ -202,7 +203,8 @@ fn running_rows(
     rows: &[multi_launcher::plugins::timer_session::TimerRow],
     count: usize,
 ) -> Vec<multi_launcher::plugins::timer_session::TimerRow> {
-    let mut running: Vec<_> = rows.iter().filter(|row| !row.paused).cloned().collect();
+    let mut running: Vec<_> = rows.iter()
+        .filter(|row| !row.paused && !row.remaining.is_zero()).cloned().collect();
     running.sort_by_key(|row| row.remaining);
     running.truncate(count);
     running
@@ -1043,13 +1045,11 @@ impl RootWindow {
             .slots
             .iter()
             .any(|slot| matches!(&slot.widget, Widget::Timers(_)));
-        if has_timers
-            && !self.timer_busy.load(Ordering::Acquire)
-            && let Some(rows) = self
-                .timer_session
-                .as_ref()
-                .and_then(|session| session.try_rows())
-        {
+        let live_timers = self.timer_session.as_ref()
+            .filter(|_| has_timers && !self.timer_busy.load(Ordering::Acquire))
+            .and_then(|session| session.try_rows());
+        let timer_rows_current = live_timers.is_some();
+        if let Some(rows) = live_timers {
             self.dashboard_timer_rows = rows;
         }
         let running = running_rows(&self.dashboard_timer_rows, usize::MAX);
@@ -1281,36 +1281,34 @@ impl RootWindow {
                     if running.is_empty() {
                         card = card.child(Label::new("No running timers"));
                     }
-                    for timer in running.iter().take(config.count) {
+                    let projection = self.timer_session.clone().map(|session| {
+                        active_timers::Projection::new(session, &running, config.count, timer_rows_current)
+                    });
+                    if jump.is_some() && let Some(card) = &projection {
+                        self.dashboard_ui.pinned_commands.bind_timer_card(&slot.identity, card.clone(), cx);
+                    }
+                    let origin = TimerActionOrigin {
+                        source: self.dashboard_source.clone(),
+                        slot: slot.identity.clone(),
+                        generation,
+                        epoch,
+                        revision,
+                    };
+                    for (index, timer) in running.iter().take(config.count).enumerate() {
                         use multi_launcher::plugins::timer_session::DashboardTimerAction;
+                        let Some(projection) = &projection else { break; };
                         let time = format_remaining(timer.remaining);
-                        let origin = TimerActionOrigin {
-                            source: self.dashboard_source.clone(),
-                            slot: slot.identity.clone(),
-                            generation,
-                            epoch,
-                            revision,
-                        };
-                        let button = |operation, caption: &'static str| {
-                            let origin = origin.clone();
-                            let generation = timer.generation;
-                            let kind = timer.kind;
-                            Button::new(SharedString::from(format!(
-                                "dashboard-timer-{slot_index}-{}-{generation}-{caption}", timer.id,
-                            )))
-                            .label(caption).small()
-                            .on_click(cx.listener(move |root, _, window, cx| {
-                                root.start_dashboard_timer_action(operation, generation, kind, origin.clone(), window, cx);
-                            }))
-                        };
+                        let mut button = |operation| self.dashboard_timer_button(
+                            &origin, projection, slot_index, index, operation, jump.clone(), cx,
+                        );
                         let row = div()
                             .id(SharedString::from(format!("dashboard-timer-{slot_index}-{}", timer.id)))
                             .flex().items_center().gap_x(px(4.0))
                             .child(Label::new(format!("{} – {time} left", timer.label)))
                             .child(Label::new(multi_launcher::plugins::timer::format_ts(timer.start_ts))
                                 .text_size(px(metrics.small_text_size)));
-                        card = card.child(row.child(button(DashboardTimerAction::Pause(timer.id), "Pause"))
-                            .child(button(DashboardTimerAction::Cancel(timer.id), "Cancel")));
+                        card = card.child(row.child(button(DashboardTimerAction::Pause(timer.id)))
+                            .child(button(DashboardTimerAction::Cancel(timer.id))));
                     }
                     if config.show_completed_recently
                         && let Some(recent_timers) = recent_timers.as_ref().filter(|messages| !messages.is_empty())

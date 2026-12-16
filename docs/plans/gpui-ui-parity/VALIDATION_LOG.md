@@ -4910,3 +4910,17 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin m
 **Native gate pending.** The disposable paired profiles in target/mux-dashboard-tempfiles-runtime-jump-20261216 contain a 2×2 grid with one 1×1 Tempfiles slot, 18 files and a nested sentinel. Confirmations were enabled and both Paste shortcuts were null. The profiles had no History and equal layout SHA-256 C0378FCC1792BF02B1A75F3B008DC61D37E3B274108E051C0A58812FF25D743D and settings SHA-256 09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224.
 
 Stock calibration on the existing Folder Run launcher (SHA-256 68C4BF6C68EAF72E68E768C4D8240C32245F36FF637666859C87185E46F8B491) rendered the Tempfiles title, Refresh, Add, Clear all and empty state before activation. Computer Use returned failed to activate captured window while another application owned the foreground. Only the owned fixture process was stopped. No hint input, review, effect or capture was recorded. Candidate native build and paired replay remain pending. Exercise hints and clipping, Add and Cancel, and Clear all review and Cancel without deletion when foreground is available. Continue independently with Active Timers runtime row Jump and retain the corrected Folder Run alias retry and original acceptance gates.
+
+## P0.19 P1.03 Dashboard Active Timers runtime row Jump
+
+The runtime rows expose real Pause and Cancel body controls in stock local order, with IDs based on the row index times two and the following index. Jump focuses the control. Separate activation checks the current slot, session, visible occurrence and operation. Countdown ticks retain identity. Paused or nonelapsed rows and stock saturated-zero protection are excluded. Resume stays in Search. The existing post-dispatch Cancel versus completion policy and prompts are unchanged.
+
+**Review and verification.** The first compile exposed E0277 in the Occurrence test fixture and was corrected. Review then found that a cached held button painted while the timer read was unavailable could rearm if the lane recovered before repaint. The shared selection and click check now requires painted availability and the exact live occurrence. The focused regression covers recovery before repaint. Independent review cleared the correction.
+
+Locked focused Nextest bdd4ba61-ff5f-40ee-81f8-42af0ea8aa53 passed 17/17 after 1m21s compilation and 1.295s execution.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/gpui_frontend::dashboard::(active_timers::|pinned_commands::tests::dashboard_|tests::timer_)|gpui_frontend::scoped_jump::|plugins::timer_session::tests::(dashboard_|countdown_pause_resume)|dashboard::widgets::active_timers::/)'
+~~~
+
+**Native gate pending.** The unchanged foreground blocker prevented a native attempt on this candidate. The isolated profiles in target/mux-dashboard-active-timers-jump-20261216/{egui,gpui} use a timer-only 1×1 card in a 2×2 grid with Count 2, no seed timers and null Paste shortcuts. Both layouts have SHA-256 7BEBCDBCB44DF0A72C982D6C44D9926043660436D1D79BDDA5A67151F2951599 and settings 09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224. The paired replay should create two timers normally, focus each exact row control before fresh Pause or Cancel, and leave user data untouched. Other Windows gates remain open.
