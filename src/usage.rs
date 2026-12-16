@@ -36,12 +36,33 @@ pub fn load_usage(path: &str) -> anyhow::Result<HashMap<String, u32>> {
 
 /// Increment one action in the canonical store and return its saved count.
 pub fn record_usage(path: &str, action: &str) -> anyhow::Result<u32> {
+    record_usage_inner(path, action, |_| ()).map(|(count, ())| count)
+}
+
+/// Record a successful effect even when another writer changed the ranking.
+/// The second value witnesses the effective pre-increment map under the same
+/// transaction as this write, retaining last-entry-wins duplicate handling.
+pub fn record_usage_with_prior(
+    path: &str,
+    action: &str,
+) -> anyhow::Result<(u32, HashMap<String, u32>)> {
+    record_usage_inner(path, action, |entries| {
+        entries.iter().map(|entry| (entry.action.clone(), entry.count)).collect()
+    })
+}
+
+fn record_usage_inner<T>(
+    path: &str,
+    action: &str,
+    snapshot: impl FnOnce(&[UsageEntry]) -> T,
+) -> anyhow::Result<(u32, T)> {
     let _permit = crate::common::repair_watch::require_path_read(Path::new(path))?;
     let _transaction = transaction_guard();
     let mut list = match load_usage_typed_unfenced(path)? {
         LoadState::Missing | LoadState::Empty => Vec::new(),
         LoadState::Loaded(list) => list,
     };
+    let prior = snapshot(&list);
     let count = if let Some(entry) = list.iter_mut().rev().find(|entry| entry.action == action) {
         entry.count = entry.count.saturating_add(1);
         entry.count
@@ -53,7 +74,7 @@ pub fn record_usage(path: &str, action: &str) -> anyhow::Result<u32> {
         1
     };
     save_json_atomic_replaceable(path, &list)?;
-    Ok(count)
+    Ok((count, prior))
 }
 
 #[cfg(test)]
@@ -116,6 +137,28 @@ mod tests {
             load_usage_typed(path_str).unwrap(),
             LoadState::Loaded(entries)
         );
+    }
+
+    #[test]
+    fn record_usage_with_prior_witnesses_only_own_increment_without_losing_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.json");
+        let path = path.to_str().unwrap();
+        let prior = HashMap::from([("app".to_owned(), 4), ("other".to_owned(), 5)]);
+        let rows = [
+            UsageEntry { action: "app".into(), count: 1 },
+            UsageEntry { action: "other".into(), count: 5 },
+            UsageEntry { action: "app".into(), count: 4 },
+        ];
+        save_json_atomic_replaceable(Path::new(path), &rows).unwrap();
+        assert_eq!(record_usage_with_prior(path, "app").unwrap(), (5, prior));
+        assert_eq!(record_usage(path, "other").unwrap(), 6);
+        let changed = HashMap::from([("app".to_owned(), 5), ("other".to_owned(), 6)]);
+        assert_eq!(record_usage_with_prior(path, "app").unwrap(), (6, changed));
+        assert_eq!(load_usage(path).unwrap(), HashMap::from([("app".into(), 6), ("other".into(), 6)]));
+        std::fs::write(path, b"broken").unwrap();
+        assert!(record_usage_with_prior(path, "app").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"broken");
     }
 
     #[test]

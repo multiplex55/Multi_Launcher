@@ -5058,3 +5058,19 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_l
 **Native gate pending.** Prepared profiles in target/mux-dashboard-pinned-saved-app-20261216/{egui,gpui} contain a repeated application pin, untouched folder and timer neighbor, and null Paste shortcuts. The stable fixture child is target/fast-dev/multi_launcher_test_fixture.exe with SHA-256 55F531A6E49F9DFC679FE1A95FA423CEA2D5DE642A9878A37056598F23D3B685. Authored arguments are `--window "MUX Saved Pin App Witness <mode>" 70 100 440 180`. Layout SHA-256 is 3DD4FDB1D622DBB849A01C80072B659BED814DAC8A60ADF29BB288C2DBDFB97A for stock and 4C0664B4F9C8904525639A29D2FCFEA37218745E162F948473F6F41F94B42C77 for GPUI.
 
 Foreground remains unavailable. No candidate build, native pair or process launch was attempted. Future verification must match the exact owned child PID, argv and title and one matching History and Usage entry. Clean up only the owned fixture.
+
+## P1.03 Dashboard Frequent Commands saved local application
+
+The exact first canonical saved Action is checked against the ranked wire, index, count, full Usage and layout. Direct local executable launch checks the authored arguments and proves the regular file and ancestors at the final argv effect. One claim admits the effect. There is no fallback, Favorite or Pinned authority, or Search extrapolation.
+
+**Usage recovery review.** The superseded compile was stopped before tests. Review found stale durable Usage could strand the displayed ranking and a failed write could produce a synthetic increment. The worker now stages the exact observed Usage on a preclaim mismatch, refusing the old row, or the exact committed same-transaction map on successful audit. The root publishes only while the full baseline still agrees. Failed audit produces no synthetic count. No UI disk I/O is added.
+
+The exact own one-key saturating increment permits alias completion across the action reorder. Another writer blocks stale Search completion while a genuine spawn still receives one audit. Errors surface without alias, hide or refocus. External edits after the worker transaction follow ordinary snapshot semantics until observed. Independent re-review found no blocker.
+
+**Native gate pending.** Prepared profiles in target/mux-dashboard-frequent-saved-app-20261216/{egui,gpui} use the stable test fixture executable SHA-256 55F531A6E49F9DFC679FE1A95FA423CEA2D5DE642A9878A37056598F23D3B685. The first same-wire saved Action has authored arguments `--window "MUX Frequent App Witness <mode>" 70 100 440 180`. A second duplicate has different arguments and must remain unlaunched. The document neighbor has Usage 5 and the app 4. One valid increment ties at 5, with stock tie order unspecified. Layout SHA-256 is CC70822AA817E88A0D0F7D39FB6C074261CC7920FB8EEEBCA2001DC315BFCDFD. Foreground remains unresolved. No native launch was attempted. The next scoped work is Frequent saved local Folder and HTTP(S) activation using exact ranked authority and audit.
+
+**Focused verification.** Corrected grouped Nextest 04dd3138-b496-4214-b2e0-7f8b175254a0 passed 37/37 after 7m24s compilation and 2.385s execution. Source re-review cleared the correction. No native build or replay was performed.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/^usage::tests::|gpui_frontend::dashboard::(frequent_commands|pinned_commands)::|gpui_frontend::external_launch::tests::(dashboard_frequent_application|dashboard_document_claim|dashboard_pinned_saved_|os_deactivation_preserves|ordinary_executable_admission|blank_saved_launch_history|bookkeeping_attempts_both|usage_repair_gate)/)'
+~~~

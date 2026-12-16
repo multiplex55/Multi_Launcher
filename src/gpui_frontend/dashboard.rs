@@ -28,6 +28,7 @@ use multi_launcher::dashboard::widgets::{PinnedQueryResultsConfig, QueryListConf
 mod quick_tools;
 pub(super) use pinned_commands::Draft as DashboardJumpDraft;
 mod frequent_commands;
+pub(super) use frequent_commands::ApplicationOrigin as FrequentApplicationOrigin;
 mod clipboard_snippets;
 mod clipboard_history;
 mod system_snapshot;

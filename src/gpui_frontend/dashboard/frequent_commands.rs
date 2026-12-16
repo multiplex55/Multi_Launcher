@@ -1,8 +1,9 @@
-//! Stock Frequent Commands projection and checked query and document activation.
+//! Stock Frequent Commands projection and checked query, document and application activation.
 use super::*;
 use multi_launcher::actions::load_actions;
 use multi_launcher::dashboard::widgets::FrequentCommandsConfig;
 use multi_launcher::usage::{USAGE_FILE, load_usage};
+use std::sync::OnceLock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FrequentRow {
@@ -47,6 +48,11 @@ fn project(count: usize, usage: &HashMap<String, u32>, actions: &[Action]) -> Ve
             }),
         }
     }).collect()
+}
+
+fn saved_application_for_row(row: &FrequentRow) -> Option<multi_launcher::commands::ExternalCommand> {
+    row.saved_index?;
+    external_launch::saved_local_application(&row.action)
 }
 
 fn saved_document_for_row(row: &FrequentRow) -> Option<multi_launcher::commands::ExternalCommand> {
@@ -113,11 +119,22 @@ impl Origin {
     }
 
     fn check_durable_row(&self, expected: &[Action]) -> anyhow::Result<()> {
+        self.check_durable_at(expected, crate::gpui_frontend::add_action::ACTIONS_FILE, USAGE_FILE, |_| true)
+    }
+
+    fn check_durable_at(
+        &self,
+        expected: &[Action],
+        actions_path: &str,
+        usage_path: &str,
+        accept_usage: impl FnOnce(&HashMap<String, u32>) -> bool,
+    ) -> anyhow::Result<()> {
         let layout = DashboardLayout::reload(self.source.path(), &WidgetRegistry::with_defaults())?;
         anyhow::ensure!(self.matches_slot(&super::project(&layout)), "Frequent command slot changed.");
-        let actions = load_actions(crate::gpui_frontend::add_action::ACTIONS_FILE)?;
-        let usage = load_usage(USAGE_FILE)?;
+        let actions = load_actions(actions_path)?;
+        let usage = load_usage(usage_path)?;
         anyhow::ensure!(actions.as_slice() == expected
+            && accept_usage(&usage)
             && row_current(&self.row, self.count, &usage, &actions),
             "Frequent command changed. Choose the current row again.");
         Ok(())
@@ -147,6 +164,101 @@ impl Origin {
     pub(super) fn revision(&self) -> u64 { self.revision }
 }
 
+struct UsagePublication {
+    effective: HashMap<String, u32>,
+    own_increment: bool,
+}
+
+#[derive(Clone)]
+pub(in crate::gpui_frontend) struct ApplicationOrigin {
+    origin: Origin,
+    canonical: Arc<[Action]>,
+    catalog_epoch: Arc<AtomicU64>,
+    usage: Arc<HashMap<String, u32>>,
+    publication: Arc<OnceLock<UsagePublication>>,
+}
+
+impl ApplicationOrigin {
+    fn new(origin: Origin, root: &RootWindow) -> Self {
+        Self {
+            origin,
+            canonical: root.search_catalog.canonical_saved.clone(),
+            catalog_epoch: root.search_catalog.canonical_epoch.clone(),
+            usage: Arc::new(root.search_catalog.usage.clone()),
+            publication: Arc::new(OnceLock::new()),
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn action(&self) -> &Action { self.origin.action() }
+    pub(in crate::gpui_frontend) fn revision(&self) -> u64 { self.origin.revision() }
+
+    // Publication belongs to the root that issued the receipt. A later local
+    // usage edit wins over both stale-read recovery and successful audit data.
+    pub(in crate::gpui_frontend) fn publish_usage(&self, live: &mut HashMap<String, u32>) -> bool {
+        if &*live != self.usage.as_ref() {
+            return false;
+        }
+        if let Some(publication) = self.publication.get() {
+            live.clone_from(&publication.effective);
+        }
+        true
+    }
+
+    pub(in crate::gpui_frontend) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        self.origin.current(root, window, cx) && self.usage.as_ref() == &root.search_catalog.usage
+    }
+
+    pub(in crate::gpui_frontend) fn layout_current(&self) -> bool {
+        self.catalog_epoch.load(Ordering::Acquire) == self.origin.catalog_revision && self.origin.layout_current()
+    }
+
+    pub(in crate::gpui_frontend) fn durable_application(
+        &self, command: &multi_launcher::commands::ExternalCommand,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(saved_application_for_row(&self.origin.row).as_ref() == Some(command),
+            "Frequent application changed.");
+        self.check_usage_at(crate::gpui_frontend::add_action::ACTIONS_FILE, USAGE_FILE)
+    }
+
+    fn check_usage_at(&self, actions_path: &str, usage_path: &str) -> anyhow::Result<()> {
+        self.origin.check_durable_at(&self.canonical, actions_path, usage_path, |usage| {
+            if usage == self.usage.as_ref() {
+                return true;
+            }
+            // There is no Usage watcher. Reject this activation and render
+            // the observed ranking so a fresh selection can succeed.
+            let _ = self.publication.set(UsagePublication {
+                effective: usage.clone(), own_increment: false,
+            });
+            false
+        })
+    }
+
+    // The launch already succeeded. Never discard its audit when a competing
+    // write changed Usage, but do withhold the stale label and focus handoff.
+    pub(in crate::gpui_frontend) fn record_usage(&self, path: &str, key: &str) -> anyhow::Result<u32> {
+        let (count, mut effective) = multi_launcher::usage::record_usage_with_prior(path, key)?;
+        let own_increment = &effective == self.usage.as_ref() && key == self.origin.row.wire
+            && count == self.origin.row.usage.saturating_add(1);
+        effective.insert(key.to_owned(), count);
+        let _ = self.publication.set(UsagePublication { effective, own_increment });
+        Ok(count)
+    }
+
+    fn completed_usage(&self, live: &HashMap<String, u32>) -> bool {
+        self.publication.get().is_some_and(|result| result.own_increment && &result.effective == live)
+    }
+
+    pub(in crate::gpui_frontend) fn handoff_current(&self, root: &RootWindow, window: &Window) -> bool {
+        let epoch = self.origin.epoch;
+        (root.dashboard_epoch == epoch
+            || (!window.is_window_active() && root.dashboard_epoch == epoch.wrapping_add(1)))
+            && Arc::ptr_eq(&self.origin.source, &root.dashboard_source)
+            && self.layout_current()
+            && self.completed_usage(&root.search_catalog.usage)
+    }
+}
+
 impl RootWindow {
     pub(super) fn dashboard_frequent_commands_tile(
         &self,
@@ -165,7 +277,8 @@ impl RootWindow {
                 .text_size(px(metrics.body_text_size)));
         for row in rows {
             let label = row.action.label.clone();
-            let supported = query_for(&row.action).is_some() || saved_document_for_row(&row).is_some();
+            let supported = query_for(&row.action).is_some() || saved_document_for_row(&row).is_some()
+                || saved_application_for_row(&row).is_some();
             let origin = Origin {
                 source: self.dashboard_source.clone(),
                 slot: slot.identity.clone(),
@@ -196,6 +309,11 @@ impl RootWindow {
         }
         if let Some(command) = saved_document_for_row(&origin.row) {
             self.start_dashboard_document(command, DocumentOrigin::frequent(origin, self), window, cx);
+            return;
+        }
+        if let Some(command) = saved_application_for_row(&origin.row) {
+            let origin = ApplicationOrigin::new(origin, self);
+            self.start_dashboard_frequent_application(command, origin, window, cx);
             return;
         }
         if query_for(&origin.row.action).is_none() {
@@ -264,6 +382,136 @@ mod tests {
         assert!(project(0, &usage, &actions).is_empty());
         assert_eq!(configured(&serde_json::Value::Null).count, 5);
         assert_eq!(configured(&serde_json::json!({"count": 77})).count, 77);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frequent_application_requires_first_canonical_row_and_exact_rank() {
+        let wire = r"C:\Fixture app\Alias.exe";
+        let usage = HashMap::from([(wire.to_owned(), 4), ("query:other".into(), 5)]);
+        let catalog = [action(wire, Some("--first")), action(wire, Some("--never"))];
+        let fallback = project(2, &usage, &[]).remove(1);
+        assert!(super::saved_application_for_row(&fallback).is_none());
+        let row = project(2, &usage, &catalog).remove(1);
+        assert_eq!(row.saved_index, Some(0));
+        assert_eq!(super::saved_application_for_row(&row).unwrap().args.as_deref(), Some("--first"));
+        assert!(!row_current(&row, 1, &usage, &catalog));
+        assert!(!row_current(&row, 2, &usage, &catalog[1..]));
+        let mut reordered = usage;
+        reordered.insert(wire.into(), 6);
+        assert!(!row_current(&row, 2, &reordered, &catalog));
+        for invalid in ["tool.exe", r"\\host\share\tool.exe", r"C:\app.cmd", "fav:tool.exe"] {
+            let actions = [action(invalid, Some("--first")), action(invalid, None)];
+            let row = project(1, &HashMap::from([(invalid.into(), 1)]), &actions).remove(0);
+            assert_eq!(row.saved_index, Some(0));
+            assert!(super::saved_application_for_row(&row).is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frequent_application_rechecks_durable_snapshot_and_tracks_only_its_own_rank_change() {
+        use super::{ApplicationOrigin, Origin, Source};
+        use crate::gpui_frontend::wake::HashWakeSignal;
+        use multi_launcher::usage::{load_usage, save_usage};
+        use std::sync::{Arc, OnceLock, atomic::{AtomicU64, Ordering}};
+
+        let temp = tempfile::tempdir().unwrap();
+        let layout = temp.path().join("dashboard.json");
+        let actions = temp.path().join("actions.json");
+        let usage_path = temp.path().join("usage.json");
+        let path = usage_path.to_str().unwrap();
+        let write_layout = |count: usize| {
+            std::fs::write(&layout, serde_json::json!({"slots":[{
+                "id":"fixture", "widget":"frequent_commands", "row":0, "col":0, "settings":{"count":count}
+            }]}).to_string()).unwrap();
+        };
+        write_layout(2);
+        let wire = r"C:\Fixture\app.exe";
+        let catalog = vec![action(wire, Some("--first")), action(wire, Some("--second"))];
+        let usage = HashMap::from([(wire.to_owned(), 4), ("query:other".to_owned(), 5)]);
+        std::fs::write(&actions, serde_json::to_vec(&catalog).unwrap()).unwrap();
+        save_usage(path, &usage).unwrap();
+        let mut settings = multi_launcher::settings::DashboardSettings::default();
+        settings.config_path = Some(layout.to_str().unwrap().into());
+        let source = Arc::new(Source::start(settings, true, temp.path().join("clipboard.json"),
+            Arc::new(HashWakeSignal::default())));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let snapshot = loop {
+            if let Some(snapshot) = source.snapshot() { break snapshot; }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        let receipt = ApplicationOrigin {
+            origin: Origin {
+                source: source.clone(), slot: snapshot.slots[0].identity.clone(),
+                generation: snapshot.generation, epoch: 3, revision: 4, catalog_revision: 5,
+                count: 2, row: project(2, &usage, &catalog).remove(1),
+            },
+            canonical: catalog.clone().into(), catalog_epoch: Arc::new(AtomicU64::new(5)),
+            usage: Arc::new(usage.clone()), publication: Arc::new(OnceLock::new()),
+        };
+        let fresh = || ApplicationOrigin { publication: Arc::new(OnceLock::new()), ..receipt.clone() };
+        let check = |origin: &ApplicationOrigin| origin.check_usage_at(actions.to_str().unwrap(), path);
+        check(&receipt).unwrap();
+        assert!(receipt.layout_current());
+        receipt.catalog_epoch.store(6, Ordering::Release);
+        assert!(!receipt.layout_current());
+        assert_eq!(receipt.record_usage(path, wire).unwrap(), 5);
+        let own = load_usage(path).unwrap();
+        assert_eq!(project(2, &own, &catalog)[0].wire, wire);
+        assert!(receipt.completed_usage(&own));
+        assert!(!receipt.completed_usage(&usage));
+        let mut live = usage.clone();
+        assert!(receipt.publish_usage(&mut live));
+        assert_eq!(live, own);
+
+        // A pre-spawn rank change refuses the old selection but publishes
+        // the verified map. The next painted rank is immediately actionable.
+        let stale = fresh();
+        assert!(check(&stale).is_err());
+        let mut recovered = usage.clone();
+        assert!(stale.publish_usage(&mut recovered));
+        assert_eq!(recovered, own);
+        assert!(!stale.completed_usage(&recovered));
+        let mut next = fresh();
+        next.origin.row = project(2, &recovered, &catalog).remove(0);
+        next.usage = Arc::new(recovered);
+        check(&next).unwrap();
+
+        let mut changed = usage.clone();
+        changed.insert("query:other".into(), 6);
+        save_usage(path, &changed).unwrap();
+        assert!(!stale.publish_usage(&mut changed));
+        assert_eq!(changed["query:other"], 6);
+        let other = fresh();
+        assert_eq!(other.record_usage(path, wire).unwrap(), 5);
+        assert!(!other.completed_usage(&own));
+        let mut latest = usage.clone();
+        assert!(other.publish_usage(&mut latest));
+        assert_eq!(latest, load_usage(path).unwrap());
+        assert!(!other.completed_usage(&latest));
+        assert!(!receipt.completed_usage(&latest));
+
+        // A failed audit cannot synthesize a count or claim label handoff.
+        save_usage(path, &usage).unwrap();
+        let failed = fresh();
+        check(&failed).unwrap();
+        std::fs::write(path, b"invalid").unwrap();
+        assert!(failed.record_usage(path, wire).is_err());
+        let mut retained = usage.clone();
+        assert!(failed.publish_usage(&mut retained));
+        assert_eq!(retained, usage);
+        assert!(!failed.completed_usage(&retained));
+        std::fs::write(path, b"[]").unwrap();
+        save_usage(path, &usage).unwrap();
+        check(&fresh()).unwrap();
+        std::fs::write(&actions, serde_json::to_vec(&catalog[1..]).unwrap()).unwrap();
+        assert!(check(&fresh()).is_err());
+        std::fs::write(&actions, serde_json::to_vec(&catalog).unwrap()).unwrap();
+        write_layout(1);
+        assert!(check(&fresh()).is_err());
+        source.shutdown();
     }
 
     #[test]
