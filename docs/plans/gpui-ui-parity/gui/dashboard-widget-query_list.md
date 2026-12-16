@@ -27,3 +27,9 @@ Explicit activation is limited to an exact canonical unique saved Folder through
 ## Omni saved documents
 
 The [Omni receipt](../VALIDATION_LOG.md#p103-dashboard-query-list-omni-saved-documents) covers explicit `o list` through the installed apps-only lane. The checked saved local document classifier applies before Count. Activation uses the original typed Dashboard action and exact persisted layout and catalog checks. The corrected grouped run passed 25/25. Other providers and actions remain open. Paired native verification is pending.
+
+## Properties parent Jump
+
+The [parent Jump receipt](../VALIDATION_LOG.md#p019-dashboard-editor-query-list-parent-jump) passed 83/83 grouped focused tests. Query, Count, Refresh interval, the closed mode selector, conditional Minimum interval, Show descriptions and Reset participate in measured order. Blank Query retains the controls. Invalid settings expose Reset only. A focused control requires separate activation.
+
+The mode popup suppresses the parent as soon as its list owns focus. Stale slot and mount, IME and drag handling have focused coverage. Native paired verification remains pending because foreground access is unavailable. Refresh mode child chooser evidence remains separate.

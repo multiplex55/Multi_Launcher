@@ -1,4 +1,5 @@
 //! Query List edits stay in the selected Dashboard draft. Query text is literal.
+use super::jump::{QueryListBindings, QueryListControl as Role};
 use super::tempfiles_properties::{ActiveDrag, Number, refresh_number_capture};
 use super::*;
 use gpui_kit::component::select::SelectItem;
@@ -6,7 +7,7 @@ use multi_launcher::dashboard::checked_editor::QueryListProperty as Property;
 use multi_launcher::dashboard::widgets::{QueryListConfig as Config, RefreshMode};
 
 const NUMBERS: [Number; 3] = [Number::Limit, Number::Interval, Number::Throttle];
-const QUERY: usize = 3;
+pub(super) const QUERY: usize = 3;
 
 fn value(number: Number, config: &Config) -> f64 {
     match number {
@@ -108,9 +109,17 @@ pub(super) struct Fields {
     pub(super) inputs: [Entity<InputState>; 4],
     pub(super) valid: bool,
     mode: Entity<SelectState<Vec<Mode>>>,
+    pub(super) mode_focus: FocusHandle,
+    pub(super) descriptions_focus: FocusHandle,
     drags: [Rc<RefCell<Option<ActiveDrag>>>; 3],
     settled: Option<(u64, u64)>,
     _events: Vec<Subscription>,
+}
+
+impl Fields {
+    pub(super) fn select_id(&self) -> EntityId {
+        self.mode.entity_id()
+    }
 }
 
 #[derive(IntoElement)]
@@ -179,6 +188,13 @@ impl Editor {
                         })
                 })
             })
+    }
+
+    pub(super) fn query_list_mode_open(&self, cx: &App) -> bool {
+        // Kit's Focusable switches from the trigger to the list for exactly
+        // the lifetime of the popup. Never bind parent hints to that list.
+        self.current_query_list_fields()
+            .is_some_and(|fields| fields.mode.focus_handle(cx) != fields.mode_focus)
     }
 
     pub(super) fn query_list_drag_active(&self) -> bool {
@@ -327,6 +343,8 @@ impl Editor {
             token,
             mount,
             inputs,
+            mode_focus: mode.focus_handle(cx),
+            descriptions_focus: cx.focus_handle(),
             mode,
             valid,
             drags: Default::default(),
@@ -509,7 +527,7 @@ impl Editor {
                     .gap_2()
                     .child(Label::new("Widget: query_list"))
                     .child(settings_available(cx))
-                    .child(reset),
+                    .child(self.jump_reset(token, "query_list", disabled, reset, cx)),
             );
         if !fields.valid {
             return Some(
@@ -521,8 +539,10 @@ impl Editor {
             );
         }
         let config = self.query_list_config(token)?;
+        let jump = self.query_list_bindings(token, disabled);
         let numeric = |number| {
             numeric_row(
+                &jump,
                 fields,
                 number,
                 value(number, &config),
@@ -544,10 +564,14 @@ impl Editor {
                         .child(Label::new("Query").id("query-list-label").text_sm())
                         .child(
                             div().flex_1().min_w_0().max_w(px(280.)).child(
-                                Input::new(&fields.inputs[QUERY])
-                                    .small()
-                                    .aria_label("Search query")
-                                    .readonly(disabled),
+                                jump.query_list_control(
+                                    Role::Query,
+                                    Input::new(&fields.inputs[QUERY])
+                                        .small()
+                                        .aria_label("Search query")
+                                        .readonly(disabled),
+                                    cx,
+                                ),
                             ),
                         ),
                 )
@@ -564,62 +588,74 @@ impl Editor {
                                 .text_sm(),
                         )
                         .child(
-                            Select::new(&fields.mode)
-                                .id("query-list-mode")
-                                .accessibility_label("Refresh mode")
-                                .w(px(120.))
-                                .disabled(disabled),
+                            jump.query_list_control(
+                                Role::Mode,
+                                Select::new(&fields.mode)
+                                    .id("query-list-mode")
+                                    .accessibility_label("Refresh mode")
+                                    .w(px(120.))
+                                    .disabled(disabled),
+                                cx,
+                            ),
                         ),
                 )
                 .when(config.refresh_mode == RefreshMode::Throttled, |panel| {
                     panel.child(numeric(Number::Throttle))
                 })
                 .child(
-                    Checkbox::new("query-list-descriptions")
-                        .checked(visible)
-                        .disabled(disabled)
-                        .accessibility_label("Show descriptions")
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(
-                                    CheckboxIndicator::new()
-                                        .checked(visible)
-                                        .size(px(16.))
-                                        .rounded(px(3.))
-                                        .border_1()
-                                        .border_color(appearance::to_hsla(colors.control_border))
-                                        .when(visible, |indicator| {
-                                            indicator
-                                                .bg(appearance::to_hsla(colors.accent))
-                                                .text_color(appearance::to_hsla(
-                                                    colors.primary_text,
-                                                ))
-                                        })
-                                        .text_xs()
-                                        .child(if visible { "✓" } else { "" }),
-                                )
-                                .child(
-                                    Label::new("Show descriptions")
-                                        .id("query-list-descriptions-caption")
-                                        .text_sm(),
-                                ),
-                        )
-                        .on_change(move |state, _, window, app| {
-                            let _ = weak.update(app, |view, cx| {
-                                if receipt.current(view) {
-                                    view.apply_query_list_fields(
-                                        Some(Choice::ShowDescriptions(
-                                            state == CheckboxState::Checked,
-                                        )),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            });
-                        }),
+                    jump.query_list_control(
+                        Role::Descriptions,
+                        Checkbox::new("query-list-descriptions")
+                            .track_focus(&fields.descriptions_focus)
+                            .tab_stop(!disabled)
+                            .checked(visible)
+                            .disabled(disabled)
+                            .accessibility_label("Show descriptions")
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        CheckboxIndicator::new()
+                                            .checked(visible)
+                                            .size(px(16.))
+                                            .rounded(px(3.))
+                                            .border_1()
+                                            .border_color(appearance::to_hsla(
+                                                colors.control_border,
+                                            ))
+                                            .when(visible, |indicator| {
+                                                indicator
+                                                    .bg(appearance::to_hsla(colors.accent))
+                                                    .text_color(appearance::to_hsla(
+                                                        colors.primary_text,
+                                                    ))
+                                            })
+                                            .text_xs()
+                                            .child(if visible { "✓" } else { "" }),
+                                    )
+                                    .child(
+                                        Label::new("Show descriptions")
+                                            .id("query-list-descriptions-caption")
+                                            .text_sm(),
+                                    ),
+                            )
+                            .on_change(move |state, _, window, app| {
+                                let _ = weak.update(app, |view, cx| {
+                                    if receipt.current(view) {
+                                        view.apply_query_list_fields(
+                                            Some(Choice::ShowDescriptions(
+                                                state == CheckboxState::Checked,
+                                            )),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }),
+                        cx,
+                    ),
                 )
                 .into_any_element(),
         )
@@ -627,6 +663,7 @@ impl Editor {
 }
 
 fn numeric_row(
+    jump: &QueryListBindings<'_>,
     fields: &Fields,
     number: Number,
     initial: f64,
@@ -685,7 +722,15 @@ fn numeric_row(
                 .id(("query-list-caption", index))
                 .text_sm(),
         )
-        .child(field)
+        .child(jump.query_list_control(
+            match number {
+                Number::Limit => Role::Count,
+                Number::Interval => Role::Interval,
+                Number::Throttle => Role::Throttle,
+            },
+            field,
+            cx,
+        ))
         .child(Label::new(suffix).id(("query-list-unit", index)).text_sm())
         .into_any_element()
 }

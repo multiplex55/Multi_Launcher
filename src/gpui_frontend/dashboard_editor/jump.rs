@@ -5,7 +5,7 @@ use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 mod properties;
 pub(super) use properties::{
     NotesControl, PinnedControl, PinnedResultsBindings, PinnedResultsControl,
-    QuickBindings, QuickControl, TempfilesControl, TodoBindings,
+    QueryListBindings, QueryListControl, QuickBindings, QuickControl, TempfilesControl, TodoBindings,
     TodoControl,
 };
 mod slots;
@@ -198,6 +198,7 @@ impl Scope {
                 || editor.tempfiles_composing(cx)
                 || editor.pinned_results_composing(cx)
                 || editor.query_list_composing(cx)
+                || editor.query_list_mode_open(cx)
                 || editor.tempfiles_drag_active()
                 || editor.pinned_results_drag_active()
                 || editor.query_list_drag_active()
@@ -336,6 +337,12 @@ impl ToolbarJump {
     }
 }
 
+fn toolbar_context_allows_jump(contexts: &[KeyContext], select_open: bool) -> bool {
+    !select_open && !["Dialog", "AlertDialog", "PopupMenu", "List"]
+        .iter()
+        .any(|name| context_stack_has_primary(contexts, name))
+}
+
 impl Editor {
     pub(super) fn save_conflict_blocks(&self, conflict: bool, cx: &App) -> bool {
         conflict && !self.placement_fields_pending(cx)
@@ -395,9 +402,7 @@ impl Editor {
             && self.mount_is_current(&self.jump.mount)
             && self.owns_focus(window, cx)
             && self.current(window, cx)
-            && !["Dialog", "AlertDialog", "PopupMenu", "List"]
-                .iter()
-                .any(|name| context_stack_has_primary(&contexts, name))
+            && toolbar_context_allows_jump(&contexts, self.query_list_mode_open(cx))
             && (self.popout
                 || self.root.upgrade().is_some_and(|root| {
                     let workspace = &root.read(cx).floating_workspace;
@@ -598,6 +603,16 @@ mod tests {
             &core.controller.alphabet,
             resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
         )
+    }
+
+    #[test]
+    fn query_list_open_select_owns_input_even_before_list_context_is_published() {
+        use super::{KeyContext, toolbar_context_allows_jump};
+        let trigger = KeyContext::parse("Select").unwrap();
+        let list = KeyContext::parse("List").unwrap();
+        assert!(toolbar_context_allows_jump(std::slice::from_ref(&trigger), false));
+        assert!(!toolbar_context_allows_jump(std::slice::from_ref(&trigger), true));
+        assert!(!toolbar_context_allows_jump(&[trigger, list], false));
     }
 
     #[test]

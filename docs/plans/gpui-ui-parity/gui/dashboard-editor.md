@@ -188,3 +188,7 @@ The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-parent-ju
 Each Dashboard chooser and slot review owns an independent hint session and status. A child suppresses the parent banner. The painter checks the exact opening and current frame before drawing in the owning viewport. Invalid feedback can change with an unchanged prefix. Backspace restores the prompt. A completed hint focuses the existing option or review button and clears the feedback before a separate activation. The first Escape clears active hints and the next follows the existing chooser or review dismissal policy.
 
 The [paired child status replay](../VALIDATION_LOG.md#p019-dashboard-editor-child-jump-status) verified Widget invalid-hint recovery, Remove and Reset review ownership, and Pinned Layout and Tempfiles mode edits. Both latter popups remained open with feedback cleared after fresh activation. The second Escape closed the GPUI Remove review while the stock review stayed open. Both Dashboard files remained unchanged. Other child routes, scroll behavior and exact badge and popup dimensions remain open.
+
+## Query List parent Jump
+
+The [Query List parent Jump receipt](../VALIDATION_LOG.md#p019-dashboard-editor-query-list-parent-jump) passed 83/83 grouped focused tests. Retained inputs and the closed Refresh mode trigger participate in measured order. Conditional Minimum, Show descriptions and Reset follow the selected panel state. The parent suppresses hints on the Kit list focus transition. Native paired verification and the mode child chooser remain open.

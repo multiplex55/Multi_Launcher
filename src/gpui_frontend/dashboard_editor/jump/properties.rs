@@ -8,6 +8,8 @@ mod quick_tools;
 mod recent_notes;
 mod tempfiles;
 mod pinned_results;
+mod query_list;
+pub(in crate::gpui_frontend::dashboard_editor) use query_list::{QueryListBindings, QueryListControl};
 mod todo;
 mod weather;
 pub(in crate::gpui_frontend::dashboard_editor) use pinned::PinnedControl;
@@ -337,6 +339,7 @@ pub(super) struct PropertyTargets {
     notes: Option<recent_notes::Targets>,
     tempfiles: Option<tempfiles::Targets>,
     pinned_results: Option<pinned_results::Targets>,
+    query_list: Option<query_list::Targets>,
     weather: Option<weather::Targets>,
     reset: FocusHandle,
     draft: std::rc::Weak<RefCell<JumpGeometryDraft>>,
@@ -356,6 +359,7 @@ impl PropertyTargets {
         let notes = recent_notes::Targets::new(editor, &owner, cx);
         let tempfiles = tempfiles::Targets::new(editor, &owner, cx);
         let pinned_results = pinned_results::Targets::new(editor, &owner, cx);
+        let query_list = query_list::Targets::new(editor, &owner, cx);
         let weather = weather::Targets::new(editor, &owner, cx);
         let retained = editor.jump.properties.as_ref().filter(|previous| {
             previous.owner.token == owner.token && previous.owner.widget == owner.widget
@@ -369,6 +373,7 @@ impl PropertyTargets {
             notes,
             tempfiles,
             pinned_results,
+            query_list,
             weather,
             toggle: cx.focus_handle(),
             reset: retained
@@ -385,6 +390,7 @@ impl PropertyTargets {
             || self.notes.is_some()
             || self.tempfiles.is_some()
             || self.pinned_results.is_some()
+            || self.query_list.is_some()
             || self.weather.is_some()
     }
 
@@ -430,6 +436,11 @@ impl PropertyTargets {
                         .and_then(|p| p.controls.resolve(core, frame, id))
                 })
                 .or_else(|| {
+                    self.query_list
+                        .as_ref()
+                        .and_then(|p| p.controls.resolve(core, frame, id))
+                })
+                .or_else(|| {
                     self.weather
                         .as_ref()
                         .and_then(|p| p.controls.resolve(core, frame, id))
@@ -469,6 +480,10 @@ impl PropertyTargets {
                 .as_ref()
                 .is_some_and(|p| p.controls.action_focused(window))
             || self
+                .query_list
+                .as_ref()
+                .is_some_and(|p| p.controls.action_focused(window))
+            || self
                 .todo
                 .as_ref()
                 .is_some_and(|p| p.controls.action_focused(window))
@@ -491,6 +506,7 @@ impl Editor {
             && self.notes_targets_current()
             && self.tempfiles_targets_current()
             && self.pinned_results_targets_current(cx)
+            && self.query_list_targets_current()
             && self.weather_targets_current(cx)
     }
 
@@ -681,6 +697,10 @@ impl ToolbarJump {
             && let Some(pinned_results) = &targets.pinned_results
         {
             order = pinned_results.controls.reset_order;
+        } else if property == Property::Reset
+            && let Some(query_list) = &targets.query_list
+        {
+            order = query_list.controls.reset_order;
         } else if property == Property::Reset
             && let Some(weather) = &targets.weather
         {
@@ -958,6 +978,7 @@ mod tests {
             "recent_notes",
             "tempfiles",
             "pinned_query_results",
+            "query_list",
             "weather_site",
             "todo",
             "quick_tools",

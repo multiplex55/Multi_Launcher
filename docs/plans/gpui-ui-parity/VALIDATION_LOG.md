@@ -4972,3 +4972,17 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_l
 ~~~text
 cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::dashboard::(query_list|pinned_query_results)::|gpui_frontend::omni_search::tests::(apps_only_query|projection_retains|category_updates|omni_routing|watched_folder_alias)|gpui_frontend::external_launch::tests::(dashboard_document_claim|saved_document|guarded_folder_rechecks|dashboard_folder_handoff|os_deactivation_preserves)/)'
 ~~~
+
+## P0.19 Dashboard Editor Query List parent Jump
+
+The selected-slot Query List Properties panel registers the retained Query, Count and Refresh interval inputs, the closed Refresh mode selector, conditional Minimum interval, Show descriptions and shared Reset. Stock relative order is preserved using measured clipping. An invalid panel exposes Reset only. A blank Query keeps the ordinary controls available.
+
+The parent focuses before a separate activation. The popup suppresses parent hints as soon as Kit switches to its list focus handle, including before the owning context catches up. Fresh checks reject stale selected slots and mounts. Focused coverage includes IME and dragging.
+
+**Focused verification.** Grouped Nextest 9960982d-42a1-4aa4-904c-9e96a703e943 passed 83/83 after 1m19s compilation and 4.983s execution. Independent review found no blocker.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::/)'
+~~~
+
+**Native gate pending.** The prepared profiles in target/mux-dashboard-query-list-jump-20261216/{egui,gpui} contain a 1×2 layout with selected Query List in Throttled mode at 1750 ms and a 7.5-second minimum, plus an untouched timer neighbor. Paste shortcuts are null. Layout SHA-256 is 7BAD20915A8C7FEB0094971EB199759BC0B2AA79E2F668B961D700AD911A3A02 and settings SHA-256 is EB003BCF9E8671AF8FFEFFF86DE94EC7920DE7D9D27A2C9E7030815AFC4F1E35. Foreground access remains unavailable and inventory is unchanged. No paired action or candidate build was performed. The Refresh mode child chooser is the next scoped package.
