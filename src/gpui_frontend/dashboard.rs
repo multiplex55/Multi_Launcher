@@ -1082,6 +1082,9 @@ impl RootWindow {
         };
         let history = snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentCommands(_)))
             .then(recent_commands::history_snapshot).flatten();
+        if jump.is_some() {
+            self.bind_dashboard_command_jump(history.as_ref(), snapshot.pinned_favorites_stamp, cx);
+        }
         for (index, warning) in snapshot.layout.warnings.iter().enumerate() {
             body = body.child(
                 Label::new(warning.clone())
@@ -1187,7 +1190,7 @@ impl RootWindow {
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     let viewport = command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_recent_commands_tile(
-                            slot, config, generation, epoch, revision, history.as_ref(), cx,
+                            slot, config, generation, epoch, revision, history.as_ref(), jump.clone(), cx,
                         ));
                     card = card.child(viewport);
                 }

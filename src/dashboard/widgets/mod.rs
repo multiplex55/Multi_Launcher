@@ -440,7 +440,7 @@ pub(crate) fn register_jump_response(
 /// Stable, unambiguous identity for query/history action rows. The duplicate
 /// occurrence distinguishes identical payloads in one visible list while
 /// keeping unique rows independent of their current visual order.
-pub(crate) fn jump_action_identity(
+pub fn jump_action_identity(
     action: &Action,
     source_query: Option<&str>,
     execution_query: Option<&str>,
@@ -487,7 +487,7 @@ pub(crate) fn jump_action_identity(
 /// Opaque Jump Mode identity for a canonical dashboard action identity. The
 /// digest avoids exposing action arguments, history queries, or other row
 /// payload strings through target metadata.
-pub(crate) fn opaque_dashboard_action_identity(canonical_identity: &str) -> String {
+pub fn opaque_dashboard_action_identity(canonical_identity: &str) -> String {
     use sha2::{Digest, Sha256};
 
     let digest = Sha256::digest(canonical_identity.as_bytes());

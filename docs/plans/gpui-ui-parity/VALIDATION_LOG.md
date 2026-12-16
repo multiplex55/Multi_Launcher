@@ -4734,3 +4734,32 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_l
 **GPUI live source replay.** D focused Work. An external fixture edit replaced Work on the priority-6 row with `studio` and `HOME`. The watcher dismissed the stale opening and restored the trigger before the next Return. Return reopened the menu with Tag: any and did not select a replacement row. Fresh hints showed A Clear tags, B HOME, C Reference and D studio, combining HOME and Home. The externally edited Todo SHA-256 `030A2D164255E470324FFB1AAAB616ECE9E8E9EA045521DAA3B913282FAD600D` persisted unchanged through exit. Dashboard and Settings retained the paired hashes. GPUI PID 30572 exited 0.
 
 Caption and status widths and progress rendering still differ. Stock uses checkboxes for tag choices. GPUI shows check marks on accessible menu items. Multiple runtime cards and long clipped tag lists still need native replay.
+
+### P1.01 Dashboard command-row Jump
+
+The existing Dashboard Jump controller measures Recent and Pinned buttons in the card viewport. Recent uses the stock target identity for the original action, arguments, query, timestamp and duplicate occurrence. A saved History receipt must match the painted entry, current snapshot, visible count and catalog revision. Pinned shares the stock opaque action and label identity with a duplicate occurrence and extends the existing query targets to checked saved local documents. Fresh activation follows the ordinary History replay or Pinned command path. Reordering History or publishing a new Favorite revision retires the prior session even if its target set would be unchanged. Independent review found no blocker.
+
+**Stock calibration.** The preceding locked launcher `F18E09CD3C96505D9474E2B954D824B5324329176A32EE2B17A47237A62F3413` ran the mixed-card fixture under `target/mux-dashboard-command-row-jump-20261216`. Stock PID 13876 showed A Pinned Fill fixture query, B Recent Beta, C Pinned Alpha, D Recent Alpha, E Pinned Beta and F Search. A only focused Fill. Fresh Enter set the literal `fixture query`. No document opened during calibration.
+
+**Focused verification.** Nextest `6cd2624e-ad36-4bdf-b464-de3609f0e743` passed **24/24** with 11,125 skipped after 5m46s compilation and 1.572s execution. The tests covered exact identities, duplicate occurrences, viewport eligibility, stale receipts, focus before activation and checked replay. Clipping was automated only.
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/dashboard::widgets::(tests::jump_mode_(clipped_and|action_row)|pinned_commands::tests::jump_mode_dashboard_commands)|gpui_frontend::dashboard::(recent_commands|pinned_commands)::|gpui_frontend::history_search::tests::|gpui_frontend::tests::jump_mode_root_result_|gpui_frontend::external_launch::tests::dashboard_document_/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+**Paired Windows replay.** The locked build took 2m34s. Both frontends used `target/fast-dev/multi_launcher.exe` SHA-256 `F464477974717E17D30CABA28B1B1C72268D757C3AC2ACB3FDB51AA0B221D3F8`. The [capture index](evidence/visual/dashboard/README.md#p101-command-row-jump) contains seven pairs and two additional GPUI captures. GPUI PID 2016 and stock PID 22036 exited 0.
+
+- Both matched the calibrated A–F order. A focused the pin and fresh Return filled `fixture query` without changing History.
+- D focused the lower Recent Alpha row without launching or changing History. Fresh Enter produced `original alpha` and recorded the exact profile-local Alpha text file with source `dashboard`.
+- After clearing Search and rearming Jump, E focused the Pinned Beta document. Fresh Enter produced `Open Café` and recorded the exact profile-local Beta text file with source `dashboard`. Each frontend showed launch confirmations. No independent viewer title was observed and no input went to a viewer.
+- Each History file gained exactly those two entries before its two unchanged seed entries. Settings, Actions, Dashboard and both text files retained their initial bytes in each profile.
+
+| History SHA-256 | Before | After |
+| --- | --- | --- |
+| GPUI | `E5E26D1147ADB48A7640535AB9F8381DFD6818A91E4C39A001850E9EDD5D2057` | `2357EA14AA205F155E171ADE8E830CF7E8B7EAC68331ECBDDA373F7BD7A1DF70` |
+| Stock | `0164FE7796B4519EF9F81E276E20A8510D4766BB5076A23E431810237A7EAE0C` | `3FA3AFF3821767F5AF0D391B119353D3B35EE322CFFCD461A239BE99A02F8871` |
+
+**GPUI catalog removal.** D focused Recent Alpha. After the external Actions edit removed Alpha, the watcher removed Pinned Alpha and focus returned to Search. Fresh Return caused no launch or append. History retained SHA-256 `E8868136EF81DCD88CA79BC92F4BF9A07500B23AF618BFE18FA33DFEC6F834D2`. An immediate subsequent chord did not draw hints, so a fresh session after retirement remains unverified. PID 29528 exited 0.
+
+Native scrolling in Jump, shared root status and styling, direct viewer observation and broader action families remain open. This replay did not add Frequent Commands targets or Pinned Query Results.

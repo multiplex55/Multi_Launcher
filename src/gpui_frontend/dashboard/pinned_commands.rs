@@ -10,6 +10,7 @@ const SEARCH_ORDER: u64 = u64::MAX;
 #[derive(Clone)]
 enum JumpOrigin {
     Pin(Origin),
+    Recent(super::recent_commands::JumpRow),
     Todo(super::todo::JumpTarget),
     QuickTool(QuickToolOrigin),
     NewTimer(SlotIdentity, JumpScope),
@@ -31,6 +32,7 @@ impl JumpOrigin {
     fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
         match self {
             Self::Pin(origin) => origin.current(root, window, cx),
+            Self::Recent(row) => row.current(root, window, cx),
             Self::Todo(target) => target.current(root, window, cx),
             Self::QuickTool(origin) => {
                 root.dashboard_action_current(
@@ -93,7 +95,9 @@ struct PinnedJump {
     blur: Option<Subscription>,
     rows: HashMap<TargetId, (JumpOrigin, FocusHandle)>,
     timer_focuses: HashMap<SlotIdentity, FocusHandle>,
-    focuses: HashMap<(SlotIdentity, usize, usize), FocusHandle>,
+    focuses: HashMap<TargetId, FocusHandle>,
+    history: Option<super::recent_commands::History>,
+    favorites_stamp: Option<(u64, u64)>,
 }
 
 fn stock_slot_namespace(slot: &SlotIdentity) -> String {
@@ -128,6 +132,16 @@ fn painted_target<T: Clone>(
 }
 
 impl PinnedJump {
+    fn command_button(
+        &mut self, button: Button, name: String, label: &'static str, order: usize,
+        origin: JumpOrigin, draft: Draft, cx: &App,
+    ) -> AnyElement {
+        let id = self.core.id(name.clone());
+        let focus = self.focuses.entry(id.clone()).or_insert_with(|| cx.focus_handle()).clone();
+        self.rows.insert(id, (origin, focus.clone()));
+        self.core.wrap(button.track_focus(&focus), name, label, TargetKind::Button, order as u64, Some(draft), cx)
+    }
+
     fn retire(&mut self) -> bool {
         self.opening_focus = None;
         self.blur = None;
@@ -146,6 +160,15 @@ pub(super) struct UiState {
 }
 
 impl UiState {
+    pub(super) fn wrap_recent_command(
+        &mut self, button: Button, slot: &SlotIdentity, row: super::recent_commands::JumpRow,
+        local: String, index: usize, draft: Draft, cx: &App,
+    ) -> AnyElement {
+        let Some(state) = self.jump.as_mut() else { return button.into_any_element(); };
+        state.command_button(button, stock_target_name(slot, "body", &local), "Recent command",
+            index, JumpOrigin::Recent(row), draft, cx)
+    }
+
     pub(super) fn wrap_todo(
         &mut self, element: impl IntoElement, slot: &SlotIdentity, target: super::todo::JumpTarget,
         focus: FocusHandle, local: &str, label: &'static str, kind: TargetKind, order: u64,
@@ -212,6 +235,12 @@ fn project(
         *count += 1;
         Some(PinnedRow { index, occurrence, key: key.clone(), action })
     }).collect()
+}
+
+fn pinned_jump_name(action: &Action, occurrence: usize) -> String {
+    use multi_launcher::dashboard::widgets::{jump_action_identity, opaque_dashboard_action_identity};
+    let identity = jump_action_identity(action, None, Some(&action.label), None, occurrence);
+    format!("{}/run", opaque_dashboard_action_identity(&identity))
 }
 
 fn query_invocation(action: &Action) -> Option<multi_launcher::commands::CommandInvocation> {
@@ -375,11 +404,28 @@ impl RootWindow {
             *jump = Some(PinnedJump {
                 core: ScopedJump::new("dashboard-pinned", controller),
                 scope, opening_focus: None, blur: None, rows: HashMap::new(), focuses: HashMap::new(), timer_focuses: HashMap::new(),
+                history: None, favorites_stamp: None,
             });
         }
         let state = jump.as_mut()?;
         state.rows.clear();
         state.core.begin()
+    }
+
+    pub(super) fn bind_dashboard_command_jump(
+        &mut self, history: Option<&super::recent_commands::History>, favorites_stamp: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.dashboard_ui.pinned_commands.jump.as_mut() else { return; };
+        // A reordered history can have precisely the same set of semantic IDs.
+        // Retire that session before installing any controls from the new pass.
+        if state.history.as_ref() != history || state.favorites_stamp != favorites_stamp {
+            state.history = history.cloned();
+            state.favorites_stamp = favorites_stamp;
+            state.focuses.clear();
+            *state.core.frame.borrow_mut() = None;
+            if state.retire() { cx.notify(); }
+        }
     }
 
     pub(super) fn dashboard_jump_draft_matches(&self, draft: &Draft, generation: u64) -> bool {
@@ -477,11 +523,14 @@ impl RootWindow {
             || state.rows.values().any(|(origin, row_focus)| match origin {
                 JumpOrigin::Todo(target) => (*row_focus == focus || target.card_focused(&focus))
                     && target.current(self, window, cx),
+                JumpOrigin::Recent(_) | JumpOrigin::Pin(_) => *row_focus == focus
+                    && origin.current(self, window, cx),
                 _ => *row_focus == focus,
             });
         eligible_focus && self.external_owner_is_current(Some(&focus), window, cx)
             && state.opening_focus.as_ref().is_none_or(|opening| opening == &focus)
             && state.scope.catalog == self.search_catalog.canonical_revision
+            && state.favorites_stamp.is_none_or(|(revision, _)| self.dashboard_source.pinned_choice_revision() == Some(revision))
             && state.rows.values().any(|(origin, _)| origin.current(self, window, cx))
     }
 
@@ -598,19 +647,14 @@ impl RootWindow {
                 .on_click(cx.listener(move |root, _, window, cx| {
                     root.activate_dashboard_pin(click.clone(), window, cx);
                 }));
-            if let Some(state) = self.dashboard_ui.pinned_commands.jump.as_mut()
-                && jump.is_some() && query_invocation(&origin.row.action).is_some()
+            if supported
+                && let Some(state) = self.dashboard_ui.pinned_commands.jump.as_mut()
+                && let Some(draft) = jump.clone()
             {
-                let name = stock_target_name(
-                    &origin.slot,
-                    "body",
-                    &format!("pinned-command/{}/{}", origin.row.index, origin.row.occurrence),
-                );
-                let focus = state.focuses.entry((origin.slot.clone(), origin.row.index, origin.row.occurrence))
-                    .or_insert_with(|| cx.focus_handle()).clone();
-                state.rows.insert(state.core.id(name.clone()), (JumpOrigin::Pin(origin), focus.clone()));
-                card = card.child(state.core.wrap(button.track_focus(&focus), name, "Pinned command",
-                    TargetKind::Button, display_order as u64, jump.clone(), cx));
+                let local = pinned_jump_name(&origin.row.action, origin.row.occurrence);
+                let name = stock_target_name(&origin.slot, "body", &local);
+                card = card.child(state.command_button(button, name, "Pinned command",
+                    display_order, JumpOrigin::Pin(origin), draft, cx));
             } else {
                 card = card.child(button);
             }
@@ -683,6 +727,59 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn dashboard_jump_command_order_uses_stock_occurrences_and_only_painted_rows() {
+        use super::{SEARCH_ORDER, SlotIdentity, TargetKind, painted_target, pinned_jump_name, scoped_jump, stock_target_name};
+        use crate::gpui_frontend::{JumpGeometryDraft, JumpTargetGeometry, dashboard::recent_commands};
+        use gpui_kit::{Bounds, point, px, size};
+        use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
+        use multi_launcher::history::HistoryEntry;
+        use multi_launcher::launcher::jump_mode::{HintMap, TargetMetadata};
+
+        let slot = |id: &str, widget: &str| SlotIdentity::Id { id: id.into(), widget: widget.into(), occurrence: 0 };
+        let pin = slot("pinned-demo", "pinned_commands");
+        let recent = slot("recent-demo", "recent_commands");
+        let alpha = action(r"C:\Dashboard fixtures\Alpha.txt", None);
+        let beta = action(r"C:\Dashboard fixtures\Beta.txt", None);
+        let fill = action("query:fixture query", None);
+        let target = |slot: &SlotIdentity, local: String, label, order| TargetMetadata::new(
+            scoped_jump::target_id("dashboard-pinned", 1, stock_target_name(slot, "body", &local)),
+            label, TargetKind::Button, order,
+        );
+        let history = |action: &Action, query: &str| recent_commands::jump_name(&HistoryEntry {
+            action: action.clone(), query: query.to_owned(), query_lc: query.to_lowercase(),
+            timestamp: 1700000001, source: None,
+        }, 0);
+        let opaque = pinned_jump_name(&alpha, 0);
+        assert!(!opaque.contains(&alpha.action));
+        assert_ne!(opaque, pinned_jump_name(&alpha, 1));
+        assert_ne!(opaque, pinned_jump_name(&beta, 0));
+        let rows = [
+            target(&recent, history(&beta, "original beta"), "Recent Beta", 0),
+            target(&recent, history(&alpha, "original alpha"), "Recent Alpha", 1),
+            target(&pin, pinned_jump_name(&fill, 0), "Fill", 0),
+            target(&pin, opaque, "Pinned Alpha", 1),
+            target(&pin, pinned_jump_name(&beta, 0), "Pinned Beta", 2),
+            TargetMetadata::new(scoped_jump::target_id("dashboard-pinned", 1, "search"), "Search", TargetKind::TextEntry, SEARCH_ORDER),
+        ];
+        let map = HintMap::assign_with_alphabet(rows.clone(), &Default::default()).unwrap();
+        assert_eq!(map.assignments().iter().map(|a| a.target().label()).collect::<Vec<_>>(),
+            ["Fill", "Recent Beta", "Pinned Alpha", "Recent Alpha", "Pinned Beta", "Search"]);
+        let mut draft = JumpGeometryDraft::new(1);
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(120.), px(32.)));
+        for (index, target) in rows.iter().take(2).enumerate() {
+            let mut visible_bounds = bounds;
+            if index == 0 { visible_bounds.size.height = px(1.); }
+            draft.targets.push(JumpTargetGeometry { metadata: target.clone(), bounds, visible_bounds });
+        }
+        let frame = draft.finish(None, &[], &Default::default(),
+            resolve_theme(&Default::default(), SystemAppearance::Dark).metrics);
+        let actions = std::collections::HashMap::from([(rows[0].id().clone(), 0), (rows[1].id().clone(), 1)]);
+        assert_eq!(painted_target(Some(&frame), 1, &actions, rows[0].id()), None);
+        assert_eq!(painted_target(Some(&frame), 1, &actions, rows[1].id()), Some(1));
+        assert_eq!(painted_target(Some(&frame), 2, &actions, rows[1].id()), None);
+    }
+
+    #[test]
     fn dashboard_jump_matches_stock_slot_ties_and_widget_local_order() {
         use super::{SEARCH_ORDER, TargetKind, scoped_jump};
         use multi_launcher::launcher::jump_mode::{HintMap, TargetMetadata};
@@ -708,7 +805,7 @@ mod tests {
                 SEARCH_ORDER,
             ),
             target(&quick, "body", "quick-tool/1/1", "second hash", 1),
-            target(&pin, "body", "pinned-command/0/0", "Pinned command", 0),
+            target(&pin, "body", &super::pinned_jump_name(&action("query:fixture", None), 0), "Pinned command", 0),
             target(&quick, "body", "quick-tool/2/0", "mkmacro", 2),
             target(&timer, "header", "timer:new", "New Timer", 0),
             target(&quick, "body", "quick-tool/0/0", "first hash", 0),

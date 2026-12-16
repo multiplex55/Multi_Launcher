@@ -1,5 +1,21 @@
 # Dashboard visual baseline
 
+## P1.01 Command-row Jump
+
+The [mixed-card replay](../../../VALIDATION_LOG.md#p101-dashboard-command-row-jump) verified the same A–F hint order in both modes. A filled the query on fresh Return. D and E reached different same-label documents. Fresh activation produced launcher confirmations and exactly two History entries. Viewer titles were not independently observed.
+
+| State | Stock | GPUI |
+| --- | --- | --- |
+| Mixed hints | [egui](egui/p101-command-rows-mixed-hints.jpg) | [GPUI](gpui/p101-command-rows-mixed-hints.jpg) |
+| Fill focused | [egui](egui/p101-command-rows-query-focus.jpg) | [GPUI](gpui/p101-command-rows-query-focus.jpg) |
+| Query applied | [egui](egui/p101-command-rows-query-applied.jpg) | [GPUI](gpui/p101-command-rows-query-applied.jpg) |
+| Recent Alpha focused | [egui](egui/p101-command-rows-recent-alpha-focus.jpg) | [GPUI](gpui/p101-command-rows-recent-alpha-focus.jpg) |
+| Recent Alpha applied | [egui](egui/p101-command-rows-recent-alpha-applied.jpg) | [GPUI](gpui/p101-command-rows-recent-alpha-applied.jpg) |
+| Pinned Beta focused | [egui](egui/p101-command-rows-pinned-beta-focus.jpg) | [GPUI](gpui/p101-command-rows-pinned-beta-focus.jpg) |
+| Pinned Beta applied | [egui](egui/p101-command-rows-pinned-beta-applied.jpg) | [GPUI](gpui/p101-command-rows-pinned-beta-applied.jpg) |
+
+In a separate GPUI profile, [Recent Alpha had focus](gpui/p101-command-rows-recent-live-old-focus.jpg) before external catalog removal. [Focus returned to Search](gpui/p101-command-rows-recent-live-retired.jpg) and fresh Return caused no launch or History change. The next immediate Jump chord did not display new hints. Clipping has automated coverage only for this checkpoint.
+
 ## P1.01 Todo runtime filter chooser Jump
 
 The [paired filter chooser replay](../../../VALIDATION_LOG.md#p101-dashboard-todo-runtime-filter-chooser-jump) showed child hints alone. Keyboard selection kept each popup open. Pointer selection dismissed it. Neither frontend changed the three profile files.
