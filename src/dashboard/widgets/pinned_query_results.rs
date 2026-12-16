@@ -36,7 +36,7 @@ pub enum ClickBehavior {
     FillQuery,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PinnedQueryResultsConfig {
     #[serde(default = "default_engine")]
     pub engine: String,
@@ -68,6 +68,71 @@ impl Default for PinnedQueryResultsConfig {
             manual_refresh_only: false,
             click_behavior: ClickBehavior::default(),
         }
+    }
+}
+
+impl PinnedQueryResultsConfig {
+    pub fn interval(&self) -> Duration {
+        Duration::try_from_secs_f32(self.refresh_interval_secs.max(1.0))
+            .unwrap_or(Duration::MAX)
+    }
+
+    fn schedule(&self) -> super::render::RefreshSchedule {
+        refresh_schedule(
+            self.interval(),
+            self.refresh_mode,
+            self.manual_refresh_only,
+            self.refresh_throttle_secs,
+        )
+    }
+
+    pub fn refresh_wait(&self, elapsed: Duration, requested: bool) -> Option<Duration> {
+        let schedule = self.schedule();
+        let interval = match (requested, schedule.mode) {
+            (true, RefreshMode::Throttled) => schedule.throttle,
+            (true, _) => Duration::ZERO,
+            (false, RefreshMode::Manual) => return None,
+            (false, _) => schedule.effective_interval(),
+        };
+        Some(interval.saturating_sub(elapsed))
+    }
+
+    pub fn refresh_tooltip(&self) -> String {
+        let schedule = self.schedule();
+        match schedule.mode {
+            RefreshMode::Manual => "Manual refresh only.".to_string(),
+            RefreshMode::Throttled => {
+                format!(
+                    "Minimum refresh interval {:.0}s.",
+                    schedule.throttle.as_secs_f32()
+                )
+            }
+            RefreshMode::Auto => format!(
+                "Cached for {:.0}s. Refresh to update pinned results immediately.",
+                self.refresh_interval_secs
+            ),
+        }
+    }
+
+    /// Keep the provider's own receipt alongside the exact filtered slice.
+    pub fn query_results<T>(
+        &self,
+        enabled: bool,
+        search: impl FnOnce(&str, &str) -> Result<(Vec<Action>, T), &'static str>,
+    ) -> Result<(Vec<Action>, T), String> {
+        let query = self.query.trim();
+        if query.is_empty() {
+            return Err("Set a query in the widget settings.".into());
+        }
+        let engine = self.engine.trim();
+        if !enabled {
+            return Err(format!("Engine '{engine}' is disabled in plugin settings."));
+        }
+        let (query, filters) = split_action_filters(query);
+        let (actions, receipt) = search(engine, query.trim())?;
+        let mut actions = apply_action_filters(actions, &filters);
+        actions.truncate(self.limit.max(1));
+        Ok((actions, receipt))
     }
 }
 
@@ -340,12 +405,7 @@ impl PinnedQueryResultsWidget {
     fn maybe_refresh(&mut self, ctx: &DashboardContext<'_>) {
         self.update_interval();
         let generation = ctx.plugins.search_generation_for(self.cfg.engine.trim());
-        let schedule = refresh_schedule(
-            self.refresh_interval(),
-            self.cfg.refresh_mode,
-            self.cfg.manual_refresh_only,
-            self.cfg.refresh_throttle_secs,
-        );
+        let schedule = self.cfg.schedule();
         let request_resolved = self.awaiting_ticket.is_some_and(|ticket| {
             ctx.plugins
                 .search_ticket_resolved(self.cfg.engine.trim(), ticket)
@@ -372,42 +432,13 @@ impl PinnedQueryResultsWidget {
     }
 
     fn run_query(&self, ctx: &DashboardContext<'_>) -> (Vec<Action>, Option<String>, Option<u64>) {
-        let query = self.cfg.query.trim();
-        if query.is_empty() {
-            return (
-                Vec::new(),
-                Some("Set a query in the widget settings.".into()),
-                None,
-            );
+        let enabled = ctx.enabled_plugins.is_none_or(|set| set.contains(self.cfg.engine.trim()));
+        match self.cfg.query_results(enabled, |engine, query| {
+            ctx.plugins.search_plugin_with_ticket(engine, query)
+        }) {
+            Ok((actions, ticket)) => (actions, None, ticket),
+            Err(error) => (Vec::new(), Some(error), None),
         }
-
-        let engine_name = self.cfg.engine.trim();
-        if let Some(enabled) = ctx.enabled_plugins
-            && !enabled.contains(engine_name)
-        {
-            return (
-                Vec::new(),
-                Some(format!(
-                    "Engine '{engine_name}' is disabled in plugin settings."
-                )),
-                None,
-            );
-        }
-
-        let (filtered_query, filters) = split_action_filters(query);
-        let (mut actions, ticket) = match ctx
-            .plugins
-            .search_plugin_with_ticket(engine_name, filtered_query.trim())
-        {
-            Ok(result) => result,
-            Err(error) => return (Vec::new(), Some(error.into()), None),
-        };
-        actions = apply_action_filters(actions, &filters);
-        let limit = self.cfg.limit.max(1);
-        if actions.len() > limit {
-            actions.truncate(limit);
-        }
-        (actions, None, ticket)
     }
 
     fn build_click_action(&self, action: &Action) -> WidgetAction {
@@ -529,25 +560,7 @@ impl Widget for PinnedQueryResultsWidget {
     }
 
     fn header_ui(&mut self, ui: &mut egui::Ui, ctx: &DashboardContext<'_>) -> Option<WidgetAction> {
-        let schedule = refresh_schedule(
-            self.refresh_interval(),
-            self.cfg.refresh_mode,
-            self.cfg.manual_refresh_only,
-            self.cfg.refresh_throttle_secs,
-        );
-        let tooltip = match schedule.mode {
-            RefreshMode::Manual => "Manual refresh only.".to_string(),
-            RefreshMode::Throttled => {
-                format!(
-                    "Minimum refresh interval {:.0}s.",
-                    schedule.throttle.as_secs_f32()
-                )
-            }
-            RefreshMode::Auto => format!(
-                "Cached for {:.0}s. Refresh to update pinned results immediately.",
-                self.cfg.refresh_interval_secs
-            ),
-        };
+        let tooltip = self.cfg.refresh_tooltip();
         let response = ui.small_button("Refresh").on_hover_text(tooltip);
         if jump_response_clicked(
             ui,

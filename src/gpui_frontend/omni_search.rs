@@ -15,12 +15,19 @@ pub(super) enum Source { Folder = 1, Bookmark = 2 }
 pub(super) struct AssociationWatch {
     signal: Arc<HashWakeSignal>,
     pending: AtomicU8,
+    pub(super) folders_revision: AtomicU64,
+    pub(super) bookmarks_revision: AtomicU64,
 }
 
 impl AssociationWatch {
     pub(super) fn callback(self: &Arc<Self>, source: Source) -> Arc<dyn Fn() + Send + Sync> {
         let watch = self.clone();
         Arc::new(move || {
+            let revision = match source {
+                Source::Folder => &watch.folders_revision,
+                Source::Bookmark => &watch.bookmarks_revision,
+            };
+            revision.fetch_add(1, Ordering::AcqRel);
             watch.pending.fetch_or(source as u8, Ordering::Release);
             watch.signal.notify();
         })
@@ -227,6 +234,7 @@ pub(super) struct Provider {
     note_snapshots: Arc<super::search_providers::NoteSnapshots>,
     settings: RwLock<OmniSearchSettings>,
     catalog: RwLock<Option<Arc<OmniAppCatalog>>>,
+    catalog_revision: AtomicU64,
     projected: Mutex<Option<Arc<Projection>>>,
     todos: RwLock<Option<Arc<Mutex<Option<Result<Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, String>>>>>>,
     calendar: RwLock<Option<Arc<Mutex<Option<Result<Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, String>>>>>>,
@@ -247,6 +255,7 @@ impl Provider {
             note_snapshots,
             settings: RwLock::new(OmniSearchSettings::default()),
             catalog: RwLock::new(None),
+            catalog_revision: AtomicU64::new(0),
             projected: Mutex::new(None),
             todos: RwLock::new(None),
             calendar: RwLock::new(None),
@@ -273,6 +282,7 @@ impl Provider {
     pub fn install(&self, catalog: Option<Arc<OmniAppCatalog>>) {
         if let Ok(mut current) = self.catalog.write() {
             *current = catalog;
+            self.catalog_revision.fetch_add(1, Ordering::AcqRel);
         }
     }
     pub fn settings(&self) -> OmniSearchSettings {
@@ -395,7 +405,10 @@ impl RootWindow {
                         let routed = changes.affects_query(&query, &providers.omni.settings(),
                             effective.as_deref(), root.enabled_capabilities.as_ref());
                         let local = root.search_catalog.apply_association_aliases(&query, folders, bookmarks);
-                        if !routed && !local { return; }
+                        if !routed && !local {
+                            if root.has_dashboard_pinned_results() { cx.notify(); }
+                            return;
+                        }
                         if is_omni_query(&query) {
                             root.refresh_launcher_results_preserving_entered_omni(query, cx);
                         } else {
@@ -673,6 +686,25 @@ impl Plugin for Provider {
         ]
     }
     fn search(&self, query: &str) -> Vec<Action> {
+        let (actions, projection) = self.project_isolated(query);
+        if let Ok(mut projected) = self.projected.lock() {
+            *projected = Some(projection);
+        }
+        actions
+    }
+}
+
+impl Provider {
+    pub(super) fn catalog_ready(&self) -> bool {
+        self.catalog.read().is_ok_and(|catalog| catalog.is_some())
+    }
+
+    pub(super) fn catalog_stamp(&self) -> (u64, u64) {
+        (self.catalog_revision.load(Ordering::Acquire), self.settings_revision.load(Ordering::Acquire))
+    }
+
+    /// Dashboard requests retain their own projection without replacing Search's receipt.
+    pub(super) fn project_isolated(&self, query: &str) -> (Vec<Action>, Arc<Projection>) {
         let (settings, settings_revision) = self.settings.read().map(|settings| (settings.clone(), self.settings_revision.load(Ordering::Acquire))).unwrap_or_else(|_| (OmniSearchSettings::default(), self.settings_revision.load(Ordering::Acquire)));
         let catalog = self.catalog.read().ok().and_then(|value| value.clone());
         let notes = if settings.include_notes {
@@ -713,17 +745,15 @@ impl Plugin for Provider {
                 .or_default()
                 .push(row);
         }
-        if let Ok(mut projected) = self.projected.lock() {
-            *projected = Some(Arc::new(Projection {
-                query: query.to_owned(),
-                rows: indexed,
-                notes: note_snapshot,
-                todos: todo_owner.zip(todo_snapshot),
-                calendar: calendar_owner.zip(calendar_snapshot),
-                settings_revision: (self.settings_revision.clone(), settings_revision),
-            }));
-        }
-        actions
+        let projection = Arc::new(Projection {
+            query: query.to_owned(),
+            rows: indexed,
+            notes: note_snapshot,
+            todos: todo_owner.zip(todo_snapshot),
+            calendar: calendar_owner.zip(calendar_snapshot),
+            settings_revision: (self.settings_revision.clone(), settings_revision),
+        });
+        (actions, projection)
     }
 }
 

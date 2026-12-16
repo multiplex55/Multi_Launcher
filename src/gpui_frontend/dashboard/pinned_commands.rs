@@ -10,6 +10,7 @@ const SEARCH_ORDER: u64 = u64::MAX;
 #[derive(Clone)]
 enum JumpOrigin {
     Pin(Origin),
+    Result(super::pinned_query_results::Target),
     Recent(super::recent_commands::JumpRow),
     Todo(super::todo::JumpTarget),
     QuickTool(QuickToolOrigin),
@@ -32,6 +33,7 @@ impl JumpOrigin {
     fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
         match self {
             Self::Pin(origin) => origin.current(root, window, cx),
+            Self::Result(target) => target.current(root, window, cx),
             Self::Recent(row) => row.current(root, window, cx),
             Self::Todo(target) => target.current(root, window, cx),
             Self::QuickTool(origin) => {
@@ -160,6 +162,16 @@ pub(super) struct UiState {
 }
 
 impl UiState {
+    pub(super) fn wrap_result(
+        &mut self, button: Button, slot: &SlotIdentity, target: super::pinned_query_results::Target,
+        local: &str, index: usize, draft: Draft, cx: &App,
+    ) -> AnyElement {
+        let Some(state) = self.jump.as_mut() else { return button.into_any_element(); };
+        let (layer, label) = if local == "refresh" { ("header", "Refresh") } else { ("body", "Pinned result") };
+        state.command_button(button, stock_target_name(slot, layer, local), label,
+            index, JumpOrigin::Result(target), draft, cx)
+    }
+
     pub(super) fn wrap_recent_command(
         &mut self, button: Button, slot: &SlotIdentity, row: super::recent_commands::JumpRow,
         local: String, index: usize, draft: Draft, cx: &App,
@@ -207,6 +219,7 @@ struct Origin {
 #[derive(Clone)]
 enum DocumentRow {
     Pinned(Origin),
+    Result(super::pinned_query_results::Origin),
     Frequent(super::frequent_commands::Origin),
 }
 
@@ -328,6 +341,10 @@ impl DocumentOrigin {
         }
     }
 
+    pub(super) fn result(origin: super::pinned_query_results::Origin, root: &RootWindow) -> Self {
+        Self::new(DocumentRow::Result(origin), root)
+    }
+
     pub(super) fn frequent(origin: super::frequent_commands::Origin, root: &RootWindow) -> Self {
         Self::new(DocumentRow::Frequent(origin), root)
     }
@@ -335,6 +352,7 @@ impl DocumentOrigin {
     pub(in crate::gpui_frontend) fn revision(&self) -> u64 {
         match &self.row {
             DocumentRow::Pinned(pin) => pin.revision,
+            DocumentRow::Result(row) => row.revision(),
             DocumentRow::Frequent(frequent) => frequent.revision(),
         }
     }
@@ -342,6 +360,7 @@ impl DocumentOrigin {
     pub(in crate::gpui_frontend) fn action(&self) -> &Action {
         match &self.row {
             DocumentRow::Pinned(pin) => &pin.row.action,
+            DocumentRow::Result(row) => row.action(),
             DocumentRow::Frequent(frequent) => frequent.action(),
         }
     }
@@ -349,6 +368,7 @@ impl DocumentOrigin {
     pub(in crate::gpui_frontend) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
         match &self.row {
             DocumentRow::Pinned(pin) => pin.current(root, window, cx),
+            DocumentRow::Result(row) => row.current(root, window, cx),
             DocumentRow::Frequent(frequent) => frequent.current(root, window, cx),
         }
     }
@@ -357,6 +377,7 @@ impl DocumentOrigin {
         let revision = self.catalog_epoch.load(Ordering::Acquire);
         match &self.row {
             DocumentRow::Pinned(pin) => revision == pin.catalog_revision && pin.layout_current(),
+            DocumentRow::Result(row) => row.layout_current(),
             DocumentRow::Frequent(frequent) => revision == frequent.catalog_revision() && frequent.layout_current(),
         }
     }
@@ -369,6 +390,7 @@ impl DocumentOrigin {
         anyhow::ensure!(action == self.action() && self.layout_current(), "Dashboard document changed.");
         match &self.row {
             DocumentRow::Frequent(frequent) => frequent.durable_document(&self.canonical, command),
+            DocumentRow::Result(row) => row.durable_document(&self.canonical, command),
             DocumentRow::Pinned(pin) => {
                 let (actions, favorites) = pin.durable_catalog(&self.canonical)?;
                 anyhow::ensure!(row_is_current(&pin.row, &pin.config, &actions, &favorites)
@@ -523,7 +545,7 @@ impl RootWindow {
             || state.rows.values().any(|(origin, row_focus)| match origin {
                 JumpOrigin::Todo(target) => (*row_focus == focus || target.card_focused(&focus))
                     && target.current(self, window, cx),
-                JumpOrigin::Recent(_) | JumpOrigin::Pin(_) => *row_focus == focus
+                JumpOrigin::Recent(_) | JumpOrigin::Pin(_) | JumpOrigin::Result(_) => *row_focus == focus
                     && origin.current(self, window, cx),
                 _ => *row_focus == focus,
             });

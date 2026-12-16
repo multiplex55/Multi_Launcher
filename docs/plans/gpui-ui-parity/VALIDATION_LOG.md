@@ -4735,6 +4735,32 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_l
 
 Caption and status widths and progress rendering still differ. Stock uses checkboxes for tag choices. GPUI shows check marks on accessible menu items. Multiple runtime cards and long clipped tag lists still need native replay.
 
+### P1.03 Dashboard Pinned Query Results
+
+The implementation shares the stock engine name, query parsing, post-filter limit, refresh schedule and tooltip. The installed Omni provider projects into an independent card result without replacing Search's projection. Direct folders uses its existing watched owner. Each background request carries a unique ticket, layout generation and provider revision. A matching completion checks live plugin membership, capability and source revisions again before publishing. Rejected completions leave Manual idle unless another explicit request is waiting. A canceled request can retry against the same provider revision.
+
+Stock Save calls `Dashboard::reload` in `src/gui/render.rs`. The runtime reuses a matching widget and slot key, then calls `on_config_updated` after a changed configuration. That path queues a refresh even for Manual. A fresh Manual card starts empty. The focused regressions distinguish those cases and exercise stale publication and independent Search projections. Independent review found no remaining blocker after checking the Save path and adding live provider validation.
+
+**Stock calibration.** The preceding locked launcher `F464477974717E17D30CABA28B1B1C72268D757C3AC2ACB3FDB51AA0B221D3F8` used the isolated 2×2 fixture under `target/mux-dashboard-pinned-results-20261216`. Stock PID 16936 showed Alpha and Beta for Manual folders after Refresh. Beta filled `MuxPinnedWitness Beta` without adding History. The limit-one direct folders card showed Alpha. The Omni query `o list MuxPinnedWitness kind:muxfixture` returned the exact saved document. Run recorded one Dashboard History entry with its original local text target, description `muxfixture` and label query. The absent engine showed `Engine 'absent-fixture-provider' is disabled in plugin settings.` and the empty caption. In a separate foreground run with a short Auto interval, PID 29008 showed Auto Alpha and the Omni document after 4.5 seconds without input. Manual stayed empty. Both processes exited 0.
+
+**Focused verification.** Nextest `055829bd-4222-4f7d-9ef9-ebc71b8f2f8c` passed **30/30** with 11,124 skipped after 17m09s compilation and 1.972s execution. Provider and ticket staleness, generation changes and Throttled timing were exercised only by automated checks.
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/dashboard::widgets::pinned_query_results::|unrelated_publication_does_not_arm_manual_provider_refresh|manual_request_consumes_own_later_publication_exactly_once|gpui_frontend::dashboard::(pinned_query_results|pinned_commands)::|gpui_frontend::omni_search::|dashboard_document_claim_rechecks_after_durable_read_and_enters_once/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+**Paired Windows replay.** The locked launcher built in 6m47s with SHA-256 `92CCF2803B7E84C272D948F09915643EFEA64849C72E527EE8350C91FD93DE69`. GPUI PID 23748 and stock PID 24648 exited 0. The [seven capture pairs](evidence/visual/dashboard/README.md#p103-pinned-query-results) show these results.
+
+- After 4.5 seconds in the foreground, both frontends showed just Alpha in the automatic folder card, the filtered Omni document and the disabled-engine diagnostic with empty guidance. The fresh Manual card stayed empty until Refresh showed Alpha and Beta.
+- The direct folder Run row was active in stock. GPUI displayed it disabled and unhinted, preserving the relative order of supported targets. G in GPUI and H in stock only focused Beta. Fresh Enter set Search to `MuxPinnedWitness Beta` without creating a History file.
+- D in GPUI and E in stock only focused the Omni document. Fresh Enter set Search to `MuxPinnedWitness Document`. Both showed launch confirmation and added exactly one Dashboard History entry with the label query, description `muxfixture` and the original profile-local `MuxPinnedWitness.txt` target. An associated viewer title was not independently verified.
+- Stock placed Refresh at the left of the header and GPUI at the right. Badges and focus appearance differed.
+
+Settings `501D522F28F20165FA53942EDE62EC6DAC61CE869FD7582D64B4428183FDD17F` and Dashboard `E9D9484D9FAB75C6FA801660EEDE03600FC24D9011DA971B6A3C465135D04DF4` remained byte-identical in both profiles. Each profile retained its original actions, folders and document bytes. The new History hashes were `4B1EA9322C5212659CD6CDAB3DF28A8A0506D41541843AFD453650E6090128E2` for stock and `34D7995A0FB6C84759BE2EEBBF83C5474EB93F36783227F7C5DFC882B662B9EA` for GPUI.
+
+**Scope.** The supported Run family is an exact Omni saved local document through the existing checked Dashboard document host. Other Run rows, including direct folders, stay disabled. Fill only sets the result label. Properties, remaining providers and actions, hardware-dependent scenarios and full visual parity remain open.
+
 ### P1.01 Dashboard command-row Jump
 
 The existing Dashboard Jump controller measures Recent and Pinned buttons in the card viewport. Recent uses the stock target identity for the original action, arguments, query, timestamp and duplicate occurrence. A saved History receipt must match the painted entry, current snapshot, visible count and catalog revision. Pinned shares the stock opaque action and label identity with a duplicate occurrence and extends the existing query targets to checked saved local documents. Fresh activation follows the ordinary History replay or Pinned command path. Reordering History or publishing a new Favorite revision retires the prior session even if its target set would be unchanged. Independent review found no blocker.

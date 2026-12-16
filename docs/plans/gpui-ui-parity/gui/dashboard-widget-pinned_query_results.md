@@ -8,4 +8,14 @@ G23 owns `dashboard-widget-pinned_query_results`. The `PinnedQueryResultsWidget:
 
 Select `jump_mode_pinned_result_focus_then_enter_preserves_widget_action_payload`, `unrelated_publication_does_not_arm_manual_provider_refresh` and `manual_request_consumes_own_later_publication_exactly_once`. Use a fake provider.
 
-Native and GPUI remain pending.
+## Stage 2 runtime
+
+The GPUI card reads the saved configuration. Defaults are `omni_search`, `o list`, six rows, 45 seconds, Auto and Run Action. An isolated Omni projection shares the installed provider, watched sources and ranking with Search. Each card owns its result slice and pending request. Direct `folders` uses the installed folders provider. Both paths share stock filter parsing and apply the row limit after filtering.
+
+A new Manual card waits for Refresh. A saved change to an existing slot follows stock `on_config_updated` and schedules a refresh. A different card's response cannot satisfy the request. A stale completion releases the pending request without arming a new Manual query. Auto and Throttled use the stock interval and minimum wait. A disabled engine shows its settings diagnostic. An unavailable engine reports `plugin unavailable`. Empty cards retain the stock adjustment guidance.
+
+Jump hints focus the Refresh button and supported rows. Fill sets the exact result label in Search. Run requires an Omni app result that matches the saved local document at the projected ordinal, current configuration, catalog and effect authority. Dashboard History receives the original action with its label as query override. Direct folder Run and other unsupported Run actions remain visibly disabled.
+
+The [runtime receipt](../VALIDATION_LOG.md#p103-dashboard-pinned-query-results) records 30/30 focused tests and [paired Windows evidence](../evidence/visual/dashboard/README.md#p103-pinned-query-results). Both modes populated Auto after 4.5 seconds in the foreground and left Manual empty until Refresh. Beta filled Search without creating History. The filtered Omni document produced a single Dashboard entry with its original description, local target and label query. Viewer titles were not independently verified. Stock enabled the direct folder Run row, shifting later hint letters. The Refresh position and focus styling also differed.
+
+Stale publication and Throttled timing have automated coverage only. The editor provider selector and other Properties, further provider and Run families, hardware-dependent cases and full visual acceptance remain open.

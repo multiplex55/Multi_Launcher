@@ -1,5 +1,21 @@
 # Dashboard visual baseline
 
+## P1.03 Pinned Query Results
+
+The [Stage 2 runtime replay](../../../VALIDATION_LOG.md#p103-dashboard-pinned-query-results) showed the same Auto results and disabled-engine message in both modes. Manual stayed empty until Refresh. GPUI omitted the unsupported direct folder Run row from hints, so Beta used G instead of H and the document used D instead of E. The remaining targets retained their relative order. Stock places Refresh on the left and GPUI on the right. Badges and focus styling differ.
+
+| State | Stock | GPUI |
+| --- | --- | --- |
+| Auto populated, Manual idle | [egui](egui/p103-pinned-results-auto-and-manual-idle.jpg) | [GPUI](gpui/p103-pinned-results-auto-and-manual-idle.jpg) |
+| Manual after Refresh | [egui](egui/p103-pinned-results-manual-refresh.jpg) | [GPUI](gpui/p103-pinned-results-manual-refresh.jpg) |
+| Supported hints | [egui](egui/p103-pinned-results-supported-hints.jpg) | [GPUI](gpui/p103-pinned-results-supported-hints.jpg) |
+| Beta focused | [egui](egui/p103-pinned-results-fill-focus.jpg) | [GPUI](gpui/p103-pinned-results-fill-focus.jpg) |
+| Beta filled Search | [egui](egui/p103-pinned-results-fill-query.jpg) | [GPUI](gpui/p103-pinned-results-fill-query.jpg) |
+| Omni document focused | [egui](egui/p103-pinned-results-run-focus.jpg) | [GPUI](gpui/p103-pinned-results-run-focus.jpg) |
+| Document launch confirmation | [egui](egui/p103-pinned-results-run-document.jpg) | [GPUI](gpui/p103-pinned-results-run-document.jpg) |
+
+The launch confirmation and one new History entry per profile establish the document handoff. Neither replay independently verified an associated viewer title.
+
 ## P1.01 Command-row Jump
 
 The [mixed-card replay](../../../VALIDATION_LOG.md#p101-dashboard-command-row-jump) verified the same A–F hint order in both modes. A filled the query on fresh Return. D and E reached different same-label documents. Fresh activation produced launcher confirmations and exactly two History entries. Viewer titles were not independently observed.

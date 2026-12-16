@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The preceding Dashboard Todo runtime filter chooser Jump checkpoint `4efddba2ffa89ee83077308bfea32197c6b7ee3c` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- The preceding Dashboard command-row Jump checkpoint `5b6af075b6406265748b40ea4d5c9a7ccd07b0eb` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -52,7 +52,9 @@ P1.01/G23 and P0.19/G05 [Todo runtime parent Jump](VALIDATION_LOG.md#p101-dashbo
 
 P0.19/G05 and P1.01/G23 [Todo runtime filter chooser Jump](VALIDATION_LOG.md#p101-dashboard-todo-runtime-filter-chooser-jump) passed 79/79 focused tests. Both Windows modes verified exclusive Status and Tags hints, focus before activation, keyboard and pointer selection and two-stage Escape. All three profile files stayed unchanged. GPUI also retired a focused Work option after an external tag change. Tag presentation, multiple cards and long clipped lists remain open.
 
-P0.19/G05 and P1.01/G23 [Dashboard command-row Jump](VALIDATION_LOG.md#p101-dashboard-command-row-jump) passed 24/24 focused tests. Both Windows modes matched A–F, filled the query and recorded exactly the selected Recent Alpha and Pinned Beta documents. GPUI rejected stale activation after external catalog removal. Native scrolling, viewer observation, root status and styling remain open. Next is P1.03 Pinned Query Results.
+P0.19/G05 and P1.01/G23 [Dashboard command-row Jump](VALIDATION_LOG.md#p101-dashboard-command-row-jump) passed 24/24 focused tests. Both Windows modes matched A–F, filled the query and recorded exactly the selected Recent Alpha and Pinned Beta documents. GPUI rejected stale activation after external catalog removal. Native scrolling, viewer observation, root status and styling remain open.
+
+P1.03/G23 [Pinned Query Results](VALIDATION_LOG.md#p103-dashboard-pinned-query-results) passed 30/30 focused tests. Both Windows modes populated Auto cards, left Manual empty until Refresh, filled Beta without History and recorded exactly one checked Omni saved document launch. GPUI disables direct folder Run and other unsupported actions. Next is P1.02 Pinned Query Results Properties. Further providers, action families, visual differences and full G23 acceptance remain open.
 
 Continue independently actionable work in user-priority order. Cross-widget color cache sharing, exact scrub deltas, compact layout, IME, visual dimensions, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
 

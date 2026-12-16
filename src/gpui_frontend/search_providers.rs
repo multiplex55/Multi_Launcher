@@ -991,7 +991,7 @@ pub(super) struct InstalledLauncherProviders {
     downloads_triage: multi_launcher::plugins::downloads_triage::DownloadsTriagePlugin,
     folders: Option<Arc<multi_launcher::plugins::folders::FoldersPlugin>>,
     bookmarks: Option<Arc<multi_launcher::plugins::bookmarks::BookmarksPlugin>>,
-    pub(super) omni: super::omni_search::Provider,
+    pub(super) omni: Arc<super::omni_search::Provider>,
     pub(super) association_watch: Arc<super::omni_search::AssociationWatch>,
     pub(super) notes_wake: Arc<super::HashWakeSignal>,
     pub(super) notes_started: Arc<std::sync::atomic::AtomicBool>,
@@ -1204,7 +1204,7 @@ impl InstalledLauncherProviders {
             sysinfo: super::sysinfo_search::Owner::default(),
             network: super::network_search::Owner::default(),
             layout: super::layout_preview::Owner::default(),
-            omni,
+            omni: Arc::new(omni),
             association_watch,
             notes_wake: Arc::new(super::HashWakeSignal::default()),
             notes_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1289,6 +1289,10 @@ impl InstalledLauncherProviders {
         Self::with_providers(None, None, false, Default::default())
     }
 
+    pub(super) fn pinned_folders(&self) -> Option<Arc<multi_launcher::plugins::folders::FoldersPlugin>> {
+        self.folders.clone()
+    }
+
     pub(super) fn plugins<'a>(
         &'a self,
     ) -> impl Iterator<Item = &'a dyn multi_launcher::plugin::Plugin> {
@@ -1296,7 +1300,7 @@ impl InstalledLauncherProviders {
             Some(&self.history as &dyn multi_launcher::plugin::Plugin),
             Some(&self.missing as &dyn multi_launcher::plugin::Plugin),
             Some(&self.hash_generator as &dyn multi_launcher::plugin::Plugin),
-            Some(&self.omni as &dyn multi_launcher::plugin::Plugin),
+            Some(self.omni.as_ref() as &dyn multi_launcher::plugin::Plugin),
             Some(&self.settings as &dyn multi_launcher::plugin::Plugin),
             Some(&self.help as &dyn multi_launcher::plugin::Plugin),
             Some(&self.favorites as &dyn multi_launcher::plugin::Plugin),

@@ -20,6 +20,8 @@ mod weather;
 pub(super) use weather::WeatherOrigin;
 mod recent_commands;
 mod pinned_commands;
+mod pinned_query_results;
+use multi_launcher::dashboard::widgets::PinnedQueryResultsConfig;
 mod quick_tools;
 pub(super) use pinned_commands::Draft as DashboardJumpDraft;
 mod frequent_commands;
@@ -54,6 +56,7 @@ pub(super) enum Widget {
     RecentNotes(RecentNotesConfig),
     RecentCommands(RecentCommandsConfig),
     PinnedCommands(PinnedCommandsConfig),
+    PinnedResults(PinnedQueryResultsConfig),
     FrequentCommands(FrequentCommandsConfig),
     Todo(multi_launcher::dashboard::widgets::TodoWidgetConfig),
     Tempfiles(TempfilesConfig),
@@ -103,6 +106,7 @@ pub(super) struct UiState {
     todo: todo::UiState,
     tempfiles: tempfiles::UiState,
     pinned_commands: pinned_commands::UiState,
+    pinned_results: pinned_query_results::UiState,
     quick_tool_echo: Option<quick_tools::SearchEcho>,
 }
 
@@ -282,6 +286,9 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
                 "pinned_commands" => Widget::PinnedCommands(pinned_commands::configured(&slot.settings)),
+                "pinned_query_results" => Widget::PinnedResults(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
                 "frequent_commands" => Widget::FrequentCommands(frequent_commands::configured(&slot.settings)),
                 "todo" => Widget::Todo(todo::configured_card(&slot.settings)),
                 "tempfiles" => Widget::Tempfiles(
@@ -881,6 +888,7 @@ impl RootWindow {
         self.retire_dashboard_pinned_jump();
         self.dashboard_ui.todo.cancel_pending();
         self.dashboard_ui.tempfiles.cancel_pending();
+        self.dashboard_ui.pinned_results.cancel_pending();
     }
 
     pub(super) fn dashboard_timer_origin_current(
@@ -955,7 +963,8 @@ impl RootWindow {
                                     && snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::Timers(_))))
                                     || ((!root.dashboard_source.reduce_work_when_unfocused
                                         || root.root_visibility.active.load(Ordering::Acquire))
-                                        && root.dashboard_ui.tempfiles.needs_tick(&snapshot))
+                                        && (root.dashboard_ui.tempfiles.needs_tick(&snapshot)
+                                            || root.dashboard_ui.pinned_results.needs_tick()))
                             });
                         if !keep {
                             root.dashboard_ticking = false;
@@ -1108,6 +1117,7 @@ impl RootWindow {
                 &slot.widget,
                 Widget::RecentCommands(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
                     | Widget::ClipboardSnippets(_) | Widget::QuickTools { .. } | Widget::Weather(_)
+                    | Widget::PinnedResults(_)
             );
             let card_heading = framed_card.then(|| match &slot.identity {
                 SlotIdentity::Id { id, .. } => id.clone(),
@@ -1137,13 +1147,21 @@ impl RootWindow {
                 .min_w(px(0.0))
                 .when(framed_card, |card| card.overflow_hidden())
                 .when(!framed_card, |card| card.overflow_y_scroll());
+            let results = if let Widget::PinnedResults(config) = &slot.widget {
+                Some(self.dashboard_pinned_results_tile(
+                    slot, config, generation, epoch, revision, jump.clone(), window, cx,
+                ))
+            } else { None };
+            let (refresh, results) = results.unzip();
             card = card.when_some(card_heading, |card, heading| {
                 card.child(
                     div()
                         .flex_shrink_0()
                         .min_w(px(0.0))
                         .overflow_hidden()
-                        .child(Label::new(heading).text_size(px(metrics.heading_text_size))),
+                        .when(refresh.is_some(), |header| header.flex().items_center().justify_between())
+                        .child(Label::new(heading).text_size(px(metrics.heading_text_size)))
+                        .children(refresh),
                 )
             });
             match &slot.widget {
@@ -1193,6 +1211,11 @@ impl RootWindow {
                             slot, config, generation, epoch, revision, history.as_ref(), jump.clone(), cx,
                         ));
                     card = card.child(viewport);
+                }
+                Widget::PinnedResults(_) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index).children(results));
                 }
                 Widget::PinnedCommands(config) => {
                     live_slots.insert(slot.identity.clone());
@@ -1461,7 +1484,8 @@ impl RootWindow {
         self.dashboard_ui.clipboard_history_scroll.retain(|key, _| live_clipboard_history.contains(key));
         self.dashboard_ui.todo.retain(&live_slots);
         self.dashboard_ui.tempfiles.retain(&live_slots);
-        if self.dashboard_ui.tempfiles.needs_tick(&snapshot)
+        self.dashboard_ui.pinned_results.retain(&live_slots);
+        if (self.dashboard_ui.tempfiles.needs_tick(&snapshot) || self.dashboard_ui.pinned_results.needs_tick())
             && self.root_visibility.visible.load(Ordering::Acquire)
             && (!self.dashboard_source.reduce_work_when_unfocused || window.is_window_active())
         {
