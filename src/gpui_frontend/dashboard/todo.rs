@@ -1,4 +1,8 @@
 use super::*;
+mod jump;
+mod priority;
+use jump::{Bindings, Header};
+pub(super) use jump::JumpTarget;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use multi_launcher::dashboard::widgets::{TodoStatusFilter, TodoWidget, TodoWidgetConfig};
 use multi_launcher::plugins::todo::{CheckedTodoSnapshot, TodoEntry};
@@ -15,6 +19,22 @@ struct CardState {
     focus: FocusHandle,
     feedback: Option<String>,
     edit_epoch: u64,
+    focuses: jump::Focuses,
+    priority: priority::Priority,
+}
+
+impl CardState {
+    fn new(origin: &Origin, config: &TodoWidgetConfig, window: &mut Window, cx: &mut Context<RootWindow>) -> Self {
+        Self {
+            generation: origin.generation,
+            config: config.clone(),
+            focus: cx.focus_handle(),
+            feedback: None,
+            edit_epoch: 0,
+            focuses: jump::Focuses::new(cx),
+            priority: priority::Priority::new(origin, config.min_priority, window, cx),
+        }
+    }
 }
 
 struct Pending {
@@ -37,6 +57,7 @@ pub(super) struct TodoCard {
     root: WeakEntity<RootWindow>,
     slot: Slot,
     origin: Origin,
+    jump: Option<DashboardJumpDraft>,
 }
 
 impl TodoCard {
@@ -46,6 +67,7 @@ impl TodoCard {
         generation: u64,
         epoch: u64,
         revision: u64,
+        jump: Option<DashboardJumpDraft>,
     ) -> Self {
         let origin = Origin {
             slot: slot.identity.clone(),
@@ -53,16 +75,17 @@ impl TodoCard {
             epoch,
             revision,
         };
-        Self { root, slot, origin }
+        Self { root, slot, origin, jump }
     }
 }
 
 impl RenderOnce for TodoCard {
-    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.root
             .update(app, |root, cx| {
+                let jump = self.jump.filter(|draft| root.dashboard_jump_draft_matches(draft, self.origin.generation));
                 root.dashboard_body_owned(cx)
-                    .then(|| root.build_dashboard_todo_tile(&self.slot, self.origin, cx))
+                    .then(|| root.build_dashboard_todo_tile(&self.slot, self.origin, jump, window, cx))
             })
             .ok()
             .flatten()
@@ -492,6 +515,8 @@ impl RootWindow {
         &mut self,
         slot: &Slot,
         origin: Origin,
+        jump: Option<DashboardJumpDraft>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Widget::Todo(config) = &slot.widget else {
@@ -503,21 +528,11 @@ impl RootWindow {
             .todo
             .slots
             .entry(origin.slot.clone())
-            .or_insert_with(|| CardState {
-                generation,
-                config: config.clone(),
-                focus: cx.focus_handle(),
-                feedback: None,
-                edit_epoch: 0,
-            });
+            .or_insert_with(|| CardState::new(&origin, config, window, cx));
         if card_state.generation != generation {
-            *card_state = CardState {
-                generation,
-                config: config.clone(),
-                focus: cx.focus_handle(),
-                feedback: None,
-                edit_epoch: 0,
-            };
+            *card_state = CardState::new(&origin, config, window, cx);
+        } else if !card_state.priority.bound_to(&origin) {
+            card_state.priority = priority::Priority::new(&origin, card_state.config.min_priority, window, cx);
         }
         let config = card_state.config.clone();
         let title = match &slot.identity {
@@ -544,9 +559,18 @@ impl RootWindow {
             .map_or(&[][..], |snapshot| snapshot.entries.as_ref());
         let widget = TodoWidget::new(config.clone());
         let (done, total) = widget.summary_counts(entries);
-        card = card.child(todo_filters(&origin, &config, entries, cx));
-        card = card.child(todo_summary(&origin, &config, done, total, cx));
-        if let Some(status) = owner_status.or_else(|| card_state.feedback.clone()) {
+        let displayed = widget.displayed_entries(entries);
+        card_state.focuses.retain_rows(&displayed);
+        let feedback = card_state.feedback.clone();
+        let priority = card_state.priority.render(&origin, config.min_priority, cx, cx.weak_entity());
+        let priority_focus = card_state.priority.input.focus_handle(cx);
+        let mut bindings = Bindings::new(
+            &mut self.dashboard_ui.pinned_commands, jump, &origin, card_state,
+            owner.clone(), snapshot.clone(), priority_focus,
+        );
+        card = card.child(todo_filters(&origin, &config, entries, priority, &mut bindings, cx));
+        card = card.child(todo_summary(&origin, &config, done, total, &mut bindings, cx));
+        if let Some(status) = owner_status.or(feedback) {
             card = card.child(Label::new(status));
         }
         let (Some(owner), Some(snapshot)) = (owner, snapshot) else {
@@ -555,7 +579,6 @@ impl RootWindow {
         if let Some(status) = &snapshot.status {
             card = card.child(Label::new(status.clone()));
         }
-        let displayed = widget.displayed_entries(&snapshot.entries);
         if displayed.is_empty() {
             return card
                 .child(Label::new("No todos to show"))
@@ -574,6 +597,7 @@ impl RootWindow {
             displayed,
             scroll,
             self.dashboard_ui.todo.pending.is_none(),
+            &mut bindings,
             cx,
         ))
         .into_any_element()
@@ -596,55 +620,29 @@ fn todo_filters(
     origin: &Origin,
     config: &TodoWidgetConfig,
     entries: &[TodoEntry],
+    priority: AnyElement,
+    bindings: &mut Bindings<'_>,
     cx: &mut Context<RootWindow>,
 ) -> AnyElement {
-    let priority = config.min_priority;
-    let less = origin.clone();
-    let more = origin.clone();
-    let status = todo_status_filter(cx.weak_entity(), origin.clone(), config.status);
+    let status_focus = bindings.focus(Header::Status).clone();
+    let tags_focus = bindings.focus(Header::Tags).clone();
+    let priority_focus = bindings.focus(Header::Priority).clone();
+    let status = todo_status_filter(cx.weak_entity(), origin.clone(), config.status, &status_focus);
     let tags = todo_tags_filter(
         cx.weak_entity(),
         origin.clone(),
         TodoWidget::available_tags(entries),
         config.filter_tags.clone(),
+        &tags_focus,
     );
     div()
         .flex()
         .items_center()
         .gap_1()
-        .child(status)
-        .child(
-            Button::new("todo-priority-less")
-                .small()
-                .label("−")
-                .accessibility_label("Lower minimum priority")
-                .disabled(priority == 0)
-                .on_click(cx.listener(move |root, _, window, cx| {
-                    root.filter_dashboard_todos(
-                        &less,
-                        Filter::Priority(priority.saturating_sub(1)),
-                        window,
-                        cx,
-                    )
-                })),
-        )
-        .child(Label::new(format!("p≥{priority}")))
-        .child(
-            Button::new("todo-priority-more")
-                .small()
-                .label("+")
-                .accessibility_label("Raise minimum priority")
-                .disabled(priority == u8::MAX)
-                .on_click(cx.listener(move |root, _, window, cx| {
-                    root.filter_dashboard_todos(
-                        &more,
-                        Filter::Priority(priority.saturating_add(1)),
-                        window,
-                        cx,
-                    )
-                })),
-        )
-        .child(tags)
+        .child(bindings.header(Header::Status, status, status_focus, cx))
+        .child(Label::new("p≥"))
+        .child(bindings.header(Header::Priority, priority, priority_focus, cx))
+        .child(bindings.header(Header::Tags, tags, tags_focus, cx))
         .into_any_element()
 }
 
@@ -653,8 +651,11 @@ fn todo_status_filter(
     status_root: WeakEntity<RootWindow>,
     status_origin: Origin,
     status: TodoStatusFilter,
+    focus: &FocusHandle,
 ) -> AnyElement {
     Button::new("todo-status")
+        .track_focus(focus)
+        .h(px(26.))
         .small()
         .label(status_label(status))
         .accessibility_label("Todo status filter")
@@ -691,8 +692,11 @@ fn todo_tags_filter(
     tags_origin: Origin,
     tags: Vec<String>,
     selected: Vec<String>,
+    focus: &FocusHandle,
 ) -> AnyElement {
     Button::new("todo-tags")
+        .track_focus(focus)
+        .h(px(26.))
         .small()
         .label(if selected.is_empty() {
             "Tag: any".into()
@@ -738,19 +742,15 @@ fn todo_summary(
     config: &TodoWidgetConfig,
     done: usize,
     total: usize,
+    bindings: &mut Bindings<'_>,
     cx: &mut Context<RootWindow>,
 ) -> AnyElement {
     let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
     let open_origin = origin.clone();
     let query = config.query.clone().unwrap_or_else(|| "todo".into());
-    let count_row = div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(Label::new(format!("Todos: {done}/{total} done")))
-        .child(
-            Button::new("dashboard-open-todos")
-                .small()
+    let focus = bindings.focus(Header::OpenTodos).clone();
+    let open = Button::new("dashboard-open-todos")
+                .small().track_focus(&focus).h(px(26.))
                 .label("Open todos")
                 .on_click(cx.listener(move |root, _, window, cx| {
                     if !window.has_active_dialog(cx)
@@ -770,8 +770,13 @@ fn todo_summary(
                             cx,
                         );
                     }
-                })),
-        )
+                }));
+    let count_row = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(Label::new(format!("Todos: {done}/{total} done")))
+        .child(bindings.header(Header::OpenTodos, open, focus, cx))
         .into_any_element();
     let mut card = div().flex().flex_col().gap_1().child(count_row);
     if config.show_progress {
@@ -812,6 +817,7 @@ fn todo_rows(
     displayed: Vec<(usize, TodoEntry)>,
     scroll: ScrollHandle,
     available: bool,
+    bindings: &mut Bindings<'_>,
     cx: &mut Context<RootWindow>,
 ) -> AnyElement {
     let weak = cx.weak_entity();
@@ -858,8 +864,9 @@ fn todo_rows(
                 .gap(px(6.0))
                 .min_h(px(28.0))
                 .px_1()
-                .child(
+                .child(bindings.row(&entry, index, false, allowed, |focus| {
                     Checkbox::new(SharedString::from(format!("dashboard-todo-toggle-{index}")))
+                        .when_some(focus, |control, focus| control.track_focus(focus).min_w(px(26.)).min_h(px(26.)))
                         .accessibility_label(format!("Complete {}", entry.text))
                         .checked(done)
                         .disabled(!allowed)
@@ -884,14 +891,16 @@ fn todo_rows(
                                         .bg(appearance::to_hsla(colors.accent))
                                         .text_color(appearance::to_hsla(colors.primary_text))
                                 }),
-                        ),
-                )
+                        ).into_any_element()
+                }, cx))
                 .child(Label::new(format!("{} (p{})", entry.text, entry.priority))
                     .id("dashboard-todo-row-title").text_size(px(13.0)).min_w_0().truncate())
                 .children((!tags.is_empty()).then(|| Label::new(tags)
                     .id("dashboard-todo-row-tags").text_size(px(11.0)).truncate()))
-                .child(Button::new("dashboard-todo-open-row")
-                    .small().h(px(22.0)).label("Open")
+                .child(bindings.row(&entry, index, true, edit_allowed, |focus| {
+                    Button::new("dashboard-todo-open-row")
+                    .when_some(focus, |button, focus| button.track_focus(focus))
+                    .small().h(px(26.0)).label("Open")
                     .accessibility_label(format!("Open {} (priority {})", entry.text, entry.priority))
                     .disabled(!edit_allowed)
                     .on_click(move |_, window, app| {
@@ -899,7 +908,8 @@ fn todo_rows(
                             root.open_dashboard_todo(edit_origin.clone(), edit_owner.clone(),
                                 edit_snapshot.clone(), edit_id.clone(), window, cx);
                         });
-                    })),
+                    }).into_any_element()
+                }, cx)),
         );
     }
     rows.into_any_element()

@@ -1,5 +1,23 @@
 # Dashboard visual baseline
 
+## P1.01 Todo runtime parent Jump
+
+The [paired Windows replay](../../../VALIDATION_LOG.md#p101-dashboard-todo-runtime-parent-jump) used the same task label for Work (priority 6) and Home (priority 3). Both frontends matched A–I, opened Home on fresh Enter and completed only Home on fresh Space.
+
+| State | Stock | GPUI |
+| --- | --- | --- |
+| Dashboard hints | [egui](egui/p101-todo-jump-parent-hints.jpg) | [GPUI](gpui/p101-todo-jump-parent-hints.jpg) |
+| Priority filter | [egui](egui/p101-todo-jump-priority-filter.jpg) | [GPUI](gpui/p101-todo-jump-priority-filter.jpg) |
+| Home Open focus | [egui](egui/p101-todo-jump-home-open-focus.jpg) | [GPUI](gpui/p101-todo-jump-home-open-focus.jpg) |
+| Home draft | [egui](egui/p101-todo-jump-home-open-draft.jpg) | [GPUI](gpui/p101-todo-jump-home-open-draft.jpg) |
+| Status trigger | [egui](egui/p101-todo-jump-status-trigger.jpg) | [GPUI](gpui/p101-todo-jump-status-trigger.jpg) |
+| Tags trigger | [egui](egui/p101-todo-jump-tags-trigger.jpg) | [GPUI](gpui/p101-todo-jump-tags-trigger.jpg) |
+| Home checkbox focus | [egui](egui/p101-todo-jump-home-done-focus.jpg) | [GPUI](gpui/p101-todo-jump-home-done-focus.jpg) |
+| Home completed | [egui](egui/p101-todo-jump-home-done-applied.jpg) | [GPUI](gpui/p101-todo-jump-home-done-applied.jpg) |
+| Priority drag | [egui](egui/p101-todo-jump-priority-scrub.jpg) | [GPUI](gpui/p101-todo-jump-priority-scrub.jpg) |
+
+Stock alone showed the top-right Dashboard prompt. Checkbox focus, badges and progress geometry differ. The same 10 px scrub took GPUI from 0 to 10 and left stock at 0.
+
 ## P1.01 Weather Site runtime
 
 The [Weather replay](../../../VALIDATION_LOG.md#p101-dashboard-weather-site-runtime) used one locked launcher for both frontends. The 1518×969 Dashboard views show Local Harbor and the inherited Fixture City with matching captions and minor theme and spacing differences.

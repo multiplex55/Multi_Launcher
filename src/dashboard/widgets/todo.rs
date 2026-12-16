@@ -38,13 +38,16 @@ fn register_todo_scoped_response(
     }
 }
 
-fn todo_entry_identity(entry: &TodoEntry, index: usize, snapshot_version: u64) -> String {
-    if entry.id.is_empty() {
-        let text = opaque_dashboard_action_identity(&format!("legacy-todo-text/{}", entry.text));
-        format!("todo-legacy:{text}:index:{index}:snapshot:{snapshot_version}")
-    } else {
-        let id = opaque_dashboard_action_identity(&format!("todo-id/{}", entry.id));
-        format!("todo-entry:{id}:index:{index}:snapshot:{snapshot_version}")
+impl TodoWidget {
+    /// Use the same opaque, snapshot-specific row name on both Dashboard surfaces.
+    pub fn todo_entry_identity(entry: &TodoEntry, index: usize, snapshot_version: u64) -> String {
+        if entry.id.is_empty() {
+            let text = opaque_dashboard_action_identity(&format!("legacy-todo-text/{}", entry.text));
+            format!("todo-legacy:{text}:index:{index}:snapshot:{snapshot_version}")
+        } else {
+            let id = opaque_dashboard_action_identity(&format!("todo-id/{}", entry.id));
+            format!("todo-entry:{id}:index:{index}:snapshot:{snapshot_version}")
+        }
     }
 }
 
@@ -76,7 +79,7 @@ fn default_show_progress() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoWidgetConfig {
     #[serde(default = "default_count")]
     pub count: usize,
@@ -630,7 +633,7 @@ impl TodoWidget {
                                 || {
                                     format!(
                                         "{}/done",
-                                        todo_entry_identity(&entry, idx, ctx.todo_version)
+                                        TodoWidget::todo_entry_identity(&entry, idx, ctx.todo_version)
                                     )
                                 },
                                 || {
@@ -678,7 +681,7 @@ impl TodoWidget {
                                 || {
                                     format!(
                                         "{}/open",
-                                        todo_entry_identity(&entry, idx, ctx.todo_version)
+                                        TodoWidget::todo_entry_identity(&entry, idx, ctx.todo_version)
                                     )
                                 },
                                 || "Open".into(),
@@ -979,7 +982,7 @@ mod tests {
                 "missing real todo target {label:?}"
             );
         }
-        let done_identity = format!("{}/done", todo_entry_identity(&todo, 0, todo_version));
+        let done_identity = format!("{}/done", TodoWidget::todo_entry_identity(&todo, 0, todo_version));
         let done_target = scope.target_id(done_identity);
         let done_response = registry.get(&done_target).unwrap();
         assert_eq!(done_response.metadata().kind(), TargetKind::Checkbox);

@@ -10,6 +10,7 @@ const SEARCH_ORDER: u64 = u64::MAX;
 #[derive(Clone)]
 enum JumpOrigin {
     Pin(Origin),
+    Todo(super::todo::JumpTarget),
     QuickTool(QuickToolOrigin),
     NewTimer(SlotIdentity, JumpScope),
     Search(JumpScope),
@@ -30,6 +31,7 @@ impl JumpOrigin {
     fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
         match self {
             Self::Pin(origin) => origin.current(root, window, cx),
+            Self::Todo(target) => target.current(root, window, cx),
             Self::QuickTool(origin) => {
                 root.dashboard_action_current(
                     origin.generation,
@@ -104,7 +106,7 @@ fn stock_slot_namespace(slot: &SlotIdentity) -> String {
     format!("dashboard/{}:{slot}", slot.len())
 }
 
-fn stock_target_name(slot: &SlotIdentity, layer: &str, local: &str) -> String {
+pub(super) fn stock_target_name(slot: &SlotIdentity, layer: &str, local: &str) -> String {
     let namespace = stock_slot_namespace(slot);
     let discriminator = match slot {
         SlotIdentity::Id { widget, occurrence, .. }
@@ -141,6 +143,21 @@ use multi_launcher::plugins::fav::{FAV_FILE, FavEntry, load_favs};
 pub(super) struct UiState {
     lookup: Option<(u64, Arc<ActionIdLookup>)>,
     jump: Option<PinnedJump>,
+}
+
+impl UiState {
+    pub(super) fn wrap_todo(
+        &mut self, element: impl IntoElement, slot: &SlotIdentity, target: super::todo::JumpTarget,
+        focus: FocusHandle, local: &str, label: &'static str, kind: TargetKind, order: u64,
+        draft: Draft, cx: &App,
+    ) -> AnyElement {
+        let Some(state) = self.jump.as_mut().filter(|state| state.core.generation == draft.borrow().generation) else {
+            return element.into_any_element();
+        };
+        let name = stock_target_name(slot, "body", local);
+        state.rows.insert(state.core.id(name.clone()), (JumpOrigin::Todo(target), focus));
+        state.core.wrap(element, name, label, kind, order, Some(draft), cx)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -457,7 +474,11 @@ impl RootWindow {
         let Some(state) = self.dashboard_ui.pinned_commands.jump.as_ref() else { return false; };
         let Some(focus) = window.focused(cx) else { return false; };
         let eligible_focus = self.query.focus_handle(cx) == focus
-            || state.rows.values().any(|(_, row_focus)| *row_focus == focus);
+            || state.rows.values().any(|(origin, row_focus)| match origin {
+                JumpOrigin::Todo(target) => (*row_focus == focus || target.card_focused(&focus))
+                    && target.current(self, window, cx),
+                _ => *row_focus == focus,
+            });
         eligible_focus && self.external_owner_is_current(Some(&focus), window, cx)
             && state.opening_focus.as_ref().is_none_or(|opening| opening == &focus)
             && state.scope.catalog == self.search_catalog.canonical_revision

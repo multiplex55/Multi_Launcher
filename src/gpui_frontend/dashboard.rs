@@ -1162,7 +1162,9 @@ impl RootWindow {
                 }
                 Widget::Todo(_) => {
                     live_slots.insert(slot.identity.clone());
-                    card = card.child(todo::TodoCard::new(cx.weak_entity(), slot.clone(), snapshot.generation, epoch, revision));
+                    card = card.child(todo::TodoCard::new(
+                        cx.weak_entity(), slot.clone(), snapshot.generation, epoch, revision, jump.clone(),
+                    ));
                 }
                 Widget::Tempfiles(config) => {
                     live_slots.insert(slot.identity.clone());
