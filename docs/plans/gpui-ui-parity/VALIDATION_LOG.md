@@ -5158,3 +5158,20 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin m
 ~~~
 
 **Native gate pending.** Prepared profiles in target/mux-file-search-all-matches-20261216/{egui,gpui} contain Café Selected.txt with five paritymatch lines and Other.txt as a decoy. The ordinary cap is two. No native UI attempt was made.
+
+## P1.04 File Search Open containing directory
+
+The menu exposes Open containing directory after Reveal and optional Inspect. File, directory and Content rows use the literal parent of the selected path. A directory row therefore opens its parent. A missing parent produces scoped menu feedback.
+
+The typed menu request retains the exact row, menu serial, page and mount, and uses the returned row focus. The existing guarded single worker rechecks authority at the association effect. It validates the parent as a local directory. The selected child need not still exist. Default Open, Reveal and Folder Size remain separate. Independent review found no blocker.
+
+**Focused verification.** Nextest c4b22266-1b0b-43a1-b2fc-5793d0e4997e passed 48/48, with 11170 skipped. Compilation took 1m17s and execution 3.101s. Tests cover Unicode paths, parent of directory, stale menu and mount, invalid parent and rejected final authority. Existing Explorer tests passed.
+
+~~~text
+$tempRoot = (Resolve-Path target/mux-file-search-editor-20261216/nextest-temp).Path
+$env:TEMP = $tempRoot
+$env:TMP = $tempRoot
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(/file_search::actions::tests::|gpui_frontend::file_search::(row_menu::|typed_tests::|tests::)/)'
+~~~
+
+**Native gate pending.** Reuse target/mux-file-search-terminal-20261216/{egui,gpui} with Café Parent, Terminal Folder and Terminal Needle.txt. The match term is terminal. No desktop or Explorer attempt was made. Paired verification remains pending under the foreground blocker.

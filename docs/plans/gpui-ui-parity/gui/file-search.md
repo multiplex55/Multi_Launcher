@@ -93,3 +93,9 @@ Blur, native deactivation and newer generations revoke old admissions. Show All 
 The [Show All Matches receipt](../VALIDATION_LOG.md#p104-file-search-show-all-matches) passed 65/65 focused tests. The exact Content occurrence and checked file constrain the action to one file. Ordinary semantic form validation remains in force. The current nonmetadata draft is retained with the prior accepted metadata preferences and resolved time. The content cap warning is recomputed.
 
 A backend algorithm test verified all three exact case hits in the selected file without truncation. Paired Windows UI verification remains pending.
+
+## Open containing directory
+
+The [containing directory receipt](../VALIDATION_LOG.md#p104-file-search-open-containing-directory) passed 48/48 focused tests. File, directory and Content rows open the literal parent of the selected path. The checked parent must be a local directory. The child need not still exist.
+
+The exact menu, row, page, mount and returned focus guard the single worker and final association effect. Missing or invalid parents produce scoped feedback. Native paired Explorer verification remains pending.

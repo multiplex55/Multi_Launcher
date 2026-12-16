@@ -174,6 +174,7 @@ enum DefaultResultAction { Explorer, Preview }
 enum ResultLaunch {
     Explorer(SelectionReceipt),
     Configured(row_menu::ConfiguredRequest),
+    ContainingDirectory(row_menu::ContainingDirectoryRequest),
 }
 
 impl ResultLaunch {
@@ -181,6 +182,7 @@ impl ResultLaunch {
         match self {
             Self::Explorer(row) => row,
             Self::Configured(request) => request.row(),
+            Self::ContainingDirectory(request) => request.row(),
         }
     }
 
@@ -188,6 +190,7 @@ impl ResultLaunch {
         match self {
             Self::Explorer(row) => view.receipt_is_current(row, owner),
             Self::Configured(request) => request.is_current(view, owner),
+            Self::ContainingDirectory(request) => request.is_current(view, owner),
         }
     }
 
@@ -195,6 +198,7 @@ impl ResultLaunch {
         match self {
             Self::Explorer(_) => "Opening in Explorer…",
             Self::Configured(request) => request.pending_message(),
+            Self::ContainingDirectory(_) => "Opening containing directory…",
         }
     }
 
@@ -202,6 +206,7 @@ impl ResultLaunch {
         anyhow::ensure!(current(), "File Search result is no longer current.");
         match self {
             Self::Configured(request) => request.run(current),
+            Self::ContainingDirectory(request) => request.run(current),
             Self::Explorer(receipt) => {
                 #[cfg(windows)]
                 {
@@ -1958,7 +1963,9 @@ impl FileSearchView {
         match &launch {
             ResultLaunch::Explorer(_) => focus.focus(window, cx),
             ResultLaunch::Configured(_) if !focus.is_focused(window) => return,
-            ResultLaunch::Configured(_) => {}
+            ResultLaunch::Configured(_) => {},
+            ResultLaunch::ContainingDirectory(_) if !focus.is_focused(window) => return,
+            ResultLaunch::ContainingDirectory(_) => {}
         }
         let root = self.root.clone();
         let source = cx.entity().downgrade();
@@ -2018,6 +2025,7 @@ impl FileSearchView {
                             Err(error) => format!("Could not open in Explorer: {error:#}"),
                         },
                         ResultLaunch::Configured(request) => request.finish(this, result),
+                        ResultLaunch::ContainingDirectory(request) => request.finish(this, result),
                     }
                 }
                 cx.notify();

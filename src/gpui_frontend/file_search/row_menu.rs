@@ -31,6 +31,47 @@ pub(super) struct ConfiguredRequest {
     action: ConfiguredAction,
 }
 
+#[derive(Clone)]
+pub(super) struct ContainingDirectoryRequest {
+    menu: RowMenuReceipt,
+}
+
+fn containing_directory_target(path: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    multi_launcher::file_search::actions::containing_directory(path)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{} has no containing directory", path.display()))
+}
+
+impl ContainingDirectoryRequest {
+    pub(super) fn row(&self) -> &SelectionReceipt {
+        &self.menu.row
+    }
+
+    pub(super) fn is_current(&self, view: &FileSearchView, owner: EntityId) -> bool {
+        view.row_menu_current(&self.menu, owner)
+    }
+
+    pub(super) fn run(&self, current: impl FnOnce() -> bool) -> anyhow::Result<()> {
+        let parent = containing_directory_target(&self.menu.row.path)?;
+        #[cfg(windows)]
+        {
+            let target = multi_launcher::file_search::actions::checked_explorer_target(&parent, true)?;
+            multi_launcher::actions::exec::launch_association_if_current(target.as_os_str(), current)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (parent, current);
+            anyhow::bail!("Explorer requires Windows");
+        }
+    }
+
+    pub(super) fn finish(self, view: &mut FileSearchView, result: anyhow::Result<()>) {
+        view.row_menu.feedback = result.err().map(|error| {
+            (self.menu, format!("Failed to open containing directory: {error:#}"))
+        });
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfiguredAction {
     Editor {
@@ -204,6 +245,7 @@ enum Choice {
     Editor,
     Preview,
     Explorer,
+    ContainingDirectory,
     FileUsers,
     FolderSize,
     Copy(CopyField),
@@ -310,6 +352,7 @@ impl FileSearchView {
                 Choice::FileUsers,
                 cfg!(windows) && plain_file,
             ),
+            ("Open containing directory", Choice::ContainingDirectory, true),
             ("Analyze folder size…", Choice::FolderSize, directory),
             ("Copy full path", Choice::Copy(CopyField::FullPath), true),
             (
@@ -526,6 +569,12 @@ impl FileSearchView {
                 window,
                 cx,
             ),
+            Choice::ContainingDirectory => self.open_result(
+                ResultLaunch::ContainingDirectory(ContainingDirectoryRequest { menu: receipt }),
+                row_focus,
+                window,
+                cx,
+            ),
             Choice::Editor => {
                 if let Some(request) = ConfiguredRequest::editor(receipt, &self.content_rows) {
                     self.open_result(ResultLaunch::Configured(request), row_focus, window, cx);
@@ -665,7 +714,10 @@ impl FileSearchView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfiguredAction, ConfiguredRequest, ContentRow, CopyField, RowMenuReceipt};
+    use super::{
+        ConfiguredAction, ConfiguredRequest, ContainingDirectoryRequest, ContentRow, CopyField,
+        RowMenuReceipt, containing_directory_target,
+    };
     use crate::gpui_frontend::file_search::SelectionReceipt;
     use crate::gpui_frontend::utility_mount::MountOwner;
     use gpui_kit::EntityId;
@@ -673,6 +725,83 @@ mod tests {
         ContentMatch, FileKind, FileSearchResultKey, PathIdentity, SearchId,
     };
     use std::path::Path;
+
+    #[test]
+    fn file_search_containing_directory_uses_literal_parent_and_exact_menu() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("Café & 雪");
+        std::fs::create_dir(&parent).unwrap();
+        let child = parent.join("子 folder");
+        std::fs::create_dir(&child).unwrap();
+        let file = parent.join("needle.txt");
+        assert_eq!(containing_directory_target(&child).unwrap(), parent);
+        assert_eq!(containing_directory_target(&file).unwrap(), parent);
+        assert!(containing_directory_target(Path::new("file.txt")).is_err());
+
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let row = SelectionReceipt {
+            owner: EntityId::from(5),
+            search: SearchId(7),
+            generation: 3,
+            selection_revision: 4,
+            index: 0,
+            path: child,
+            kind: FileKind::Directory,
+            content_key: None,
+        };
+        let request = ContainingDirectoryRequest {
+            menu: RowMenuReceipt {
+                serial: 8,
+                mount: mount.clone(),
+                projection: (3, 2, 0),
+                row: row.clone(),
+                settings: Default::default(),
+            },
+        };
+        assert_eq!(request.row().path, row.path);
+        assert!(request.menu.is_current(8, &mount, (3, 2, 0), Some(&row)));
+        assert!(!request.menu.is_current(9, &mount, (3, 2, 0), Some(&row)));
+        assert!(!request.menu.is_current(8, &mount, (3, 3, 0), Some(&row)));
+        let reselected = SelectionReceipt { selection_revision: 5, ..row.clone() };
+        assert!(!request.menu.is_current(8, &mount, (3, 2, 0), Some(&reselected)));
+        let content = SelectionReceipt {
+            path: file.clone(),
+            kind: FileKind::File,
+            content_key: Some(FileSearchResultKey::Content {
+                path: PathIdentity::from_path(&file),
+                line_number: 2,
+                byte_start: 0,
+                byte_end: 1,
+                occurrence: 0,
+            }),
+            ..row.clone()
+        };
+        assert_eq!(containing_directory_target(&content.path).unwrap(), parent);
+        assert!(!request.menu.is_current(8, &mount, (3, 2, 0), Some(&content)));
+        #[cfg(windows)]
+        {
+            multi_launcher::file_search::actions::checked_explorer_target(&parent, true).unwrap();
+            assert!(request.run(|| false).is_err());
+        }
+        let remount = owner.attach();
+        assert!(!request.menu.is_current(8, &remount, (3, 2, 0), Some(&row)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_search_containing_directory_checks_parent_without_requiring_child() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("Café & 雪");
+        std::fs::create_dir(&parent).unwrap();
+        let missing_child = parent.join("removed.txt");
+        let target = containing_directory_target(&missing_child).unwrap();
+        assert_eq!(target, parent);
+        assert!(multi_launcher::file_search::actions::checked_explorer_target(&target, true).is_ok());
+        let invalid = parent.join("missing").join("child.txt");
+        let target = containing_directory_target(&invalid).unwrap();
+        assert!(multi_launcher::file_search::actions::checked_explorer_target(&target, true).is_err());
+    }
 
     #[test]
     fn file_search_row_menu_requires_latest_exact_row_projection_and_mount() {
