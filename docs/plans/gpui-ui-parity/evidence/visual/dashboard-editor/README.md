@@ -390,3 +390,27 @@ The first paired run used the locked launcher at SHA-256 `2036D20B6293CC1BC5CF4C
 | Corrected `foldersize` selection | [Stock](egui/p102-pinned-results-corrected-suggestion-picked.jpg) | [GPUI](gpui/p102-pinned-results-corrected-suggestion-picked.jpg) |
 
 The attached Dock view clips some settings at the available geometry. The native transferred view shows the retained values. GPUI restores the input ring and cursor while stock shows no equivalent ring. The first suggestion captures show the mismatch that prompted a correction. The corrected lists match in order and selecting `foldersize` changes only Query. The first run verified saved selected settings and Fill to Search without History or a launch. The corrected repeat closed without Save.
+
+## P019 Dashboard Editor Pinned Query Results parent Jump
+
+The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-pinned-query-results-parent-jump) used the locked launcher at SHA-256 `FEB007E422A39A52480CBB6ABE0C65FCC353AE6B89CD153DCABCF2925489A177`. The native editors matched the parent hints and focused controls before opening their menus. Manual hid Minimum. The attached views differed in clipping and Reset letters.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Attached clipped | [Stock](egui/p019-pinned-results-parent-attached-clipped.jpg) | [GPUI](gpui/p019-pinned-results-parent-attached-clipped.jpg) |
+| Attached Query focused | [Stock](egui/p019-pinned-results-parent-attached-query-focus.jpg) | [GPUI](gpui/p019-pinned-results-parent-attached-query-focus.jpg) |
+| Attached Reset focused | [Stock](egui/p019-pinned-results-parent-attached-reset-focus.jpg) | [GPUI](gpui/p019-pinned-results-parent-attached-reset-focus.jpg) |
+| Attached Reset review | [Stock](egui/p019-pinned-results-parent-attached-reset-review.jpg) | [GPUI](gpui/p019-pinned-results-parent-attached-reset-review.jpg) |
+| Attached Throttled | [Stock](egui/p019-pinned-results-parent-attached-throttled.jpg) | [GPUI](gpui/p019-pinned-results-parent-attached-throttled.jpg) |
+| Native Click menu | [Stock](egui/p019-pinned-results-parent-native-click-open.jpg) | [GPUI](gpui/p019-pinned-results-parent-native-click-open.jpg) |
+| Native Engine focused | [Stock](egui/p019-pinned-results-parent-native-engine-focus.jpg) | [GPUI](gpui/p019-pinned-results-parent-native-engine-focus.jpg) |
+| Native Engine menu | [Stock](egui/p019-pinned-results-parent-native-engine-open.jpg) | [GPUI](gpui/p019-pinned-results-parent-native-engine-open.jpg) |
+| Native Manual | [Stock](egui/p019-pinned-results-parent-native-manual.jpg) | [GPUI](gpui/p019-pinned-results-parent-native-manual.jpg) |
+| Native Minimum focused | [Stock](egui/p019-pinned-results-parent-native-minimum-focus.jpg) | [GPUI](gpui/p019-pinned-results-parent-native-minimum-focus.jpg) |
+| Native Mode menu | [Stock](egui/p019-pinned-results-parent-native-mode-open.jpg) | [GPUI](gpui/p019-pinned-results-parent-native-mode-open.jpg) |
+| Native transferred Query | [Stock](egui/p019-pinned-results-parent-native-query-transfer.jpg) | [GPUI](gpui/p019-pinned-results-parent-native-query-transfer.jpg) |
+| Native Suggestions menu | [Stock](egui/p019-pinned-results-parent-native-suggestions-open.jpg) | [GPUI](gpui/p019-pinned-results-parent-native-suggestions-open.jpg) |
+| Native Throttled | [Stock](egui/p019-pinned-results-parent-native-throttled.jpg) | [GPUI](gpui/p019-pinned-results-parent-native-throttled.jpg) |
+| Native parent hints suppressed while Engine is open | — | [GPUI](gpui/p019-pinned-results-parent-native-parent-suppressed.jpg) |
+
+The native transferred Query retained the text in both modes. GPUI restored the input ring and cursor. The stock numeric edit after focus had no visible effect. Both sessions closed without saving the Dashboard. Child menu hints and native disappearance of an eligible trigger remain open.

@@ -4,7 +4,8 @@ use super::*;
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 mod properties;
 pub(super) use properties::{
-    NotesControl, PinnedControl, QuickBindings, QuickControl, TempfilesControl, TodoBindings,
+    NotesControl, PinnedControl, PinnedResultsBindings, PinnedResultsControl,
+    QuickBindings, QuickControl, TempfilesControl, TodoBindings,
     TodoControl,
 };
 mod slots;
@@ -387,6 +388,7 @@ impl Editor {
             && self.pinned_chooser.is_none()
             && self.todo_chooser.is_none()
             && self.mode_chooser.is_none()
+            && !self.pinned_results_menu_open()
             && self.review_jump.is_none()
             && self.mount_is_current(&self.jump.mount)
             && self.owns_focus(window, cx)

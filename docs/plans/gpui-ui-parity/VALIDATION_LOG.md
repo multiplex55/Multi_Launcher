@@ -4821,3 +4821,26 @@ cargo build --locked --profile fast-dev --jobs 1 --bin multi_launcher
 **Corrected Windows repeat.** Fresh `suggestions-{egui,gpui}` profiles used the same seed. In each native editor, the operator selected folder Fill, entered `draft before suggestion` and opened the menu. Both lists showed `foldersize`, `folders list` and `folders` in that order. Selecting `foldersize` replaced only Query visually. The provider remained folders and the mode remained Manual. Stock closed without Save. GPUI confirmed Discard Dashboard draft. Both processes exited 0. Both Dashboard files retained SHA-256 `E9D9484D9FAB75C6FA801660EEDE03600FC24D9011DA971B6A3C465135D04DF4` and neither profile had `history.json`.
 
 The [20 captures](evidence/visual/dashboard-editor/README.md#p102-dashboard-editor-pinned-query-results-properties) include 16 from the first run and four from the corrected suggestion repeat. The first-run SHA applies to the main Save and readback. The corrected repeat covers suggestions only. No standalone suite ran on the corrected candidate beyond the scoped rerun. Live invalidation and re-enable, IME, Reset and destructive witness scenarios were not exercised natively in this package. The scoped live eligibility correction has helper coverage only.
+
+## P0.19 Dashboard Editor Pinned Query Results parent Jump
+
+P0.19/G05 and P1.02/G23 register the selected Pinned Query Results Properties controls in the editor frame. Engine, Query, Suggestions, Limit, Refresh every, Mode, the conditional Minimum, Click and Reset follow the stock ordering among the toolbar controls. A hint focuses the existing control. Fresh activation opens the chooser or review through its checked handler. Opening a child suppresses parent hints. Child menu hints remain separate work.
+
+The first grouped Nextest run `060cf360-7aec-47ad-a502-c2eaed753bd5` passed **76/76** after 1m22s compilation and 5.793s execution. Independent source review found that a silent Kit Popover unmount could retain parent suppression after Engine or Suggestions lost its last eligible item. The correction retires the exact trigger generation and rejects a stale overlapping callback. The regression test and review passed. Corrected Nextest `d43a5b2e-3a3b-4bb2-b042-971ee866a196` passed **77/77** after 1m18s compilation and 6.096s execution.
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor::|scoped_jump::)/)'
+cargo build --locked --profile fast-dev --jobs 1 --bin multi_launcher
+```
+
+The locked stable build took 2m57s. Both modes verified `target/fast-dev/multi_launcher.exe` at SHA-256 `FEB007E422A39A52480CBB6ABE0C65FCC353AE6B89CD153DCABCF2925489A177` before launch. The matched `parentjump-{egui,gpui}` profiles under `target/mux-dashboard-pinned-results-20261216` used two collapsed slots in a 1 × 2 grid and selected folder Fill. Both Paste Sequence shortcuts were unset.
+
+**Native editor.** At 982 × 752 both modes showed A Dock, B Engine, C Query, F Suggestions, H Limit, J Refresh every, K Mode, N Minimum, P Click and ZK Reset. The toolbar controls interleaved in the same order. B focused Engine without opening it. Fresh Return opened Engine, Suggestions through F, Click through P and Mode through K in both modes. Escape dismissed the menu and a fresh chord reentered the parent frame. GPUI also opened Engine with fresh Space after rehosting and suppressed parent Shift+Space while the menu was open. Child menu hints remain separate work.
+
+Pointer selection of Manual hid Minimum. Both native editors then showed B/C/F/H/J/K, N Click and ZJ Reset. The operator restored Throttled. N showed the GPUI numeric ring. Stock showed no ring, and the attempted keyboard edit after focus and fresh Return had no observed effect. The value stayed 7.5. Fractional editing was verified in the [ordinary Properties replay](#p102-dashboard-editor-pinned-query-results-properties).
+
+**Attached editor.** At the intermediate Dock scroll position, stock showed B/C/D/E/F and S Reset. GPUI showed B and ZD Reset because the available viewport differed. With the panel fully scrolled, both showed B/C/D/E/F/G/H/I for Properties. Reset was O in stock and J in GPUI because of the partially visible sibling controls registered in each frame. The Reset hint focused the button. Fresh Return opened the review, and both reviews were canceled. C focused Query and the literal `transferred query` survived Pop Out in both modes. GPUI restored the input ring and cursor while stock showed no ring.
+
+Stock closed without Save and GPUI confirmed Discard. Both processes exited 0. Both Dashboard files retained SHA-256 `0877E76E4063DA7B7DDC24C0C6C500BFB3F0DD100AEB0CEDFCF35F29F9C67240`. Settings changed only from docked to Pop Out presentation in both profiles. Neither profile had a history file.
+
+The [29 captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-pinned-query-results-parent-jump) cover 14 paired states and the GPUI parent suppression state. Native disappearance of an eligible trigger remains unverified. Child menu Jump, attached hint placement and clipping, numeric text behavior, styling and further providers remain open.

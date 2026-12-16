@@ -103,6 +103,12 @@ Each retained row contributes Choice and Remove in order. Add action and Layout 
 
 The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-pinned-commands-parent-jump-mode) verified changing only the first duplicate to Jade, preserving the change through Pop Out, removing the second duplicate and appending Cedar. Both editors switched from List to Grid through the existing chooser without executing a pinned command.
 
+## Pinned Query Results parent Jump Mode
+
+The selected panel registers Engine, Query, Suggestions, Limit, Refresh every, Mode, Minimum when Throttled, Click and Reset in stock order among the toolbar controls. A hint focuses the control. Fresh activation opens the existing checked chooser or Reset review. An open child suppresses parent hints. The parent tracks the current trigger generation so an unmounted or stale popup cannot retain or release another opening's suppression.
+
+The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-pinned-query-results-parent-jump) matched the native control sequence and verified focus before opening each menu. Manual hid Minimum, and restoring Throttled revealed it. Attached query text survived Pop Out. The attached viewport produced different hint ranges and Reset letters. Stock did not show the GPUI numeric focus ring and its attempted keyboard edit had no visible effect. Child menu hints and native disappearance of an eligible trigger remain open.
+
 ## Pinned Commands chooser Jump Mode
 
 The Dashboard Editor gives each open Action or Layout list its own Jump session. The list shares measured rows and viewport clipping with the Widget and Overflow choosers. Action keeps the projected catalog order, selected slot, row token and expected key. Layout has two choices, Grid and List, and remains independent of catalog changes. Hints move focus without editing. Fresh Return or Space applies the checked setting and keeps the chooser open. Pointer selection applies it and closes the chooser. No pinned command runs.
