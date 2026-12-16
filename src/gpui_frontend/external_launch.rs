@@ -33,7 +33,8 @@ pub(super) fn saved_external(action: &Action) -> Option<ExternalCommand> {
     ordinary_external(&multi_launcher::commands::parse_action(action).ok()?).cloned()
 }
 
-pub(super) fn gesture_saved_command(action: &Action) -> Option<ExternalCommand> {
+/// Pure classifier shared by saved-action owners. File and owner checks belong at launch.
+pub(super) fn saved_local_application(action: &Action) -> Option<ExternalCommand> {
     #[cfg(windows)]
     {
         let command = saved_external(action)?;
@@ -1332,6 +1333,12 @@ fn claim_dashboard_saved_pin(
         Ok(())
     };
     match kind {
+        super::dashboard::SavedPinKind::Application => {
+            anyhow::ensure!(saved_local_application(action).as_ref() == Some(command), "Invalid pinned application.");
+            #[cfg(windows)]
+            multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target))?;
+            admit(&command.target)
+        }
         super::dashboard::SavedPinKind::Folder => super::saved_folder::checked_association_with(action, command, admit),
         super::dashboard::SavedPinKind::Url => checked_saved_url_with(action, command, admit),
     }
@@ -1368,6 +1375,29 @@ fn launch_checked_dashboard_association(
     admission.and(launched)
 }
 
+fn launch_dashboard_saved_pin_with(
+    kind: super::dashboard::SavedPinKind,
+    command: &ExternalCommand,
+    mut claim: impl FnMut() -> anyhow::Result<()>,
+    spawn: impl FnOnce(&str, Option<&str>, &mut dyn FnMut() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match kind {
+        super::dashboard::SavedPinKind::Application => {
+            // Command builds argv first. Recheck the literal file and owner in its
+            // final pre-spawn callback, preserving a precise denial or spawn error.
+            let mut admission = Err(anyhow::anyhow!("Application launch was not admitted."));
+            let launched = spawn(&command.target, command.args.as_deref(), &mut || {
+                admission = claim();
+                admission.is_ok()
+            });
+            admission.and(launched)
+        }
+        super::dashboard::SavedPinKind::Folder | super::dashboard::SavedPinKind::Url => {
+            launch_checked_dashboard_association(command, claim)
+        }
+    }
+}
+
 impl ExternalCommandHost for DashboardDocumentHost<'_> {
     fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
         match self.origin {
@@ -1391,13 +1421,17 @@ impl ExternalCommandHost for DashboardDocumentHost<'_> {
                     || origin.durable_document(action, command),
                 )
             }),
-            DashboardAssociation::SavedPin(origin) => launch_checked_dashboard_association(command, || {
-                claim_dashboard_saved_pin(
+            DashboardAssociation::SavedPin(origin) => launch_dashboard_saved_pin_with(
+                origin.kind, command,
+                || claim_dashboard_saved_pin(
                     origin.kind, action, origin.action(), command, &self.guard.effect_gate,
                     || self.guard.current() && origin.layout_current(),
                     || origin.durable_association(command),
-                )
-            }),
+                ),
+                |target, args, admit| multi_launcher::actions::exec::launch_with_identity_if_current(
+                    target, args, admit,
+                ).map(|_| ()),
+            ),
         }
     }
 
@@ -1408,7 +1442,7 @@ impl ExternalCommandHost for DashboardDocumentHost<'_> {
 
 impl ExternalCommandHost for SavedGestureHost<'_> {
     fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
-        anyhow::ensure!(gesture_saved_command(action).as_ref() == Some(command), "Invalid saved gesture target");
+        anyhow::ensure!(saved_local_application(action).as_ref() == Some(command), "Invalid saved gesture target");
         let current = || self.receipt.current(self.guard);
         anyhow::ensure!(current(), "Gesture Search result is no longer current");
         multi_launcher::actions::exec::launch_with_identity_if_current(&command.target, command.args.as_deref(), || {
@@ -4850,6 +4884,111 @@ mod tests {
         command.target = action.action.clone();
         command.args = Some("--unexpected".into());
         reject(&action, &action, &command);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_pinned_saved_application_requires_literal_drive_qualified_exe() {
+        let classify = |target: &str| super::saved_local_application(&Action {
+            label: "Alias".into(), desc: String::new(),
+            action: target.into(), args: Some(r#"--window "Title with spaces" 70 100 440 180"#.into()),
+        });
+        for invalid in [
+            "tool.exe", r"C:tool.exe", r"\tool.exe", r"\\server\share\tool.exe",
+            r"\\?\C:\tool.exe", r"\\.\C:\tool.exe", r"C:\bin\..\tool.exe",
+            r"C:\tool.exe:stream", r"C:\bin\app.cmd", r"C:\app.lnk", r"C:\bin\app.ps1",
+            "shell:tool.exe", "https://example.com/tool.exe",
+        ] {
+            assert!(classify(invalid).is_none(), "{invalid}");
+        }
+        let literal = r"C:\Fixture apps\Café.EXE";
+        let command = classify(literal).unwrap();
+        assert_eq!(command.target, literal);
+        assert_eq!(command.args.as_deref(), Some(r#"--window "Title with spaces" 70 100 440 180"#));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_pinned_saved_application_checks_after_argv_and_forwards_spawn_failure() {
+        use crate::gpui_frontend::dashboard::SavedPinKind::Application;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Café fixture.exe");
+        let action = Action {
+            label: "Alias".into(), desc: "Application".into(),
+            action: file.to_str().unwrap().to_owned(),
+            args: Some(r#"  --window "Literal title" 70 100 440 180  "#.into()),
+        };
+        let command = super::saved_local_application(&action).unwrap();
+        let gate = EffectGate::default();
+        let live = std::cell::Cell::new(true);
+        let calls = std::cell::Cell::new(0);
+        let attempt = |command: &super::ExternalCommand, gate: &EffectGate, retire: bool, fail: bool| {
+            super::launch_dashboard_saved_pin_with(Application, command, || {
+                super::claim_dashboard_saved_pin(Application, &action, &action, command, gate,
+                    || live.get(), || { if retire { live.set(false); } Ok(()) })
+            }, |target, args, admit| {
+                anyhow::ensure!(admit(), "denied");
+                assert_eq!(target, action.action);
+                assert_eq!(args, action.args.as_deref());
+                calls.set(calls.get() + 1);
+                anyhow::ensure!(!fail, "fixture spawn refused");
+                Ok(())
+            })
+        };
+        assert!(attempt(&command, &gate, false, false).is_err());
+        std::fs::create_dir(&file).unwrap();
+        assert!(attempt(&command, &gate, false, false).is_err());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, b"inert fixture").unwrap();
+        let mut wrong = command.clone();
+        wrong.args = Some("--changed".into());
+        assert!(attempt(&wrong, &gate, false, false).is_err());
+        assert!(attempt(&command, &gate, true, false).is_err());
+        live.set(true);
+        assert!(super::claim_dashboard_saved_pin(Application, &action, &action, &command, &gate,
+            || true, || anyhow::bail!("catalog retired")).is_err());
+        assert!(!gate.is_entered());
+        assert_eq!(calls.get(), 0);
+        attempt(&command, &gate, false, false).unwrap();
+        assert!(gate.is_entered());
+        assert!(attempt(&command, &gate, false, false).is_err());
+        assert_eq!(calls.get(), 1);
+        let failed = EffectGate::default();
+        let error = attempt(&command, &failed, false, true).unwrap_err();
+        assert_eq!(error.to_string(), "fixture spawn refused");
+        assert!(failed.is_entered());
+        assert!(attempt(&command, &failed, false, false).is_err());
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_pinned_saved_application_refuses_reparse_leaf_and_ancestor_when_available() {
+        use crate::gpui_frontend::dashboard::SavedPinKind::Application;
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("real");
+        std::fs::create_dir(&parent).unwrap();
+        let file = parent.join("fixture.exe");
+        std::fs::write(&file, b"inert fixture").unwrap();
+        let check = |path: &std::path::Path| {
+            let action = Action {
+                label: "Alias".into(), desc: String::new(), action: path.to_str().unwrap().into(), args: None,
+            };
+            let command = super::saved_local_application(&action).unwrap();
+            let gate = EffectGate::default();
+            assert!(super::claim_dashboard_saved_pin(Application, &action, &action,
+                &command, &gate, || true, || Ok(())).is_err());
+            assert!(!gate.is_entered());
+        };
+        let leaf = temp.path().join("link.exe");
+        if symlink_file(&file, &leaf).is_ok() {
+            check(&leaf);
+        }
+        let linked = temp.path().join("linked");
+        if symlink_dir(&parent, &linked).is_ok() {
+            check(&linked.join("fixture.exe"));
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use multi_launcher::commands::ExternalCommand;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpui_frontend) enum SavedPinKind {
+    Application,
     Folder,
     Url,
 }
@@ -21,6 +22,9 @@ pub(super) fn command(
     }
     if let Some(url) = external_launch::saved_url(&row.action) {
         return Some((SavedPinKind::Url, url));
+    }
+    if let Some(application) = external_launch::saved_local_application(&row.action) {
+        return Some((SavedPinKind::Application, application));
     }
     saved_folder::candidate(&row.action).map(|folder| (SavedPinKind::Folder, folder))
 }
@@ -70,8 +74,7 @@ impl SavedPinOrigin {
             && self.pin.layout_current()
     }
 
-    // Only for entering the label after a successful, already-entered shell
-    // handoff. The associated application may have deactivated the launcher in the meantime.
+    // A successful launch may have deactivated the launcher before label delivery.
     pub(in crate::gpui_frontend) fn handoff_current(
         &self,
         root: &RootWindow,
@@ -153,6 +156,22 @@ mod tests {
     }
 
     #[test]
+    fn saved_application_pins_keep_arguments_and_require_exact_persisted_occurrence() {
+        let app = |name: &str| Action {
+            label: name.into(),
+            desc: "Application".into(),
+            action: format!(r"C:\Fixture apps\{name}.EXE"),
+            args: Some(format!(r#"--window "Saved {name}" 70 100 440 180"#)),
+        };
+        check_saved_pins(
+            tempfile::tempdir().unwrap(),
+            app("Alpha"),
+            app("Beta"),
+            SavedPinKind::Application,
+        );
+    }
+
+    #[test]
     fn saved_pin_uses_strict_http_literals_without_directory_membership() {
         let classify = |raw: &str, args: Option<&str>| {
             let action = Action {
@@ -199,7 +218,7 @@ mod tests {
                 assert_eq!(rows, catalog);
                 rows
             }
-            SavedPinKind::Url => vec![],
+            SavedPinKind::Url | SavedPinKind::Application => vec![],
         };
         let actions = ActionIdLookup::new(Arc::new(catalog.clone()));
         let favorites = vec![FavEntry {
@@ -220,7 +239,8 @@ mod tests {
         let row = &rows[2];
         assert_eq!((row.index, row.occurrence), (2, 1));
         assert!(
-            matches!(pin_activation(row, &actions, &verified), Some(PinActivation::Saved(actual, command)) if actual == kind && command.target == first.action)
+            matches!(pin_activation(row, &actions, &verified), Some(PinActivation::Saved(actual, command))
+                if actual == kind && command.target == first.action && command.args == first.args)
         );
         if kind == SavedPinKind::Folder {
             assert!(pin_activation(row, &actions, &[]).is_none());
@@ -233,7 +253,11 @@ mod tests {
         changed.action_ids.swap(1, 2);
         assert!(!row_is_current(row, &changed, &actions, &favorites));
         let mut replaced = catalog.clone();
-        replaced[0].label.push('x');
+        if kind == SavedPinKind::Application {
+            replaced[0].args = Some("--changed".into());
+        } else {
+            replaced[0].label.push('x');
+        }
         let replacement = ActionIdLookup::new(Arc::new(replaced.clone()));
         assert!(pin_activation(row, &replacement, &verified).is_none());
 

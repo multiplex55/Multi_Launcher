@@ -5042,3 +5042,19 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_l
 ~~~
 
 **Native gate pending.** Foreground access remains unavailable. No candidate native build, paired replay or network request was attempted. A future pair should use only an owned loopback endpoint, preserve exact percent escapes and query, and verify the browser request and one exact Action History and Usage entry. Continue with canonical saved local executable pins through guarded application launch with authored arguments. Broader command expansion remains open.
+
+## P1.03 Dashboard Pinned Commands saved local application
+
+The exact canonical nonfavorite saved application pin accepts a literal drive-qualified local .exe and authored arguments. The direct launcher inherits the launcher working directory and uses ordinary argv handling. It does not use Shell or PATH resolution. A final callback checks exact durable catalogs and layout, a non-reparse regular file and its ancestors, and the final argv. One gate admits the effect. History and Usage follow success only, with the same alias completion policy.
+
+The pure saved_local_application classifier is reused by the two existing Gesture callers without changing their receipt or semantics. The shared direct launcher returns a child PID. Dashboard unit completion does not bind foreground to that PID. It relies on the exact presentation lease and one inactive epoch. Independent review found no blocker.
+
+**Focused verification.** Nextest f50df3e2-26fb-4814-9177-76e607c3b4dc passed 44/44 after 42.24s compilation and 2.715s execution.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::dashboard::(pinned_commands|pinned_query_results)::|gpui_frontend::saved_folder::tests::|gpui_frontend::external_launch::tests::(dashboard_document_claim|dashboard_pinned_saved_|saved_url|saved_association_dispatch|saved_document|guarded_folder_rechecks|dashboard_folder_handoff|os_deactivation_preserves|ordinary_executable_admission|blank_saved_launch_history|bookkeeping_attempts_both)|gesture_query_execute_admits_only_exact_saved_executable_row|gesture_execute_picker_copies_saved_or_override_arguments/)'
+~~~
+
+**Native gate pending.** Prepared profiles in target/mux-dashboard-pinned-saved-app-20261216/{egui,gpui} contain a repeated application pin, untouched folder and timer neighbor, and null Paste shortcuts. The stable fixture child is target/fast-dev/multi_launcher_test_fixture.exe with SHA-256 55F531A6E49F9DFC679FE1A95FA423CEA2D5DE642A9878A37056598F23D3B685. Authored arguments are `--window "MUX Saved Pin App Witness <mode>" 70 100 440 180`. Layout SHA-256 is 3DD4FDB1D622DBB849A01C80072B659BED814DAC8A60ADF29BB288C2DBDFB97A for stock and 4C0664B4F9C8904525639A29D2FCFEA37218745E162F948473F6F41F94B42C77 for GPUI.
+
+Foreground remains unavailable. No candidate build, native pair or process launch was attempted. Future verification must match the exact owned child PID, argv and title and one matching History and Usage entry. Clean up only the owned fixture.

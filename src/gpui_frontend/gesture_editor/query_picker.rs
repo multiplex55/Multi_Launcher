@@ -163,7 +163,7 @@ enum PickerValue {
 
 fn picker_value(action: &Action, kind: BindingKind, extra: &str) -> Option<PickerValue> {
     if kind == BindingKind::Execute {
-        external_launch::gesture_saved_command(action)?;
+        external_launch::saved_local_application(action)?;
         let args = picked_execute_args(action.args.as_deref(), extra);
         return (!action.label.contains(['\r', '\n']) && !args.contains(['\r', '\n']))
             .then(|| PickerValue::Execute(args.to_owned()));

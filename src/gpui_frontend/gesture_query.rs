@@ -147,7 +147,7 @@ fn first_live_result(results: &LauncherSearchResults, terminal: bool, query: &st
         return Some((row, FirstRoute::Utility));
     }
     let command = (row.origin == LauncherResultOrigin::Saved)
-        .then(|| external_launch::gesture_saved_command(&row.action)).flatten()?;
+        .then(|| external_launch::saved_local_application(&row.action)).flatten()?;
     Some((row, FirstRoute::Saved(command)))
 }
 

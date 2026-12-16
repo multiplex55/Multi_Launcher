@@ -21,3 +21,9 @@ The handoff checks the literal directory path without establishing physical iden
 The [saved URL receipt](../VALIDATION_LOG.md#p103-dashboard-pinned-commands-saved-http-urls) passed 35/35 focused tests. The shared typed SavedPin path validates the exact nonfavorite canonical URL Action and sends the original literal value without parameters. The existing strict validator rejects malformed URLs and credentials. A post-COM claim checks the durable pin, catalog and layout before the effect. Success retains the stock label alias for auditing.
 
 Paired native verification remains pending. Use only an owned loopback endpoint to check percent escapes, query and one exact History and Usage entry. Saved local executable pins remain separate.
+
+## Saved local application activation
+
+The [saved application receipt](../VALIDATION_LOG.md#p103-dashboard-pinned-commands-saved-local-application) passed 44/44 focused tests. Exact canonical nonfavorite local .exe pins use authored arguments, inherited working directory and the checked direct application launcher. The final claim checks durable catalogs, layout, file, ancestors and argv. History and Usage follow success only.
+
+Native paired verification remains pending. The prepared child fixture should be checked by exact owned PID, argv and title, with one matching History and Usage entry. Cleanup is limited to that fixture.

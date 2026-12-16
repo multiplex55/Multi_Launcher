@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The verified preceding checkpoint is `3f85371cdec54e1f70ce14c291287108d905c5c8`. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- The verified preceding checkpoint is `8ad218a7a778ff4e7d4818858b67086d340257c5`. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -87,3 +87,5 @@ P0.19/P1.03 [Query List runtime Jump](VALIDATION_LOG.md#p019-p103-dashboard-quer
 P1.03/G23 [Pinned Commands saved local folder](VALIDATION_LOG.md#p103-dashboard-pinned-commands-saved-local-folder) passed 30/30 focused tests. Exact saved Actions use checked literal directory handoff. Paired native verification remains pending. Continue with checked saved HTTP(S) URL pins through the strict literal URL path. Other actions and original acceptance gates remain open.
 
 P1.03/G23 [Pinned Commands saved HTTP(S) URLs](VALIDATION_LOG.md#p103-dashboard-pinned-commands-saved-http-urls) passed 35/35 focused tests. Exact saved URLs use the strict literal validator and checked post-COM claim. Native paired loopback verification remains pending. Continue with guarded saved local executable pins with authored arguments. Broader commands and original acceptance gates remain open.
+
+P1.03/G23 [Pinned Commands saved local application](VALIDATION_LOG.md#p103-dashboard-pinned-commands-saved-local-application) passed 44/44 focused tests. Checked direct launch retains authored arguments and records History and Usage only on success. Native paired verification remains pending. Continue with Frequent Commands exact usage-ranked canonical saved local application activation. Other actions and original acceptance gates remain open.
