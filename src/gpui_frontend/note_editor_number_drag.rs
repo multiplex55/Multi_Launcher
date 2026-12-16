@@ -13,6 +13,8 @@ const CLICK_DURATION: Duration = Duration::from_millis(800);
 pub(in crate::gpui_frontend) enum Precision {
     Whole,
     Auto,
+    /// Auto aiming without the integer storage conversion used by image widths.
+    Fractional,
 }
 
 /// Pointer motion shared by the Note Editor's stock-style numeric controls.
@@ -36,7 +38,8 @@ impl NumberDrag {
         precision: Precision,
         limits: RangeInclusive<f64>,
     ) -> Self {
-        let value = value.clamp(*limits.start(), *limits.end()).round();
+        let value = value.clamp(*limits.start(), *limits.end());
+        let value = if matches!(precision, Precision::Fractional) { value } else { value.round() };
         Self {
             origin,
             pressed_at: Instant::now(),
@@ -83,7 +86,7 @@ impl NumberDrag {
         );
         let aimed = match self.precision {
             Precision::Whole => aimed.round(),
-            Precision::Auto => {
+            Precision::Auto | Precision::Fractional => {
                 let decimals = (aim_radius / self.speed.abs())
                     .log10()
                     .ceil()
@@ -93,9 +96,8 @@ impl NumberDrag {
                 (aimed * factor).round() / factor
             }
         };
-        let value = aimed
-            .clamp(*self.limits.start(), *self.limits.end())
-            .round();
+        let value = aimed.clamp(*self.limits.start(), *self.limits.end());
+        let value = if matches!(self.precision, Precision::Fractional) { value } else { value.round() };
         (value != self.displayed).then(|| {
             self.displayed = value;
             value
@@ -157,6 +159,18 @@ mod tests {
     use super::{CLICK_DURATION, NumberDrag, Precision};
     use gpui_kit::{Bounds, point, px, size};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn numeric_drag_preserves_fractional_seconds_without_changing_integer_auto() {
+        let origin = point(px(0.), px(0.));
+        let mut seconds = NumberDrag::new(origin, 10.5, 0.5, Precision::Fractional, 1. ..=300.);
+        let mut integer = NumberDrag::new(origin, 10.5, 0.5, Precision::Auto, 1. ..=300.);
+        assert_eq!(seconds.sampled_values(), (10.5, 10.5));
+        assert_eq!(integer.sampled_values(), (11., 11.));
+        let moved = point(px(8.), px(0.));
+        assert_eq!(seconds.update(moved, false, false, 1.5), Some(14.5));
+        assert_eq!(integer.update(moved, false, false, 1.5), Some(15.));
+    }
 
     #[test]
     fn numeric_drag_held_click_expires_and_short_motion_can_drag() {

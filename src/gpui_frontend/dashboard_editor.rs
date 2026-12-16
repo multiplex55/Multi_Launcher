@@ -22,6 +22,7 @@ mod timers_properties;
 mod clipboard_snippets_properties;
 mod todo_properties;
 mod weather_properties;
+mod tempfiles_properties;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::DashboardEditor;
@@ -323,6 +324,7 @@ pub(super) struct Editor {
     selected: Option<SlotToken>,
     recent_notes_fields: Option<recent_notes_properties::Fields>,
     weather_fields: Option<weather_properties::Fields>,
+    tempfiles_fields: Option<tempfiles_properties::Fields>,
     quick_tools_fields: Option<quick_tools_properties::Fields>,
     quick_tools_generation: u64,
     quick_tools_focused: Option<usize>,
@@ -341,8 +343,10 @@ pub(super) struct Editor {
     recent_notes_transfer_id: u64,
     recent_notes_focused_field: Option<usize>,
     weather_focused_field: Option<usize>,
+    tempfiles_focused_field: Option<usize>,
     recent_notes_pointer_focus: Option<Option<usize>>,
     weather_pointer_focus: Option<Option<usize>>,
+    tempfiles_pointer_focus: Option<Option<usize>>,
     todo_fields: Option<todo_properties::Fields>,
     todo_focused_field: Option<usize>,
     todo_pointer_focus: Option<Option<usize>>,
@@ -422,6 +426,7 @@ impl Editor {
             selected: None,
             recent_notes_fields: None,
             weather_fields: None,
+            tempfiles_fields: None,
             quick_tools_fields: None,
             quick_tools_generation: 0,
             quick_tools_focused: None,
@@ -440,8 +445,10 @@ impl Editor {
             recent_notes_transfer_id: 0,
             recent_notes_focused_field: None,
             weather_focused_field: None,
+            tempfiles_focused_field: None,
             recent_notes_pointer_focus: None,
             weather_pointer_focus: None,
+            tempfiles_pointer_focus: None,
             todo_fields: None,
             todo_focused_field: None,
             todo_pointer_focus: None,
@@ -525,7 +532,7 @@ impl Editor {
     }
     fn effective_dirty(&self, cx: &App) -> bool {
         self.dirty || self.slot_label_pending(cx) || self.placement_fields_pending(cx) || self.todo_query_pending(cx)
-            || self.recent_commands_count_pending(cx) || self.timers_count_pending(cx) || self.recent_notes_pending(cx) || self.weather_pending(cx)
+            || self.recent_commands_count_pending(cx) || self.timers_count_pending(cx) || self.recent_notes_pending(cx) || self.weather_pending(cx) || self.tempfiles_pending(cx)
             || self.clipboard_snippets_pending(cx) || self.quick_tools_pending(cx)
     }
 
@@ -533,7 +540,7 @@ impl Editor {
         self.rehosting || self.busy
             || (self.open && (self.effective_dirty(cx) || self.unverified
                 || self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx)
-                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx)
+                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx)
                 || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx)))
     }
     pub(super) fn revoke(&mut self) {
@@ -620,7 +627,7 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return false;
         }
-        if self.recent_notes_composing(cx) || self.weather_composing(cx) {
+        if self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) {
             self.status =
                 Some("Finish composing the Dashboard property before changing windows.".into());
             cx.notify();
@@ -656,6 +663,8 @@ impl Editor {
             previous_notes_focus.unwrap_or_else(|| self.focused_recent_notes_field(window, cx));
         self.weather_focused_field = self.weather_pointer_focus.take()
             .unwrap_or_else(|| self.focused_weather_field(window, cx));
+        self.tempfiles_focused_field = self.tempfiles_pointer_focus.take()
+            .unwrap_or_else(|| self.focused_tempfiles_field(window, cx));
         self.todo_focused_field = self.todo_pointer_focus.take()
             .unwrap_or_else(|| self.todo_focused_field(window, cx));
         self.slot_label_focused = self.slot_label_pointer_focus.take()
@@ -833,6 +842,7 @@ impl Editor {
                         }
                         view.recent_notes_fields = None;
                         view.weather_fields = None;
+                        view.tempfiles_fields = None;
                         view.todo_fields = None;
                         view.slot_labels.clear();
                         view.placement_fields.clear();
@@ -869,14 +879,14 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx) {
+        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before reloading.".into());
             cx.notify();
             return;
         }
         if !self.effective_dirty(cx) || (self.unverified && !self.todo_query_pending(cx)
             && !self.recent_commands_count_pending(cx) && !self.slot_label_pending(cx)
-            && !self.placement_fields_pending(cx) && !self.timers_count_pending(cx) && !self.recent_notes_pending(cx) && !self.weather_pending(cx)
+            && !self.placement_fields_pending(cx) && !self.timers_count_pending(cx) && !self.recent_notes_pending(cx) && !self.weather_pending(cx) && !self.tempfiles_pending(cx)
             && !self.clipboard_snippets_pending(cx) && !self.quick_tools_pending(cx)) {
             self.load(window, cx);
             return;
@@ -888,6 +898,7 @@ impl Editor {
         let timers = self.timers_count_receipt(cx);
         let notes = self.recent_notes_receipt(cx);
         let weather = self.weather_receipt(cx);
+        let tempfiles = self.tempfiles_receipt(cx);
         let clipboard_snippets = self.clipboard_snippets_receipt(cx);
         let quick_tools = self.quick_tools_receipt(cx);
         let labels = self.slot_label_receipt(cx);
@@ -903,6 +914,7 @@ impl Editor {
             let timers = timers.clone();
             let notes = notes.clone();
             let weather = weather.clone();
+            let tempfiles = tempfiles.clone();
             let clipboard_snippets = clipboard_snippets.clone();
             let quick_tools = quick_tools.clone();
             let labels = labels.clone();
@@ -926,8 +938,10 @@ impl Editor {
                             || view.timers_count_receipt(cx) != timers
                             || view.recent_notes_composing(cx)
                             || view.weather_composing(cx)
+                            || view.tempfiles_composing(cx)
                             || view.recent_notes_receipt(cx) != notes
                             || view.weather_receipt(cx) != weather
+                            || view.tempfiles_receipt(cx) != tempfiles
                             || view.clipboard_snippets_composing(cx)
                             || view.clipboard_snippets_receipt(cx) != clipboard_snippets
                             || view.quick_tools_composing(cx)
@@ -1183,7 +1197,7 @@ impl Editor {
                 }) {
                     return;
                 }
-                if view.recent_notes_composing(cx) || view.weather_composing(cx) || view.quick_tools_composing(cx) {
+                if view.recent_notes_composing(cx) || view.weather_composing(cx) || view.tempfiles_composing(cx) || view.quick_tools_composing(cx) {
                     view.status = Some("Finish composing the Dashboard property before closing.".into());
                     cx.notify();
                 } else if window.is_window_active() && authority.owns(view, window) {
@@ -1205,7 +1219,7 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx) {
+        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before closing.".into());
             cx.notify();
             return;
@@ -1221,6 +1235,7 @@ impl Editor {
         let timers = self.timers_count_receipt(cx);
         let notes = self.recent_notes_receipt(cx);
         let weather = self.weather_receipt(cx);
+        let tempfiles = self.tempfiles_receipt(cx);
         let clipboard_snippets = self.clipboard_snippets_receipt(cx);
         let quick_tools = self.quick_tools_receipt(cx);
         let labels = self.slot_label_receipt(cx);
@@ -1236,6 +1251,7 @@ impl Editor {
             let timers = timers.clone();
             let notes = notes.clone();
             let weather = weather.clone();
+            let tempfiles = tempfiles.clone();
             let clipboard_snippets = clipboard_snippets.clone();
             let quick_tools = quick_tools.clone();
             let labels = labels.clone();
@@ -1257,8 +1273,10 @@ impl Editor {
                             || view.timers_count_receipt(cx) != timers
                             || view.recent_notes_composing(cx)
                             || view.weather_composing(cx)
+                            || view.tempfiles_composing(cx)
                             || view.recent_notes_receipt(cx) != notes
                             || view.weather_receipt(cx) != weather
+                            || view.tempfiles_receipt(cx) != tempfiles
                             || view.clipboard_snippets_composing(cx)
                             || view.clipboard_snippets_receipt(cx) != clipboard_snippets
                             || view.quick_tools_composing(cx)
@@ -1368,7 +1386,7 @@ impl Editor {
     }
 
     fn settle_layout_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.recent_notes_composing(cx) || self.weather_composing(cx) || self.todo_has_composition(cx) || self.quick_tools_composing(cx) {
+        if self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.todo_has_composition(cx) || self.quick_tools_composing(cx) {
             self.status = Some("Finish composing the Properties field before changing the layout.".into());
             cx.notify();
             return false;
@@ -1383,6 +1401,7 @@ impl Editor {
         self.settle_recent_commands_count(window, cx) && self.settle_timers_count(window, cx)
             && self.settle_recent_notes_fields(window, cx)
             && self.settle_weather_fields(window, cx)
+            && self.settle_tempfiles_fields(window, cx)
             && self.settle_clipboard_snippets_fields(window, cx)
             && self.settle_quick_tools_fields(window, cx)
     }
@@ -1448,6 +1467,7 @@ impl Editor {
                                 view.selected = None;
                                 view.recent_notes_fields = None;
                                 view.weather_fields = None;
+                                view.tempfiles_fields = None;
                                 view.todo_fields = None;
                                 view.recent_commands_fields = None;
                                 view.timers_fields = None;
@@ -1676,6 +1696,7 @@ impl Editor {
                 self.pinned_commands.selection_changed();
                 self.recent_notes_focused_field = None;
                 self.weather_focused_field = None;
+                self.tempfiles_focused_field = None;
                 self.quick_tools_focused = None;
             }
             self.selected = Some(token);
@@ -1882,7 +1903,7 @@ impl Editor {
             return;
         }
         if selection_after_swap.is_some() {
-            if self.recent_notes_composing(cx) || self.weather_composing(cx) || self.todo_has_composition(cx) {
+            if self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.todo_has_composition(cx) {
                 self.status = Some("Finish composing the Properties field before swapping.".into());
                 cx.notify();
                 return;
@@ -1907,6 +1928,7 @@ impl Editor {
             self.selected = Some(selected);
             self.recent_notes_fields = None;
             self.weather_fields = None;
+            self.tempfiles_fields = None;
             self.todo_fields = None;
             self.recent_commands_fields = None;
             self.timers_fields = None;
@@ -1923,6 +1945,7 @@ impl Editor {
         let editor = cx.weak_entity();
         Some(match slot.widget.as_str() {
             "weather_site" => weather_properties::Properties { editor, disabled }.into_any_element(),
+            "tempfiles" => tempfiles_properties::Properties { editor, disabled }.into_any_element(),
             "recent_notes" => recent_notes_properties::Properties { editor, disabled }.into_any_element(),
             "quick_tools" => quick_tools_properties::Properties { editor, disabled }.into_any_element(),
             "todo" => todo_properties::Properties { editor, disabled }.into_any_element(),
@@ -2172,6 +2195,7 @@ impl Editor {
                 if event.button == MouseButton::Left {
                     view.recent_notes_pointer_focus = Some(view.focused_recent_notes_field(window, cx));
                     view.weather_pointer_focus = Some(view.focused_weather_field(window, cx));
+                    view.tempfiles_pointer_focus = Some(view.focused_tempfiles_field(window, cx));
                     view.todo_pointer_focus = Some(view.todo_focused_field(window, cx));
                     view.slot_label_pointer_focus = Some(view.focused_slot_label(window, cx));
                     view.placement_field_pointer_focus = Some(view.focused_placement_field(window, cx));
@@ -2190,6 +2214,7 @@ impl Editor {
                         .filter(|_| matches!(event, ClickEvent::Mouse(_)));
                     if !matches!(event, ClickEvent::Mouse(_)) {
                         view.weather_pointer_focus = None;
+                        view.tempfiles_pointer_focus = None;
                         view.todo_pointer_focus = None;
                         view.slot_label_pointer_focus = None;
                         view.placement_field_pointer_focus = None;

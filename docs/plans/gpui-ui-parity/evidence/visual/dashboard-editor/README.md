@@ -300,3 +300,19 @@ The pre-fix GPUI-only baseline used `target/mux-dashboard-quick-tools-defaults-2
 | Saved selected slot with defaults | [Stock](egui/p019-jump-quick-tools-default-persistence-save.jpg) | [GPUI](gpui/p019-jump-quick-tools-default-persistence-save.jpg) |
 
 The paired replay used the same fast-dev executable in both modes, SHA-256 `C6CC78D70656435249457F607A29E78E12AACB2859D9ECCF1223F3FC1CD5B17D`. Both Dashboard files had pre-Save SHA-256 `206203B76BD3CAEAD2D491D9B97726699DD5659FC6344A697D9BEAA3D27AB7A9`. The saved layouts matched the expected selected-slot defaults while the unvisited slot retained its opaque-only settings object without materializing defaults. Stock saved SHA-256 `9F0A70366BDE56419280F83ECC9AB70A89F2FFE8624C66E054E739FBC1F5ED43`; GPUI saved `2F61CFF5C33FC4A7D6213A077BBDD976CA1E80B7913E2F98FBE8F51D89073C4B`. All three opaque witnesses remained intact. The [validation receipt](../../../VALIDATION_LOG.md#p102-dashboard-editor-quick-tools-default-persistence) records the checked-draft safeguards and full replay details.
+
+## P1.02 Dashboard Editor Tempfiles Properties
+
+Both modes used the stable launcher with SHA-256 `F485A2F090D4323FBD1C0ACECF07E6F8E510135EC7E6D4D88181D2971304A605`. The [paired replay](../../../VALIDATION_LOG.md#p102-dashboard-editor-tempfiles-properties) verified 1 file, 12.5 seconds and a pending 7.5-second minimum through Dock and Pop Out. Both saved the same decoded layout. GPUI restored minimum-field focus. Stock showed no corresponding ring.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Initial values | [Stock](egui/p019-jump-tempfiles-properties-default.jpg) | [GPUI](gpui/p019-jump-tempfiles-properties-default.jpg) |
+| Refresh mode choices | [Stock](egui/p019-jump-tempfiles-properties-modes.jpg) | [GPUI](gpui/p019-jump-tempfiles-properties-modes.jpg) |
+| Manual mode | [Stock](egui/p019-jump-tempfiles-properties-manual.jpg) | [GPUI](gpui/p019-jump-tempfiles-properties-manual.jpg) |
+| Attached after pending minimum edit | [Stock](egui/p019-jump-tempfiles-properties-docked.jpg) | [GPUI](gpui/p019-jump-tempfiles-properties-docked.jpg) |
+| Returned to native editor | [Stock](egui/p019-jump-tempfiles-properties-rehost.jpg) | [GPUI](gpui/p019-jump-tempfiles-properties-rehost.jpg) |
+| Saved settings | [Stock](egui/p019-jump-tempfiles-properties-save.jpg) | [GPUI](gpui/p019-jump-tempfiles-properties-save.jpg) |
+| Live tile after Save | [Stock](egui/p019-jump-tempfiles-properties-tile.jpg) | [GPUI](gpui/p019-jump-tempfiles-properties-tile.jpg) |
+
+The tile captures show the same-process difference. GPUI showed only alpha and stock retained three rows after Save and Refresh. A separate cold stock reopen showed only alpha. Live update timing and styling remain open. The filename prefix follows the existing evidence series. These captures cover ordinary editing, with Jump verification reserved for a separate package.

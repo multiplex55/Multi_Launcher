@@ -256,6 +256,25 @@ pub struct DashboardDraft {
     committed_unverified: bool,
 }
 
+pub enum TempfilesProperty {
+    Materialize,
+    /// Settle all currently visible fields against one checked slot, including a
+    /// pending minimum interval if this action hides the throttle control.
+    Edit {
+        limit: usize,
+        interval: f32,
+        mode: super::widgets::RefreshMode,
+        throttle: Option<f32>,
+    },
+    Reset,
+}
+
+pub struct TempfilesEdit {
+    pub changed: bool,
+    pub config: super::widgets::TempfilesConfig,
+    pub parse_error: Option<String>,
+}
+
 pub enum WeatherProperty {
     Materialize,
     /// None leaves that field untouched. A blank submitted string clears it.
@@ -447,6 +466,74 @@ impl DashboardDraft {
         self.set_grid(proposed);
         self.publish_placements(updates);
         Ok(true)
+    }
+
+    pub fn set_tempfiles_property(
+        &mut self,
+        token: SlotToken,
+        expected: &SlotConfig,
+        property: TempfilesProperty,
+    ) -> anyhow::Result<TempfilesEdit> {
+        use super::widgets::{RefreshMode, TempfilesConfig};
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "tempfiles", "Tempfiles slot changed");
+        let mut parse_error = None;
+        let (mut config, mut raw) = if matches!(property, TempfilesProperty::Reset) || slot.slot.settings.is_null() {
+            (TempfilesConfig::default(), RawObject::new())
+        } else {
+            let value = slot.raw.get("settings", 6).ok_or_else(|| anyhow::anyhow!("Tempfiles settings changed"))?;
+            let raw = unique_object(value.get().as_bytes())?;
+            let config = match serde_json::from_value::<TempfilesConfig>(slot.slot.settings.clone()) {
+                Ok(config) => config,
+                Err(error) if matches!(property, TempfilesProperty::Materialize) => {
+                    parse_error = Some(format!("Failed to parse settings: {error}"));
+                    TempfilesConfig::default()
+                }
+                Err(error) => return Err(error.into()),
+            };
+            (config, raw)
+        };
+        if let TempfilesProperty::Edit { limit, interval, mode, throttle } = property {
+            anyhow::ensure!((1..=50).contains(&limit), "Show between 1 and 50 temporary files.");
+            anyhow::ensure!((1.0..=300.0).contains(&interval), "Refresh every 1 to 300 seconds.");
+            anyhow::ensure!(throttle.is_some() == (config.refresh_mode == RefreshMode::Throttled),
+                "Tempfiles refresh mode changed");
+            if let Some(seconds) = throttle {
+                anyhow::ensure!((1.0..=300.0).contains(&seconds), "Minimum interval must be 1 to 300 seconds.");
+                config.refresh_throttle_secs = seconds;
+            }
+            config.limit = limit;
+            config.refresh_interval_secs = interval;
+            config.refresh_mode = mode;
+        }
+        // Stock refresh_settings_ui applies the legacy flag after the mode choice.
+        // Manual -> Auto therefore stays Manual until a different mode clears it.
+        if config.manual_refresh_only && config.refresh_mode == RefreshMode::Auto {
+            config.refresh_mode = RefreshMode::Manual;
+        }
+        config.manual_refresh_only = config.refresh_mode == RefreshMode::Manual;
+        config.limit = config.limit.clamp(1, 50);
+        config.refresh_interval_secs = config.refresh_interval_secs.clamp(1.0, 300.0);
+        if config.refresh_mode == RefreshMode::Throttled {
+            config.refresh_throttle_secs = config.refresh_throttle_secs.clamp(1.0, 300.0);
+        }
+        anyhow::ensure!(config.refresh_interval_secs.is_finite() && config.refresh_throttle_secs.is_finite(),
+            "Tempfiles refresh values must be finite");
+        raw.insert("limit".into(), to_raw_value(&config.limit)?);
+        raw.insert("refresh_interval_secs".into(), to_raw_value(&config.refresh_interval_secs)?);
+        raw.insert("refresh_mode".into(), to_raw_value(&config.refresh_mode)?);
+        raw.insert("refresh_throttle_secs".into(), to_raw_value(&config.refresh_throttle_secs)?);
+        raw.insert("manual_refresh_only".into(), to_raw_value(&config.manual_refresh_only)?);
+        let updated = to_raw_value(&raw)?;
+        let settings = serde_json::from_str(updated.get())?;
+        let changed = slot.slot.settings != settings;
+        if changed {
+            slot.slot.settings = settings;
+            slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+            self.slots_changed = true;
+        }
+        Ok(TempfilesEdit { changed, config, parse_error })
     }
 
     pub fn set_weather_property(
@@ -1613,6 +1700,86 @@ mod tests {
     use super::{DashboardDraft, FrequentCommandsProperty, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
     use super::DashboardPlacementProblem;
     use super::{ClipboardSnippetsProperty, QuickToolsProperty, TimersProperty};
+
+    #[test]
+    fn tempfiles_checked_edits_preserve_opaque_settings_sibling_and_legacy_mode() {
+        use super::TempfilesProperty as Prop;
+        use crate::dashboard::widgets::{RefreshMode, TempfilesConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let original = br#"{"slots":[{"widget":"tempfiles","row":0,"col":0,"settings":{"witness":{ "x": [1,2] }}},{"widget":"timers","row":0,"col":1,"settings":{"count":6}}]}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+        let sibling = draft.slots()[1].raw.raw().unwrap();
+        let (other, wrong) = (draft.slots()[1].token, draft.slots()[1].slot.clone());
+        assert!(draft.set_tempfiles_property(other, &wrong, Prop::Materialize).is_err());
+        let apply = |draft: &mut DashboardDraft, property| {
+            let live = draft.slots()[0].slot.clone();
+            draft.set_tempfiles_property(token, &live, property).unwrap()
+        };
+        let initial = apply(&mut draft, Prop::Materialize);
+        assert!(initial.changed && initial.parse_error.is_none());
+        assert_eq!(initial.config, TempfilesConfig::default());
+        assert!(!apply(&mut draft, Prop::Materialize).changed);
+        assert!(draft.set_tempfiles_property(token, &expected, Prop::Reset).is_err());
+        let edit = |mode, throttle| Prop::Edit { limit: 1, interval: 12.5, mode, throttle };
+        let manual = apply(&mut draft, edit(RefreshMode::Manual, None));
+        assert!(manual.config.manual_refresh_only);
+        let direct_auto = apply(&mut draft, edit(RefreshMode::Auto, None));
+        assert_eq!(direct_auto.config.refresh_mode, RefreshMode::Manual);
+        assert!(!direct_auto.changed);
+        let throttled = apply(&mut draft, edit(RefreshMode::Throttled, None));
+        assert!(!throttled.config.manual_refresh_only);
+        assert_eq!(throttled.config.refresh_throttle_secs, 5.);
+        let auto = apply(&mut draft, edit(RefreshMode::Auto, Some(7.5)));
+        assert_eq!(auto.config.refresh_mode, RefreshMode::Auto);
+        let restored = apply(&mut draft, edit(RefreshMode::Throttled, None));
+        assert_eq!(restored.config.refresh_throttle_secs, 7.5);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(sibling.get(), draft.slots()[1].raw.raw().unwrap().get());
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r#"{ "x": [1,2] }"#));
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["slots"][0]["settings"], serde_json::json!({
+            "witness": {"x":[1,2]}, "limit": 1, "refresh_interval_secs": 12.5,
+            "refresh_mode": "throttled", "refresh_throttle_secs": 7.5, "manual_refresh_only": false
+        }));
+        assert_eq!(saved["slots"][1]["settings"]["count"], 6);
+    }
+
+    #[test]
+    fn tempfiles_invalid_fields_preserve_unknown_keys_and_nonobjects_require_reset() {
+        use super::TempfilesProperty as Prop;
+        use crate::dashboard::widgets::RefreshMode;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let original = br#"{"slots":[{"widget":"tempfiles","row":0,"col":0,"settings":{"witness":1,"refresh_mode":"Manual"}},{"widget":"tempfiles","row":0,"col":1,"settings":[1]},{"widget":"tempfiles","row":1,"col":0,"settings":{"manual_refresh_only":true}}]}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let apply = |draft: &mut DashboardDraft, index: usize, property| {
+            let slot = &draft.slots()[index];
+            let (token, expected) = (slot.token, slot.slot.clone());
+            draft.set_tempfiles_property(token, &expected, property)
+        };
+        let projected = apply(&mut draft, 0, Prop::Materialize).unwrap();
+        assert!(projected.parse_error.is_some());
+        assert_eq!(projected.config.refresh_mode, RefreshMode::Auto);
+        assert_eq!(draft.slots()[0].slot.settings["witness"], 1);
+        let checked = draft.slots()[0].slot.clone();
+        for (limit, interval, throttle) in [(0, 10., None), (51, 10., None), (8, f32::NAN, None),
+            (8, 301., None), (8, 10., Some(2.5))] {
+            assert!(apply(&mut draft, 0, Prop::Edit { limit, interval, mode: RefreshMode::Auto, throttle }).is_err());
+        }
+        assert_eq!(draft.slots()[0].slot, checked);
+        assert!(apply(&mut draft, 1, Prop::Materialize).is_err());
+        assert_eq!(draft.slots()[1].slot.settings, serde_json::json!([1]));
+        assert!(apply(&mut draft, 1, Prop::Reset).unwrap().changed);
+        let legacy = apply(&mut draft, 2, Prop::Materialize).unwrap();
+        assert_eq!(legacy.config.refresh_mode, RefreshMode::Manual);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
 
     #[test]
     fn weather_defaults_literal_edits_and_reset_preserve_exact_checked_target() {
