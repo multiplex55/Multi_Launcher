@@ -268,6 +268,7 @@ impl Editor {
             || self.pinned_chooser.is_some()
             || self.todo_chooser.is_some()
             || self.mode_chooser.is_some()
+            || self.results_chooser.is_some()
         {
             return;
         }

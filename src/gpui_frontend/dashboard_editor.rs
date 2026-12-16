@@ -317,6 +317,7 @@ pub(super) struct Editor {
     pinned_chooser: Option<pinned_commands_properties::PinnedChooser>,
     todo_chooser: Option<todo_properties::TodoChooser>,
     mode_chooser: Option<mode_chooser::ModeChooser>,
+    results_chooser: Option<pinned_results_properties::ResultsChooser>,
     review_jump: Option<reset_confirmation::ReviewJump>,
     collapse_focus: FocusHandle,
     title_close_focus: FocusHandle,
@@ -422,6 +423,7 @@ impl Editor {
             pinned_chooser: None,
             todo_chooser: None,
             mode_chooser: None,
+            results_chooser: None,
             review_jump: None,
             collapse_focus: cx.focus_handle(),
             title_close_focus: cx.focus_handle(),
@@ -559,6 +561,7 @@ impl Editor {
         self.pinned_chooser = None;
         self.todo_chooser = None;
         self.mode_chooser = None;
+        self.results_chooser = None;
         self.review_jump = None;
         self.preview_pointer = None;
         if let Some(lease) = &self.lease {
@@ -699,6 +702,7 @@ impl Editor {
         self.pinned_chooser = None;
         self.todo_chooser = None;
         self.mode_chooser = None;
+        self.results_chooser = None;
         self.review_jump = None;
         self.preview_pointer = None;
         self.rehosting = true;
@@ -718,6 +722,7 @@ impl Editor {
         self.pinned_chooser = None;
         self.todo_chooser = None;
         self.mode_chooser = None;
+        self.results_chooser = None;
         self.review_jump = None;
         self.rehosting = value;
         if !value {
@@ -2537,6 +2542,7 @@ impl Render for Editor {
         self.prune_pinned_chooser(cx);
         self.prune_todo_chooser(cx);
         self.prune_mode_chooser(cx);
+        self.prune_results_chooser(window, cx);
         if let Some(draft) = snapshot {
             let slots = &draft.slots;
             let attached = !self.popout;
@@ -2767,6 +2773,7 @@ impl FloatingEditor {
                                 editor.pinned_chooser = None;
                                 editor.todo_chooser = None;
                                 editor.mode_chooser = None;
+                                editor.results_chooser = None;
                                 editor.review_jump = None;
                                 editor.collapse_focus.focus(window, cx);
                                 cx.notify();

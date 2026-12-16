@@ -413,4 +413,34 @@ The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-pinned-quer
 | Native Throttled | [Stock](egui/p019-pinned-results-parent-native-throttled.jpg) | [GPUI](gpui/p019-pinned-results-parent-native-throttled.jpg) |
 | Native parent hints suppressed while Engine is open | — | [GPUI](gpui/p019-pinned-results-parent-native-parent-suppressed.jpg) |
 
-The native transferred Query retained the text in both modes. GPUI restored the input ring and cursor. The stock numeric edit after focus had no visible effect. Both sessions closed without saving the Dashboard. Child menu hints and native disappearance of an eligible trigger remain open.
+The native transferred Query retained the text in both modes. GPUI restored the input ring and cursor. The stock numeric edit after focus had no visible effect. Both sessions closed without saving the Dashboard. The [child chooser replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-pinned-query-results-child-chooser-jump) covers menu hints. Native disappearance of an eligible trigger remains open.
+
+
+## P019 Dashboard Editor Pinned Query Results child chooser Jump
+
+The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-pinned-query-results-child-chooser-jump) used the locked launcher at SHA-256 `A0DF1C5D63413AC95DD719AB25D4A5783730CA2A8EBB13C7119C59F35C44D487`. The native menus verified focus before activation, keyboard selection that kept the menu open, pointer dismissal and two-stage Escape.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Attached Mode hints | [Stock](egui/p019-pinned-results-child-attached-mode-hints.jpg) | [GPUI](gpui/p019-pinned-results-child-attached-mode-hints.jpg) |
+| Attached Throttled kept open | [Stock](egui/p019-pinned-results-child-attached-mode-throttled-keep-open.jpg) | [GPUI](gpui/p019-pinned-results-child-attached-mode-throttled-keep-open.jpg) |
+| Native Click Fill via pointer | [Stock](egui/p019-pinned-results-child-native-click-fill-pointer-close.jpg) | [GPUI](gpui/p019-pinned-results-child-native-click-fill-pointer-close.jpg) |
+| Native Click hints | [Stock](egui/p019-pinned-results-child-native-click-hints.jpg) | [GPUI](gpui/p019-pinned-results-child-native-click-hints.jpg) |
+| Native Click Run kept open | [Stock](egui/p019-pinned-results-child-native-click-run-keep-open.jpg) | [GPUI](gpui/p019-pinned-results-child-native-click-run-keep-open.jpg) |
+| Native Engine focused | [Stock](egui/p019-pinned-results-child-native-engine-focus.jpg) | [GPUI](gpui/p019-pinned-results-child-native-engine-focus.jpg) |
+| Native Engine hints | [Stock](egui/p019-pinned-results-child-native-engine-hints.jpg) | [GPUI](gpui/p019-pinned-results-child-native-engine-hints.jpg) |
+| Native Engine kept open | [Stock](egui/p019-pinned-results-child-native-engine-keep-open.jpg) | [GPUI](gpui/p019-pinned-results-child-native-engine-keep-open.jpg) |
+| Native Engine pointer closes | [Stock](egui/p019-pinned-results-child-native-engine-pointer-close.jpg) | [GPUI](gpui/p019-pinned-results-child-native-engine-pointer-close.jpg) |
+| Native first Escape | [Stock](egui/p019-pinned-results-child-native-first-escape.jpg) | [GPUI](gpui/p019-pinned-results-child-native-first-escape.jpg) |
+| Native Mode Auto unchanged | [Stock](egui/p019-pinned-results-child-native-mode-auto-noop.jpg) | [GPUI](gpui/p019-pinned-results-child-native-mode-auto-noop.jpg) |
+| Native Mode hints | [Stock](egui/p019-pinned-results-child-native-mode-hints.jpg) | [GPUI](gpui/p019-pinned-results-child-native-mode-hints.jpg) |
+| Native Mode Manual kept open | [Stock](egui/p019-pinned-results-child-native-mode-manual-keep-open.jpg) | [GPUI](gpui/p019-pinned-results-child-native-mode-manual-keep-open.jpg) |
+| Native second Escape | [Stock](egui/p019-pinned-results-child-native-second-escape.jpg) | [GPUI](gpui/p019-pinned-results-child-native-second-escape.jpg) |
+| Native Suggestions hints | [Stock](egui/p019-pinned-results-child-native-suggestions-hints.jpg) | [GPUI](gpui/p019-pinned-results-child-native-suggestions-hints.jpg) |
+| Native Suggestions kept open | [Stock](egui/p019-pinned-results-child-native-suggestions-keep-open.jpg) | [GPUI](gpui/p019-pinned-results-child-native-suggestions-keep-open.jpg) |
+| GPUI stale suggestion focused | — | [GPUI](gpui/p019-pinned-results-child-stale-focused-row.jpg) |
+| GPUI watched suggestion present | — | [GPUI](gpui/p019-pinned-results-child-stale-with-row.jpg) |
+| GPUI stale opening retired | — | [GPUI](gpui/p019-pinned-results-child-stale-retired.jpg) |
+| GPUI fresh Return reopened current rows | — | [GPUI](gpui/p019-pinned-results-child-stale-fresh-return.jpg) |
+
+Stock's Engine menu showed emoji, folders, Omni and timer. GPUI showed folders and Omni. Both Suggestions menus showed `foldersize`, `folders list` and `folders`. The GPUI watcher retired the focused stale suggestion and preserved the query. Menu placement, tint and accessibility presentation differ. The stock attached Escape closed the editor while GPUI dismissed only the chooser.

@@ -107,7 +107,13 @@ The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-pinned-co
 
 The selected panel registers Engine, Query, Suggestions, Limit, Refresh every, Mode, Minimum when Throttled, Click and Reset in stock order among the toolbar controls. A hint focuses the control. Fresh activation opens the existing checked chooser or Reset review. An open child suppresses parent hints. The parent tracks the current trigger generation so an unmounted or stale popup cannot retain or release another opening's suppression.
 
-The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-pinned-query-results-parent-jump) matched the native control sequence and verified focus before opening each menu. Manual hid Minimum, and restoring Throttled revealed it. Attached query text survived Pop Out. The attached viewport produced different hint ranges and Reset letters. Stock did not show the GPUI numeric focus ring and its attempted keyboard edit had no visible effect. Child menu hints and native disappearance of an eligible trigger remain open.
+The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-pinned-query-results-parent-jump) matched the native control sequence and verified focus before opening each menu. Manual hid Minimum, and restoring Throttled revealed it. Attached query text survived Pop Out. The attached viewport produced different hint ranges and Reset letters. Stock did not show the GPUI numeric focus ring and its attempted keyboard edit had no visible effect. The [child chooser replay](../VALIDATION_LOG.md#p019-dashboard-editor-pinned-query-results-child-chooser-jump) covers menu hints. Native disappearance of an eligible trigger remains open.
+
+## Pinned Query Results child chooser Jump
+
+Engine, Suggestions, Mode and Click menus own the Jump frame while open. A hint focuses a current option. Fresh Return or Space applies the checked choice and leaves the menu open. Pointer selection closes the menu. Suggestions replace Query in the retained input. A stale or removed option cannot apply to a later opening.
+
+The [paired replay](../VALIDATION_LOG.md#p019-dashboard-editor-pinned-query-results-child-chooser-jump) verified native choices, two-stage Escape and attached Mode selection. GPUI also retired a focused suggestion after watched actions changed and reopened only current rows. Stock's pointer-opened Suggestions did not consistently establish Jump scope during calibration. Menu placement, tint and accessibility presentation differ. The stock attached Escape closed the editor in the tested route.
 
 ## Pinned Commands chooser Jump Mode
 

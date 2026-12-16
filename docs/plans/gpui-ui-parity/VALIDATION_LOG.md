@@ -4844,3 +4844,26 @@ Pointer selection of Manual hid Minimum. Both native editors then showed B/C/F/H
 Stock closed without Save and GPUI confirmed Discard. Both processes exited 0. Both Dashboard files retained SHA-256 `0877E76E4063DA7B7DDC24C0C6C500BFB3F0DD100AEB0CEDFCF35F29F9C67240`. Settings changed only from docked to Pop Out presentation in both profiles. Neither profile had a history file.
 
 The [29 captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-pinned-query-results-parent-jump) cover 14 paired states and the GPUI parent suppression state. Native disappearance of an eligible trigger remains unverified. Child menu Jump, attached hint placement and clipping, numeric text behavior, styling and further providers remain open.
+
+## P0.19 Dashboard Editor Pinned Query Results child chooser Jump
+
+P0.19/G05 and P1.02/G23 cover the Engine, Suggestions, Mode and Click menus of the selected Pinned Query Results slot. Each open menu owns its measured options and suppresses parent hints. A hint focuses an option. Fresh Return or Space applies the checked choice and keeps the menu open. Pointer selection closes it. Suggestions update the retained query without running a result.
+
+Grouped Nextest `bcb0bf36-2e2b-4376-be3b-e976294f903a` passed **78/78** after 1m23s compilation and 5.984s execution. Independent review found no blocker. The locked stable build took 3m02s. Both modes and the live GPUI replay verified `target/fast-dev/multi_launcher.exe` at SHA-256 `A0DF1C5D63413AC95DD719AB25D4A5783730CA2A8EBB13C7119C59F35C44D487` before launch.
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor::|scoped_jump::)/)'
+cargo build --locked --profile fast-dev --jobs 1 --bin multi_launcher
+```
+
+**Paired native editor.** The `childjump-{egui,gpui}` profiles under `target/mux-dashboard-pinned-results-20261216` selected the first of two collapsed slots. Both Paste Sequence shortcuts were unset. Engine showed A emoji, B folders, C Omni and D timer in stock, with A folders and B Omni in GPUI. The letter focused the option. Fresh Return selected Omni and kept the menu open, preserving the literal folder query. Pointer selection restored folders and closed the menu.
+
+After typing `dirty child query`, the operator opened Suggestions by pointer. GPUI entered child Jump from that opening. Stock's direct chord did not consistently establish the scope during calibration, so the operator reopened it with parent F. Both lists showed A `foldersize`, B `folders list` and C `folders`. B followed by fresh Space changed only Query and kept the menu open. With hints active again, the first Escape cleared hints and left the native popup open. The second closed it. GPUI returned focus to the trigger.
+
+Both Mode menus showed A Auto, B Manual and C Throttled. B and Return applied Manual and hid Minimum while the menu stayed open. A and Return retained Manual and the open menu. Both Click menus showed A Run and B Fill. A and Return changed only the draft and kept the menu open. Pointer B restored Fill and closed it.
+
+After Dock and scrolling, parent G opened Mode. Child C and fresh Space applied Throttled and kept the menu open in both modes. A subsequent ordinary Escape closed the stock attached editor and only the GPUI chooser. GPUI then popped out and confirmed Discard. Both processes exited 0. Dashboard bytes stayed at SHA-256 `0877E76E4063DA7B7DDC24C0C6C500BFB3F0DD100AEB0CEDFCF35F29F9C67240`. No History file was created. Stock retained docked presentation and GPUI remembered Pop Out.
+
+**GPUI live replacement.** In the separate `childstale-gpui` profile, watched actions added and then removed `folders Mux Stale Witness`. B focused the added row before removal. The watcher retired the exact opening, preserving `f list muxpinnedwitness beta`. Fresh Return reopened three valid current rows without committing the stale row. The layout stayed identical and no History file was created.
+
+The [36 captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-pinned-query-results-child-chooser-jump) include 16 paired states and four GPUI live replacement states. Menu placement, tint and accessibility presentation differ. Attached clipping, stock pointer opening scope and broader provider, action and visual acceptance remain open.

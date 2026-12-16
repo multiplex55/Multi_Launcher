@@ -388,7 +388,7 @@ impl Editor {
             && self.pinned_chooser.is_none()
             && self.todo_chooser.is_none()
             && self.mode_chooser.is_none()
-            && !self.pinned_results_menu_open()
+            && self.results_chooser.is_none()
             && self.review_jump.is_none()
             && self.mount_is_current(&self.jump.mount)
             && self.owns_focus(window, cx)
@@ -415,6 +415,7 @@ impl Editor {
             || self.pinned_chooser.is_some()
             || self.todo_chooser.is_some()
             || self.mode_chooser.is_some()
+            || self.results_chooser.is_some()
         {
             return false;
         }

@@ -1,7 +1,9 @@
 //! Editing a pinned query mutates only the selected draft. It never searches or activates a provider.
+mod chooser;
 use super::jump::{PinnedResultsBindings, PinnedResultsControl as Control};
 use super::tempfiles_properties::{ActiveDrag, Number, refresh_number_capture};
 use super::*;
+pub(super) use chooser::ResultsChooser;
 use multi_launcher::dashboard::checked_editor::PinnedResultsProperty as Property;
 use multi_launcher::dashboard::widgets::{
     ClickBehavior, PinnedQueryResultsConfig as Config, RefreshMode, WidgetSettingsContext,
@@ -174,20 +176,14 @@ impl Receipt {
     }
 }
 
-struct Selection {
-    receipt: Receipt,
-    choice: Choice,
-    options: Arc<[Choice]>,
-}
-
 pub(super) struct Fields {
     pub(super) token: SlotToken,
     pub(super) mount: utility_mount::MountReceipt,
     pub(super) inputs: [Entity<InputState>; 4],
     pub(super) valid: bool,
-    selections: [Rc<RefCell<Option<Selection>>>; 4],
     pub(super) triggers: [FocusHandle; 4],
-    menus: Rc<MenuOwnership>,
+    popups: [FocusHandle; 4],
+    above: [Rc<std::cell::Cell<bool>>; 4],
     drags: [Rc<RefCell<Option<ActiveDrag>>>; 3],
     pub(super) settled: Option<(u64, u64)>,
     _events: Vec<Subscription>,
@@ -395,7 +391,7 @@ impl Editor {
                 let current = view
                     .pinned_results_config(token)
                     .map(|cfg| view.result_engines(&cfg.engine, cx));
-                if previous != current {
+                if previous != current || view.results_options_changed(cx) {
                     previous = current;
                     cx.notify();
                 }
@@ -405,9 +401,9 @@ impl Editor {
             token,
             mount,
             inputs,
-            selections: Default::default(),
             triggers: std::array::from_fn(|_| cx.focus_handle()),
-            menus: Default::default(),
+            popups: std::array::from_fn(|_| cx.focus_handle()),
+            above: Default::default(),
             valid,
             drags: Default::default(),
             settled: None,
@@ -448,7 +444,13 @@ impl Editor {
         if selected.is_none() && !self.pinned_results_pending(cx) {
             return true;
         }
-        if !self.pinned_results_edit_allowed(window, cx) {
+        let allowed = match &selected {
+            Some(choice) if self.results_chooser.is_some() => {
+                self.results_choice_allowed(choice, window, cx)
+            }
+            _ => self.pinned_results_edit_allowed(window, cx),
+        };
+        if !allowed {
             return false;
         }
         let inputs = fields.inputs.clone();
@@ -591,11 +593,6 @@ impl Editor {
         result
     }
 
-    pub(super) fn pinned_results_menu_open(&self) -> bool {
-        self.current_pinned_results_fields()
-            .is_some_and(|fields| fields.menus.open.get().is_some())
-    }
-
     pub(super) fn pinned_results_branches(&self, config: &Config, cx: &App) -> (Vec<String>, bool) {
         // The shared suggestions helper always appends per-engine defaults, even
         // without any matching commands. Check the branch without rebuilding the
@@ -646,6 +643,7 @@ impl Editor {
             && !self.placement_drag_active()
             && self.preview_pointer.is_none()
             && self.slot_chooser.is_none()
+            && self.results_chooser.is_none()
             && self.review_jump.is_none()
             && !window.has_active_prompt()
             && !["Dialog", "AlertDialog", "PopupMenu", "List"]
@@ -751,19 +749,21 @@ impl Editor {
             );
         }
         let jump = self.pinned_results_bindings(token, disabled, cx);
-        let menu = |selected: Choice| {
+        let menu = |selected: Choice, cx: &mut Context<Self>| {
             let options = self.result_options(&config, &selected, cx);
-            result_menu(
-                &jump,
-                fields,
-                receipt.clone(),
-                selected,
-                options.into(),
-                disabled,
-                cx,
-            )
+            (!options.is_empty()).then(|| {
+                self.result_menu(
+                    &jump,
+                    fields,
+                    receipt.clone(),
+                    selected,
+                    options.into(),
+                    disabled,
+                    cx,
+                )
+            })
         };
-        let numeric = |number| {
+        let numeric = |number, cx: &Context<Self>| {
             numeric_row(
                 &jump,
                 fields,
@@ -779,7 +779,7 @@ impl Editor {
                 .when(engines.choices.is_empty(), |panel| {
                     panel.child(Label::new("No enabled engines available.").id("pinned-no-engines"))
                 })
-                .children(menu(Choice::Engine(config.engine.clone())))
+                .children(menu(Choice::Engine(config.engine.clone()), cx))
                 .when_some(engines.warning, |panel, warning| {
                     panel.child(
                         Label::new(warning)
@@ -810,175 +810,27 @@ impl Editor {
                             ),
                         ),
                 )
-                .children(menu(Choice::Suggestion(
-                    fields.inputs[QUERY].read(cx).value().to_string(),
-                )))
-                .child(numeric(Number::Limit))
-                .child(numeric(Number::Interval))
+                .children(menu(
+                    Choice::Suggestion(fields.inputs[QUERY].read(cx).value().to_string()),
+                    cx,
+                ))
+                .child(numeric(Number::Limit, cx))
+                .child(numeric(Number::Interval, cx))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
                         .child(Label::new("Refresh mode").id("pinned-mode-label").text_sm())
-                        .children(menu(Choice::Mode(config.refresh_mode))),
+                        .children(menu(Choice::Mode(config.refresh_mode), cx)),
                 )
                 .when(config.refresh_mode == RefreshMode::Throttled, |panel| {
-                    panel.child(numeric(Number::Throttle))
+                    panel.child(numeric(Number::Throttle, cx))
                 })
-                .children(menu(Choice::Click(config.click_behavior)))
+                .children(menu(Choice::Click(config.click_behavior), cx))
                 .into_any_element(),
         )
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TriggerLease {
-    index: usize,
-    generation: u64,
-}
-
-#[derive(Default)]
-struct MenuOwnership {
-    open: std::cell::Cell<Option<TriggerLease>>,
-    mounted: [std::cell::Cell<Option<TriggerLease>>; 4],
-    generation: std::cell::Cell<u64>,
-}
-
-impl MenuOwnership {
-    fn trigger(&self, index: usize, visible: bool) -> Option<TriggerLease> {
-        let mounted = &self.mounted[index];
-        if !visible {
-            // Kit drops an unmounted popover without announcing a close.
-            if let Some(lease) = mounted.take() {
-                if self.open.get() == Some(lease) {
-                    self.open.set(None);
-                }
-            }
-            return None;
-        }
-        Some(mounted.get().unwrap_or_else(|| {
-            let generation = self.generation.get().wrapping_add(1);
-            self.generation.set(generation);
-            let lease = TriggerLease { index, generation };
-            mounted.set(Some(lease));
-            lease
-        }))
-    }
-
-    fn current(&self, lease: TriggerLease) -> bool {
-        self.mounted[lease.index].get() == Some(lease)
-    }
-
-    fn changed(&self, lease: TriggerLease, open: bool) -> bool {
-        if !self.current(lease) || (!open && self.open.get() != Some(lease)) {
-            return false;
-        }
-        self.open.set(open.then_some(lease));
-        true
-    }
-}
-
-fn result_menu(
-    jump: &PinnedResultsBindings<'_>,
-    fields: &Fields,
-    receipt: Receipt,
-    selected: Choice,
-    options: Arc<[Choice]>,
-    disabled: bool,
-    cx: &Context<Editor>,
-) -> Option<AnyElement> {
-    let (role, name) = match &selected {
-        Choice::Engine(_) => (Control::Engine, "Search engine"),
-        Choice::Suggestion(_) => (Control::Suggestions, "Pinned query suggestions"),
-        Choice::Mode(_) => (Control::Mode, "Refresh mode"),
-        Choice::Click(_) => (Control::Click, "Pinned result click behavior"),
-    };
-    let index = role.trigger()?;
-    let menus = fields.menus.clone();
-    let Some(lease) = menus.trigger(index, !options.is_empty()) else {
-        fields.selections[index].borrow_mut().take();
-        return None;
-    };
-    let item_menus = menus.clone();
-    let caption = if matches!(&selected, Choice::Suggestion(text) if text.trim().is_empty()) {
-        "Pick a query".to_owned()
-    } else {
-        selected.caption()
-    };
-    let pending = fields.selections[index].clone();
-    let finish = pending.clone();
-    let weak = cx.weak_entity();
-    let menu = Button::new(("pinned-results-choice", index))
-        .track_focus(&fields.triggers[index])
-        .small()
-        .min_w(px(100.))
-        .max_w(px(280.))
-        .h(px(28.))
-        .label(caption)
-        .accessibility_label(name)
-        .disabled(disabled)
-        .tab_stop(true)
-        .dropdown_menu(move |mut menu, _, _| {
-            menu = menu.max_h(px(210.)).scrollable(true);
-            for choice in options.iter() {
-                let checked = &selected == choice;
-                let choice = choice.clone();
-                let receipt = receipt.clone();
-                let pending = pending.clone();
-                let item_menus = item_menus.clone();
-                let options = options.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(choice.caption())
-                        .checked(checked)
-                        .disabled(disabled)
-                        .on_click(move |_, _, _| {
-                            if item_menus.open.get() != Some(lease) {
-                                return;
-                            }
-                            *pending.borrow_mut() = Some(Selection {
-                                receipt: receipt.clone(),
-                                choice: choice.clone(),
-                                options: options.clone(),
-                            });
-                        }),
-                );
-            }
-            menu
-        })
-        .on_open_change(move |open, window, app| {
-            if !menus.changed(lease, *open) {
-                return;
-            }
-            let Some(selection) = finish.borrow_mut().take().filter(|_| !*open) else {
-                return;
-            };
-            let weak = weak.clone();
-            let menus = menus.clone();
-            window.defer(app, move |window, app| {
-                let _ = weak.update(app, |view, cx| {
-                    if !menus.current(lease)
-                        || menus.open.get().is_some()
-                        || !selection.receipt.current(view)
-                        || !view.pinned_results_edit_allowed(window, cx)
-                    {
-                        return;
-                    }
-                    let Some(config) = view.pinned_results_config(selection.receipt.token) else {
-                        return;
-                    };
-                    if view
-                        .result_options(&config, &selection.choice, cx)
-                        .as_slice()
-                        != selection.options.as_ref()
-                    {
-                        return;
-                    }
-                    view.apply_pinned_results_fields(Some(selection.choice), window, cx);
-                });
-            });
-        });
-    Some(jump.pinned_result_control(role, menu, cx))
 }
 
 fn numeric_row(
@@ -1062,41 +914,6 @@ fn numeric_row(
 #[cfg(test)]
 mod tests {
     use super::{Choice, ClickBehavior, Config, RefreshMode, edited, resolve_engines, texts};
-
-    #[test]
-    fn pinned_results_menu_owns_parent_jump_until_its_own_dismissal() {
-        let menus = super::MenuOwnership::default();
-        let engine = menus.trigger(0, true).unwrap();
-        let mode = menus.trigger(2, true).unwrap();
-        assert!(menus.changed(engine, true));
-        assert_eq!(menus.open.get(), Some(engine));
-        assert!(menus.changed(mode, true));
-        assert!(!menus.changed(engine, false));
-        menus.trigger(0, false);
-        assert_eq!(menus.open.get(), Some(mode));
-        assert!(menus.changed(mode, false));
-        assert_eq!(menus.open.get(), None);
-    }
-
-    #[test]
-    fn disappearing_trigger_releases_jump_and_rejects_retired_menu_callbacks() {
-        let menus = super::MenuOwnership::default();
-        for index in [0, 1] {
-            let old = menus.trigger(index, true).unwrap();
-            assert!(menus.changed(old, true));
-            assert_eq!(menus.trigger(index, true), Some(old));
-            assert_eq!(menus.trigger(index, false), None);
-            assert_eq!(menus.open.get(), None);
-            assert!(!menus.current(old));
-            let new = menus.trigger(index, true).unwrap();
-            assert_ne!(old, new);
-            assert!(!menus.changed(old, true));
-            assert!(menus.changed(new, true));
-            assert!(!menus.changed(old, false));
-            assert_eq!(menus.open.get(), Some(new));
-            assert!(menus.changed(new, false));
-        }
-    }
 
     #[test]
     fn pinned_results_suggestions_include_disabled_installed_commands_before_defaults() {
