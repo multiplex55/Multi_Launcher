@@ -81,3 +81,9 @@ The final check retains the current row, mount and editor settings. Failure feed
 The [configured terminal receipt](../VALIDATION_LOG.md#p104-file-search-configured-terminal) passed 50/50 focused tests and covers the exact selected row and current terminal settings. For file and directory rows, the containing directory supplies `{file}` and the working directory. Its parent supplies `{parent}`. The shared invocation retains the configured or default terminal route.
 
 Native paired verification remains pending while foreground access is unavailable.
+
+## Nested Filename and Content
+
+The [nested search receipt](../VALIDATION_LOG.md#p104-file-search-nested-filename-and-content) covers checked row actions with the current term and filter draft. Directory rows use the directory itself. File and Content rows use the containing directory. The validated single root and mode are installed only while the originating host and focus remain current.
+
+Blur, native deactivation and newer generations revoke old admissions. Show All and File Operations remain separate. Paired native verification remains pending.

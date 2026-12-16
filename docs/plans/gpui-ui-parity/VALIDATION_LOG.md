@@ -5124,3 +5124,20 @@ $env:TEMP = $tempRoot
 $env:TMP = $tempRoot
 cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(/file_search::actions::tests::|gpui_frontend::file_search::(typed_tests::|row_menu::|result_sort::|refinement::)/)'
 ~~~
+
+## P1.04 File Search nested Filename and Content
+
+The nested row actions retain the ordinary current term and filter draft. A directory row supplies itself as the single checked local root. A file or Content row supplies its containing directory. The search mode and root are installed only after validation and exact mounted focus, modal, native host and visibility checks.
+
+Blur and native deactivation revoke admission persistently. An older generation cannot complete after a newer one or after focus and host loss. Show All and File Operations remain separate. Independent source review cleared the correction.
+
+**Native gate pending.** Paired profiles in target/mux-file-search-nested-20261216/{egui,gpui} contain Search Corpus/ParityNeedle Child/ParityNeedle inside.txt and Sibling/ParityNeedle outside.txt. No native attempt was made. The last read-only desktop inventory remained unchanged under the foreground blocker.
+
+**Focused verification.** The initial grouped run b027c744-3df7-4389-ab98-7eef3f27a489 passed 60/60 after 59.39s compilation and 3.986s execution. Review found delayed completion could survive focus or native host loss. The owner corrected admission and independent re-review cleared it. Final run e2620513-2ffd-426e-8882-d828d2343414 passed 60/60 after 58.48s compilation and 4.181s execution.
+
+~~~text
+$tempRoot = (Resolve-Path target/mux-file-search-editor-20261216/nextest-temp).Path
+$env:TEMP = $tempRoot
+$env:TMP = $tempRoot
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(/file_search::(actions|request)::tests::|gpui_frontend::file_search::(typed_tests::|row_menu::|search_source::|request_filters::|refinement::)/)'
+~~~

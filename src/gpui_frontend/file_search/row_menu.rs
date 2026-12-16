@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Clone)]
-struct RowMenuReceipt {
+pub(super) struct RowMenuReceipt {
     serial: u64,
     mount: utility_mount::MountReceipt,
     projection: (u64, u64, usize),
@@ -208,10 +208,11 @@ enum Choice {
     Copy(CopyField),
     Hash,
     Terminal,
+    Nested(SearchKind),
 }
 
 impl FileSearchView {
-    fn row_menu_current(&self, receipt: &RowMenuReceipt, owner: EntityId) -> bool {
+    pub(super) fn row_menu_current(&self, receipt: &RowMenuReceipt, owner: EntityId) -> bool {
         receipt.is_current(
             self.row_menu.serial,
             &self.mount_receipt,
@@ -321,6 +322,16 @@ impl FileSearchView {
             (
                 "Open terminal in containing directory",
                 Choice::Terminal,
+                true,
+            ),
+            (
+                "Start filename search beneath this directory",
+                Choice::Nested(SearchKind::Filename),
+                true,
+            ),
+            (
+                "Start content search beneath this directory",
+                Choice::Nested(SearchKind::Content),
                 true,
             ),
         ];
@@ -450,6 +461,34 @@ impl FileSearchView {
         cx: &mut Context<Self>,
     ) {
         match choice {
+            Choice::Nested(kind) => {
+                let term = self.term.read(cx);
+                if term.has_active_composition() || self.filter.read(cx).has_active_composition() {
+                    return;
+                }
+                let Some(source) =
+                    SearchSource::nested(&receipt.row, kind, term.value().to_string())
+                else {
+                    let message = format!(
+                        "Cannot search beneath {} because it has no containing directory.",
+                        receipt.row.path.display()
+                    );
+                    self.row_menu.feedback = Some((receipt, message));
+                    cx.notify();
+                    return;
+                };
+                if self.settle_request_filter_inputs(cx)
+                    && self.metadata_allows_search(kind, cx)
+                    && self.row_menu_current(&receipt, cx.entity_id())
+                {
+                    let Some(owner) = search_source::NestedOwner::capture(
+                        self, &source, receipt, row_focus, window, cx,
+                    ) else {
+                        return;
+                    };
+                    self.start_source(source, Some(owner), cx);
+                }
+            }
             Choice::Terminal => self.open_result(
                 ResultLaunch::Configured(ConfiguredRequest::terminal(receipt)),
                 row_focus,

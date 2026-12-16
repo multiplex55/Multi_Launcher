@@ -17,6 +17,7 @@ mod filename_columns;
 mod floating;
 mod form;
 mod matching_modes;
+mod search_source;
 mod result_navigation;
 mod metadata_filters;
 mod refinement;
@@ -274,7 +275,7 @@ struct SearchSource {
     scope: RootScope,
     roots: Vec<PathBuf>,
     kind: SearchKind,
-    expected_root: Option<PathBuf>,
+    root_check: search_source::RootCheck,
 }
 
 fn typed_source(
@@ -286,7 +287,8 @@ fn typed_source(
         (None, None) => (current_scope, current_roots),
         _ => return None,
     };
-    Some(SearchSource { term: draft.search_text, scope, roots, kind: draft.kind, expected_root: canonical_root })
+    let root_check = canonical_root.map_or(search_source::RootCheck::Form, search_source::RootCheck::Typed);
+    Some(SearchSource { term: draft.search_text, scope, roots, kind: draft.kind, root_check })
 }
 
 #[derive(Clone)]
@@ -384,6 +386,7 @@ pub(super) struct FileSearchView {
     generation: u64,
     active: Option<SearchId>,
     validating: bool,
+    pending_nested: Option<search_source::NestedOwner>,
     status: String,
     diagnostics: diagnostics::DiagnosticsState,
     export_state: export_results::ExportState,
@@ -503,6 +506,7 @@ impl FileSearchView {
             generation: 0,
             active: None,
             validating: false,
+            pending_nested: None,
             status: String::new(),
             diagnostics: diagnostics::DiagnosticsState::new(cx),
             export_state: export_results::ExportState::new(cx.focus_handle()),
@@ -778,6 +782,7 @@ impl FileSearchView {
             self.coordinator = SearchCoordinator::from_settings(self.settings.clone());
         }
         self.validating = false;
+        self.pending_nested = None;
         self.applied_matching_modes = None;
         self.request_filters.applied = None;
         self.results.clear();
@@ -820,6 +825,7 @@ impl FileSearchView {
     }
 
     pub(super) fn retire_explorer(&self) {
+        if let Some(owner) = &self.pending_nested { owner.revoke(); }
         self.launch_authority.store(false, Ordering::Release);
         self.row_menu.revoke_copy();
     }
@@ -2095,8 +2101,8 @@ impl FileSearchView {
         }
         if !self.metadata_allows_search(self.kind, cx) { return; }
         let source = SearchSource { term: self.term.read(cx).value().to_string(),
-            scope: self.form.scope, roots: self.directory_draft(cx), kind: self.kind, expected_root: None };
-        self.start_source(source, cx);
+            scope: self.form.scope, roots: self.directory_draft(cx), kind: self.kind, root_check: search_source::RootCheck::Form };
+        self.start_source(source, None, cx);
     }
 
     fn start_typed(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) {
@@ -2123,10 +2129,10 @@ impl FileSearchView {
         self.term.update(cx, |input, cx| input.set_value(source.term.clone(), window, cx));
         self.term.focus_handle(cx).focus(window, cx);
         self.refresh_global_roots(cx);
-        self.start_source(source, cx);
+        self.start_source(source, None, cx);
     }
 
-    fn start_source(&mut self, source: SearchSource, cx: &mut Context<Self>) {
+    fn start_source(&mut self, source: SearchSource, nested_owner: Option<search_source::NestedOwner>, cx: &mut Context<Self>) {
         let Some(permit) = self.admission.admit() else {
             self.status = "Application is closing.".into();
             cx.notify();
@@ -2145,14 +2151,21 @@ impl FileSearchView {
                 return;
             }
         };
-        self.invalidate("Validating search roots…", cx);
+        // Nested validation must keep the actual issuing row and its focus node
+        // mounted. Retire the previous search only after the final ownership check.
+        let nested = nested_owner.is_some();
+        if nested {
+            self.pending_nested = nested_owner;
+        } else {
+            self.invalidate("Validating search roots…", cx);
+        }
         self.validating = true;
-        let generation = self.generation;
-        let SearchSource { term, scope, roots, kind, expected_root } = source;
+        let mut generation = self.generation;
+        let kind = source.kind;
         let settings = self.settings.clone();
         let options = self.form.match_options;
         let matching_modes = self.mode_preferences.draft;
-        self.applied_matching_modes = Some(matching_modes);
+        if !nested { self.applied_matching_modes = Some(matching_modes); }
         let unresolved_root = (!self.request_filters.loaded).then(|| self.root.clone());
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -2169,23 +2182,11 @@ impl FileSearchView {
                     filters.resolve_directory_override(path);
                 }
                 filters.apply(&mut preferences);
-                let explicit = expected_root.is_some().then(|| roots.first().cloned()).flatten();
-                let request = if explicit.as_ref().is_some_and(|root| checked_directory_identity(root).is_none()) {
-                    Err(multi_launcher::file_search::request::RequestError::EmptyDirectoryRoots)
-                } else { metadata_filters::build_submitted_request(&RequestInput {
-                    text: &term,
-                    kind,
-                    scope,
-                    custom_roots: roots,
-                    case_sensitive: options.case_sensitive,
-                    include_hidden: options.include_hidden,
-                    excluded_directory_names: filters.directories(&settings.excluded_directory_names),
-                    settings: &settings,
-                    preferences: &preferences,
-                }, metadata) };
-                (request, permit, expected_root, explicit, filters)
+                let request = source.prepare(options, &settings, &preferences,
+                    filters.directories(&settings.excluded_directory_names), metadata);
+                (request, permit, filters)
             });
-            let (request, permit, expected_root, explicit, filters) = task.await;
+            let (request, permit, filters) = task.await;
             let Some(view) = owner.upgrade() else { return };
             let host = cx.update(|cx| view.read(cx).host);
             let started = update_kit_window_content(host, &view, cx, |this, window, cx| {
@@ -2193,16 +2194,30 @@ impl FileSearchView {
                         return false;
                     }
                     this.validating = false;
+                    if nested && (this.pending_nested.take().is_none_or(|issued| !issued.current(this, window, cx))
+                        || this.mode_preferences.draft.differs_for(matching_modes, kind)
+                        || this.request_filters.draft.differs_for(&filters, kind, &this.settings.excluded_directory_names))
+                    {
+                        cx.notify();
+                        return false;
+                    }
                     match request {
-                        Ok(request) if !validated_root_matches(expected_root.as_deref(), &request.scope) => {
+                        Ok(prepared) if !prepared.root_matches() => {
                             this.status = "The search directory changed; enter the query again.".into();
                             cx.notify();
                             false
                         }
-                        Ok(request) => {
+                        Ok(prepared) => {
+                            if nested {
+                                this.invalidate("Validating search roots…", cx);
+                                generation = this.generation;
+                                this.applied_matching_modes = Some(matching_modes);
+                            }
+                            let request = prepared.request;
+                            this.kind = request.kind;
                             this.request_filters.applied = Some(filters);
                             this.reset_refinement_before_search(window, cx);
-                            if let Some(explicit) = explicit {
+                            if let Some(explicit) = prepared.explicit {
                                 this.form.scope = RootScope::Directory;
                                 this.restore_directory_rows(vec![explicit], window, cx);
                             }
@@ -2736,6 +2751,11 @@ impl FileSearchView {
 impl Render for FileSearchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_filter_inputs(window, cx);
+        if self.pending_nested.is_some() && (!window.is_window_active()
+            || window.has_active_dialog(cx) || window.has_active_prompt())
+        {
+            self.retire_explorer();
+        }
         if self.pending_launch.as_ref().is_some_and(|launch| !launch.current(self, cx.entity_id())
             || self.rehosting || self.form.picker_pending || !window.is_window_active()
             || window.has_active_dialog(cx) || window.has_active_prompt())
@@ -3149,14 +3169,11 @@ impl RootWindow {
         true
     }
 
-    fn open_file_search_result(&mut self, source: WeakEntity<FileSearchView>, launch: ResultLaunch,
-        focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(view) = source.upgrade() else { return; };
-        if window.has_active_dialog(cx) || window.has_active_prompt()
-            || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
-        let source = view.read(cx);
-        let host = window.window_handle().window_id();
-        let current_host = if source.popout {
+    fn file_search_host_current(&self, source: &FileSearchView, host: WindowId) -> bool {
+        if !self.file_search.as_ref().is_some_and(|mounted| mounted.entity_id() == source.owner) {
+            return false;
+        }
+        if source.popout {
             self.file_search_popup.as_ref().is_some_and(|popup| {
                 popup.window.window_id() == host && popup.native == source.native
             })
@@ -3165,9 +3182,17 @@ impl RootWindow {
                 && self.native_window == source.native
                 && self.floating_workspace.mounted_identity(FLOATING_KEY)
                     .is_some_and(|mount| source.floating_mount_is_current(mount))
-        };
+        }
+    }
+
+    fn open_file_search_result(&mut self, source: WeakEntity<FileSearchView>, launch: ResultLaunch,
+        focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = source.upgrade() else { return; };
+        if window.has_active_dialog(cx) || window.has_active_prompt()
+            || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+        let source = view.read(cx);
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
-        if !current_host || !self.file_search.as_ref().is_some_and(|mounted| mounted.entity_id() == launch.row().owner)
+        if !self.file_search_host_current(source, window.window_handle().window_id())
             || view.entity_id() != launch.row().owner
             || !source.is_mounted_in(window.window_handle().window_id(), source.popout) || source.rehosting
             || (!source.popout && !self.root_visibility.is_current(revision, true)) || !window.is_window_active()
@@ -3494,14 +3519,14 @@ mod typed_tests {
         assert_eq!(source.term, "café needle");
         assert_eq!(source.scope, RootScope::Directory);
         assert_eq!(source.roots, vec![root]);
-        assert_eq!(source.expected_root, Some(PathBuf::from("canonical")));
+        assert_eq!(source.root_check, super::search_source::RootCheck::Typed(PathBuf::from("canonical")));
         let unscoped = SearchRequestDraft { root: None, ..draft };
         let roots = vec![PathBuf::from("one"), PathBuf::from("two")];
         for scope in [RootScope::Global, RootScope::Directory] {
             let source = super::typed_source(unscoped.clone(), None, scope, roots.clone()).unwrap();
             assert_eq!(source.scope, scope);
             assert_eq!(source.roots, roots);
-            assert!(source.expected_root.is_none());
+            assert_eq!(source.root_check, super::search_source::RootCheck::Form);
         }
         assert!(super::typed_source(unscoped, Some(PathBuf::from("canonical")), RootScope::Global, vec![]).is_none());
     }
