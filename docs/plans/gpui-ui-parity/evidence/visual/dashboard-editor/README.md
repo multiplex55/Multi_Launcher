@@ -333,3 +333,20 @@ The [paired Windows replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-tem
 | Native after keyboard Pop Out | [Stock](egui/p019-jump-tempfiles-mode-jump-rehost.jpg) | [GPUI](gpui/p019-jump-tempfiles-mode-jump-rehost.jpg) |
 
 The shared chooser also passed a GPUI Recent Notes check in the [native](gpui/p019-jump-tempfiles-mode-jump-notes-native.jpg) and [attached](gpui/p019-jump-tempfiles-mode-jump-notes-attached.jpg) editor. Keyboard selection applied Fill query only and then Open note panel without launching a note. No Dashboard Save or file action ran.
+
+## P0.19 Dashboard Editor parent Jump status
+
+The [paired Windows replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-parent-jump-status) used the locked launcher at SHA-256 `A3C017F96FC0BE34122073C96C35BDA1FFB020EAEF8CE6E99C8E8F39AA8D8B20`. The banner follows the launcher viewport when attached and the editor viewport when native. A second Z preserved the accepted Z in the warning. Backspace restored the ordinary prompt.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Attached parent prompt | [Stock](egui/p019-jump-dashboard-status-attached.jpg) | [GPUI](gpui/p019-jump-dashboard-status-attached.jpg) |
+| Attached after Escape | [Stock](egui/p019-jump-dashboard-status-attached-escape.jpg) | [GPUI](gpui/p019-jump-dashboard-status-attached-escape.jpg) |
+| Sibling Settings focus | [Stock](egui/p019-jump-dashboard-status-sibling.jpg) | [GPUI](gpui/p019-jump-dashboard-status-sibling.jpg) |
+| Native parent prompt | [Stock](egui/p019-jump-dashboard-status-native.jpg) | [GPUI](gpui/p019-jump-dashboard-status-native.jpg) |
+| Accepted prefix Z | [Stock](egui/p019-jump-dashboard-status-native-prefix.jpg) | [GPUI](gpui/p019-jump-dashboard-status-native-prefix.jpg) |
+| Invalid second Z | [Stock](egui/p019-jump-dashboard-status-native-invalid.jpg) | [GPUI](gpui/p019-jump-dashboard-status-native-invalid.jpg) |
+| Prompt after Backspace | [Stock](egui/p019-jump-dashboard-status-native-backspace.jpg) | [GPUI](gpui/p019-jump-dashboard-status-native-backspace.jpg) |
+| Dock focused after A | [Stock](egui/p019-jump-dashboard-status-native-focus.jpg) | [GPUI](gpui/p019-jump-dashboard-status-native-focus.jpg) |
+
+Both frontends cleared the banner before fresh Enter docked the editor. GPUI badge tint and anchoring differ from stock. Empty and unavailable warnings were tested in code. Child status belongs to a separate replay.

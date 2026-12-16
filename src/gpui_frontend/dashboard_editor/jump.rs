@@ -4,9 +4,11 @@ use super::*;
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 mod properties;
 pub(super) use properties::{
-    NotesControl, TempfilesControl, PinnedControl, QuickBindings, QuickControl, TodoBindings, TodoControl,
+    NotesControl, PinnedControl, QuickBindings, QuickControl, TempfilesControl, TodoBindings,
+    TodoControl,
 };
 mod slots;
+mod status;
 pub(super) use slots::SlotControl;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +208,7 @@ impl Scope {
 
 pub(super) struct ToolbarJump {
     core: scoped_jump::ScopedJump,
+    status: status::Status,
     mount: utility_mount::MountReceipt,
     handles: [FocusHandle; Control::ALL.len()],
     scope: Option<Scope>,
@@ -224,6 +227,7 @@ impl ToolbarJump {
     ) -> Self {
         Self {
             core: scoped_jump::ScopedJump::new("dashboard-editor", controller),
+            status: Default::default(),
             mount,
             handles: std::array::from_fn(|_| cx.focus_handle()),
             scope: None,
@@ -246,7 +250,8 @@ impl ToolbarJump {
     pub(super) fn retire(&mut self) -> bool {
         self.blur = None;
         self.activation = None;
-        self.core.controller.retire()
+        let retired = self.core.controller.retire();
+        self.status.clear() || retired
     }
 
     pub(super) fn handle(&self, control: Control) -> &FocusHandle {
@@ -308,9 +313,15 @@ impl ToolbarJump {
                         }
                         return;
                     }
-                    let controller = &mut view.jump.core.controller;
-                    if controller.reconcile_frame(Some(frame))
-                        || (changed && controller.is_active() && frame.matches_active_session)
+                    if view.jump.core.controller.reconcile_frame(Some(frame))
+                        || view.jump.status.terminal()
+                    {
+                        // A terminal warning only describes the frame that produced it.
+                        view.jump.retire();
+                        cx.notify();
+                    } else if changed
+                        && view.jump.core.controller.is_active()
+                        && frame.matches_active_session
                     {
                         cx.notify();
                     }
@@ -324,12 +335,17 @@ impl Editor {
         conflict && !self.placement_fields_pending(cx)
     }
 
-    pub(super) fn begin_toolbar_jump(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn begin_toolbar_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.jump.mount.matches(&self.mount) {
             self.jump = ToolbarJump::new(self.jump.core.controller.fresh(), self.mount.clone(), cx);
         }
         if !self.jump.enabled() {
             return;
+        }
+        if (self.jump.core.controller.is_active() || self.jump.status.terminal())
+            && (!self.toolbar_jump_owner(window, cx) || window.has_active_dialog(cx))
+        {
+            self.jump.retire();
         }
         let scope = Scope::new(self, window, cx);
         let properties_changed = !self.property_frame_current(cx);
@@ -362,6 +378,27 @@ impl Editor {
         };
     }
 
+    fn toolbar_jump_owner(&self, window: &Window, cx: &App) -> bool {
+        let contexts = window.context_stack();
+        self.slot_chooser.is_none()
+            && self.pinned_chooser.is_none()
+            && self.todo_chooser.is_none()
+            && self.mode_chooser.is_none()
+            && self.review_jump.is_none()
+            && self.mount_is_current(&self.jump.mount)
+            && self.owns_focus(window, cx)
+            && self.current(window, cx)
+            && !["Dialog", "AlertDialog", "PopupMenu", "List"]
+                .iter()
+                .any(|name| context_stack_has_primary(&contexts, name))
+            && (self.popout
+                || self.root.upgrade().is_some_and(|root| {
+                    let workspace = &root.read(cx).floating_workspace;
+                    workspace.is_mounted(FLOATING_KEY, self.floating_mount_identity())
+                        && workspace.active_capture().is_none()
+                }))
+    }
+
     pub(in crate::gpui_frontend) fn handle_toolbar_jump(
         &mut self,
         receipt: PhysicalKeydown,
@@ -391,23 +428,14 @@ impl Editor {
                     .properties
                     .as_ref()
                     .is_some_and(|p| p.action_focused(window)));
-        if !held_activation && !self.jump.core.controller.should_process_key_down(receipt) {
+        let dismiss_status = self.jump.status.dismisses(receipt);
+        if !held_activation
+            && !dismiss_status
+            && !self.jump.core.controller.should_process_key_down(receipt)
+        {
             return false;
         }
-        let contexts = window.context_stack();
-        let owned = self.mount_is_current(&self.jump.mount)
-            && self.owns_focus(window, cx)
-            && self.current(window, cx)
-            && !window.has_active_dialog(cx)
-            && !["Dialog", "AlertDialog", "PopupMenu", "List"]
-                .iter()
-                .any(|name| context_stack_has_primary(&contexts, name))
-            && (self.popout
-                || self.root.upgrade().is_some_and(|root| {
-                    let workspace = &root.read(cx).floating_workspace;
-                    workspace.is_mounted(FLOATING_KEY, self.floating_mount_identity())
-                        && workspace.active_capture().is_none()
-                }));
+        let owned = self.toolbar_jump_owner(window, cx) && !window.has_active_dialog(cx);
         if !owned {
             if self.jump.retire() {
                 cx.notify();
@@ -426,10 +454,23 @@ impl Editor {
             self.jump.core.frame = Default::default();
             cx.notify();
         }
+        if dismiss_status && self.jump.status.terminal() {
+            self.jump.retire();
+            self.jump
+                .core
+                .controller
+                .held_owned_vkeys
+                .insert(receipt.virtual_key);
+            cx.notify();
+            return true;
+        }
         let core = &mut self.jump.core;
         let slot = core.frame.clone();
         let frame = slot.borrow();
         let retired = core.controller.reconcile_frame(frame.as_ref());
+        if retired {
+            self.jump.status.clear();
+        }
         let result = core
             .controller
             .process_key_down(receipt, frame.as_ref(), core.generation);
@@ -451,7 +492,9 @@ impl Editor {
             self.slot_jump_focus(token, control, cx)
         });
         drop(frame);
-        if core.controller.is_active() && self.jump.blur.is_none() {
+        let status_changed = self.jump.status.record(&result, selected.is_some());
+        let showing = core.controller.is_active() || self.jump.status.terminal();
+        if showing && self.jump.blur.is_none() {
             let generation = core.generation;
             if let Some(focus) = window.focused(cx) {
                 self.jump.blur = Some(cx.on_blur(&focus, window, move |view, _, cx| {
@@ -471,14 +514,14 @@ impl Editor {
                     },
                 ));
             }
-        } else if !core.controller.is_active() {
+        } else if !showing {
             self.jump.blur = None;
             self.jump.activation = None;
         }
         if let Some(focus) = selected {
             focus.focus(window, cx);
         }
-        if retired || result.repaint {
+        if retired || result.repaint || status_changed {
             cx.notify();
         }
         result.consumed

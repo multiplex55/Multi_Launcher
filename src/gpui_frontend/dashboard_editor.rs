@@ -2564,6 +2564,7 @@ impl Render for Editor {
             .child(self.host_control(cx).flex_shrink_0().px_2().pt_2())
             .child(panel.vertical_scrollbar(&self.body_scroll))
             .children(self.jump.publish(cx))
+            .children(self.toolbar_jump_status(cx))
             .children(self.popout.then(|| {
                 div().flex().flex_shrink_0().p_2()
                     .child(Button::new("dashboard-editor-close").small().label("Cancel / Close")

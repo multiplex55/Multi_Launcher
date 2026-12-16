@@ -157,8 +157,19 @@ pub(super) struct JumpModeController {
     revision: u64,
 }
 
+/// Facts for scoped status displays. Recording a rejected key must not change
+/// input ownership or force unrelated Jump surfaces to repaint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JumpFeedback {
+    Progress,
+    Invalid,
+    NoTarget,
+    NoTargets,
+}
+
 #[derive(Default)]
 pub(super) struct JumpKeyResult {
+    pub(super) feedback: Option<JumpFeedback>,
     pub(super) consumed: bool,
     pub(super) repaint: bool,
     pub(super) session_transition: bool,
@@ -393,6 +404,15 @@ impl JumpModeController {
             self.held_owned_vkeys.insert(receipt.virtual_key);
             outcome.consumed = true;
             outcome.repaint = current_prefix != previous_prefix;
+            outcome.feedback = match &match_outcome {
+                MatchOutcome::Invalid => Some(JumpFeedback::Invalid),
+                MatchOutcome::NoTarget => Some(JumpFeedback::NoTarget),
+                MatchOutcome::NoTargets => Some(JumpFeedback::NoTargets),
+                MatchOutcome::Partial { .. } if matches!(receipt.virtual_key, 0x08 | 0x41..=0x5A) => {
+                    Some(JumpFeedback::Progress)
+                }
+                _ => None,
+            };
             match match_outcome {
                 MatchOutcome::Completed(target) => {
                     outcome.selected_target = Some(target);
@@ -415,18 +435,10 @@ impl JumpModeController {
         if !self.matches_leader(receipt) {
             return outcome;
         }
-        if native_alt_space {
-            if !receipt.held
-                && let Some(frame) = frame.filter(|frame| frame.generation == target_generation)
-                && self.start(frame)
-            {
-                outcome.repaint = true;
-                outcome.session_transition = true;
-            }
-            return outcome;
+        if !native_alt_space {
+            outcome.consumed = true;
+            self.held_owned_vkeys.insert(receipt.virtual_key);
         }
-        outcome.consumed = true;
-        self.held_owned_vkeys.insert(receipt.virtual_key);
         if receipt.held {
             return outcome;
         }
@@ -436,6 +448,8 @@ impl JumpModeController {
         if self.start(frame) {
             outcome.repaint = true;
             outcome.session_transition = true;
+        } else if frame.targets.is_empty() {
+            outcome.feedback = Some(JumpFeedback::NoTargets);
         }
         outcome
     }

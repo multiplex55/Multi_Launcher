@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The preceding ordinary Tempfiles Properties checkpoint `85ae337927f0ff8efec51eaf6ae66ca108466726` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- The preceding Tempfiles Properties and mode chooser Jump checkpoint `fef7b8c9a3980f722cdf904a18780c0d822b21fd` was pushed to GitLab and verified. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -40,7 +40,9 @@ P0.19/G05 and P1.02/G23 [Dashboard Editor toolbar Jump Mode](VALIDATION_LOG.md#p
 
 P1.02/G23 [Tempfiles Properties](VALIDATION_LOG.md#p102-dashboard-editor-tempfiles-properties) passed 66/66 focused tests and paired Windows verification. Both editors retained pending fractional input through Dock and Pop Out and saved the same decoded layout. The one-file limit applied immediately in GPUI and after cold reopen in stock. Live tile timing, focus and visual differences remain open.
 
-P0.19/G05 and P1.02/G23 [Tempfiles Properties and mode chooser Jump](VALIDATION_LOG.md#p019-dashboard-editor-tempfiles-jump) passed 65/65 focused tests. Paired Windows replay verified Auto and Throttled eligibility, focus before activation, the Manual to Auto no-op and fractional edits through Dock and Pop Out. GPUI Recent Notes retained its separate mode choices in both hosts. Next is Dashboard Editor parent Jump status feedback after the scope checks.
+P0.19/G05 and P1.02/G23 [Tempfiles Properties and mode chooser Jump](VALIDATION_LOG.md#p019-dashboard-editor-tempfiles-jump) passed 65/65 focused tests. Paired Windows replay verified Auto and Throttled eligibility, focus before activation, the Manual to Auto no-op and fractional edits through Dock and Pop Out. GPUI Recent Notes retained its separate mode choices in both hosts.
+
+P0.19/G05 [Dashboard Editor parent Jump status](VALIDATION_LOG.md#p019-dashboard-editor-parent-jump-status) passed 74/74 focused tests and paired Windows verification. Both editors displayed viewport-relative prompts, retained an invalid prefix for correction and cleared feedback on Escape, focus transfer and Dock. Empty-frame input ownership and badge styling still differ. Child Jump status is next.
 
 Continue independently actionable work in user-priority order. Cross-widget color cache sharing, exact scrub deltas, compact layout, IME, visual dimensions, physical gesture release and hidden-launcher execution remain open. P0.19 ordinary Jump is already Stage 3. Preserve the remaining G00–G26 acceptance gates.
 
