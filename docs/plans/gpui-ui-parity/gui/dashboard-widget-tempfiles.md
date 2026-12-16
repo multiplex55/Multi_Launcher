@@ -17,3 +17,9 @@ In the [paired tile captures](../evidence/visual/dashboard-editor/README.md#p102
 ## Editor Jump scope
 
 The [Tempfiles Jump record](../VALIDATION_LOG.md#p019-dashboard-editor-tempfiles-jump) covers the selected slot’s retained numeric fields and Refresh mode popup. Both editors showed A Auto, B Manual, C Throttled. A hint focuses an option and the next activation edits the Dashboard draft. The native Throttled panel exposed H for Minimum interval and ZG for Reset. Auto omitted Minimum interval and moved Reset to ZF. Both editors retained the pending 8.5-second minimum across Dock, hiding and showing the field, and Pop Out. These controls do not execute file actions or change the runtime refresh contract.
+
+## Runtime Jump and checked actions
+
+The [runtime Jump receipt](../VALIDATION_LOG.md#p019-p103-dashboard-tempfiles-runtime-jump) covers checked Add, header Refresh, Clear all and row Open and Clear. Jump focuses the control before separate activation. Rows retain their handles across scans only while the exact file and root identity and action remain unchanged. Replacing a file at the same path retires old targets and events.
+
+The corrected focused filter passed 15/15 tests. Native paired verification of hints, clipping, Add and Cancel, and Clear all review and Cancel remains open. Stock calibration rendered the empty tile but Computer Use could not activate its window. No candidate native replay or destructive action was performed.

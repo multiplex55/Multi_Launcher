@@ -1191,7 +1191,7 @@ impl RootWindow {
                 }
                 Widget::Tempfiles(config) => {
                     live_slots.insert(slot.identity.clone());
-                    card = card.child(self.dashboard_tempfile_tile(slot, config, generation, epoch, revision, window, cx));
+                    card = card.child(self.dashboard_tempfile_tile(slot, config, generation, epoch, revision, jump.clone(), window, cx));
                 }
                 Widget::RecentNotes(config) => {
                     live_slots.insert(slot.identity.clone());

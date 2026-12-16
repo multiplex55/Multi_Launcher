@@ -13,6 +13,7 @@ enum JumpOrigin {
     Result(super::pinned_query_results::Target),
     Recent(super::recent_commands::JumpRow),
     Todo(super::todo::JumpTarget),
+    Tempfile(super::tempfiles::JumpTarget),
     QuickTool(QuickToolOrigin),
     NewTimer(SlotIdentity, JumpScope),
     Search(JumpScope),
@@ -36,6 +37,7 @@ impl JumpOrigin {
             Self::Result(target) => target.current(root, window, cx),
             Self::Recent(row) => row.current(root, window, cx),
             Self::Todo(target) => target.current(root, window, cx),
+            Self::Tempfile(target) => target.current(root, window, cx),
             Self::QuickTool(origin) => {
                 root.dashboard_action_current(
                     origin.generation,
@@ -179,6 +181,21 @@ impl UiState {
         let Some(state) = self.jump.as_mut() else { return button.into_any_element(); };
         state.command_button(button, stock_target_name(slot, "body", &local), "Recent command",
             index, JumpOrigin::Recent(row), draft, cx)
+    }
+
+    pub(super) fn wrap_tempfile(
+        &mut self, button: Button, name: String, label: &'static str, order: usize,
+        target: super::tempfiles::JumpTarget, focus: Option<FocusHandle>, draft: Draft, cx: &App,
+    ) -> AnyElement {
+        let Some(state) = self.jump.as_mut().filter(|state| state.core.generation == draft.borrow().generation) else {
+            return button.into_any_element();
+        };
+        let origin = JumpOrigin::Tempfile(target);
+        let Some(focus) = focus else {
+            return state.command_button(button, name, label, order, origin, draft, cx);
+        };
+        state.rows.insert(state.core.id(name.clone()), (origin, focus.clone()));
+        state.core.wrap(button.track_focus(&focus), name, label, TargetKind::Button, order as u64, Some(draft), cx)
     }
 
     pub(super) fn wrap_todo(
@@ -545,7 +562,7 @@ impl RootWindow {
             || state.rows.values().any(|(origin, row_focus)| match origin {
                 JumpOrigin::Todo(target) => (*row_focus == focus || target.card_focused(&focus))
                     && target.current(self, window, cx),
-                JumpOrigin::Recent(_) | JumpOrigin::Pin(_) | JumpOrigin::Result(_) => *row_focus == focus
+                JumpOrigin::Recent(_) | JumpOrigin::Pin(_) | JumpOrigin::Result(_) | JumpOrigin::Tempfile(_) => *row_focus == focus
                     && origin.current(self, window, cx),
                 _ => *row_focus == focus,
             });

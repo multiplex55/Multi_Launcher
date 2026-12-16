@@ -4896,3 +4896,17 @@ cargo build --locked --profile fast-dev --jobs 1 --bin multi_launcher
 ```
 
 **Corrected native repeat blocked.** Two matched fixture launches and one maximized GPUI retry created windows, but Computer Use returned `failed to activate captured window` while another application owned the foreground. All three owned launcher processes stopped. Neither `folderquery` profile gained History or changed its layout. No corrected alias action or new capture was observed. A final read-only inventory found none of the three fixture-specific Explorer titles or IDs. The earlier paired Explorer, History and Fill evidence applies to the earlier hash. Retry the corrected paired Search alias witness when foreground is available. Continue independently with Tempfiles runtime Jump.
+
+## P0.19 P1.03 Dashboard Tempfiles runtime Jump
+
+The runtime tile uses checked current-slot authority for Add, header Refresh, Clear all and measured row Open and Clear. The stock local ordering and IDs are preserved. Jump focuses before separate activation. Across scans, handles survive only for the same exact action, file and root identity. A different file or root at the same path retires old targets and events. Independent review found no blocker.
+
+**Focused verification.** The first locked fast-dev grouped run passed 11/11 (507cbcef-a14d-4ae9-af0d-0f2e9e354e96), with 18m26s compilation and 0.860s execution. Its filter named the wrong actions test module. The corrected cached run passed 15/15 in 1.096s, including checked Dashboard Tempfiles operations and listed-file witnesses. The rerun ID was unavailable in the captured output.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/gpui_frontend::dashboard::(tempfiles::|pinned_commands::tests::dashboard_|tests::dashboard_tempfile)|gpui_frontend::scoped_jump::|actions::tempfiles::checked_creation_tests::(dashboard_tempfile_|listed_file_)|dashboard_tempfile_refresh_obeys/)'
+~~~
+
+**Native gate pending.** The disposable paired profiles in target/mux-dashboard-tempfiles-runtime-jump-20261216 contain a 2×2 grid with one 1×1 Tempfiles slot, 18 files and a nested sentinel. Confirmations were enabled and both Paste shortcuts were null. The profiles had no History and equal layout SHA-256 C0378FCC1792BF02B1A75F3B008DC61D37E3B274108E051C0A58812FF25D743D and settings SHA-256 09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224.
+
+Stock calibration on the existing Folder Run launcher (SHA-256 68C4BF6C68EAF72E68E768C4D8240C32245F36FF637666859C87185E46F8B491) rendered the Tempfiles title, Refresh, Add, Clear all and empty state before activation. Computer Use returned failed to activate captured window while another application owned the foreground. Only the owned fixture process was stopped. No hint input, review, effect or capture was recorded. Candidate native build and paired replay remain pending. Exercise hints and clipping, Add and Cancel, and Clear all review and Cancel without deletion when foreground is available. Continue independently with Active Timers runtime row Jump and retain the corrected Folder Run alias retry and original acceptance gates.

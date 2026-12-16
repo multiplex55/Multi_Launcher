@@ -115,6 +115,24 @@ pub struct ListedTempFile {
 }
 
 impl ListedTempFile {
+    /// Compare two scan receipts without touching storage. A refreshed control
+    /// can retain keyboard focus only for the same operation and observed file.
+    pub fn same_listing_target(&self, other: &Self) -> bool {
+        self.action == other.action
+            && self.operation == other.operation
+            && self.path == other.path
+            && self.file_identity == other.file_identity
+            && self.root_path == other.root_path
+            && self.root_identity == other.root_identity
+            && self.root_resolved == other.root_resolved
+            && {
+                #[cfg(windows)]
+                { self.resolved_path == other.resolved_path }
+                #[cfg(not(windows))]
+                { true }
+            }
+    }
+
     pub(crate) fn is_dashboard_open(&self) -> bool {
         matches!(self.operation, ListedOperation::Open)
             && self.action == dashboard_open_action(
@@ -124,7 +142,7 @@ impl ListedTempFile {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum ListedOperation { Open, Remove, Alias(String) }
 
 enum ListProjection {
@@ -701,6 +719,9 @@ mod checked_creation_tests {
         assert_eq!(remove.path, open.path);
         assert_eq!(remove.file_identity, open.file_identity);
         assert_eq!(remove.root_identity, open.root_identity);
+        assert!(!open.same_listing_target(&remove));
+        let (rescanned, _, _, _) = list_dashboard_checked_in(root.path(), || true).unwrap().remove(0).into_parts();
+        assert!(open.same_listing_target(&rescanned));
         assert_eq!(dashboard_alias_for(Path::new("temp_120.txt")), None);
         assert_eq!(dashboard_alias_for(Path::new("temp_Café_12x.txt")).as_deref(), Some("Café_12x"));
         assert_eq!(dashboard_alias_for(Path::new("Temp_Café_12.txt")), None);
@@ -730,7 +751,9 @@ mod checked_creation_tests {
         assert!(matches!(result, CreateAndOpenOutcome::Published { reason: PublishedReason::Changed, .. }));
         assert!(mutate_listed_with_effect(&remove, || true, || panic!("replacement must not claim mutation")).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
-        let (_, fresh_remove, _, _) = pair();
+        let (fresh_open, fresh_remove, _, _) = pair();
+        assert!(!open.same_listing_target(&fresh_open));
+        assert!(!remove.same_listing_target(&fresh_remove));
         mutate_listed_with_effect(&fresh_remove, || true, || true).unwrap();
         assert!(!path.exists());
         assert_eq!(std::fs::read(&moved).unwrap(), b"original");
@@ -777,6 +800,8 @@ mod checked_creation_tests {
         std::fs::rename(&root, base.path().join("moved")).unwrap();
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("owned.txt"), b"replacement").unwrap();
+        let fresh = list_checked_in(&root, "tmp list", || true).unwrap().remove(0);
+        assert!(!row.same_listing_target(&fresh));
         let outcome = open_listed_with(&row, &|| true, |_, _| panic!("replacement root must not launch")).unwrap();
         assert!(matches!(outcome, CreateAndOpenOutcome::Published { reason: PublishedReason::Changed, .. }));
     }

@@ -1,6 +1,7 @@
 use super::*;
 use multi_launcher::actions::tempfiles::{ListedDashboardTempFile, ListedTempFile};
 use multi_launcher::dashboard::widgets::TempfilesConfig;
+use std::cell::OnceCell;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -13,8 +14,8 @@ pub(in crate::gpui_frontend) struct Origin {
     pub listing: u64,
 }
 
-#[derive(Clone)]
 struct Row {
+    focus: OnceCell<[FocusHandle; 2]>,
     open: ListedTempFile,
     remove: ListedTempFile,
     file_name: String,
@@ -25,6 +26,7 @@ impl From<ListedDashboardTempFile> for Row {
     fn from(row: ListedDashboardTempFile) -> Self {
         let (open, remove, file_name, display_name) = row.into_parts();
         Self {
+            focus: OnceCell::new(),
             open,
             remove,
             file_name,
@@ -38,8 +40,85 @@ enum Event {
     Refresh(Origin),
     Add(Origin),
     ClearAll(Origin),
-    Open(Origin, ListedTempFile),
-    Remove(Origin, ListedTempFile),
+    Open(Origin, Rc<Row>),
+    Remove(Origin, Rc<Row>),
+}
+
+impl Event {
+    fn origin(&self) -> &Origin {
+        match self {
+            Self::Refresh(origin)
+            | Self::Add(origin)
+            | Self::ClearAll(origin)
+            | Self::Open(origin, _)
+            | Self::Remove(origin, _) => origin,
+        }
+    }
+
+    fn metadata(&self) -> Option<(&'static str, String, &'static str, usize)> {
+        Some(match self {
+            Self::Refresh(_) => ("header", "refresh".into(), "Refresh", 0),
+            Self::Add(_) => ("body", "tempfile:add".into(), "Add", 0),
+            Self::ClearAll(_) => ("body", "tempfile:clear-all".into(), "Clear all", 1),
+            Self::Open(_, row) | Self::Remove(_, row) => {
+                let path = row.open.action.action.strip_prefix("tempfile:open:")?;
+                if matches!(self, Self::Open(..)) {
+                    ("body", format!("tempfile:{path}:open"), "Open", 2)
+                } else {
+                    ("body", format!("tempfile:{path}:clear"), "Clear", 3)
+                }
+            }
+        })
+    }
+
+    fn row_focus(&self, cx: &App) -> Option<FocusHandle> {
+        let (row, index) = match self {
+            Self::Open(_, row) => (row, 0),
+            Self::Remove(_, row) => (row, 1),
+            _ => return None,
+        };
+        Some(
+            row.focus
+                .get_or_init(|| [cx.focus_handle(), cx.focus_handle()])[index]
+                .clone(),
+        )
+    }
+
+    fn matches_card(&self, card: &CardState) -> bool {
+        let origin = self.origin();
+        card.generation == origin.generation
+            && card.listing == origin.listing
+            && match self {
+                Self::Open(_, row) | Self::Remove(_, row) => {
+                    card.rows.iter().any(|live| Rc::ptr_eq(live, row))
+                }
+                _ => true,
+            }
+    }
+
+    fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        let origin = self.origin();
+        !root.external_launch.operation_pending()
+            && !root.tempfile_clear.review_active()
+            && root.dashboard_action_current(origin.generation, &origin.slot, origin.epoch, origin.revision, window, cx)
+            && root.dashboard_ui.tempfiles.slots.get(&origin.slot).is_some_and(|card| {
+                self.matches_card(card) && root.dashboard_source.claim(|snapshot| {
+                    snapshot.generation == origin.generation && snapshot.slots.iter().any(|slot| {
+                        slot.identity == origin.slot
+                            && matches!(&slot.widget, Widget::Tempfiles(config) if config == &card.config)
+                    })
+                })
+            })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct JumpTarget(Event);
+
+impl JumpTarget {
+    pub(super) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        self.0.current(root, window, cx)
+    }
 }
 
 type Handler = Rc<dyn Fn(Event, &mut Window, &mut App)>;
@@ -79,7 +158,7 @@ struct CardState {
     generation: u64,
     listing: u64,
     authority: Arc<AtomicBool>,
-    rows: Vec<Row>,
+    rows: Vec<Rc<Row>>,
     last_refresh: Instant,
     refresh_requested: bool,
     scan: Option<Arc<AtomicBool>>,
@@ -130,7 +209,7 @@ impl CardState {
         &mut self,
         result: anyhow::Result<Vec<ListedDashboardTempFile>>,
         limit: usize,
-    ) {
+    ) -> bool {
         self.scan = None;
         self.last_refresh = Instant::now();
         self.listing = self.listing.wrapping_add(1);
@@ -140,12 +219,36 @@ impl CardState {
                 let mut rows: Vec<Row> = rows.into_iter().map(Row::from).collect();
                 rows.sort_by_cached_key(|row| row.file_name.to_lowercase());
                 rows.truncate(limit.max(1));
-                self.rows = rows;
+                // An auto-refresh is not a new focus target unless the underlying
+                // checked file, storage root or operation actually changed.
+                let refreshed: Vec<_> = rows
+                    .into_iter()
+                    .map(|row| {
+                        self.rows
+                            .iter()
+                            .find(|old| {
+                                old.open.same_listing_target(&row.open)
+                                    && old.remove.same_listing_target(&row.remove)
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| Rc::new(row))
+                    })
+                    .collect();
+                let changed = self.rows.len() != refreshed.len()
+                    || self
+                        .rows
+                        .iter()
+                        .zip(&refreshed)
+                        .any(|(old, new)| !Rc::ptr_eq(old, new));
+                self.rows = refreshed;
                 self.status = None;
+                changed
             }
             Err(error) => {
+                let changed = !self.rows.is_empty();
                 self.rows.clear();
                 self.status = Some(format!("Failed to list temp files: {error}"));
+                changed
             }
         }
     }
@@ -168,6 +271,7 @@ impl RootWindow {
         generation: u64,
         epoch: u64,
         revision: u64,
+        jump: Option<DashboardJumpDraft>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -181,6 +285,8 @@ impl RootWindow {
         let pause_unfocused = self.dashboard_source.reduce_work_when_unfocused
             && (!dashboard_visible || !window.is_window_active());
         let actions_enabled = !window.has_active_dialog(cx)
+            && !window.has_active_prompt()
+            && !self.restart_admission.is_fenced()
             && !self.external_launch.operation_pending()
             && !self.tempfile_clear.review_active();
         if pause_unfocused {
@@ -217,7 +323,7 @@ impl RootWindow {
                 });
             }),
         }
-        .into_any_element()
+        .render(&mut self.dashboard_ui.pinned_commands, jump, cx)
     }
 
     fn refresh_dashboard_tempfile_slot(
@@ -262,7 +368,9 @@ impl RootWindow {
                         .is_some_and(|active| Arc::ptr_eq(active, &lease))
                     && lease.load(Ordering::Acquire)
                 {
-                    state.replace_listing(result, limit);
+                    if state.replace_listing(result, limit) {
+                        root.retire_dashboard_pinned_jump();
+                    }
                     cx.notify();
                 }
             });
@@ -299,25 +407,10 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let origin = match &event {
-            Event::Refresh(origin)
-            | Event::Add(origin)
-            | Event::ClearAll(origin)
-            | Event::Open(origin, _)
-            | Event::Remove(origin, _) => origin,
-        }
-        .clone();
+        let origin = event.origin().clone();
         if window.has_active_dialog(cx)
-            || self.external_launch.operation_pending()
-            || self.tempfile_clear.review_active()
-            || !self.dashboard_tempfile_origin_current(&origin, window, cx)
-            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-            || !self.dashboard_source.claim(|snapshot| {
-                snapshot.generation == origin.generation
-                    && snapshot.slots.iter().any(|slot| {
-                        slot.identity == origin.slot && matches!(&slot.widget, Widget::Tempfiles(_))
-                    })
-            })
+            || window.has_active_prompt()
+            || !event.current(self, window, cx)
         {
             return;
         }
@@ -366,7 +459,7 @@ impl RootWindow {
                     native,
                     admission: self.restart_admission.clone(),
                 };
-                self.start_dashboard_tempfile_open(row, origin, guard, window, cx);
+                self.start_dashboard_tempfile_open(row.open.clone(), origin, guard, window, cx);
             }
             Event::Remove(_, row) => {
                 let Some(native) = self.native_window else {
@@ -381,16 +474,15 @@ impl RootWindow {
                     native,
                     admission: self.restart_admission.clone(),
                 };
-                self.start_dashboard_tempfile_remove(row, origin, guard, window, cx);
+                self.start_dashboard_tempfile_remove(row.remove.clone(), origin, guard, window, cx);
             }
         }
     }
 }
 
-#[derive(IntoElement)]
 struct Card {
     title: String,
-    rows: Vec<Row>,
+    rows: Vec<Rc<Row>>,
     refresh_tooltip: String,
     status: Option<String>,
     actions_enabled: bool,
@@ -398,8 +490,14 @@ struct Card {
     handler: Handler,
 }
 
-impl RenderOnce for Card {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+impl Card {
+    #[inline(never)]
+    fn render(
+        self,
+        state: &mut pinned_commands::UiState,
+        jump: Option<DashboardJumpDraft>,
+        cx: &App,
+    ) -> AnyElement {
         let theme = appearance::current(cx);
         let metrics = theme.metrics;
         let small_button_height = px(metrics.line_height + metrics.button_padding_y);
@@ -407,8 +505,33 @@ impl RenderOnce for Card {
         let pitch = px(metrics.row_min_height + metrics.item_spacing_y);
         let gap_x = px(metrics.item_spacing_x);
         let gap_y = px(metrics.item_spacing_y);
-        let refresh_handler = self.handler.clone();
-        let refresh_origin = self.origin.clone();
+        let mut control = |button: Button, event: Event| {
+            let handler = self.handler.clone();
+            let click = event.clone();
+            let button = button
+                .small()
+                .tab_stop(true)
+                .disabled(!self.actions_enabled)
+                .on_click(move |_, window, app| handler(click.clone(), window, app));
+            let Some(draft) = jump.clone().filter(|_| self.actions_enabled) else {
+                return button.into_any_element();
+            };
+            let Some((layer, local, label, order)) = event.metadata() else {
+                return button.into_any_element();
+            };
+            let name = pinned_commands::stock_target_name(&event.origin().slot, layer, &local);
+            let focus = event.row_focus(cx);
+            state.wrap_tempfile(
+                button,
+                name,
+                label,
+                order,
+                JumpTarget(event),
+                focus,
+                draft,
+                cx,
+            )
+        };
         let mut card = div()
             .id("dashboard-tempfiles")
             .flex()
@@ -421,69 +544,46 @@ impl RenderOnce for Card {
                     .items_center()
                     .gap(gap_x)
                     .child(Label::new(self.title).text_size(px(metrics.heading_text_size)))
-                    .child(
+                    .child(control(
                         Button::new("dashboard-tempfiles-refresh")
                             .label("Refresh")
-                            .small()
                             .h(small_button_height)
-                            .tab_stop(true)
-                            .tooltip(self.refresh_tooltip)
-                            .disabled(!self.actions_enabled)
-                            .on_click(move |_, window, app| {
-                                refresh_handler(
-                                    Event::Refresh(refresh_origin.clone()),
-                                    window,
-                                    app,
-                                );
-                            }),
-                    ),
+                            .tooltip(self.refresh_tooltip),
+                        Event::Refresh(self.origin.clone()),
+                    )),
             );
 
         if let Some(status) = self.status {
             card = card.child(
-                div().text_color(appearance::to_hsla(theme.palette.warning)).child(status),
+                div()
+                    .text_color(appearance::to_hsla(theme.palette.warning))
+                    .child(status),
             );
         }
 
         card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(gap_x)
-                    .child(
-                        Button::new("dashboard-tempfiles-add")
-                            .label("Add")
-                            .small()
-                            .h(button_height)
-                            .tab_stop(true)
-                            .disabled(!self.actions_enabled)
-                            .on_click({
-                                let handler = self.handler.clone();
-                                let origin = self.origin.clone();
-                                move |_, window, app| {
-                                    handler(Event::Add(origin.clone()), window, app);
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("dashboard-tempfiles-clear-all")
-                            .label("Clear all")
-                            .small()
-                            .h(button_height)
-                            .tab_stop(true)
-                            .disabled(!self.actions_enabled)
-                            .on_click({
-                                let handler = self.handler.clone();
-                                let origin = self.origin.clone();
-                                move |_, window, app| {
-                                    handler(Event::ClearAll(origin.clone()), window, app);
-                                }
-                            }),
-                    ),
-            );
+            div()
+                .flex()
+                .items_center()
+                .gap(gap_x)
+                .child(control(
+                    Button::new("dashboard-tempfiles-add")
+                        .label("Add")
+                        .h(button_height),
+                    Event::Add(self.origin.clone()),
+                ))
+                .child(control(
+                    Button::new("dashboard-tempfiles-clear-all")
+                        .label("Clear all")
+                        .h(button_height),
+                    Event::ClearAll(self.origin.clone()),
+                )),
+        );
 
         if self.rows.is_empty() {
-            return card.child(Label::new("No temp files found."));
+            return card
+                .child(Label::new("No temp files found."))
+                .into_any_element();
         }
 
         let mut list = div()
@@ -519,52 +619,196 @@ impl RenderOnce for Card {
                 );
             }
 
-            let open_handler = self.handler.clone();
-            let open_origin = self.origin.clone();
-            let open_row = row.open.clone();
-            item = item.child(
-                Button::new(SharedString::from(format!(
-                    "dashboard-tempfile-open-{row_identity}"
-                )))
-                .label("Open")
-                .small()
-                .h(small_button_height)
-                .tab_stop(true)
-                .disabled(!self.actions_enabled)
-                .tooltip("Open file (not folder)")
-                .on_click(move |_, window, app| {
-                    open_handler(
-                        Event::Open(open_origin.clone(), open_row.clone()),
-                        window,
-                        app,
-                    );
-                }),
-            );
-
-            let remove_handler = self.handler.clone();
-            let remove_origin = self.origin.clone();
-            let remove_row = row.remove;
-            item = item.child(
-                Button::new(SharedString::from(format!(
-                    "dashboard-tempfile-clear-{row_identity}"
-                )))
-                .label("Clear")
-                .small()
-                .h(small_button_height)
-                .tab_stop(true)
-                .disabled(!self.actions_enabled)
-                .on_click(move |_, window, app| {
-                    remove_handler(
-                        Event::Remove(remove_origin.clone(), remove_row.clone()),
-                        window,
-                        app,
-                    );
-                }),
-            );
-
+            item = item
+                .child(control(
+                    Button::new(SharedString::from(format!(
+                        "dashboard-tempfile-open-{row_identity}"
+                    )))
+                    .label("Open")
+                    .h(small_button_height)
+                    .tooltip("Open file (not folder)"),
+                    Event::Open(self.origin.clone(), row.clone()),
+                ))
+                .child(control(
+                    Button::new(SharedString::from(format!(
+                        "dashboard-tempfile-clear-{row_identity}"
+                    )))
+                    .label("Clear")
+                    .h(small_button_height),
+                    Event::Remove(self.origin.clone(), row),
+                ));
             list = list.child(item);
         }
+        card.child(list).into_any_element()
+    }
+}
 
-        card.child(list)
+#[cfg(test)]
+mod tests {
+    use super::{CardState, Event, Origin, SlotIdentity, TempfilesConfig, pinned_commands};
+    use crate::gpui_frontend::{
+        JumpGeometryDraft, JumpModeController, JumpTargetGeometry, PhysicalKeydown, scoped_jump,
+    };
+    use gpui_kit::{Bounds, Modifiers, point, px, size};
+    use multi_launcher::actions::tempfiles::list_dashboard_checked_in;
+    use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
+    use multi_launcher::launcher::jump_mode::{HintMap, TargetKind, TargetMetadata};
+    use std::rc::Rc;
+
+    fn origin(state: &CardState) -> Origin {
+        Origin {
+            slot: SlotIdentity::Id {
+                id: "files".into(),
+                widget: "tempfiles".into(),
+                occurrence: 0,
+            },
+            generation: state.generation,
+            listing: state.listing,
+            epoch: 1,
+            revision: 1,
+        }
+    }
+
+    fn target(event: &Event) -> TargetMetadata {
+        let (layer, local, label, order) = event.metadata().unwrap();
+        let name = pinned_commands::stock_target_name(&event.origin().slot, layer, &local);
+        TargetMetadata::new(
+            scoped_jump::target_id("dashboard-pinned", 7, name),
+            label,
+            TargetKind::Button,
+            order as u64,
+        )
+    }
+
+    #[test]
+    fn dashboard_tempfiles_order_and_clipping_keep_identical_aliases_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["temp_same_2.txt", "temp_same_1.txt"] {
+            std::fs::write(dir.path().join(file), file).unwrap();
+        }
+        let mut state = CardState::new(2, &TempfilesConfig::default());
+        assert!(state.replace_listing(list_dashboard_checked_in(dir.path(), || true), 2));
+        let current = origin(&state);
+        let [first, second] = state.rows.as_slice() else {
+            panic!("expected both files")
+        };
+        assert_eq!(first.display_name, second.display_name);
+        let open = target(&Event::Open(current.clone(), first.clone()));
+        let other = target(&Event::Open(current.clone(), second.clone()));
+        assert_ne!(open.id(), other.id());
+        let mut duplicate_slot = current.clone();
+        if let SlotIdentity::Id { occurrence, .. } = &mut duplicate_slot.slot {
+            *occurrence = 1;
+        }
+        assert_ne!(
+            open.id(),
+            target(&Event::Open(duplicate_slot, first.clone())).id()
+        );
+        let controls = [
+            target(&Event::Refresh(current.clone())),
+            target(&Event::ClearAll(current.clone())),
+            target(&Event::Add(current.clone())),
+            target(&Event::Remove(current.clone(), second.clone())),
+            other.clone(),
+            target(&Event::Remove(current.clone(), first.clone())),
+            open.clone(),
+        ];
+        let hints = HintMap::assign_with_alphabet(controls.clone(), &Default::default()).unwrap();
+        assert_eq!(
+            hints
+                .assignments()
+                .iter()
+                .map(|a| a.target().label())
+                .collect::<Vec<_>>(),
+            [
+                "Add",
+                "Refresh",
+                "Clear all",
+                "Open",
+                "Open",
+                "Clear",
+                "Clear"
+            ]
+        );
+        let mut draft = JumpGeometryDraft::new(7);
+        for metadata in controls {
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(80.), px(32.)));
+            let mut visible_bounds = bounds;
+            if metadata.id() == other.id() {
+                visible_bounds.size.height = px(1.);
+            }
+            draft.targets.push(JumpTargetGeometry {
+                metadata,
+                bounds,
+                visible_bounds,
+            });
+        }
+        let mut controller = JumpModeController::new(true, Default::default(), Default::default());
+        let frame = draft.finish(
+            None,
+            &[],
+            &controller.alphabet,
+            resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
+        );
+        assert!(!frame.has_target(other.id()));
+        assert!(controller.start(&frame));
+        let key = PhysicalKeydown {
+            hwnd: 1,
+            virtual_key: b'D'.into(),
+            scan_code: 0,
+            extended: false,
+            modifiers: Modifiers::default(),
+            held: false,
+        };
+        let result = controller.process_key_down(key, Some(&frame), 7);
+        assert_eq!(result.selected_target.as_ref(), Some(open.id()));
+        let held =
+            controller.process_key_down(PhysicalKeydown { held: true, ..key }, Some(&frame), 7);
+        assert!(held.consumed && held.selected_target.is_none());
+        for virtual_key in [0x0d, 0x20] {
+            let fresh = controller.process_key_down(
+                PhysicalKeydown { virtual_key, ..key },
+                Some(&frame),
+                7,
+            );
+            assert!(!fresh.consumed && fresh.selected_target.is_none());
+        }
+        assert!(dir.path().join("temp_same_1.txt").exists());
+    }
+
+    #[test]
+    fn dashboard_tempfiles_refresh_retains_only_the_same_file_and_retires_stale_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = CardState::new(2, &TempfilesConfig::default());
+        let scan = || list_dashboard_checked_in(dir.path(), || true);
+        assert!(!state.replace_listing(scan(), 3));
+        for event in [
+            Event::Refresh(origin(&state)),
+            Event::Add(origin(&state)),
+            Event::ClearAll(origin(&state)),
+        ] {
+            assert!(event.matches_card(&state));
+            assert!(event.metadata().is_some());
+        }
+        let path = dir.path().join("temp_same.txt");
+        std::fs::write(&path, "original").unwrap();
+        assert!(state.replace_listing(scan(), 3));
+        let old = state.rows[0].clone();
+        let event = Event::Remove(origin(&state), old.clone());
+        assert!(event.matches_card(&state));
+        assert!(!state.replace_listing(scan(), 3));
+        assert!(Rc::ptr_eq(&old, &state.rows[0]));
+        assert!(!event.matches_card(&state));
+        std::fs::rename(&path, dir.path().join("witness.txt")).unwrap();
+        std::fs::write(&path, "replacement").unwrap();
+        assert!(state.replace_listing(scan(), 3));
+        assert!(!Rc::ptr_eq(&old, &state.rows[0]));
+        assert!(!Event::Open(origin(&state), old.clone()).matches_card(&state));
+        assert!(!Event::Remove(origin(&state), old).matches_card(&state));
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        assert!(state.replace_listing(Err(anyhow::anyhow!("scan unavailable")), 3));
+        assert!(state.rows.is_empty() && state.status.is_some());
+        assert!(Event::Add(origin(&state)).matches_card(&state));
+        assert!(Event::ClearAll(origin(&state)).matches_card(&state));
     }
 }
