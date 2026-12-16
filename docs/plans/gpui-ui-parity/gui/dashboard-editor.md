@@ -192,3 +192,7 @@ The [paired child status replay](../VALIDATION_LOG.md#p019-dashboard-editor-chil
 ## Query List parent Jump
 
 The [Query List parent Jump receipt](../VALIDATION_LOG.md#p019-dashboard-editor-query-list-parent-jump) passed 83/83 grouped focused tests. Retained inputs and the closed Refresh mode trigger participate in measured order. Conditional Minimum, Show descriptions and Reset follow the selected panel state. The parent suppresses hints on the Kit list focus transition. Native paired verification and the mode child chooser remain open.
+
+## Query List Refresh mode child Jump
+
+The [child Jump receipt](../VALIDATION_LOG.md#p019-dashboard-editor-query-list-refresh-mode-child-jump) passed 85/85 focused tests. The checked shared mode chooser uses separate Query List targets and exact input, mount and popup receipts. Fresh keyboard activation keeps the menu open. Pointer selection closes it. Escape clears hints before returning to the trigger. Native paired verification remains pending.

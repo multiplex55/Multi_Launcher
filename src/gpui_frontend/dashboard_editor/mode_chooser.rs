@@ -32,21 +32,24 @@ fn choice(index: usize) -> Option<RecentNotesProperty> {
         .map(|&(mode, _, _)| RecentNotesProperty::OpenMode(mode))
 }
 
-const REFRESH_MODES: [(RefreshMode, &str, &str); 3] = [
+const REFRESH_MODES: [(RefreshMode, &str, &str, &str); 3] = [
     (
         RefreshMode::Auto,
         "Auto",
         "tempfiles/refresh-mode-option/auto",
+        "query_list/refresh-mode-option/auto",
     ),
     (
         RefreshMode::Manual,
         "Manual",
         "tempfiles/refresh-mode-option/manual",
+        "query_list/refresh-mode-option/manual",
     ),
     (
         RefreshMode::Throttled,
         "Throttled",
         "tempfiles/refresh-mode-option/throttled",
+        "query_list/refresh-mode-option/throttled",
     ),
 ];
 
@@ -54,6 +57,7 @@ const REFRESH_MODES: [(RefreshMode, &str, &str); 3] = [
 enum Inputs {
     Notes([Entity<InputState>; 2]),
     Tempfiles([Entity<InputState>; 3]),
+    QueryList([Entity<InputState>; 4]),
 }
 
 type Options = [(&'static str, &'static str); 3];
@@ -62,7 +66,8 @@ impl Inputs {
     fn options(&self) -> Options {
         match self {
             Self::Notes(_) => MODES.map(|(_, label, id)| (label, id)),
-            Self::Tempfiles(_) => REFRESH_MODES.map(|(_, label, id)| (label, id)),
+            Self::Tempfiles(_) => REFRESH_MODES.map(|(_, label, id, _)| (label, id)),
+            Self::QueryList(_) => REFRESH_MODES.map(|(_, label, _, id)| (label, id)),
         }
     }
 
@@ -70,13 +75,14 @@ impl Inputs {
         match self {
             Self::Notes(_) => editor.recent_notes_pending(cx),
             Self::Tempfiles(_) => editor.tempfiles_pending(cx),
+            Self::QueryList(_) => editor.query_list_pending(cx),
         }
     }
 
     fn name(&self) -> &'static str {
         match self {
             Self::Notes(_) => "Open mode",
-            Self::Tempfiles(_) => "Refresh mode",
+            Self::Tempfiles(_) | Self::QueryList(_) => "Refresh mode",
         }
     }
 }
@@ -121,6 +127,18 @@ impl Receipt {
                     }) && !editor.tempfiles_composing(cx)
                         && !editor.tempfiles_drag_active()
                         && editor.tempfiles_config(self.token).is_some()
+                }
+                Inputs::QueryList(inputs) => {
+                    editor.current_query_list_fields().is_some_and(|fields| {
+                        fields.valid
+                            && fields.token == self.token
+                            && fields.mount.matches(&self.mount)
+                            && &fields.inputs == inputs
+                            && fields.mode_focus == self.trigger
+                            && fields.mode_popup == self.popup
+                    }) && !editor.query_list_composing(cx)
+                        && !editor.query_list_drag_active()
+                        && editor.query_list_config(self.token).is_some()
                 }
             }
     }
@@ -236,6 +254,13 @@ impl Editor {
         })
     }
 
+    pub(super) fn query_list_mode_owns_input(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.mode_chooser.as_ref().is_some_and(|menu| {
+            matches!(menu.receipt.inputs, Inputs::QueryList(_))
+                && self.mode_chooser_current(menu.stamp(), window, cx)
+        })
+    }
+
     fn open_mode_chooser(
         &mut self,
         mut receipt: Receipt,
@@ -253,6 +278,16 @@ impl Editor {
                     && &fields.inputs == inputs
                     && (receipt.revision == self.revision
                         || fields.settled == Some((receipt.revision, self.revision)))
+            }),
+            Inputs::QueryList(inputs) => self.current_query_list_fields().is_some_and(|fields| {
+                fields.mount.matches(&receipt.mount)
+                    && query_list_properties::same_fields(
+                        inputs,
+                        &fields.inputs,
+                        receipt.revision,
+                        self.revision,
+                        fields.settled,
+                    )
             }),
         };
         if !current {
@@ -281,6 +316,7 @@ impl Editor {
         let settled = match &receipt.inputs {
             Inputs::Notes(_) => self.settle_recent_notes_fields(window, cx),
             Inputs::Tempfiles(_) => self.settle_tempfiles_fields(window, cx),
+            Inputs::QueryList(_) => self.settle_query_list_fields(window, cx),
         };
         if !settled {
             return;
@@ -357,7 +393,31 @@ impl Editor {
         };
         let Some(index) = REFRESH_MODES
             .iter()
-            .position(|(value, _, _)| *value == mode)
+            .position(|(value, _, _, _)| *value == mode)
+        else {
+            return Empty.into_any_element();
+        };
+        self.mode_menu(receipt, fields.mode_above.clone(), index, disabled, cx)
+    }
+
+    pub(super) fn query_list_mode_menu(
+        &self,
+        fields: &query_list_properties::Fields,
+        mode: RefreshMode,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let receipt = Receipt {
+            token: fields.token,
+            mount: fields.mount.clone(),
+            revision: self.revision,
+            inputs: Inputs::QueryList(fields.inputs.clone()),
+            trigger: fields.mode_focus.clone(),
+            popup: fields.mode_popup.clone(),
+        };
+        let Some(index) = REFRESH_MODES
+            .iter()
+            .position(|(value, _, _, _)| *value == mode)
         else {
             return Empty.into_any_element();
         };
@@ -375,6 +435,7 @@ impl Editor {
         let (id, width) = match &receipt.inputs {
             Inputs::Notes(_) => ("dashboard-recent-notes-mode", 190.),
             Inputs::Tempfiles(_) => ("dashboard-tempfiles-mode", 100.),
+            Inputs::QueryList(_) => ("query-list-mode", 120.),
         };
         let menu = self.mode_chooser.as_ref().filter(|menu| {
             menu.receipt.token == receipt.token
@@ -500,22 +561,32 @@ impl Editor {
                         .and_then(Result::ok)
                         .is_some_and(|config| config.open_mode == MODES[index].0)
             }
-            Inputs::Tempfiles(_) => {
-                let Some(&(requested, _, _)) = REFRESH_MODES.get(index) else {
+            Inputs::Tempfiles(_) | Inputs::QueryList(_) => {
+                let Some(&(requested, _, _, _)) = REFRESH_MODES.get(index) else {
                     return;
                 };
-                let Some(before) = self.tempfiles_config(receipt.token) else {
+                let mode = |view: &Editor| match &receipt.inputs {
+                    Inputs::Tempfiles(_) => view
+                        .tempfiles_config(receipt.token)
+                        .map(|cfg| cfg.refresh_mode),
+                    Inputs::QueryList(_) => view
+                        .query_list_config(receipt.token)
+                        .map(|cfg| cfg.refresh_mode),
+                    Inputs::Notes(_) => None,
+                };
+                let Some(before) = mode(self) else {
                     return;
                 };
-                self.apply_tempfiles_fields(Some(requested), window, cx)
-                    && self.tempfiles_config(receipt.token).is_some_and(|after| {
-                        refresh_rebind(
-                            before.refresh_mode,
-                            requested,
-                            after.refresh_mode,
-                            stamp.revision,
-                            self.revision,
-                        )
+                let applied = match &receipt.inputs {
+                    Inputs::Tempfiles(_) => {
+                        self.apply_tempfiles_fields(Some(requested), window, cx)
+                    }
+                    Inputs::QueryList(_) => self.apply_query_list_mode(requested, window, cx),
+                    Inputs::Notes(_) => false,
+                };
+                applied
+                    && mode(self).is_some_and(|after| {
+                        refresh_rebind(before, requested, after, stamp.revision, self.revision)
                     })
             }
         };
@@ -657,7 +728,7 @@ impl Editor {
             }))
             .w(px(match &menu.receipt.inputs {
                 Inputs::Notes(_) => 200.,
-                Inputs::Tempfiles(_) => 136.,
+                Inputs::Tempfiles(_) | Inputs::QueryList(_) => 136.,
             }))
             .p(px(4.))
             .rounded(px(5.))
@@ -816,12 +887,90 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let (value, label, id) = REFRESH_MODES[index];
+            let (value, label, id, _) = REFRESH_MODES[index];
             assert_eq!(mode, value);
             assert_eq!(label, mode.to_string());
             assert_eq!(id, format!("tempfiles/refresh-mode-option/{path}"));
         }
-        check_hints(REFRESH_MODES.map(|(_, label, id)| (label, id)));
+        check_hints(REFRESH_MODES.map(|(_, label, id, _)| (label, id)));
+    }
+
+    #[test]
+    fn query_list_mode_hints_are_distinct_from_tempfiles_and_require_fresh_activation() {
+        let choices = REFRESH_MODES.map(|(_, label, _, id)| (label, id));
+        let files = REFRESH_MODES.map(|(_, label, id, _)| (label, id));
+        assert_eq!(
+            choices,
+            [
+                ("Auto", "query_list/refresh-mode-option/auto"),
+                ("Manual", "query_list/refresh-mode-option/manual"),
+                ("Throttled", "query_list/refresh-mode-option/throttled"),
+            ]
+        );
+        check_hints(choices);
+        let jump = core();
+        let frame = measured(&jump, &choices, 96.);
+        for (_, path) in choices {
+            assert!(selected_option(&jump, &frame, &jump.id(path), &files).is_none());
+        }
+    }
+
+    #[test]
+    fn query_list_mode_rebind_uses_the_checked_effective_value_and_exact_revision() {
+        use RefreshMode::{Auto, Manual, Throttled};
+        use multi_launcher::dashboard::checked_editor::{DashboardDraft, QueryListProperty};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let raw = br#"{"slots":[{"id":"list","widget":"query_list","row":0,"col":0,
+            "settings":{"refresh_mode":"throttled","refresh_ms":1750,
+            "refresh_throttle_secs":7.5,"query":"  o list witness  ","opaque":true}}]}"#;
+        std::fs::write(&path, raw).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let apply = |draft: &mut DashboardDraft, property| {
+            let expected = draft.slots()[0].slot.clone();
+            draft
+                .set_query_list_property(token, &expected, property)
+                .unwrap()
+        };
+        let mut config = apply(&mut draft, QueryListProperty::Materialize).config;
+        let mut revision = 5u64;
+        for (request, expected, changed) in [
+            (Manual, Manual, true),
+            (Auto, Manual, false),
+            (Throttled, Throttled, true),
+            (Auto, Auto, true),
+            (Auto, Auto, false),
+        ] {
+            let before = config.refresh_mode;
+            config.refresh_mode = request;
+            let edit = apply(&mut draft, QueryListProperty::Edit(config));
+            let next = revision + u64::from(edit.changed);
+            config = edit.config;
+            assert_eq!((config.refresh_mode, edit.changed), (expected, changed));
+            assert!(refresh_rebind(
+                before,
+                request,
+                config.refresh_mode,
+                revision,
+                next
+            ));
+            assert!(!refresh_rebind(
+                before,
+                request,
+                config.refresh_mode,
+                revision,
+                next + 1
+            ));
+            assert_eq!(config.query, "  o list witness  ");
+            assert_eq!(
+                (config.refresh_ms, config.refresh_throttle_secs),
+                (1750, 7.5)
+            );
+            assert_eq!(draft.slots()[0].slot.settings["opaque"], true);
+            revision = next;
+        }
+        assert_eq!(std::fs::read(path).unwrap(), raw);
     }
 
     #[test]

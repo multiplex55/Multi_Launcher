@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The verified preceding checkpoint is `9a76ba805abf79f99d83af9a6627303041d1e1ea`. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- The verified preceding checkpoint is `9ff32b95dc042cfdd5c6b115c139e631f8b5f77d`. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -79,3 +79,5 @@ P1.02/G23 [Query List ordinary Properties](VALIDATION_LOG.md#p102-dashboard-edit
 P1.03/G23 [Query List Omni saved documents](VALIDATION_LOG.md#p103-dashboard-query-list-omni-saved-documents) passed 25/25 corrected focused tests. Explicit `o list` uses the checked saved local document path. Native paired verification and Folder alias readback remain pending. Continue with P0.19/P1.02 Query List Properties parent Jump. Other providers, actions, Jump and original acceptance gates remain open.
 
 P0.19/P1.02/G23 [Query List Properties parent Jump](VALIDATION_LOG.md#p019-dashboard-editor-query-list-parent-jump) passed 83/83 focused tests. Measured selected-slot controls retain stock ordering and focus before activation. Native paired verification remains pending while foreground access is unavailable. Continue with the Query List Refresh mode child chooser. Other providers, actions and original acceptance gates remain open.
+
+P0.19/P1.02/G23 [Query List Refresh mode child Jump](VALIDATION_LOG.md#p019-dashboard-editor-query-list-refresh-mode-child-jump) passed 85/85 focused tests. Native paired verification remains pending due to foreground access. Continue with P0.19/P1.03 Query List runtime Jump for Refresh and a single exact checked Folder or saved local document row. Other providers, actions and original acceptance gates remain open.

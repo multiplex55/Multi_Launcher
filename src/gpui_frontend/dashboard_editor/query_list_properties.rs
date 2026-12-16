@@ -2,7 +2,6 @@
 use super::jump::{QueryListBindings, QueryListControl as Role};
 use super::tempfiles_properties::{ActiveDrag, Number, refresh_number_capture};
 use super::*;
-use gpui_kit::component::select::SelectItem;
 use multi_launcher::dashboard::checked_editor::QueryListProperty as Property;
 use multi_launcher::dashboard::widgets::{QueryListConfig as Config, RefreshMode};
 
@@ -28,19 +27,6 @@ fn assign(config: &mut Config, number: Number, value: f64) {
 fn texts(config: &Config) -> [String; 4] {
     let [limit, interval, throttle] = NUMBERS.map(|n| n.text(value(n, config)));
     [limit, interval, throttle, config.query.clone()]
-}
-
-#[derive(Clone, Copy)]
-struct Mode(RefreshMode);
-
-impl SelectItem for Mode {
-    type Value = RefreshMode;
-    fn value(&self) -> &Self::Value {
-        &self.0
-    }
-    fn title(&self) -> SharedString {
-        self.0.to_string().into()
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -77,7 +63,7 @@ struct Receipt {
     revision: u64,
 }
 
-fn same_fields<T: PartialEq>(
+pub(super) fn same_fields<T: PartialEq>(
     issued: &[T; 4],
     current: &[T; 4],
     revision: u64,
@@ -108,18 +94,13 @@ pub(super) struct Fields {
     pub(super) mount: utility_mount::MountReceipt,
     pub(super) inputs: [Entity<InputState>; 4],
     pub(super) valid: bool,
-    mode: Entity<SelectState<Vec<Mode>>>,
+    pub(super) mode_popup: FocusHandle,
+    pub(super) mode_above: Rc<std::cell::Cell<bool>>,
     pub(super) mode_focus: FocusHandle,
     pub(super) descriptions_focus: FocusHandle,
     drags: [Rc<RefCell<Option<ActiveDrag>>>; 3],
-    settled: Option<(u64, u64)>,
+    pub(super) settled: Option<(u64, u64)>,
     _events: Vec<Subscription>,
-}
-
-impl Fields {
-    pub(super) fn select_id(&self) -> EntityId {
-        self.mode.entity_id()
-    }
 }
 
 #[derive(IntoElement)]
@@ -190,13 +171,6 @@ impl Editor {
             })
     }
 
-    pub(super) fn query_list_mode_open(&self, cx: &App) -> bool {
-        // Kit's Focusable switches from the trigger to the list for exactly
-        // the lifetime of the popup. Never bind parent hints to that list.
-        self.current_query_list_fields()
-            .is_some_and(|fields| fields.mode.focus_handle(cx) != fields.mode_focus)
-    }
-
     pub(super) fn query_list_drag_active(&self) -> bool {
         self.current_query_list_fields()
             .is_some_and(|fields| fields.drags.iter().any(|drag| drag.borrow().is_some()))
@@ -258,7 +232,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let mount = self.mount.clone();
-        let mut events: Vec<_> = inputs
+        let events: Vec<_> = inputs
             .iter()
             .enumerate()
             .map(|(index, input)| {
@@ -295,57 +269,14 @@ impl Editor {
                 )
             })
             .collect();
-        let choices = [
-            RefreshMode::Auto,
-            RefreshMode::Manual,
-            RefreshMode::Throttled,
-        ]
-        .map(Mode)
-        .to_vec();
-        let active = self
-            .query_list_config(token)
-            .unwrap_or_default()
-            .refresh_mode;
-        let index = choices
-            .iter()
-            .position(|mode| mode.0 == active)
-            .map(IndexPath::new);
-        let mode = cx.new(|cx| SelectState::new(choices, index, window, cx));
-        let owner = mount.clone();
-        events.push(cx.subscribe_in(
-            &mode,
-            window,
-            move |view, source, event: &SelectEvent<Vec<Mode>>, window, cx| {
-                let SelectEvent::Confirm(Some(chosen)) = event else {
-                    return;
-                };
-                if !view.current_query_list_fields().is_some_and(|fields| {
-                    fields.valid
-                        && fields.token == token
-                        && fields.mount.matches(&owner)
-                        && fields.mode == *source
-                }) {
-                    return;
-                }
-                view.apply_query_list_fields(Some(Choice::Mode(*chosen)), window, cx);
-                // A legacy Manual flag can keep the accepted mode at Manual after
-                // selecting Auto. Always show the accepted draft value on dismissal.
-                if let Some(config) = view.query_list_config(token)
-                    && source.read(cx).selected_value() != Some(&config.refresh_mode)
-                {
-                    source.update(cx, |state, cx| {
-                        state.set_selected_value(&config.refresh_mode, window, cx)
-                    });
-                }
-            },
-        ));
         self.query_list_fields = Some(Fields {
             token,
             mount,
             inputs,
-            mode_focus: mode.focus_handle(cx),
+            mode_focus: cx.focus_handle(),
+            mode_popup: cx.focus_handle(),
+            mode_above: Default::default(),
             descriptions_focus: cx.focus_handle(),
-            mode,
             valid,
             drags: Default::default(),
             settled: None,
@@ -359,6 +290,15 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> bool {
         self.apply_query_list_fields(None, window, cx)
+    }
+
+    pub(super) fn apply_query_list_mode(
+        &mut self,
+        mode: RefreshMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_query_list_fields(Some(Choice::Mode(mode)), window, cx)
     }
 
     fn apply_query_list_fields(
@@ -385,7 +325,11 @@ impl Editor {
         if selected.is_none() && !self.query_list_pending(cx) {
             return true;
         }
-        if !self.query_list_edit_allowed(window, cx) {
+        let allowed = match selected {
+            Some(Choice::Mode(_)) => self.query_list_mode_owns_input(window, cx),
+            _ => self.query_list_edit_allowed(window, cx),
+        };
+        if !allowed {
             return false;
         }
         let inputs = fields.inputs.clone();
@@ -539,6 +483,7 @@ impl Editor {
             );
         }
         let config = self.query_list_config(token)?;
+        let mode_button = self.query_list_mode_menu(fields, config.refresh_mode, disabled, cx);
         let jump = self.query_list_bindings(token, disabled);
         let numeric = |number| {
             numeric_row(
@@ -587,17 +532,7 @@ impl Editor {
                                 .id("query-list-mode-label")
                                 .text_sm(),
                         )
-                        .child(
-                            jump.query_list_control(
-                                Role::Mode,
-                                Select::new(&fields.mode)
-                                    .id("query-list-mode")
-                                    .accessibility_label("Refresh mode")
-                                    .w(px(120.))
-                                    .disabled(disabled),
-                                cx,
-                            ),
-                        ),
+                        .child(jump.query_list_control(Role::Mode, mode_button, cx)),
                 )
                 .when(config.refresh_mode == RefreshMode::Throttled, |panel| {
                     panel.child(numeric(Number::Throttle))

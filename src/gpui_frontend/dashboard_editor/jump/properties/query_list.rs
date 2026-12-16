@@ -1,4 +1,4 @@
-//! Query List uses the mounted inputs and the closed Select's real trigger.
+//! Query List uses the four retained inputs and the mounted mode trigger.
 use super::*;
 use multi_launcher::dashboard::widgets::RefreshMode;
 use query_list_properties::QUERY;
@@ -63,11 +63,12 @@ impl QueryListControl {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Identity {
+struct Identity<T = FocusHandle> {
     token: SlotToken,
     mount: (u64, u64),
     inputs: [EntityId; 4],
-    select: EntityId,
+    trigger: T,
+    popup: T,
     mode: RefreshMode,
 }
 
@@ -80,7 +81,8 @@ impl Identity {
             token: fields.token,
             mount: (fields.mount.owner_identity(), fields.mount.generation()),
             inputs: fields.inputs.each_ref().map(|input| input.entity_id()),
-            select: fields.select_id(),
+            trigger: fields.mode_focus.clone(),
+            popup: fields.mode_popup.clone(),
             mode: editor.query_list_config(fields.token)?.refresh_mode,
         })
     }
@@ -134,8 +136,8 @@ impl Editor {
             || properties
                 .query_list
                 .as_ref()
-                .map(|targets| targets.identity)
-                == Identity::current(self)
+                .map(|targets| &targets.identity)
+                == Identity::current(self).as_ref()
     }
 
     pub(in crate::gpui_frontend::dashboard_editor) fn query_list_bindings(
@@ -318,7 +320,8 @@ mod tests {
             token: collapsed_pair(&core, 0).0.selected.unwrap(),
             mount: (9, 1),
             inputs: [1u64, 2, 3, 4].map(EntityId::from),
-            select: EntityId::from(5u64),
+            trigger: EntityId::from(5u64),
+            popup: EntityId::from(6u64),
             mode,
         };
         assert!(invalid.has_target(&core.id(format!("slot/{:?}/reset-settings", identity.token))));
@@ -344,7 +347,14 @@ mod tests {
         assert_ne!(
             identity,
             Identity {
-                select: EntityId::from(8u64),
+                trigger: EntityId::from(8u64),
+                ..identity
+            }
+        );
+        assert_ne!(
+            identity,
+            Identity {
+                popup: EntityId::from(8u64),
                 ..identity
             }
         );

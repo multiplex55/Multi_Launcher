@@ -33,3 +33,9 @@ The [Omni receipt](../VALIDATION_LOG.md#p103-dashboard-query-list-omni-saved-doc
 The [parent Jump receipt](../VALIDATION_LOG.md#p019-dashboard-editor-query-list-parent-jump) passed 83/83 grouped focused tests. Query, Count, Refresh interval, the closed mode selector, conditional Minimum interval, Show descriptions and Reset participate in measured order. Blank Query retains the controls. Invalid settings expose Reset only. A focused control requires separate activation.
 
 The mode popup suppresses the parent as soon as its list owns focus. Stale slot and mount, IME and drag handling have focused coverage. Native paired verification remains pending because foreground access is unavailable. Refresh mode child chooser evidence remains separate.
+
+## Refresh mode child Jump
+
+The [child Jump receipt](../VALIDATION_LOG.md#p019-dashboard-editor-query-list-refresh-mode-child-jump) passed 85/85 focused tests. The shared checked chooser retains exact Query List inputs and mount identity. Focus precedes activation. Keyboard activation keeps the menu open, pointer selection closes it, and Escape clears hints before closing the chooser. Manual to Auto retains the stock no-op behavior.
+
+Native paired verification remains pending. The next scoped runtime Jump covers Refresh and a single checked Folder or saved local document row.

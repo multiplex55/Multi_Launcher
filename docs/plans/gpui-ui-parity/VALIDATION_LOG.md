@@ -4986,3 +4986,17 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_l
 ~~~
 
 **Native gate pending.** The prepared profiles in target/mux-dashboard-query-list-jump-20261216/{egui,gpui} contain a 1×2 layout with selected Query List in Throttled mode at 1750 ms and a 7.5-second minimum, plus an untouched timer neighbor. Paste shortcuts are null. Layout SHA-256 is 7BAD20915A8C7FEB0094971EB199759BC0B2AA79E2F668B961D700AD911A3A02 and settings SHA-256 is EB003BCF9E8671AF8FFEFFF86DE94EC7920DE7D9D27A2C9E7030815AFC4F1E35. Foreground access remains unavailable and inventory is unchanged. No paired action or candidate build was performed. The Refresh mode child chooser is the next scoped package.
+
+## P0.19 Dashboard Editor Query List Refresh mode child Jump
+
+The closed parent mode uses its existing real trigger. The shared checked three-row chooser exposes separate `query_list/refresh-mode-option/{auto,manual,throttled}` targets with exact typed input, mount and popup receipts. Focus alone keeps the draft unchanged. Fresh keyboard activation keeps the menu open, while pointer selection closes it. Escape first clears hints, then closes the chooser and returns focus to its trigger.
+
+Checked Query and numeric fields, the 1750 ms interval, hidden 7.5-second minimum and opaque fields survive mode changes. The stock Manual to Auto no-op rebinds the retained fields. Review found Tempfiles and Notes unchanged outside the shared branch.
+
+**Focused verification.** Grouped Nextest 66b9d454-f034-46ac-9a39-a563154813d8 passed 85/85 after 1m17s compilation and 5.111s execution. Independent source review found no blocker.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::/)'
+~~~
+
+**Native gate pending.** The existing target/mux-dashboard-query-list-jump-20261216/{egui,gpui} fixture retains the selected Throttled Query List and untouched timer neighbor. Layout SHA-256 is 7BAD20915A8C7FEB0094971EB199759BC0B2AA79E2F668B961D700AD911A3A02. Foreground access remains unavailable. No candidate build or paired action was performed. When available, verify pointer opening from dirty Query, checked state and Escape in both hosts, including Dock and Pop Out. Continue with runtime row Jump separately.

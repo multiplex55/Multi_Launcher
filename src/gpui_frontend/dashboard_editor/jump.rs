@@ -198,7 +198,6 @@ impl Scope {
                 || editor.tempfiles_composing(cx)
                 || editor.pinned_results_composing(cx)
                 || editor.query_list_composing(cx)
-                || editor.query_list_mode_open(cx)
                 || editor.tempfiles_drag_active()
                 || editor.pinned_results_drag_active()
                 || editor.query_list_drag_active()
@@ -337,8 +336,8 @@ impl ToolbarJump {
     }
 }
 
-fn toolbar_context_allows_jump(contexts: &[KeyContext], select_open: bool) -> bool {
-    !select_open && !["Dialog", "AlertDialog", "PopupMenu", "List"]
+fn toolbar_context_allows_jump(contexts: &[KeyContext], mode_open: bool) -> bool {
+    !mode_open && !["Dialog", "AlertDialog", "PopupMenu", "List"]
         .iter()
         .any(|name| context_stack_has_primary(contexts, name))
 }
@@ -396,13 +395,12 @@ impl Editor {
         self.slot_chooser.is_none()
             && self.pinned_chooser.is_none()
             && self.todo_chooser.is_none()
-            && self.mode_chooser.is_none()
             && self.results_chooser.is_none()
             && self.review_jump.is_none()
             && self.mount_is_current(&self.jump.mount)
             && self.owns_focus(window, cx)
             && self.current(window, cx)
-            && toolbar_context_allows_jump(&contexts, self.query_list_mode_open(cx))
+            && toolbar_context_allows_jump(&contexts, self.mode_chooser.is_some())
             && (self.popout
                 || self.root.upgrade().is_some_and(|root| {
                     let workspace = &root.read(cx).floating_workspace;
@@ -606,10 +604,10 @@ mod tests {
     }
 
     #[test]
-    fn query_list_open_select_owns_input_even_before_list_context_is_published() {
+    fn query_list_mode_owns_input_even_before_popup_context_is_published() {
         use super::{KeyContext, toolbar_context_allows_jump};
-        let trigger = KeyContext::parse("Select").unwrap();
-        let list = KeyContext::parse("List").unwrap();
+        let trigger = KeyContext::parse("Button").unwrap();
+        let list = KeyContext::parse("PopupMenu").unwrap();
         assert!(toolbar_context_allows_jump(std::slice::from_ref(&trigger), false));
         assert!(!toolbar_context_allows_jump(std::slice::from_ref(&trigger), true));
         assert!(!toolbar_context_allows_jump(&[trigger, list], false));
