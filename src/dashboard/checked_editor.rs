@@ -256,6 +256,18 @@ pub struct DashboardDraft {
     committed_unverified: bool,
 }
 
+pub enum QueryListProperty {
+    Materialize,
+    Edit(super::widgets::QueryListConfig),
+    Reset,
+}
+
+pub struct QueryListEdit {
+    pub changed: bool,
+    pub config: super::widgets::QueryListConfig,
+    pub parse_error: Option<String>,
+}
+
 pub enum PinnedResultsProperty {
     Materialize { fallback: Option<String> },
     Edit(super::widgets::PinnedQueryResultsConfig),
@@ -478,6 +490,79 @@ impl DashboardDraft {
         self.set_grid(proposed);
         self.publish_placements(updates);
         Ok(true)
+    }
+
+    pub fn set_query_list_property(
+        &mut self,
+        token: SlotToken,
+        expected: &SlotConfig,
+        property: QueryListProperty,
+    ) -> anyhow::Result<QueryListEdit> {
+        use super::widgets::{QueryListConfig, RefreshMode};
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "query_list", "Query List slot changed");
+        let mut parse_error = None;
+        let (mut config, mut raw) = if matches!(property, QueryListProperty::Reset) || slot.slot.settings.is_null() {
+            (QueryListConfig::default(), RawObject::new())
+        } else {
+            // Match edit_typed_settings: replace a malformed scalar or array with
+            // the typed defaults, but never flatten an ambiguous object.
+            let raw = if slot.slot.settings.is_object() {
+                let value = slot.raw.get("settings", 6).ok_or_else(|| anyhow::anyhow!("Query List settings changed"))?;
+                unique_object(value.get().as_bytes())?
+            } else {
+                anyhow::ensure!(matches!(property, QueryListProperty::Materialize), "Invalid Query List settings");
+                parse_error = Some("Failed to parse settings: expected a Query List object.".to_owned());
+                RawObject::new()
+            };
+            let config = if parse_error.is_some() {
+                QueryListConfig::default()
+            } else {
+                match serde_json::from_value::<QueryListConfig>(slot.slot.settings.clone()) {
+                    Ok(config) => config,
+                    Err(error) if matches!(property, QueryListProperty::Materialize) => {
+                        parse_error = Some(format!("Failed to parse settings: {error}"));
+                        QueryListConfig::default()
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            (config, raw)
+        };
+        if let QueryListProperty::Edit(mut edit) = property {
+            anyhow::ensure!((1..=25).contains(&edit.count) && (1000..=300000).contains(&edit.refresh_ms),
+                "Query List count or interval is out of range.");
+            if config.refresh_mode == RefreshMode::Throttled {
+                anyhow::ensure!((1.0..=300.0).contains(&edit.refresh_throttle_secs),
+                    "Minimum interval must be 1 to 300 seconds.");
+            } else {
+                edit.refresh_throttle_secs = config.refresh_throttle_secs;
+            }
+            edit.manual_refresh_only = config.manual_refresh_only;
+            config = edit;
+        }
+        if config.manual_refresh_only && config.refresh_mode == RefreshMode::Auto {
+            config.refresh_mode = RefreshMode::Manual;
+        }
+        config.manual_refresh_only = config.refresh_mode == RefreshMode::Manual;
+        config.count = config.count.clamp(1, 25);
+        config.refresh_ms = config.refresh_ms.clamp(1000, 300000);
+        if config.refresh_mode == RefreshMode::Throttled {
+            config.refresh_throttle_secs = config.refresh_throttle_secs.clamp(1., 300.);
+        }
+        anyhow::ensure!(config.refresh_throttle_secs.is_finite(), "Minimum interval must be finite");
+        let typed = to_raw_value(&config)?;
+        raw.extend(unique_object(typed.get().as_bytes())?);
+        let updated = to_raw_value(&raw)?;
+        let settings = serde_json::from_str(updated.get())?;
+        let changed = slot.slot.settings != settings;
+        if changed {
+            slot.slot.settings = settings;
+            slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+            self.slots_changed = true;
+        }
+        Ok(QueryListEdit { changed, config, parse_error })
     }
 
     pub fn set_pinned_results_property(
@@ -1785,6 +1870,105 @@ mod tests {
     use super::{DashboardDraft, FrequentCommandsProperty, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
     use super::DashboardPlacementProblem;
     use super::{ClipboardSnippetsProperty, QuickToolsProperty, TimersProperty};
+
+    #[test]
+    fn query_list_preserves_literal_query_raw_siblings_and_checked_refresh_policy() {
+        use super::QueryListProperty as Prop;
+        use crate::dashboard::widgets::{QueryListConfig, RefreshMode};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let seed = br#"{"slots":[{"id":"same","widget":"query_list","row":0,"col":0,"settings":{"manual_refresh_only":true,"opaque":{ "v": [1,2] }}},{"id":"same","widget":"query_list","row":0,"col":1,"settings":{"witness":true}}]}"#;
+        std::fs::write(&path, seed).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+        let sibling = draft.slots()[1].raw.raw().unwrap();
+        let other = draft.slots()[1].token;
+        assert!(draft.set_query_list_property(other, &expected, Prop::Reset).is_err());
+        let apply = |draft: &mut DashboardDraft, property| {
+            let live = draft.slots()[0].slot.clone();
+            draft.set_query_list_property(token, &live, property).unwrap().config
+        };
+        let mut config = apply(&mut draft, Prop::Materialize);
+        assert_eq!(config.refresh_mode, RefreshMode::Manual);
+        assert_eq!((config.count, config.refresh_ms, config.show_desc), (6, 2000, true));
+        assert!(draft.set_query_list_property(token, &expected, Prop::Reset).is_err());
+        config.refresh_mode = RefreshMode::Auto;
+        let mut config = apply(&mut draft, Prop::Edit(config));
+        assert_eq!(config.refresh_mode, RefreshMode::Manual);
+        config.refresh_mode = RefreshMode::Throttled;
+        config.refresh_throttle_secs = 29.;
+        let mut config = apply(&mut draft, Prop::Edit(config));
+        assert!(!config.manual_refresh_only);
+        assert_eq!(config.refresh_throttle_secs, 5.);
+        config.count = 25;
+        config.set_refresh_seconds(12.5679);
+        assert_eq!(config.refresh_ms, 12567);
+        config.refresh_throttle_secs = 7.5;
+        config.query = "  literal query  ".into();
+        config.show_desc = false;
+        let live = draft.slots()[0].slot.clone();
+        for invalid in [
+            QueryListConfig { count: 26, ..config.clone() },
+            QueryListConfig { refresh_ms: 999, ..config.clone() },
+            QueryListConfig { refresh_throttle_secs: f32::NAN, ..config.clone() },
+        ] {
+            assert!(draft.set_query_list_property(token, &live, Prop::Edit(invalid)).is_err());
+            assert_eq!(draft.slots()[0].slot, live);
+        }
+        assert_eq!(apply(&mut draft, Prop::Edit(config.clone())), config);
+        assert_eq!(sibling.get(), draft.slots()[1].raw.raw().unwrap().get());
+        assert_eq!(std::fs::read(&path).unwrap(), seed);
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r#"{ "v": [1,2] }"#));
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let settings = &saved["slots"][0]["settings"];
+        assert!(settings.get("refresh_interval_secs").is_none());
+        assert_eq!(serde_json::from_value::<QueryListConfig>(settings.clone()).unwrap(), config);
+        assert_eq!(apply(&mut draft, Prop::Reset), QueryListConfig::default());
+        assert!(draft.slots()[0].slot.settings.get("opaque").is_none());
+    }
+
+    #[test]
+    fn query_list_materializes_defaults_with_diagnostic_and_rejects_duplicate_keys() {
+        use super::QueryListProperty as Prop;
+        use crate::dashboard::widgets::QueryListConfig;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        for (settings, diagnostic) in [
+            ("null", false), ("{}", false), ("[1]", true), ("false", true),
+            (r#"{"query":9,"opaque":true}"#, true),
+        ] {
+            let seed = format!(r#"{{"slots":[{{"widget":"query_list","row":0,"col":0,"settings":{settings}}}]}}"#);
+            std::fs::write(&path, &seed).unwrap();
+            let mut draft = DashboardDraft::load(&path).unwrap();
+            let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+            let edit = draft.set_query_list_property(token, &expected, Prop::Materialize).unwrap();
+            assert_eq!(edit.parse_error.is_some(), diagnostic);
+            assert_eq!(edit.config, QueryListConfig::default());
+            if settings.contains("opaque") {
+                assert_eq!(draft.slots()[0].slot.settings["opaque"], true);
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), seed);
+        }
+        let bounds = br#"{"slots":[{"widget":"query_list","row":0,"col":0,"settings":{"count":0,"refresh_ms":400000,"refresh_mode":"throttled","refresh_throttle_secs":0.5}}]}"#;
+        std::fs::write(&path, bounds).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+        let clamped = draft.set_query_list_property(token, &expected, Prop::Materialize).unwrap().config;
+        assert_eq!((clamped.count, clamped.refresh_ms, clamped.refresh_throttle_secs), (1, 300000, 1.));
+        let live = draft.slots()[0].slot.clone();
+        assert!(!draft.set_query_list_property(token, &live, Prop::Materialize).unwrap().changed);
+        let seed = br#"{"slots":[{"widget":"query_list","row":0,"col":0,"settings":{"count":4,"count":8}}]}"#;
+        std::fs::write(&path, seed).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+        assert!(draft.set_query_list_property(token, &expected, Prop::Materialize).is_err());
+        assert_eq!(draft.slots()[0].slot, expected);
+        assert_eq!(draft.set_query_list_property(token, &expected, Prop::Reset).unwrap().config,
+            QueryListConfig::default());
+        assert_eq!(std::fs::read(&path).unwrap(), seed);
+    }
 
     #[test]
     fn pinned_results_preserve_raw_siblings_and_checked_refresh_policy() {

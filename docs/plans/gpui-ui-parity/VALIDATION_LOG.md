@@ -4924,3 +4924,17 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin m
 ~~~
 
 **Native gate pending.** The unchanged foreground blocker prevented a native attempt on this candidate. The isolated profiles in target/mux-dashboard-active-timers-jump-20261216/{egui,gpui} use a timer-only 1×1 card in a 2×2 grid with Count 2, no seed timers and null Paste shortcuts. Both layouts have SHA-256 7BEBCDBCB44DF0A72C982D6C44D9926043660436D1D79BDDA5A67151F2951599 and settings 09BAFDFD6D4DF392403892006BAA210A00112B3F2AD842BA6A7416E01CDBD224. The paired replay should create two timers normally, focus each exact row control before fresh Pause or Cancel, and leave user data untouched. Other Windows gates remain open.
+
+## P1.02 Dashboard Editor Query List Properties
+
+The selected-slot editor reuses the stock Query List configuration and checked Dashboard draft ownership. Query stays literal. Count is limited to 1 through 25. Refresh mode controls the visibility of Minimum interval. Show descriptions and legacy refresh behavior are retained, including the Manual to Auto no-op.
+
+Intentional seconds edits use the stock canonical millisecond conversion with f32 truncation. Unrelated edits preserve the existing stored milliseconds to avoid repeated float roundtrip drift. Pending fields survive host transfer and settle through checked Save or reviewed Reset. Unique settings objects retain opaque siblings. Malformed scalar and array settings are diagnosed. Ambiguous duplicates require reviewed Reset. Independent source review found no blocker.
+
+**Native gate pending.** The prepared profiles in target/mux-dashboard-query-list-properties-20261216/{egui,gpui} contain a 1×2 layout with selected Query List in Manual mode at 1750 ms, an unknown sentinel and an untouched timer neighbor. Paste shortcuts are null. Both layouts have SHA-256 F5D9DA280C5D94427C19B1F9C1D07AB33FA2846E7D7621A31EAAE99CA2144275 and settings EB003BCF9E8671AF8FFEFFF86DE94EC7920DE7D9D27A2C9E7030815AFC4F1E35. Paired Windows foreground control remains unavailable. Verify literal Query, fractional interval and minimum, mode and descriptions, pending Dock and Pop Out, checked Save and Reset Cancel when available. Runtime provider queries, actions and Jump registration remain separate.
+
+**Focused verification.** Grouped Nextest a4e2fcdd-845f-43dc-a572-fed845a9706e passed 87/87 with exit 0 after 11m48s compilation and 5.939s execution. No stable candidate build or native action was attempted for this package.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/dashboard::checked_editor::tests::(query_list_|pinned_results_|tempfiles_)|dashboard::widgets::query_list::|gpui_frontend::dashboard_editor::/)'
+~~~

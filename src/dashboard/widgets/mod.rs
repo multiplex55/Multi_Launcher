@@ -76,7 +76,7 @@ pub use pinned_commands::{PinnedCommandsConfig, PinnedCommandsWidget, PinnedLayo
 pub use pinned_query_results::{ClickBehavior, PinnedQueryResultsConfig, PinnedQueryResultsWidget};
 pub use plugin_home::PluginHomeWidget;
 pub use process_list::ProcessesWidget;
-pub use query_list::QueryListWidget;
+pub use query_list::{QueryListConfig, QueryListWidget};
 pub use quick_tools::{QuickToolEntry, QuickToolsConfig, QuickToolsWidget, effective_columns};
 pub use recent_commands::{RecentCommandsConfig, RecentCommandsWidget};
 pub use recent_notes::{

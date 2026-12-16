@@ -9,3 +9,11 @@ G23 owns `dashboard-widget-query_list`. The `QueryListWidget::settings_ui` callb
 Select `manual_query_waits_for_every_exact_ticket_and_consumes_once`, `fresh_manual_query_with_no_ticket_does_not_schedule_follow_up` and `provider_actions_match_on_synchronous_and_snapshot_paths`. Use empty or synthetic-provider query.
 
 Native and GPUI remain pending.
+
+## Ordinary Properties
+
+The selected-slot Dashboard Editor uses the shared Query List configuration for literal Query, count from 1 to 25, refresh mode and interval, conditional Minimum interval and Show descriptions. The editor retains pending fields across host transfer and settles them through checked Save and reviewed Reset. Manual to Auto retains the legacy no-op behavior.
+
+Intentional seconds edits use the stock canonical millisecond conversion. Unrelated edits preserve the existing stored interval, avoiding repeated float conversion drift. Unique objects retain opaque siblings. Malformed scalar or array settings produce diagnostics, and ambiguous duplicates require reviewed Reset.
+
+The [Properties receipt](../VALIDATION_LOG.md#p102-dashboard-editor-query-list-properties) covers this editor scope and the 87/87 grouped focused result. Provider queries, runtime results, actions and Jump registration remain separate. Paired Windows verification of text, fractional values, mode, descriptions, host transfer, Save and Reset Cancel remains pending while foreground control is unavailable.

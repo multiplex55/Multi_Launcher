@@ -23,7 +23,7 @@ fn default_show_desc() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueryListConfig {
     #[serde(default = "default_refresh_ms")]
     pub refresh_ms: u64,
@@ -39,6 +39,16 @@ pub struct QueryListConfig {
     pub show_desc: bool,
     #[serde(default)]
     pub query: String,
+}
+
+impl QueryListConfig {
+    pub fn refresh_seconds(&self) -> f32 {
+        self.refresh_ms as f32 / 1000.0
+    }
+
+    pub fn set_refresh_seconds(&mut self, seconds: f32) {
+        self.refresh_ms = (seconds * 1000.0) as u64;
+    }
 }
 
 impl Default for QueryListConfig {
@@ -110,7 +120,7 @@ impl QueryListWidget {
                 changed |= response.changed();
                 ui.label("results");
             });
-            let mut refresh_secs = cfg.refresh_ms as f32 / 1000.0;
+            let mut refresh_secs = cfg.refresh_seconds();
             changed |= refresh_settings_ui(
                 ui,
                 ctx,
@@ -121,7 +131,7 @@ impl QueryListWidget {
                 Some(&mut cfg.manual_refresh_only),
                 "Results are cached between refreshes.",
             );
-            cfg.refresh_ms = (refresh_secs * 1000.0) as u64;
+            cfg.set_refresh_seconds(refresh_secs);
             let response = ui.checkbox(&mut cfg.show_desc, "Show descriptions");
             ctx.register_jump_mode_target(
                 ui,

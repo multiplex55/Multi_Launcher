@@ -455,6 +455,7 @@ impl WidgetMenuReceipt {
                 || view.weather_composing(cx)
                 || view.tempfiles_composing(cx)
                 || view.pinned_results_composing(cx)
+                || view.query_list_composing(cx)
                 || view.todo_has_composition(cx))
         {
             view.status = Some(
@@ -512,6 +513,7 @@ impl WidgetMenuReceipt {
             view.weather_fields = None;
             view.tempfiles_fields = None;
             view.pinned_results_fields = None;
+            view.query_list_fields = None;
             view.todo_fields = None;
             view.recent_commands_fields = None;
             view.timers_fields = None;
