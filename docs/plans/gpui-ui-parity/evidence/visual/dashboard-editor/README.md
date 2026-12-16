@@ -275,3 +275,17 @@ All 14 captures use SHA-256 `6CF47E068FBA821E6A2F2B3AC5959D8A7F20DB5F82D0F7816AC
 | Explicitly empty default | [Stock](egui/p019-jump-weather-properties-empty-default.jpg) | [GPUI](gpui/p019-jump-weather-properties-empty-default.jpg) |
 
 All 18 captures use SHA-256 `D8DD7995BA373FC186797326B14BF4873BB0FCCF39714AABABACE89CE8E3F1EB`. The [paired replay](../../../VALIDATION_LOG.md#p102-dashboard-editor-weather-properties) covers the ordinary controls before Weather hint registration. The configured pair retained the custom URL across Use default and both host changes. Stock needed a click in the docked URL field for the replay. GPUI retained input focus. The refilled URL captures show the same final text after different timing, immediate in stock and on blur in GPUI.
+
+## P019 Dashboard Editor Weather Properties Jump
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Configured native hints | [Stock](egui/p019-jump-weather-parent-native.jpg) | [GPUI](gpui/p019-jump-weather-parent-native.jpg) |
+| Use default focused before Return | [Stock](egui/p019-jump-weather-parent-focus.jpg) | [GPUI](gpui/p019-jump-weather-parent-focus.jpg) |
+| Location restored after Return | [Stock](egui/p019-jump-weather-parent-activated.jpg) | [GPUI](gpui/p019-jump-weather-parent-activated.jpg) |
+| Docked hints | [Stock](egui/p019-jump-weather-parent-docked.jpg) | [GPUI](gpui/p019-jump-weather-parent-docked.jpg) |
+| Pop Out after editing URL template | [Stock](egui/p019-jump-weather-parent-rehost.jpg) | [GPUI](gpui/p019-jump-weather-parent-rehost.jpg) |
+| Missing default | [Stock](egui/p019-jump-weather-parent-no-default.jpg) | [GPUI](gpui/p019-jump-weather-parent-no-default.jpg) |
+| Explicitly empty default | [Stock](egui/p019-jump-weather-parent-empty-default.jpg) | [GPUI](gpui/p019-jump-weather-parent-empty-default.jpg) |
+
+All 14 captures use SHA-256 `3228B581C373C2A458A1D402E6CB0D52FCFF4836C9C106594486FC637F6C7A5E`. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-weather-properties-jump) shows how an explicitly empty default keeps Use default while an absent preference lets URL template take C. Stock’s narrower attached layout put Reset at Z, while GPUI showed ZD. The Weather controls matched B/C/D. Badge placement and the stock instruction banner still differ.

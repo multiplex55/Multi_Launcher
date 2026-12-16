@@ -4514,3 +4514,25 @@ Final Nextest run `e3bbbc0e-c39a-43c0-9981-a887fa37085c` passed 56/56. The locke
 **Missing and explicitly empty defaults.** With JSON `null`, both editors started with blank fields and no Use default action. Typing `x` immediately seeded the URL ending in `+x`. Both retained it after Location became `xy`. Clearing URL template regenerated the suffix `+xy` immediately in stock and on blur in GPUI. An explicitly empty default produced blank Location, a visible Use default control and a URL ending in `weather+`.
 
 All four profiles that discarded the draft retained the original Dashboard SHA-256 `9AD1549AB0A4F369EA4046DE5885A758BA1D581BF198841C423035283D45DBB7`. PowerShell compared both decoded saves with the entire expected baseline and found only the two Weather edits. All six final processes closed successfully. The non-object Reset policy, URL refill timing, focus and visual differences remain open. Weather Jump targets and runtime tile activation were outside this replay.
+
+## P019 Dashboard Editor Weather Properties Jump
+
+P0.19/G05 and P1.02/G23 extend the editor frame to the existing Location and URL template inputs, Use default when present, and Reset. The binding checks the selected Weather slot, current host and mount, exact inputs, configured default and draft revision. The retained default distinguishes an absent preference from a present empty string. The ordinary URL refill behavior remains unchanged.
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::|dashboard::checked_editor::tests::weather_/)'
+```
+
+Nextest run `a73bbe3a-7f8c-4fce-adcd-67e985f57ca7` passed 59/59. Compilation took 1 minute 10 seconds and test execution took 5.350 seconds. Tests cover ordering with all three default states, clipping, changed inputs and selection, held keys, focus before activation and invalid settings retaining Reset. Independent review found no blocking issue.
+
+**Stock calibration.** The native editor assigned A Dock, B Location, C Use default, D/E grid dimensions, F URL template and ZF Reset. B and F followed by fresh text set `alternate` and `jumpurl`. C focused the button without changing either value. Fresh Return restored `Fixture City` while retaining `jumpurl`. A and Return docked the editor. With the grid scrolled out of view, the attached hints were A Pop Out, B Location, C Use default, D URL template and Z Reset.
+
+**Final paired Windows replay.** The locked build with `cargo build --locked --profile fast-dev --bin multi_launcher` took 1 minute 41 seconds. Both frontends used `target/fast-dev/multi_launcher.exe` with SHA-256 `3228B581C373C2A458A1D402E6CB0D52FCFF4836C9C106594486FC637F6C7A5E`.
+
+With the configured default, both 982 × 752 native editors matched the calibrated hint order, the focus-only C result and fresh Return restoring `Fixture City` while retaining `jumpurl`. Both docked by keyboard. The scrolled attached editors matched A/B/C/D. Reset received Z in stock and ZD in GPUI because different surrounding controls were visible. D followed by End and `x` changed only URL template. Keyboard Pop Out retained `Fixture City` and `jumpurlx`. GPUI confirmed discard through its review. Stock PID 18008 and GPUI PID 19800 exited 0.
+
+With a missing default, both native editors assigned B Location, C URL template, D/E grid dimensions and ZE Reset. Use default was absent. C and fresh typing entered `jumpurl` in URL template while Location stayed blank. Stock PID 20616 and GPUI PID 31500 exited 0.
+
+With an explicitly empty default, both native editors showed B Location, C Use default, D/E grid dimensions, F URL template and ZF Reset. C focused Use default with blank Location and the inferred URL ending in `weather+`. This variant stopped at focus without a fresh activation. Stock PID 28736 and GPUI PID 28744 exited 0.
+
+All six profiles closed without Dashboard Save and retained Dashboard SHA-256 `9AD1549AB0A4F369EA4046DE5885A758BA1D581BF198841C423035283D45DBB7`. The [14 captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-weather-properties-jump) show the narrower stock attached layout, differing Reset letters, badge placement and stock instruction banner. The [ordinary Weather differences](#p102-dashboard-editor-weather-properties) remain open.

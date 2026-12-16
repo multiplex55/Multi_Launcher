@@ -3,8 +3,8 @@ use super::*;
 use multi_launcher::dashboard::checked_editor::WeatherProperty;
 use multi_launcher::dashboard::widgets::WeatherSiteConfig;
 
-const LOCATION: usize = 0;
-const URL: usize = 1;
+pub(super) const LOCATION: usize = 0;
+pub(super) const URL: usize = 1;
 
 pub(super) struct Fields {
     pub(super) token: SlotToken,
@@ -356,15 +356,21 @@ impl Editor {
                     .child(Label::new("Widget: weather_site"))
                     .child(settings_available(cx))
                     .child(
-                        Button::new("dashboard-weather-reset")
-                            .small()
-                            .label("Reset to defaults")
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if reset_current(view) {
-                                    view.review_weather_reset(token, window, cx);
-                                }
-                            })),
+                        self.jump_reset(
+                            token,
+                            "weather_site",
+                            disabled,
+                            Button::new("dashboard-weather-reset")
+                                .small()
+                                .label("Reset to defaults")
+                                .disabled(disabled)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if reset_current(view) {
+                                        view.review_weather_reset(token, window, cx);
+                                    }
+                                })),
+                            cx,
+                        ),
                     ),
             );
         if !fields.valid {
@@ -384,6 +390,7 @@ impl Editor {
             .settings
             .default_location
             .clone();
+        let jump = self.weather_bindings(token, disabled, cx);
         let row = |label: &'static str, index: usize| {
             div()
                 .flex()
@@ -396,10 +403,14 @@ impl Editor {
                 )
                 .child(
                     div().flex_1().min_w_0().max_w(px(280.)).child(
-                        Input::new(&fields.inputs[index])
-                            .small()
-                            .aria_label(label)
-                            .readonly(disabled),
+                        jump.weather_input(
+                            index,
+                            Input::new(&fields.inputs[index])
+                                .small()
+                                .aria_label(label)
+                                .readonly(disabled),
+                            cx,
+                        ),
                     ),
                 )
         };
@@ -416,23 +427,26 @@ impl Editor {
                             .child(Label::new("Dashboard default").text_sm())
                             .child(div().font_family("Consolas").text_sm().child(location))
                             .child(
-                                Button::new("dashboard-weather-use-default")
-                                    .small()
-                                    .label("Use default")
-                                    .disabled(disabled)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        if current(view)
-                                            && view.weather_edit_allowed(window, cx)
-                                            && view.settle_weather_fields(window, cx)
-                                            && let Some(config) = view.set_weather_property(
-                                                token,
-                                                WeatherProperty::UseDefault,
-                                                cx,
-                                            )
-                                        {
-                                            view.sync_weather_values(config, window, cx);
-                                        }
-                                    })),
+                                jump.weather_default(
+                                    Button::new("dashboard-weather-use-default")
+                                        .small()
+                                        .label("Use default")
+                                        .disabled(disabled)
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            if current(view)
+                                                && view.weather_edit_allowed(window, cx)
+                                                && view.settle_weather_fields(window, cx)
+                                                && let Some(config) = view.set_weather_property(
+                                                    token,
+                                                    WeatherProperty::UseDefault,
+                                                    cx,
+                                                )
+                                            {
+                                                view.sync_weather_values(config, window, cx);
+                                            }
+                                        })),
+                                    cx,
+                                ),
                             ),
                     )
                 })

@@ -36,7 +36,7 @@ With both slots expanded, no selection, Show remove and Show swap enabled, the n
 | ID, Remove, Select, Swap, disclosure | Q, R, S, T, U | ZC, ZD, ZE, ZF, ZG |
 | Widget type, Row, Column, Row span, Column span, Overflow | V, W, X, Y, ZA, ZB | ZH, ZI, ZJ, ZK, ZL, ZM |
 
-The disclosure appears visually first. Its logical position follows Swap. Selecting another slot adds Swap with selected before Swap when Show swap is enabled. Collapsing a slot removes the second group. [Paired evidence](../VALIDATION_LOG.md#p019-dashboard-editor-slot-jump-mode) verifies separate activation and the selected branch. Selected widget fields and Reset can change the hint sequence. [Weather Properties](#weather-properties) are available in the ordinary editor. Their Jump targets remain open. Stock’s `DashboardEditorDialog::preview` at `src/gui/dashboard_editor_dialog.rs` line 2818 handles pointer selection and drag without registering cell hints. General Preview acceptance remains separate.
+The disclosure appears visually first. Its logical position follows Swap. Selecting another slot adds Swap with selected before Swap when Show swap is enabled. Collapsing a slot removes the second group. [Paired evidence](../VALIDATION_LOG.md#p019-dashboard-editor-slot-jump-mode) verifies separate activation and the selected branch. Selected widget fields and Reset can change the hint sequence. [Weather Properties Jump](#weather-properties-jump) follows the same selection and visibility rules. Stock’s `DashboardEditorDialog::preview` at `src/gui/dashboard_editor_dialog.rs` line 2818 handles pointer selection and drag without registering cell hints. General Preview acceptance remains separate.
 
 ## Chooser Jump Mode
 
@@ -139,4 +139,10 @@ A missing URL takes the literal Google weather query for the first available loc
 
 Both retained inputs participate in composition, pending edits, transfer and review checks. The [paired Windows replay](../VALIDATION_LOG.md#p102-dashboard-editor-weather-properties) verified that Use default restored `Fixture City` while retaining a custom URL. An edit made after Dock survived Pop Out and both saved layouts matched after decoding. GPUI retained URL focus after Dock. The stock replay clicked the field before typing.
 
-Without a default, both editors inferred the URL from the first typed character and retained it as Location grew. After clearing the URL, stock repopulated it immediately and GPUI repopulated it on blur. Non-object settings still require explicit GPUI Reset. Visual and focus equivalence, Weather hints and runtime tile activation remain open.
+Without a default, both editors inferred the URL from the first typed character and retained it as Location grew. After clearing the URL, stock repopulated it immediately and GPUI repopulated it on blur. Non-object settings still require explicit GPUI Reset. Visual and focus equivalence and runtime tile activation remain open.
+
+## Weather Properties Jump
+
+The selected panel registers Location, Use default when the Dashboard preference is present, and URL template. An explicitly empty preference keeps Use default. With no preference, URL template follows Location directly. Reset follows the visible slots and remains available for invalid settings. The measured hints use the retained inputs, the mounted button and the same checked handlers as ordinary editing. A hint moves focus. Activating Use default takes a fresh key and preserves the custom URL.
+
+The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-weather-properties-jump) matched B Location, C Use default and F URL template with a configured or explicitly empty default. With a missing default, C reached URL template. In the configured pair C preserved both edits until a fresh Return restored only Location. Dock and Pop Out retained the edited URL. The narrower stock attached editor showed a different set of controls, so Reset received Z in stock and ZD in GPUI. The Weather controls matched B/C/D in both attached editors.

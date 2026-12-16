@@ -7,6 +7,7 @@ mod pinned;
 mod quick_tools;
 mod recent_notes;
 mod todo;
+mod weather;
 pub(in crate::gpui_frontend::dashboard_editor) use pinned::PinnedControl;
 pub(in crate::gpui_frontend::dashboard_editor) use quick_tools::{QuickBindings, QuickControl};
 pub(in crate::gpui_frontend::dashboard_editor) use recent_notes::NotesControl;
@@ -330,6 +331,7 @@ pub(super) struct PropertyTargets {
     pinned: Option<pinned::Targets>,
     todo: Option<todo::Targets>,
     notes: Option<recent_notes::Targets>,
+    weather: Option<weather::Targets>,
     reset: FocusHandle,
     draft: std::rc::Weak<RefCell<JumpGeometryDraft>>,
 }
@@ -346,6 +348,7 @@ impl PropertyTargets {
         let pinned = pinned::Targets::new(editor, &owner, cx);
         let todo = todo::Targets::new(editor, &owner, cx);
         let notes = recent_notes::Targets::new(editor, &owner, cx);
+        let weather = weather::Targets::new(editor, &owner, cx);
         let retained = editor.jump.properties.as_ref().filter(|previous| {
             previous.owner.token == owner.token && previous.owner.widget == owner.widget
         });
@@ -356,6 +359,7 @@ impl PropertyTargets {
             pinned,
             todo,
             notes,
+            weather,
             toggle: cx.focus_handle(),
             reset: retained
                 .map(|p| p.reset.clone())
@@ -369,6 +373,7 @@ impl PropertyTargets {
             || self.pinned.is_some()
             || self.todo.is_some()
             || self.notes.is_some()
+            || self.weather.is_some()
     }
 
     pub(super) fn bind(&mut self, draft: Option<&Rc<RefCell<JumpGeometryDraft>>>) {
@@ -402,6 +407,11 @@ impl PropertyTargets {
                         .as_ref()
                         .and_then(|p| p.controls.resolve(core, frame, id))
                 })
+                .or_else(|| {
+                    self.weather
+                        .as_ref()
+                        .and_then(|p| p.controls.resolve(core, frame, id))
+                })
         {
             return Some(focus);
         }
@@ -420,6 +430,10 @@ impl PropertyTargets {
     pub(super) fn action_focused(&self, window: &Window) -> bool {
         self.reset.is_focused(window)
             || self.toggle.is_focused(window)
+            || self
+                .weather
+                .as_ref()
+                .is_some_and(|p| p.controls.action_focused(window))
             || self
                 .notes
                 .as_ref()
@@ -445,6 +459,7 @@ impl Editor {
             && self.pinned_targets_current(cx)
             && self.todo_targets_current()
             && self.notes_targets_current()
+            && self.weather_targets_current(cx)
     }
 
     fn property_targets_current(&self) -> bool {
@@ -626,6 +641,10 @@ impl ToolbarJump {
             && let Some(notes) = &targets.notes
         {
             order = notes.controls.reset_order;
+        } else if property == Property::Reset
+            && let Some(weather) = &targets.weather
+        {
+            order = weather.controls.reset_order;
         }
         self.core.wrap(
             element,
@@ -897,6 +916,7 @@ mod tests {
         for widget in [
             "timers",
             "recent_notes",
+            "weather_site",
             "todo",
             "quick_tools",
             "recent_commands",
