@@ -634,6 +634,7 @@ pub(super) enum DiagnosticKind {
 #[derive(Clone)]
 pub(super) enum DashboardAssociation {
     Document(super::dashboard::DocumentOrigin),
+    PinnedSavedFolder(super::dashboard::PinnedSavedFolderOrigin),
     PinnedFolder(super::dashboard::PinnedResultOrigin),
     Weather(super::dashboard::WeatherOrigin),
 }
@@ -642,6 +643,7 @@ impl DashboardAssociation {
     fn revision(&self) -> u64 {
         match self {
             Self::Document(origin) => origin.revision(),
+            Self::PinnedSavedFolder(origin) => origin.revision(),
             Self::PinnedFolder(origin) => origin.revision(),
             Self::Weather(origin) => origin.revision,
         }
@@ -650,6 +652,7 @@ impl DashboardAssociation {
     fn action(&self) -> &Action {
         match self {
             Self::Document(origin) => origin.action(),
+            Self::PinnedSavedFolder(origin) => origin.action(),
             Self::PinnedFolder(origin) => origin.action(),
             Self::Weather(origin) => &origin.projected.action,
         }
@@ -658,6 +661,7 @@ impl DashboardAssociation {
     fn query_override(&self) -> Option<&str> {
         match self {
             Self::Document(origin) => Some(&origin.action().label),
+            Self::PinnedSavedFolder(origin) => Some(&origin.action().label),
             Self::PinnedFolder(origin) => Some(&origin.action().label),
             Self::Weather(origin) => origin.projected.query_override.as_deref(),
         }
@@ -666,6 +670,7 @@ impl DashboardAssociation {
     fn current(&self, root: &RootWindow, window: &Window, cx: &gpui_kit::App) -> bool {
         match self {
             Self::Document(origin) => origin.current(root, window, cx),
+            Self::PinnedSavedFolder(origin) => origin.current(root, window, cx),
             Self::PinnedFolder(origin) => origin.folder_command().is_some() && origin.current(root, window, cx),
             Self::Weather(origin) => origin.current(root, window, cx),
         }
@@ -674,6 +679,7 @@ impl DashboardAssociation {
     fn handoff_current(&self, root: &RootWindow, window: &Window) -> bool {
         match self {
             Self::Document(origin) => origin.handoff_current(root, window),
+            Self::PinnedSavedFolder(origin) => origin.handoff_current(root, window),
             Self::PinnedFolder(origin) => origin.folder_handoff_current(root, window),
             Self::Weather(origin) => origin.layout_current(),
         }
@@ -1310,6 +1316,22 @@ fn claim_dashboard_document(
     })
 }
 
+fn claim_dashboard_saved_folder(
+    action: &Action,
+    expected: &Action,
+    command: &ExternalCommand,
+    gate: &EffectGate,
+    current: impl Fn() -> bool,
+    durable: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(action == expected && current(), "Pinned saved folder is no longer current.");
+    durable()?;
+    super::saved_folder::checked_association_with(action, command, |_| {
+        anyhow::ensure!(gate.claim(&current) && current(), "Pinned saved folder is no longer current.");
+        Ok(())
+    })
+}
+
 fn dashboard_weather_with(
     action: &Action,
     expected: &Action,
@@ -1328,9 +1350,22 @@ fn dashboard_weather_with(
     launch(if target.is_ascii() { &target } else { parsed.as_str() }, &claim)
 }
 
+// Validate after shell preparation, immediately before the association handoff.
+fn launch_checked_dashboard_association(
+    command: &ExternalCommand,
+    claim: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut admission = Ok(());
+    let launched = multi_launcher::actions::exec::launch_association_if_current(&command.target, || {
+        admission = claim();
+        admission.is_ok()
+    });
+    admission.and(launched)
+}
+
 impl ExternalCommandHost for DashboardDocumentHost<'_> {
     fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
-        let origin = match self.origin {
+        match self.origin {
             DashboardAssociation::Weather(weather) => {
                 return dashboard_weather_with(action, &weather.projected.action, command,
                     || weather.claim(|| self.guard.effect_current()),
@@ -1344,19 +1379,21 @@ impl ExternalCommandHost for DashboardDocumentHost<'_> {
                 )?;
                 return folder.run(self.guard, || origin.durable_folder());
             }
-            DashboardAssociation::Document(origin) => origin,
-        };
-        // Validate after shell preparation, immediately before the association handoff.
-        let mut admission = Ok(());
-        let launched = multi_launcher::actions::exec::launch_association_if_current(&command.target, || {
-            admission = claim_dashboard_document(
-                action, command, &self.guard.effect_gate,
-                || self.guard.current() && origin.layout_current(),
-                || origin.durable_document(action, command),
-            );
-            admission.is_ok()
-        });
-        admission.and(launched)
+            DashboardAssociation::Document(origin) => launch_checked_dashboard_association(command, || {
+                claim_dashboard_document(
+                    action, command, &self.guard.effect_gate,
+                    || self.guard.current() && origin.layout_current(),
+                    || origin.durable_document(action, command),
+                )
+            }),
+            DashboardAssociation::PinnedSavedFolder(origin) => launch_checked_dashboard_association(command, || {
+                claim_dashboard_saved_folder(
+                    action, origin.action(), command, &self.guard.effect_gate,
+                    || self.guard.current() && origin.layout_current(),
+                    || origin.durable_folder(command),
+                )
+            }),
+        }
     }
 
     fn external_clear_query_after_run(&self) -> bool { self.host.external_clear_query_after_run() }
@@ -2745,6 +2782,16 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         self.start_dashboard_association(command, DashboardAssociation::Document(origin), window, cx);
+    }
+
+    pub(super) fn start_dashboard_pinned_saved_folder(
+        &mut self,
+        command: ExternalCommand,
+        origin: super::dashboard::PinnedSavedFolderOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_dashboard_association(command, DashboardAssociation::PinnedSavedFolder(origin), window, cx);
     }
 
     pub(super) fn start_dashboard_pinned_folder(
@@ -4798,6 +4845,48 @@ mod tests {
         command.target = action.action.clone();
         command.args = Some("--unexpected".into());
         reject(&action, &action, &command);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_pinned_saved_folder_rechecks_literal_directory_and_enters_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Café pinned folder");
+        std::fs::create_dir(&path).unwrap();
+        let action = Action {
+            label: "Alias".into(), desc: String::new(),
+            action: path.to_str().unwrap().to_owned(), args: Some("  ".into()),
+        };
+        let command = crate::gpui_frontend::saved_folder::candidate(&action).unwrap();
+        let gate = EffectGate::default();
+        let live = std::cell::Cell::new(true);
+        let claim = |target: &Action, command: &super::ExternalCommand| {
+            super::claim_dashboard_saved_folder(target, &action, command, &gate, || live.get(), || Ok(()))
+        };
+        let mut changed = action.clone();
+        changed.label.push('x');
+        assert!(claim(&changed, &command).is_err());
+        let mut wrong = command.clone();
+        wrong.target = dir.path().to_str().unwrap().into();
+        assert!(claim(&action, &wrong).is_err());
+        wrong = command.clone();
+        wrong.args = Some("--unexpected".into());
+        assert!(claim(&action, &wrong).is_err());
+        assert!(super::claim_dashboard_saved_folder(&action, &action, &command, &gate,
+            || live.get(), || { live.set(false); Ok(()) }).is_err());
+        live.set(true);
+        assert!(super::claim_dashboard_saved_folder(&action, &action, &command, &gate,
+            || true, || anyhow::bail!("catalog changed")).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(claim(&action, &command).is_err());
+        std::fs::write(&path, b"file").unwrap();
+        assert!(claim(&action, &command).is_err());
+        assert!(!gate.is_entered());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        claim(&action, &command).unwrap();
+        assert!(gate.is_entered());
+        assert!(claim(&action, &command).is_err());
     }
 
     #[test]

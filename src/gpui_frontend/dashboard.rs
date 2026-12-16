@@ -34,7 +34,7 @@ mod system_snapshot;
 pub(super) use clipboard_history::CopyOrigin as ClipboardHistoryCopyOrigin;
 pub(super) use clipboard_snippets::Origin as ClipboardSnippetOrigin;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
-pub(super) use pinned_commands::DocumentOrigin;
+pub(super) use pinned_commands::{DocumentOrigin, PinnedSavedFolderOrigin};
 pub(super) use tempfiles::Origin as TempfilesOrigin;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -1238,6 +1238,7 @@ impl RootWindow {
                     let viewport = command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_pinned_commands_tile(
                             slot, config, generation, epoch, revision, snapshot.pinned_favorites.as_ref(),
+                            snapshot.pinned_favorites_stamp.map(|(revision, _)| revision),
                             jump.clone(), cx,
                         ));
                     card = card.child(viewport);

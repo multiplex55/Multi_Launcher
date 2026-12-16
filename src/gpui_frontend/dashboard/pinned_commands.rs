@@ -1,5 +1,7 @@
 //! Ordered projection and checked activation for the Pinned Commands card.
 use super::*;
+mod saved_folder_pin;
+pub(in crate::gpui_frontend) use saved_folder_pin::PinnedSavedFolderOrigin;
 use crate::gpui_frontend::scoped_jump::{self, ScopedJump};
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 use std::{cell::RefCell, rc::Rc};
@@ -34,7 +36,7 @@ struct QuickToolOrigin {
 impl JumpOrigin {
     fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
         match self {
-            Self::Pin(origin) => origin.current(root, window, cx),
+            Self::Pin(origin) => origin.current(root, window, cx) && origin.activation(root).is_some(),
             Self::Result(target) => target.current(root, window, cx),
             Self::Recent(row) => row.current(root, window, cx),
             Self::Todo(target) => target.current(root, window, cx),
@@ -279,6 +281,7 @@ struct Origin {
     catalog_revision: u64,
     config: Arc<PinnedCommandsConfig>,
     favorites: Arc<Vec<FavEntry>>,
+    favorites_revision: Option<u64>,
     row: PinnedRow,
 }
 
@@ -365,7 +368,42 @@ fn saved_document_for_row(
     external_launch::saved_document(&row.action)
 }
 
+enum PinActivation {
+    Query,
+    Document(multi_launcher::commands::ExternalCommand),
+    SavedFolder(multi_launcher::commands::ExternalCommand),
+}
+
+fn pin_activation(row: &PinnedRow, actions: &ActionIdLookup, verified: &[Action]) -> Option<PinActivation> {
+    if let Some(command) = saved_document_for_row(row, actions) {
+        return Some(PinActivation::Document(command));
+    }
+    if query_invocation(&row.action).is_some() {
+        return Some(PinActivation::Query);
+    }
+    verified.contains(&row.action).then(|| saved_folder_pin::command(row, actions))
+        .flatten().map(PinActivation::SavedFolder)
+}
+
 impl Origin {
+    fn activation(&self, root: &RootWindow) -> Option<PinActivation> {
+        let (revision, lookup) = root.dashboard_ui.pinned_commands.lookup.as_ref()?;
+        if *revision != self.catalog_revision || root.search_catalog.canonical_revision != *revision {
+            return None;
+        }
+        let activation = pin_activation(&self.row, lookup, &root.search_catalog.verified_folders)?;
+        if matches!(activation, PinActivation::SavedFolder(_))
+            && !self.folder_favorites_current()
+        {
+            return None;
+        }
+        Some(activation)
+    }
+
+    fn folder_favorites_current(&self) -> bool {
+        self.favorites_revision.is_some() && self.favorites_revision == self.source.pinned_choice_revision()
+    }
+
     fn layout_current(&self) -> bool {
         self.source.claim(|snapshot| {
             snapshot.generation == self.generation
@@ -385,13 +423,19 @@ impl Origin {
     }
 
     fn durable_catalog(&self, expected: &[Action]) -> anyhow::Result<(ActionIdLookup, Vec<FavEntry>)> {
+        self.durable_catalog_at(expected, crate::gpui_frontend::add_action::ACTIONS_FILE, FAV_FILE)
+    }
+
+    fn durable_catalog_at(&self, expected: &[Action], actions_path: &str, favorites_path: &str)
+        -> anyhow::Result<(ActionIdLookup, Vec<FavEntry>)>
+    {
         let layout = DashboardLayout::reload(self.source.path(), &WidgetRegistry::with_defaults())?;
         anyhow::ensure!(super::project(&layout).iter().any(|slot| {
             slot.identity == self.slot
                 && matches!(&slot.widget, Widget::PinnedCommands(config) if config == self.config.as_ref())
         }), "Pinned command slot changed.");
-        let actions = load_actions(crate::gpui_frontend::add_action::ACTIONS_FILE)?;
-        let favorites = load_favs(FAV_FILE)?;
+        let actions = load_actions(actions_path)?;
+        let favorites = load_favs(favorites_path)?;
         anyhow::ensure!(actions.as_slice() == expected && favorites.as_slice() == self.favorites.as_slice(),
             "Pinned command catalog changed.");
         Ok((ActionIdLookup::new(Arc::new(actions)), favorites))
@@ -694,6 +738,7 @@ impl RootWindow {
         epoch: u64,
         revision: u64,
         favorites: Option<&Arc<Vec<FavEntry>>>,
+        favorites_revision: Option<u64>,
         jump: Option<Draft>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -730,18 +775,20 @@ impl RootWindow {
                 catalog_revision: self.search_catalog.canonical_revision,
                 config: config.clone(),
                 favorites: favorites.clone(),
+                favorites_revision,
                 row,
             };
             let label = origin.row.action.label.clone();
-            let supported = query_invocation(&origin.row.action).is_some()
-                || saved_document_for_row(&origin.row, &actions).is_some();
+            let supported = origin.activation(self).is_some();
             let click = origin.clone();
             let button = Button::new(("dashboard-pinned-command", origin.row.index))
                 .small().h(px(28.)).px(px(metrics.button_padding_x))
                 .max_w_full().label(label.clone()).accessibility_label(label)
                 .tab_stop(supported).disabled(!supported)
                 .on_click(cx.listener(move |root, _, window, cx| {
-                    root.activate_dashboard_pin(click.clone(), window, cx);
+                    if supported {
+                        root.activate_dashboard_pin(click.clone(), window, cx);
+                    }
                 }));
             if supported
                 && let Some(state) = self.dashboard_ui.pinned_commands.jump.as_mut()
@@ -767,13 +814,19 @@ impl RootWindow {
         if window.has_active_dialog(cx) || !origin.current(self, window, cx) {
             return;
         }
-        if let Some(command) = saved_document_for_row(&origin.row, &self.pinned_actions()) {
-            let origin = DocumentOrigin::new(DocumentRow::Pinned(origin), self);
-            self.start_dashboard_document(command, origin, window, cx);
-            return;
-        }
-        if query_invocation(&origin.row.action).is_none() {
-            return;
+        match origin.activation(self) {
+            Some(PinActivation::Document(command)) => {
+                let origin = DocumentOrigin::new(DocumentRow::Pinned(origin), self);
+                self.start_dashboard_document(command, origin, window, cx);
+                return;
+            }
+            Some(PinActivation::SavedFolder(command)) => {
+                let origin = PinnedSavedFolderOrigin::new(origin, self);
+                self.start_dashboard_pinned_saved_folder(command, origin, window, cx);
+                return;
+            }
+            Some(PinActivation::Query) => {}
+            None => return,
         }
         let Some(focus) = window.focused(cx) else { return; };
         let Some(permit) = self.restart_admission.admit() else { return; };

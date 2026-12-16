@@ -5014,3 +5014,17 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_l
 ~~~
 
 **Native gate pending.** Existing paired Folder profiles are in target/mux-dashboard-query-list-runtime-20261216 and saved document profiles in target/mux-dashboard-query-list-omni-20261216. Foreground inventory remains held elsewhere. No candidate native build or action was performed. Native hint placement and fresh row activation remain open. Continue with the separate Pinned Commands exact canonical saved local folder activation scope.
+
+## P1.03 Dashboard Pinned Commands saved local folder
+
+Pinned Commands admits the exact nonfavorite verified saved Actions path. Duplicate configured occurrences retain distinct row authority. The durable slot, Actions and Favorites are checked before the literal local directory, ancestor and reparse checks. One effect follows COM initialization. Nonempty arguments are rejected. Blank actions remain inert under the shared owner. The original label override and guarded successful one-inactive-epoch completion are retained for this route.
+
+Existing document, Fill, History-origin and provider Folder routes remain separate. At handoff the literal path must be an admissible directory. The existing semantics do not establish physical directory identity across replacement.
+
+**Focused verification.** Locked Nextest 190d0154-d73f-4753-a2eb-4f16e8e5c4bb passed 30/30 with exit 0 after 54.60s compilation and 1.792s execution. Independent review found no blocker.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::dashboard::(pinned_commands|pinned_query_results)::|gpui_frontend::saved_folder::tests::|gpui_frontend::external_launch::tests::(dashboard_document_claim|dashboard_pinned_saved_folder|saved_document|guarded_folder_rechecks|dashboard_folder_handoff|os_deactivation_preserves)/)'
+~~~
+
+**Native gate pending.** Isolated profiles in target/mux-dashboard-pinned-saved-folder-20261216/{egui,gpui} contain Unicode Alpha, Beta, repeated Alpha, an unrelated document and a timer neighbor. Paste shortcuts are null. Dashboard SHA-256 is 044CEA59780CCAB8CE5C6EC59B87410F4537D8A4EC35F4794C63847F34D5F2E2 for stock and 4B7027562F322E33BBA24A7C8FD1952009FC4672D9B1875F09FAA39C6F176BE7 for GPUI due to profile-local action IDs. Actions SHA-256 is 35302D62B6111CD9DE29CB124DDA259C9F26FF7FFA76C56A5F61ED3FE4E55F35 for stock and 975723D3122473AD1A7A78B303EF2C18DEAC687BF0D1D68D2D0ADF67FFFEE433 for GPUI. Foreground remains unavailable. No candidate native build or paired replay was performed. Continue with checked saved HTTP(S) URL pins through the existing strict literal URL path.
