@@ -88,6 +88,7 @@ pub(in crate::gpui_frontend::dashboard_editor) struct ReviewJump {
     opening: Opening,
     authority: HostAuthority,
     core: scoped_jump::ScopedJump,
+    status: jump::Status,
     dialog: FocusHandle,
     buttons: [FocusHandle; 2],
     settled: Rc<Cell<bool>>,
@@ -180,6 +181,7 @@ impl Editor {
             opening,
             authority,
             core,
+            status: Default::default(),
             dialog: dialog.clone(),
             buttons,
             settled,
@@ -199,7 +201,7 @@ impl Editor {
             .review_jump
             .as_mut()
             .filter(|review| review.core.generation == generation)
-            && review.core.controller.retire()
+            && review.status.retire_child(&mut review.core)
         {
             cx.notify();
             window.refresh();
@@ -247,6 +249,20 @@ impl Editor {
                 cx,
             ));
         }
+        let status = review
+            .status
+            .child_overlay(core, cx, move |view, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    return None;
+                }
+                let live = view.review_jump.as_ref()?;
+                if !live.owns(view, window, cx)
+                    || !live.opening.accepts_context(&window.context_stack())
+                {
+                    return None;
+                }
+                Some((&live.status, &live.core))
+            });
         let publisher = draft.map(|draft| {
             core.publish(draft, cx, move |view, frame, window, cx, changed| {
                 let Some(review) = view
@@ -260,19 +276,18 @@ impl Editor {
                 let Some(review) = &mut view.review_jump else {
                     return;
                 };
-                let controller = &mut review.core.controller;
-                let repaint = if owned {
-                    controller.reconcile_frame(Some(frame))
-                        || (changed && controller.is_active() && frame.matches_active_session)
-                } else {
-                    controller.retire()
-                };
-                if repaint {
+                if review
+                    .status
+                    .child_frame(&mut review.core, frame, changed, owned)
+                {
                     cx.notify();
                 }
             })
         });
-        footer.children(publisher).into_any_element()
+        footer
+            .children(publisher)
+            .children(status)
+            .into_any_element()
     }
 
     pub(in crate::gpui_frontend) fn handle_review_jump(
@@ -297,25 +312,13 @@ impl Editor {
         let Some(review) = self.review_jump.as_mut() else {
             return false;
         };
-        let core = &mut review.core;
-        if !core.controller.should_process_key_down(receipt) {
-            return false;
-        }
-        let slot = core.frame.clone();
-        let frame = slot.borrow();
-        let retired = core.controller.reconcile_frame(frame.as_ref());
-        let result = core
-            .controller
-            .process_key_down(receipt, frame.as_ref(), generation);
-        let selected = result
-            .selected_target
-            .as_ref()
-            .and_then(|id| Action::selected(core, frame.as_ref()?, id));
-        drop(frame);
-        if let Some(action) = selected {
+        let result = review
+            .status
+            .child_key(&mut review.core, receipt, Action::selected);
+        if let Some(action) = result.selection {
             review.buttons[action as usize].focus(window, cx);
         }
-        if retired || result.repaint {
+        if result.repaint {
             // The Kit dialog layer is rendered independently of the editor.
             window.refresh();
             cx.notify();
@@ -328,6 +331,7 @@ impl Editor {
 mod tests {
     use super::super::RemoveTarget;
     use super::{Action, Opening, SlotReview};
+    use crate::gpui_frontend::dashboard_editor::jump::Status;
     use crate::gpui_frontend::{
         JumpGeometryDraft, JumpGeometryFrame, JumpModeController, PhysicalKeydown,
         clipped_jump_geometry, scoped_jump::ScopedJump, utility_mount::MountOwner,
@@ -580,14 +584,18 @@ mod tests {
             let mut core = mounted(operation);
             let frame = measured(&core, operation, 160.);
             assert!(core.controller.start(&frame));
+            *core.frame.borrow_mut() = Some(frame);
+            let mut status = Status::default();
+            let invalid = status.child_key(&mut core, key(b'Z'.into()), Action::selected);
+            assert!(invalid.consumed && invalid.repaint && invalid.selection.is_none());
             for (held, consumed) in [(false, true), (true, true), (false, false)] {
-                let result = core.controller.process_key_down(
+                let result = status.child_key(
+                    &mut core,
                     PhysicalKeydown { held, ..key(0x1b) },
-                    Some(&frame),
-                    core.generation,
+                    Action::selected,
                 );
                 assert_eq!(result.consumed, consumed);
-                assert!(result.selected_target.is_none() && !core.controller.is_active());
+                assert!(result.selection.is_none() && !core.controller.is_active());
             }
         }
     }

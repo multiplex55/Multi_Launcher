@@ -187,6 +187,7 @@ pub(in crate::gpui_frontend::dashboard_editor) struct TodoChooser {
     receipt: Receipt,
     host: HostAuthority,
     jump: scoped_jump::ScopedJump,
+    status: jump::Status,
     rows: Vec<FocusHandle>,
     scroll: ScrollHandle,
     _blur: Subscription,
@@ -321,6 +322,7 @@ impl Editor {
             receipt,
             host,
             jump,
+            status: Default::default(),
             rows,
             scroll: ScrollHandle::default(),
             _blur: blur,
@@ -501,7 +503,7 @@ impl Editor {
             .filter(|menu| menu.stamp() == stamp)
         {
             menu.receipt = receipt;
-            menu.jump.controller.retire();
+            menu.status.retire_child(&mut menu.jump);
             menu.jump.frame = Default::default();
             cx.notify();
         }
@@ -569,25 +571,32 @@ impl Editor {
                 },
             ));
         }
+        let status = menu
+            .status
+            .child_overlay(&menu.jump, cx, move |view, window, cx| {
+                if !view.todo_chooser_current(stamp, window, cx) {
+                    return None;
+                }
+                let live = view.todo_chooser.as_ref()?;
+                Some((&live.status, &live.jump))
+            });
         let publisher = options.draft.map(|draft| {
+            let published = menu.jump.frame.clone();
             menu.jump
                 .publish(draft, cx, move |view, frame, window, cx, changed| {
                     let Some(menu) = view.todo_chooser.as_mut().filter(|menu| {
-                        menu.stamp() == stamp
+                        Rc::ptr_eq(&published, &menu.jump.frame)
+                            && menu.stamp() == stamp
                             && menu.receipt.mount.is_current()
                             && menu.receipt.mount.matches(&view.mount)
                     }) else {
                         return;
                     };
-                    let controller = &mut menu.jump.controller;
-                    if !window.is_window_active()
-                        || !menu.receipt.popup.contains_focused(window, cx)
-                    {
-                        if controller.retire() {
-                            cx.notify();
-                        }
-                    } else if controller.reconcile_frame(Some(frame))
-                        || (changed && controller.is_active() && frame.matches_active_session)
+                    let owned = window.is_window_active()
+                        && menu.receipt.popup.contains_focused(window, cx);
+                    if menu
+                        .status
+                        .child_frame(&mut menu.jump, frame, changed, owned)
                     {
                         cx.notify();
                     }
@@ -639,7 +648,8 @@ impl Editor {
                     .h(viewport_height(menu.rows.len()))
                     .child(list)
                     .children(options.badges)
-                    .children(publisher),
+                    .children(publisher)
+                    .children(status),
             )
             .into_any_element()
     }
@@ -659,28 +669,20 @@ impl Editor {
         let Some(menu) = self.todo_chooser.as_mut() else {
             return false;
         };
-        let core = &mut menu.jump;
-        if core.controller.should_process_key_down(receipt) {
-            let slot = core.frame.clone();
-            let frame = slot.borrow();
-            let retired = core.controller.reconcile_frame(frame.as_ref());
-            let result = core
-                .controller
-                .process_key_down(receipt, frame.as_ref(), stamp.opening);
-            let selection = result
-                .selected_target
-                .as_ref()
-                .and_then(|id| selected_option(core, frame.as_ref()?, id, &menu.receipt.choices));
-            drop(frame);
-            if let Some(index) = selection {
-                menu.focus(index, window, cx);
-            }
-            if retired || result.repaint {
-                cx.notify();
-            }
-            if result.consumed {
-                return true;
-            }
+        let result = menu
+            .status
+            .child_key(&mut menu.jump, receipt, |core, frame, id| {
+                selected_option(core, frame, id, &menu.receipt.choices)
+                    .filter(|&index| index < menu.rows.len())
+            });
+        if let Some(index) = result.selection {
+            menu.focus(index, window, cx);
+        }
+        if result.repaint {
+            cx.notify();
+        }
+        if result.consumed {
+            return true;
         }
         if receipt.modifiers != Modifiers::default() {
             return false;

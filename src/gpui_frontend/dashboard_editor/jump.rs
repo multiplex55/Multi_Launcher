@@ -10,6 +10,7 @@ pub(super) use properties::{
 mod slots;
 mod status;
 pub(super) use slots::SlotControl;
+pub(super) use status::Status;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Control {

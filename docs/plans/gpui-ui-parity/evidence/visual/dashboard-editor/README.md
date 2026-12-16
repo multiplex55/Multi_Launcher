@@ -350,3 +350,24 @@ The [paired Windows replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-par
 | Dock focused after A | [Stock](egui/p019-jump-dashboard-status-native-focus.jpg) | [GPUI](gpui/p019-jump-dashboard-status-native-focus.jpg) |
 
 Both frontends cleared the banner before fresh Enter docked the editor. GPUI badge tint and anchoring differ from stock. Empty and unavailable warnings were tested in code. Child status belongs to a separate replay.
+
+## P0.19 Dashboard Editor child Jump status
+
+The [paired Windows replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-child-jump-status) used launcher SHA-256 `13077CB8C3374A9921EE0994B93DCC4FCA530949AC39548F356EDC75AAC80BEA`. Each active child displayed its own hints and viewport status. After the initial stock pointer opening failed to establish attached Widget hints, the [stock native Widget chooser](egui/p019-jump-dashboard-child-status-widget-native.jpg) worked. Dock followed by W and fresh Enter established the paired attached state.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Attached Widget choices | [Stock](egui/p019-jump-dashboard-child-status-widget-attached.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-widget-attached.jpg) |
+| Invalid Z | [Stock](egui/p019-jump-dashboard-child-status-widget-invalid.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-widget-invalid.jpg) |
+| Prompt restored by Backspace | [Stock](egui/p019-jump-dashboard-child-status-widget-backspace.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-widget-backspace.jpg) |
+| First Escape leaves Widget open | [Stock](egui/p019-jump-dashboard-child-status-widget-escape.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-widget-escape.jpg) |
+| Attached Remove review | [Stock](egui/p019-jump-dashboard-child-status-remove-attached.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-remove-attached.jpg) |
+| First Escape clears Remove hints | [Stock](egui/p019-jump-dashboard-child-status-remove-escape.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-remove-escape.jpg) |
+| Second Escape in Remove | [Stock](egui/p019-jump-dashboard-child-status-remove-second-escape.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-remove-second-escape.jpg) |
+| Native Pinned Layout choices | [Stock](egui/p019-jump-dashboard-child-status-pinned-native.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-pinned-native.jpg) |
+| Grid selected with chooser open | [Stock](egui/p019-jump-dashboard-child-status-pinned-commit.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-pinned-commit.jpg) |
+| Native Reset review | [Stock](egui/p019-jump-dashboard-child-status-reset-native.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-reset-native.jpg) |
+| Native Tempfiles mode choices | [Stock](egui/p019-jump-dashboard-child-status-tempfiles-native.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-tempfiles-native.jpg) |
+| Throttled selected with chooser open | [Stock](egui/p019-jump-dashboard-child-status-tempfiles-commit.jpg) | [GPUI](gpui/p019-jump-dashboard-child-status-tempfiles-commit.jpg) |
+
+The second Escape left the stock Remove review open and dismissed only the GPUI review. The Pinned and Tempfiles choices cleared the banner while the chooser stayed open. Both Dashboard files remained unchanged. The remaining child routes, scrolling and native special warnings need separate verification.

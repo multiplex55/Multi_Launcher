@@ -1,12 +1,12 @@
 //! Status is painted in the owning window, independently of the editor's
-//! scroll mask. Only the Dashboard parent opts into this feedback.
+//! scroll mask. The parent and each child opening own distinct feedback.
 use super::*;
 use crate::gpui_frontend::jump_mode::{JumpFeedback, JumpKeyResult, jump_badge_placement};
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::gui::theme::ThemeMetrics;
 
 #[derive(Default)]
-pub(super) struct Status {
+pub(in crate::gpui_frontend::dashboard_editor) struct Status {
     warning: Option<JumpFeedback>,
 }
 
@@ -139,84 +139,207 @@ impl Editor {
         }
         let editor = cx.weak_entity();
         let generation = self.jump.core.generation;
-        // Deferred paint uses viewport coordinates, even in an attached utility.
-        // This zero-size canvas installs no hitbox, focus node or keyboard context.
-        let paint = canvas(
-            move |_, window, app| {
-                if !window.is_window_active() || window.has_active_dialog(app) {
-                    return None;
-                }
-                let editor = editor.upgrade()?;
-                let view = editor.read(app);
-                let jump = &view.jump;
-                if jump.core.generation != generation || !view.toolbar_jump_owner(window, app) {
-                    return None;
-                }
-                let theme = appearance::current(app);
-                let frame = jump.core.frame.borrow();
-                let indicator =
-                    jump.status
-                        .indicator(&jump.core, frame.as_ref()?, theme.metrics)?;
-                let color = appearance::to_hsla(if indicator.warning {
-                    theme.palette.warning
-                } else {
-                    theme.palette.primary_text
-                });
-                let stroke = if indicator.warning {
-                    color
-                } else {
-                    appearance::to_hsla(theme.palette.control_border)
-                };
-                let run = gpui::TextRun {
-                    len: indicator.label.len(),
-                    font: gpui::font(app.theme().mono_font_family.clone()),
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line =
-                    window
-                        .text_system()
-                        .shape_line(indicator.label.into(), px(10.5), &[run], None);
-                let bounds = placement(
-                    window.viewport_size(),
-                    size(line.width(), line.ascent + line.descent),
-                )?;
-                Some((
-                    bounds,
-                    line,
-                    stroke,
-                    appearance::to_hsla(theme.palette.panel_surface),
-                ))
-            },
-            |_, data, window, app| {
-                let Some((bounds, line, stroke, fill)) = data else {
-                    return;
-                };
-                window.paint_quad(gpui::quad(
-                    bounds,
-                    px(4.),
-                    fill,
-                    px(1.),
-                    stroke,
-                    gpui::BorderStyle::Solid,
-                ));
-                let origin = bounds.origin + point(px(PAD_X), px(PAD_Y));
-                let _ = line.paint(
-                    origin,
-                    bounds.size.height - px(2. * PAD_Y),
-                    gpui::TextAlign::Left,
-                    None,
-                    window,
-                    app,
-                );
-            },
-        )
-        .absolute()
-        .size(px(0.));
-        Some(deferred(paint).into_any_element())
+        Some(status_canvas(move |window, app, metrics| {
+            if window.has_active_dialog(app) {
+                return None;
+            }
+            let editor = editor.upgrade()?;
+            let view = editor.read(app);
+            let jump = &view.jump;
+            if jump.core.generation != generation || !view.toolbar_jump_owner(window, app) {
+                return None;
+            }
+            let frame = jump.core.frame.borrow();
+            jump.status.indicator(&jump.core, frame.as_ref()?, metrics)
+        }))
     }
+}
+
+pub(in crate::gpui_frontend::dashboard_editor) struct ChildResult<T> {
+    pub(in crate::gpui_frontend::dashboard_editor) consumed: bool,
+    pub(in crate::gpui_frontend::dashboard_editor) repaint: bool,
+    pub(in crate::gpui_frontend::dashboard_editor) selection: Option<T>,
+}
+
+impl Status {
+    pub(in crate::gpui_frontend::dashboard_editor) fn retire_child(
+        &mut self,
+        core: &mut scoped_jump::ScopedJump,
+    ) -> bool {
+        let retired = core.controller.retire();
+        self.clear() || retired
+    }
+
+    pub(in crate::gpui_frontend::dashboard_editor) fn child_frame(
+        &mut self,
+        core: &mut scoped_jump::ScopedJump,
+        frame: &JumpGeometryFrame,
+        changed: bool,
+        owned: bool,
+    ) -> bool {
+        if !owned {
+            return self.retire_child(core);
+        }
+        // The publisher calls back for a new population or changed active geometry.
+        // A terminal message describes only the population that produced it.
+        if core.controller.reconcile_frame(Some(frame)) || self.terminal() {
+            self.clear();
+            return true;
+        }
+        changed && core.controller.is_active() && frame.matches_active_session
+    }
+
+    /// Called only after the child's normal input and opening checks. Resolve a
+    /// completed target against the same measured frame before recording success.
+    pub(in crate::gpui_frontend::dashboard_editor) fn child_key<T>(
+        &mut self,
+        core: &mut scoped_jump::ScopedJump,
+        receipt: PhysicalKeydown,
+        resolve: impl FnOnce(&scoped_jump::ScopedJump, &JumpGeometryFrame, &TargetId) -> Option<T>,
+    ) -> ChildResult<T> {
+        if self.dismisses(receipt) {
+            self.retire_child(core);
+            core.controller.held_owned_vkeys.insert(receipt.virtual_key);
+            return ChildResult {
+                consumed: true,
+                repaint: true,
+                selection: None,
+            };
+        }
+        if !core.controller.should_process_key_down(receipt) {
+            return ChildResult {
+                consumed: false,
+                repaint: false,
+                selection: None,
+            };
+        }
+        let slot = core.frame.clone();
+        let frame = slot.borrow();
+        let retired = core.controller.reconcile_frame(frame.as_ref());
+        if retired {
+            self.clear();
+        }
+        let result = core
+            .controller
+            .process_key_down(receipt, frame.as_ref(), core.generation);
+        let selection = result
+            .selected_target
+            .as_ref()
+            .and_then(|id| resolve(core, frame.as_ref()?, id));
+        let changed = self.record(&result, selection.is_some());
+        ChildResult {
+            consumed: result.consumed,
+            repaint: retired || result.repaint || changed,
+            selection,
+        }
+    }
+
+    /// Popovers and dialogs paint independently. Re-check the same live owner
+    /// that admits input, including the frame lease after a checked rebind.
+    pub(in crate::gpui_frontend::dashboard_editor) fn child_overlay(
+        &self,
+        core: &scoped_jump::ScopedJump,
+        cx: &Context<Editor>,
+        current: impl for<'a> FnOnce(
+            &'a Editor,
+            &mut Window,
+            &mut App,
+        ) -> Option<(&'a Status, &'a scoped_jump::ScopedJump)>
+        + 'static,
+    ) -> Option<AnyElement> {
+        if !core.controller.is_active() && !self.terminal() {
+            return None;
+        }
+        let editor = cx.weak_entity();
+        let generation = core.generation;
+        let slot = core.frame.clone();
+        Some(status_canvas(move |window, app, metrics| {
+            editor
+                .update(app, |view, cx| {
+                    let (status, live) = current(view, window, cx)?;
+                    if live.generation != generation || !Rc::ptr_eq(&live.frame, &slot) {
+                        return None;
+                    }
+                    let frame = slot.borrow();
+                    status.indicator(live, frame.as_ref()?, metrics)
+                })
+                .ok()
+                .flatten()
+        }))
+    }
+}
+
+fn status_canvas(
+    project: impl FnOnce(&mut Window, &mut App, ThemeMetrics) -> Option<Indicator> + 'static,
+) -> AnyElement {
+    // Deferred paint uses viewport coordinates even inside a clipped popup.
+    // This zero-size canvas installs no hitbox, focus node or keyboard context.
+    let paint = canvas(
+        move |_, window, app| {
+            if !window.is_window_active() {
+                return None;
+            }
+            let theme = appearance::current(app);
+            let indicator = project(window, app, theme.metrics)?;
+            let color = appearance::to_hsla(if indicator.warning {
+                theme.palette.warning
+            } else {
+                theme.palette.primary_text
+            });
+            let stroke = if indicator.warning {
+                color
+            } else {
+                appearance::to_hsla(theme.palette.control_border)
+            };
+            let run = gpui::TextRun {
+                len: indicator.label.len(),
+                font: gpui::font(app.theme().mono_font_family.clone()),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line =
+                window
+                    .text_system()
+                    .shape_line(indicator.label.into(), px(10.5), &[run], None);
+            let bounds = placement(
+                window.viewport_size(),
+                size(line.width(), line.ascent + line.descent),
+            )?;
+            Some((
+                bounds,
+                line,
+                stroke,
+                appearance::to_hsla(theme.palette.panel_surface),
+            ))
+        },
+        |_, data, window, app| {
+            let Some((bounds, line, stroke, fill)) = data else {
+                return;
+            };
+            window.paint_quad(gpui::quad(
+                bounds,
+                px(4.),
+                fill,
+                px(1.),
+                stroke,
+                gpui::BorderStyle::Solid,
+            ));
+            let origin = bounds.origin + point(px(PAD_X), px(PAD_Y));
+            let _ = line.paint(
+                origin,
+                bounds.size.height - px(2. * PAD_Y),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                app,
+            );
+        },
+    )
+    .absolute()
+    .size(px(0.));
+    deferred(paint).into_any_element()
 }
 
 #[cfg(test)]
@@ -397,5 +520,100 @@ mod tests {
         assert!(placement(size(px(380.), px(37.)), text).is_some());
         assert!(placement(size(px(379.), px(37.)), text).is_none());
         assert!(placement(size(px(380.), px(36.)), text).is_none());
+    }
+
+    #[test]
+    fn dashboard_child_feedback_stays_with_its_opening_and_escape_returns_to_ordinary_input() {
+        for owner in [
+            "dashboard-slot-chooser",
+            "dashboard-pinned-chooser",
+            "dashboard-todo-chooser",
+            "dashboard-mode-chooser",
+            "dashboard-widget-reset",
+            "dashboard-slot-remove",
+        ] {
+            let mut core = ScopedJump::new(owner, mounted().controller.fresh());
+            let frame = measured(&core, ready(), 64.);
+            *core.frame.borrow_mut() = Some(frame.clone());
+            let mut status = Status::default();
+            let resolve = |core: &ScopedJump, frame: &JumpGeometryFrame, id: &super::TargetId| {
+                (core.generation == frame.generation && frame.has_target(id)).then_some(())
+            };
+            let start = status.child_key(&mut core, leader(), resolve);
+            assert!(start.consumed && start.repaint && start.selection.is_none());
+            assert!(!text(&status, &core, &frame).unwrap().warning);
+            let invalid = key(b'Z'.into());
+            let result = status.child_key(&mut core, invalid, resolve);
+            assert!(result.consumed && result.repaint && result.selection.is_none());
+            assert_eq!(
+                text(&status, &core, &frame),
+                Some(Indicator::warning(
+                    "JUMP MODE | INVALID HINT | TYPE A-Z | BACKSPACE / ESC"
+                ))
+            );
+            let repeated = status.child_key(
+                &mut core,
+                PhysicalKeydown {
+                    held: true,
+                    ..invalid
+                },
+                resolve,
+            );
+            assert!(repeated.consumed && !repeated.repaint && repeated.selection.is_none());
+            let other = ScopedJump::new(owner, core.controller.fresh());
+            assert!(text(&status, &other, &frame).is_none());
+            assert!(text(&Status::default(), &other, &measured(&other, ready(), 64.)).is_none());
+            let erased = status.child_key(&mut core, key(8), resolve);
+            assert!(erased.repaint && !text(&status, &core, &frame).unwrap().warning);
+            let focused = status.child_key(&mut core, key(b'B'.into()), resolve);
+            assert!(focused.consumed && focused.repaint && focused.selection == Some(()));
+            assert!(text(&status, &core, &frame).is_none());
+            assert!(!status.child_key(&mut core, key(0x0d), resolve).consumed);
+            status.child_key(&mut core, leader(), resolve);
+            for (held, consumed) in [(false, true), (true, true), (false, false)] {
+                let result =
+                    status.child_key(&mut core, PhysicalKeydown { held, ..key(0x1b) }, resolve);
+                assert_eq!(result.consumed, consumed);
+                assert!(result.selection.is_none() && text(&status, &core, &frame).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_child_empty_unavailable_and_rebound_owners_fail_closed() {
+        let mut core = mounted();
+        let mut status = Status::default();
+        let rejected = |_: &ScopedJump, _: &JumpGeometryFrame, _: &super::TargetId| None::<()>;
+        let missing = status.child_key(&mut core, leader(), rejected);
+        assert!(missing.consumed && !missing.repaint && !status.terminal());
+        let mut stale = measured(&core, ready(), 0.);
+        stale.generation += 1;
+        *core.frame.borrow_mut() = Some(stale);
+        assert!(!status.child_key(&mut core, leader(), rejected).repaint);
+        let empty = measured(&core, ready(), 0.);
+        *core.frame.borrow_mut() = Some(empty.clone());
+        assert!(status.child_key(&mut core, leader(), rejected).repaint);
+        assert_eq!(
+            text(&status, &core, &empty),
+            Some(Indicator::warning("JUMP MODE | NO TARGETS"))
+        );
+        assert!(!core.controller.is_active());
+        assert!(status.child_key(&mut core, key(0x1b), rejected).consumed);
+        assert!(!status.child_key(&mut core, key(0x1b), rejected).consumed);
+        let frame = measured(&core, ready(), 64.);
+        *core.frame.borrow_mut() = Some(frame.clone());
+        status.child_key(&mut core, leader(), rejected);
+        let denied = status.child_key(&mut core, key(b'A'.into()), rejected);
+        assert!(denied.consumed && denied.selection.is_none() && denied.repaint);
+        assert_eq!(
+            text(&status, &core, &frame),
+            Some(Indicator::warning("JUMP MODE | TARGET UNAVAILABLE"))
+        );
+        assert!(status.child_frame(&mut core, &empty, false, true));
+        assert!(!status.terminal());
+        status.child_key(&mut core, leader(), rejected);
+        status.child_key(&mut core, key(b'Z'.into()), rejected);
+        assert!(status.child_frame(&mut core, &frame, false, false));
+        assert!(!core.controller.is_active() && text(&status, &core, &frame).is_none());
     }
 }
