@@ -289,3 +289,14 @@ All 18 captures use SHA-256 `D8DD7995BA373FC186797326B14BF4873BB0FCCF39714AABABA
 | Explicitly empty default | [Stock](egui/p019-jump-weather-parent-empty-default.jpg) | [GPUI](gpui/p019-jump-weather-parent-empty-default.jpg) |
 
 All 14 captures use SHA-256 `3228B581C373C2A458A1D402E6CB0D52FCFF4836C9C106594486FC637F6C7A5E`. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-weather-properties-jump) shows how an explicitly empty default keeps Use default while an absent preference lets URL template take C. Stock’s narrower attached layout put Reset at Z, while GPUI showed ZD. The Weather controls matched B/C/D. Badge placement and the stock instruction banner still differ.
+
+## P1.02 Dashboard Editor Quick Tools default persistence
+
+The pre-fix GPUI-only baseline used `target/mux-dashboard-quick-tools-defaults-20261215/baseline-gpui`. Selected Properties showed the five stock query defaults, Preferred columns 3, Visible rows 2 and unchecked Auto Submit controls. An untouched Save left the visited slot with its witness only. The Dashboard SHA-256 was `D50DC3BE606D21EFD92B390431BE91811CEA8DB855A895F140116FD811F60460`; GPUI PID 23164 exited 0. No baseline capture set is linked here.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Selected Quick Tools Properties before Save | [Stock](egui/p019-jump-quick-tools-default-persistence-visit.jpg) | [GPUI](gpui/p019-jump-quick-tools-default-persistence-visit.jpg) |
+| Saved selected slot with defaults | [Stock](egui/p019-jump-quick-tools-default-persistence-save.jpg) | [GPUI](gpui/p019-jump-quick-tools-default-persistence-save.jpg) |
+
+The paired replay used the same fast-dev executable in both modes, SHA-256 `C6CC78D70656435249457F607A29E78E12AACB2859D9ECCF1223F3FC1CD5B17D`. Both Dashboard files had pre-Save SHA-256 `206203B76BD3CAEAD2D491D9B97726699DD5659FC6344A697D9BEAA3D27AB7A9`. The saved layouts matched the expected selected-slot defaults while the unvisited slot retained its opaque-only settings object without materializing defaults. Stock saved SHA-256 `9F0A70366BDE56419280F83ECC9AB70A89F2FFE8624C66E054E739FBC1F5ED43`; GPUI saved `2F61CFF5C33FC4A7D6213A077BBDD976CA1E80B7913E2F98FBE8F51D89073C4B`. All three opaque witnesses remained intact. The [validation receipt](../../../VALIDATION_LOG.md#p102-dashboard-editor-quick-tools-default-persistence) records the checked-draft safeguards and full replay details.

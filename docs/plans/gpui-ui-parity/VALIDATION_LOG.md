@@ -4548,3 +4548,30 @@ This narrow P0.19/G05 and P1.02/G23 follow-up revisited the [earlier toolbar foc
 Stock required initial focus on root Search. After `dashboard` and Return, the first two Tabs reached the root File and Settings controls respectively. Shift+Space nevertheless displayed editor hints. PID 34744 exited 0.
 
 The earlier missed first chord did not recur in these flows. Attached UI Automation focus reporting and the differing Tab sequence remain open. No source change or additional capture was made. All Dashboard files retained SHA-256 `206203B76BD3CAEAD2D491D9B97726699DD5659FC6344A697D9BEAA3D27AB7A9`.
+
+## P1.02 Dashboard Editor Quick Tools default persistence
+
+Stock `QuickToolsWidget::settings_ui` uses `edit_typed_settings`. Visiting the selected Quick Tools Properties panel materializes the typed defaults: `sys`, `net`, `info cpu`, `vol` and `bright`, with Preferred columns 3 and Visible rows 2. GPUI showed those projected values before this change, but checked Save retained only the selected slot's opaque `witness` object.
+
+**Baseline native observation.** The pre-fix GPUI-only run used the fixture under `target/mux-dashboard-quick-tools-defaults-20261215/baseline-gpui`. The five queries, counts and unchecked Auto Submit controls matched the stock defaults. An untouched physical Save reported `Dashboard saved.` but left the visited slot with only its witness. All other slot values were exact in the compared data. The Dashboard file SHA-256 was `D50DC3BE606D21EFD92B390431BE91811CEA8DB855A895F140116FD811F60460`; GPUI PID 23164 exited 0. The final paired correction is recorded below.
+
+**Checked implementation.** GPUI stages a `Materialize` operation against the exact selected slot in `DashboardDraft`. It inserts only missing typed members, keeps opaque settings, custom values and legacy query rows, and leaves unvisited slots and absent raw settings untouched. This changes only the in-memory draft; persistence still requires the parent Dashboard Save. Invalid settings remain under the checked Reset path, and stale slot receipts remain rejected.
+
+**Review correction.** Review found that a blocked render could install matching retained fields before the host was authorized; the next admitted render then returned early without materializing. The correction records a one-shot pending action with the retained fields and applies it when the selected host is admitted, without replacing the same-host inputs or changing their Quick Tools Jump identity. The pending flag and field state travel through existing Pop Out/Dock transfer. It clears the attempt after success or checked failure to avoid repeated notifications. Independent review covered this Window-admission and transfer path by source inspection. Focused tests directly cover checked merge/commit, malformed settings, custom and legacy retention, exact stale targets and selected-only persistence; they do not directly exercise Window admission.
+
+An earlier test process against the pre-correction candidate was canceled while still compiling and exited 1 due to cancellation. It produced no test output and is not evidence of either a pass or a test failure.
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::|dashboard::checked_editor::tests::dashboard_quick_tools_/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+The corrected grouped Nextest run `a3b208fe-0eb7-49ad-806d-1d2245b91fd5` passed **61/61**. Compilation took 10m07s and test execution took 4.143s. Coverage includes the Quick Tools selected-only checked save, absent unvisited slot, opaque witness, custom values, legacy rows, idempotency, stale target and malformed Reset behavior. Malformed Reset is covered by this focused test and existing paired Reset evidence; no additional native Reset replay was required.
+
+The locked fast-dev build took 3m29s. Both frontends used `target/fast-dev/multi_launcher.exe` with SHA-256 `C6CC78D70656435249457F607A29E78E12AACB2859D9ECCF1223F3FC1CD5B17D`.
+
+**Paired Windows replay.** In both frontends, the operator opened Dashboard through root Settings Customize, used native Pop Out, collapsed all slots, selected the first Quick Tools slot and visited only its Properties panel. The five query defaults appeared with all Auto Submit controls unchecked, Preferred columns 3 and Visible rows 2. Both files had the same pre-Save SHA-256 `206203B76BD3CAEAD2D491D9B97726699DD5659FC6344A697D9BEAA3D27AB7A9`. A direct physical Save followed; GPUI displayed `Dashboard saved.`
+
+Both decoded Dashboard documents equaled the baseline with defaults added only to the visited slot. The neighboring unvisited slot retained its opaque-only settings object without materializing defaults, and all three opaque witnesses remained intact. The automated test separately covers raw absence of an unvisited slot's `settings` member. Stock saved SHA-256 `9F0A70366BDE56419280F83ECC9AB70A89F2FFE8624C66E054E739FBC1F5ED43`; GPUI saved `2F61CFF5C33FC4A7D6213A077BBDD976CA1E80B7913E2F98FBE8F51D89073C4B`. Stock PID 33880 and GPUI PID 31260 exited 0.
+
+The [four captures](evidence/visual/dashboard-editor/README.md#p102-dashboard-editor-quick-tools-default-persistence) show the selected Properties values and saved state in each mode. The native evidence covers this selected Properties and Save path. Focused tests cover malformed settings, custom values and legacy rows. Remaining Quick Tools Auto Submit, widget Jump, other Properties and action parity stay open; visual styling and query-symbol differences remain.

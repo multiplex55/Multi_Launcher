@@ -54,6 +54,7 @@ struct RowFields {
 pub(super) struct Fields {
     pub(super) token: SlotToken,
     pub(super) mount: utility_mount::MountReceipt,
+    pub(super) materialize_pending: bool,
     generation: u64,
     control_epoch: u64,
     inputs: [Entity<InputState>; 2],
@@ -201,12 +202,41 @@ impl Editor {
                 && self.quick_tools_config(token).and_then(Result::ok)
                     .is_some_and(|config| fields.matches_config(&config))
         }) {
+            let materialize_pending = self.current_quick_tools_fields()
+                .is_some_and(|fields| fields.materialize_pending);
+            if materialize_pending
+                && !self.unverified
+                && self.current(window, cx)
+                && !window.has_active_dialog(cx)
+            {
+                // The retained inputs may have been installed while editing was
+                // blocked. Materialize the checked draft once authorization returns,
+                // without replacing those inputs or their Jump identity.
+                let _ = self.apply_quick_tools_property(token, Property::Materialize, cx);
+                let mount = self.mount.clone();
+                if self.selected == Some(token) && self.mount_is_current(&mount) {
+                    if let Some(fields) = self.quick_tools_fields.as_mut()
+                        .filter(|fields| fields.token == token && fields.mount.matches(&mount))
+                    {
+                        fields.materialize_pending = false;
+                    }
+                }
+            }
             return;
         }
         self.quick_tools_fields = None;
         let Some(Ok(config)) = self.quick_tools_config(token) else {
             return;
         };
+        let materialize_pending = self.unverified
+            || !self.current(window, cx)
+            || window.has_active_dialog(cx);
+        if !materialize_pending {
+            // A failed checked materialization is reported through the existing
+            // status path. Still mount the projected fields, with no retry state,
+            // so a malformed raw object cannot trigger a repaint loop.
+            let _ = self.apply_quick_tools_property(token, Property::Materialize, cx);
+        }
         let mut inputs = COUNT_FIELDS.map(|field| {
             cx.new(|cx| InputState::new(window, cx).default_value(field.value(&config).to_string()))
         }).to_vec();
@@ -215,7 +245,9 @@ impl Editor {
         }));
         let row_ids: Vec<u64> = (1..=config.queries.len() as u64).collect();
         let next_row_id = config.queries.len() as u64 + 1;
-        if let Err(error) = self.install_quick_tools_fields(token, row_ids, next_row_id, inputs, config, window, cx) {
+        if let Err(error) = self.install_quick_tools_fields(
+            token, row_ids, next_row_id, inputs, config, materialize_pending, window, cx,
+        ) {
             self.status = Some(error);
         }
     }
@@ -226,6 +258,7 @@ impl Editor {
         row_ids: Vec<u64>,
         next_row_id: u64,
         inputs: Vec<Entity<InputState>>,
+        materialize_pending: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -235,7 +268,9 @@ impl Editor {
         if row_ids.len() != config.queries.len() || inputs.len() != row_ids.len() + 2 {
             return Err("The prepared Quick Tools Properties fields changed.".to_owned());
         }
-        self.install_quick_tools_fields(token, row_ids, next_row_id, inputs, config, window, cx)
+        self.install_quick_tools_fields(
+            token, row_ids, next_row_id, inputs, config, materialize_pending, window, cx,
+        )
     }
 
     fn install_quick_tools_fields(
@@ -245,6 +280,7 @@ impl Editor {
         next_row_id: u64,
         inputs: Vec<Entity<InputState>>,
         config: QuickToolsConfig,
+        materialize_pending: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -299,6 +335,7 @@ impl Editor {
         self.quick_tools_fields = Some(Fields {
             token,
             mount,
+            materialize_pending,
             generation,
             control_epoch: 0,
             inputs: count_inputs,

@@ -59,6 +59,7 @@ pub(super) struct Transfer {
     )>,
     quick_tools_rows: Option<Vec<u64>>,
     quick_tools_next_row_id: Option<u64>,
+    quick_tools_materialize_pending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -730,6 +731,10 @@ impl Editor {
         }
         self.recent_notes_transfer_id = self.recent_notes_transfer_id.wrapping_add(1);
         let ticket = self.recent_notes_transfer_id;
+        let quick_tools_materialize_pending = matches!(kind, PropertyKind::QuickTools)
+            && self.quick_tools_fields.as_ref().is_some_and(|fields| {
+                Some(fields.token) == token && fields.materialize_pending
+            });
         self.recent_notes_transfer = Some(Transfer {
             ticket,
             source: source.clone(),
@@ -743,6 +748,7 @@ impl Editor {
             prepared: None,
             quick_tools_rows,
             quick_tools_next_row_id,
+            quick_tools_materialize_pending,
         });
         Ok(Some(ticket))
     }
@@ -817,7 +823,8 @@ impl Editor {
                             .is_some_and(|fields| fields.mount.matches(source)
                                 && fields.inputs().as_slice() == transfer.inputs.as_slice()
                                 && transfer.quick_tools_rows.as_ref().is_some_and(|rows| rows == &fields.row_ids())
-                                && Some(fields.next_row_id) == transfer.quick_tools_next_row_id),
+                                && Some(fields.next_row_id) == transfer.quick_tools_next_row_id
+                                && fields.materialize_pending == transfer.quick_tools_materialize_pending),
                         PropertyKind::RecentCommands => self.selected == transfer.token && transfer.token
                             .and_then(|token| self.recent_commands_fields.as_ref().filter(|fields| fields.token == token))
                             .is_some_and(|fields| fields.kind == recent_commands_properties::CountWidget::RecentCommands
@@ -838,6 +845,7 @@ impl Editor {
         let kind = transfer.kind;
         let quick_tools_rows = transfer.quick_tools_rows.clone();
         let quick_tools_next_row_id = transfer.quick_tools_next_row_id;
+        let quick_tools_materialize_pending = transfer.quick_tools_materialize_pending;
         let offset = transfer.source_offset;
         let (_, prepared) = self
             .recent_notes_transfer
@@ -846,7 +854,10 @@ impl Editor {
             .filter(|(mount, _)| mount.matches(destination) && self.mount_is_current(mount))
             .ok_or_else(|| "The prepared Dashboard properties window changed.".to_owned())?;
         let destination_inputs = transfer_fields(&source_inputs, prepared, cx)?;
-        self.install_property_transfer(token, kind, destination_inputs, quick_tools_rows, quick_tools_next_row_id, focused, window, cx)?;
+        self.install_property_transfer(
+            token, kind, destination_inputs, quick_tools_rows, quick_tools_next_row_id,
+            quick_tools_materialize_pending, focused, window, cx,
+        )?;
         // The interim destination can prepaint before the inputs have been mounted and
         // clamp the source handle against its shorter body. Install a fresh handle
         // only with the settled fields, so prepaint clamps against the full body.
@@ -880,6 +891,7 @@ impl Editor {
         let kind = transfer.kind;
         let quick_tools_rows = transfer.quick_tools_rows.clone();
         let quick_tools_next_row_id = transfer.quick_tools_next_row_id;
+        let quick_tools_materialize_pending = transfer.quick_tools_materialize_pending;
         let source_scroll = transfer.source_scroll.clone();
         let source_offset = transfer.source_offset;
         let current = match kind {
@@ -912,7 +924,10 @@ impl Editor {
             }).collect::<Result<_, _>>()?;
             transfer_fields(&current, prepared, cx)?;
         }
-        self.install_property_transfer(token, kind, inputs, quick_tools_rows, quick_tools_next_row_id, focused, window, cx)?;
+        self.install_property_transfer(
+            token, kind, inputs, quick_tools_rows, quick_tools_next_row_id,
+            quick_tools_materialize_pending, focused, window, cx,
+        )?;
         self.body_scroll = source_scroll;
         self.body_scroll.set_offset(source_offset);
         Ok(())
@@ -925,6 +940,7 @@ impl Editor {
         fields: Vec<Entity<InputState>>,
         quick_tools_rows: Option<Vec<u64>>,
         quick_tools_next_row_id: Option<u64>,
+        quick_tools_materialize_pending: bool,
         focused: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1013,7 +1029,9 @@ impl Editor {
                     .ok_or_else(|| "The selected Quick Tools slot changed.".to_owned())?;
                 let row_ids = quick_tools_rows.ok_or_else(|| "The prepared Quick Tools row identities changed.".to_owned())?;
                 let next_row_id = quick_tools_next_row_id.ok_or_else(|| "The prepared Quick Tools row identity changed.".to_owned())?;
-                self.install_quick_tools_transfer(token, row_ids, next_row_id, fields, window, cx)?;
+                self.install_quick_tools_transfer(
+                    token, row_ids, next_row_id, fields, quick_tools_materialize_pending, window, cx,
+                )?;
             }
         }
         if let Some(focus) = focus {

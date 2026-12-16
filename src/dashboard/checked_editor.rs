@@ -290,6 +290,7 @@ pub enum FrequentCommandsProperty {
 
 #[derive(Clone)]
 pub enum QuickToolsProperty {
+    Materialize,
     PreferredColumns(usize),
     VisibleRows(usize),
     ReplaceQuery { index: usize, expected: QuickToolEntry, query: String },
@@ -684,6 +685,17 @@ impl DashboardDraft {
         };
 
         match property {
+            QuickToolsProperty::Materialize => {
+                if settings.get("queries").is_none() {
+                    settings.insert("queries".into(), to_raw_value(&config.queries)?);
+                }
+                if settings.get("preferred_columns").is_none() {
+                    settings.insert("preferred_columns".into(), to_raw_value(&config.preferred_columns)?);
+                }
+                if settings.get("visible_rows").is_none() {
+                    settings.insert("visible_rows".into(), to_raw_value(&config.visible_rows)?);
+                }
+            }
             QuickToolsProperty::PreferredColumns(columns) => {
                 anyhow::ensure!((1..=8).contains(&columns), "Preferred columns must be between 1 and 8.");
                 if config.preferred_columns == columns {
@@ -1867,6 +1879,72 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_quick_tools_materialize_selected_defaults_only_on_checked_save() {
+        use QuickToolsProperty as Prop;
+        use crate::dashboard::widgets::QuickToolsConfig;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let source = br#"{"version":1,"opaque":{"keep":true},"slots":[{"id":"visited","widget":"quick_tools","row":0,"col":0,"settings":{"witness":{"owner":"selected"}}},{"id":"unvisited","widget":"quick_tools","row":0,"col":1},{"id":"timers-witness","widget":"timers","row":1,"col":0,"settings":{"count":6,"show_completed_recently":false,"witness":"keep-timers"}}]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+
+        let token = draft.slots()[0].token;
+        let expected = draft.slots()[0].slot.clone();
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::Materialize).unwrap());
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::Materialize).is_err());
+
+        let materialized = draft.slots()[0].slot.settings.clone();
+        let mut expected_settings = serde_json::to_value(QuickToolsConfig::default()).unwrap();
+        expected_settings["witness"] = serde_json::json!({"owner":"selected"});
+        assert_eq!(materialized, expected_settings);
+        assert!(draft.slots()[1].slot.settings.is_null());
+        assert_eq!(std::fs::read(&path).unwrap(), source.to_vec());
+
+        let expected = draft.slots()[0].slot.clone();
+        assert!(!draft.set_quick_tools_property(token, &expected, Prop::Materialize).unwrap());
+        draft.save(|| true).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["opaque"], serde_json::json!({"keep":true}));
+        assert_eq!(saved["slots"][0]["settings"], expected_settings);
+        assert!(!saved["slots"][1].as_object().unwrap().contains_key("settings"));
+        assert_eq!(saved["slots"][2]["settings"], serde_json::json!({
+            "count":6,
+            "show_completed_recently":false,
+            "witness":"keep-timers"
+        }));
+    }
+
+    #[test]
+    fn dashboard_quick_tools_materialize_preserves_custom_values_and_legacy_rows() {
+        use QuickToolsProperty as Prop;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let source = br#"{"slots":[{"id":"custom","widget":"quick_tools","row":0,"col":0,"settings":{"queries":["legacy query",{"query":"custom","auto_submit":true,"vendor":{"keep":7}}],"preferred_columns":5,"witness":[1,2]}}]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let expected = draft.slots()[0].slot.clone();
+
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::Materialize).unwrap());
+        let settings = draft.slots()[0].slot.settings.clone();
+        assert_eq!(settings["queries"], serde_json::json!([
+            "legacy query",
+            {"query":"custom","auto_submit":true,"vendor":{"keep":7}}
+        ]));
+        assert_eq!(settings["preferred_columns"], 5);
+        assert_eq!(settings["visible_rows"], 2);
+        assert_eq!(settings["witness"], serde_json::json!([1,2]));
+        draft.save(|| true).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["slots"][0]["settings"]["queries"], settings["queries"]);
+        assert_eq!(saved["slots"][0]["settings"]["preferred_columns"], 5);
+        assert_eq!(saved["slots"][0]["settings"]["visible_rows"], 2);
+        assert_eq!(saved["slots"][0]["settings"]["witness"], serde_json::json!([1,2]));
+    }
+
+    #[test]
     fn dashboard_quick_tools_reset_recovers_invalid_selected_settings() {
         use QuickToolsProperty as Prop;
         use crate::dashboard::widgets::QuickToolsConfig;
@@ -1878,6 +1956,8 @@ mod tests {
         let mut draft = DashboardDraft::load(&path).unwrap();
         let token = draft.slots()[0].token;
         let expected = draft.slots()[0].slot.clone();
+        assert!(draft.set_quick_tools_property(token, &expected, Prop::Materialize).is_err());
+        assert_eq!(draft.slots()[0].slot, expected);
         assert!(draft.set_quick_tools_property(token, &expected, Prop::PreferredColumns(4)).is_err());
         assert!(draft.set_quick_tools_property(token, &expected, Prop::Reset).unwrap());
         assert_eq!(draft.slots()[0].slot.settings, serde_json::to_value(QuickToolsConfig::default()).unwrap());

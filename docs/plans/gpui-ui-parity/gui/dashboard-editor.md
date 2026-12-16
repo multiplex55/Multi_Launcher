@@ -63,7 +63,13 @@ Stock `dashboard_editor_dialog.rs` lines 1144–1172 collects normalized layout 
 
 With a live selection and at least one warning, Auto-place nearest free slot appears after Compact layout and before Add in Jump order. The selected slot need not be named in the warning. Both nearest actions use the same checked placement operation. An unchanged successful placement can clear a blocked warning. A full grid can still expose the action and explain why placement failed.
 
-[Paired Windows evidence](../VALIDATION_LOG.md#p019-dashboard-editor-warning-recovery) verified focus-only J and a fresh Space repairing an overlapping Quick Tools slot without writing until Save. Stock materialized default Quick Tools settings when the selected panel was displayed. Matching that behavior in GPUI remains open.
+[Paired Windows evidence](../VALIDATION_LOG.md#p019-dashboard-editor-warning-recovery) verified focus-only J and a fresh Space repairing an overlapping Quick Tools slot without writing until Save. Stock materialized default Quick Tools settings when the selected panel was displayed. The [P1.02 receipt](../VALIDATION_LOG.md#p102-dashboard-editor-quick-tools-default-persistence) verifies the GPUI checked draft now stages those defaults only for the selected slot and publishes them through Save.
+
+## Quick Tools default persistence
+
+Stock `QuickToolsWidget::settings_ui` materializes the five typed query rows, Preferred columns 3 and Visible rows 2 when the selected Properties panel is visited. GPUI uses the checked Dashboard draft to stage missing typed members while retaining custom values, legacy query rows and opaque settings. Unvisited slots remain untouched. The automated test covers a raw absent `settings` member; the paired Windows replay kept the neighbor's opaque-only settings object. Rendering does not write the Dashboard file; explicit checked Save is required. Invalid settings stay on the checked Reset path.
+
+When field creation is blocked by host verification, focus or a dialog, GPUI retains the fields and applies the checked materialization once authorization returns. The deferred flag travels with the input state through Pop Out and Dock. The same-host deferred attempt leaves pending text and the current Jump identity intact. Independent source review covered the admission path. The [P1.02 receipt](../VALIDATION_LOG.md#p102-dashboard-editor-quick-tools-default-persistence) records the pre-fix GPUI result, 61/61 focused tests and matching paired saves.
 
 ## Reset review Jump Mode
 
@@ -83,7 +89,7 @@ The selected Quick Tools panel contributes Preferred columns, Visible rows, then
 
 The active slot, field generation, control epoch, ordered row IDs and input entities identify the current panel. Duplicate query text is allowed. Each row keeps its identity across moves. A hint focuses the existing input or button. Fresh input goes through the checked property listeners, including pending edits and composition guards. A successful removal or move to the list edge returns focus to the editor if the focused action disappears or becomes disabled.
 
-The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-quick-tools-properties-jump-mode) verified the exact native hint sequence, retained query editing across Pop Out, layout and row changes, and keyboard reentry after removal and both edge moves. The replay did not exercise Save. The separate Quick Tools defaults difference documented under [Warning recovery](#warning-recovery) remains open.
+The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-quick-tools-properties-jump-mode) verified the exact native hint sequence, retained query editing across Pop Out, layout and row changes, and keyboard reentry after removal and both edge moves. That replay did not exercise Save. The separate [Quick Tools defaults persistence](#quick-tools-default-persistence) replay verified selected-only Save.
 
 ## Count and toggle Jump Mode
 
