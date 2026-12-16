@@ -4153,7 +4153,7 @@ Stock took pointer focus on Rows. The initial GPUI numeric focus ring seen with 
 
 After explicit GPUI native window activation, both native editors showed A–P. K only focused Reload, with a visible GPUI focus ring. Stock Alt+F4 closed the editor directly in this replay. GPUI displayed its existing “Discard Dashboard draft?” review and OK closed the editor. Sibling Settings remained in both runs. Neither profile created `dashboard.json` and both processes exited 0.
 
-The [four captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-toolbar-jump-mode) show the stock instruction banner and additional targets, differing wrapping, badges and native title suffix. Initial focus, physical repeat behavior, modal Jump, warning-only placement and per-slot targets remain open.
+The [four captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-toolbar-jump-mode) show the stock instruction banner and additional targets, differing wrapping, badges and native title suffix. Initial focus, physical repeat behavior, modal Jump, warning-only placement and per-slot targets were open at this checkpoint. The [later initial focus replay](#p019-dashboard-editor-initial-focus-replay) did not reproduce the missed first chord on the tested opening and transfer routes.
 
 ### P019 Dashboard Editor slot Jump Mode
 
@@ -4536,3 +4536,15 @@ With a missing default, both native editors assigned B Location, C URL template,
 With an explicitly empty default, both native editors showed B Location, C Use default, D/E grid dimensions, F URL template and ZF Reset. C focused Use default with blank Location and the inferred URL ending in `weather+`. This variant stopped at focus without a fresh activation. Stock PID 28736 and GPUI PID 28744 exited 0.
 
 All six profiles closed without Dashboard Save and retained Dashboard SHA-256 `9AD1549AB0A4F369EA4046DE5885A758BA1D581BF198841C423035283D45DBB7`. The [14 captures](evidence/visual/dashboard-editor/README.md#p019-dashboard-editor-weather-properties-jump) show the narrower stock attached layout, differing Reset letters, badge placement and stock instruction banner. The [ordinary Weather differences](#p102-dashboard-editor-weather-properties) remain open.
+
+## P019 Dashboard Editor initial focus replay
+
+This narrow P0.19/G05 and P1.02/G23 follow-up revisited the [earlier toolbar focus observation](#p019-dashboard-editor-toolbar-jump-mode) using `target/fast-dev/multi_launcher.exe` with SHA-256 `3228B581C373C2A458A1D402E6CB0D52FCFF4836C9C106594486FC637F6C7A5E` and disposable profiles under `target/mux-dashboard-editor-focus-20261215`.
+
+**GPUI Settings.** Invoking Customize through Windows UI Automation opened the attached editor. The first Shift+Space immediately showed editor hints. A followed by a fresh Return popped out the editor. The first Shift+Space there also showed editor hints. The same first chord worked after reopening through Customize with native presentation remembered and after keyboard Dock. PID 25092 exited 0.
+
+**Search launch.** With the Settings provider enabled in a separate GPUI fixture, typing `dashboard` and pressing Return opened the attached editor. The first Tab visibly focused Pop Out, the second focused Rows, and Ctrl+A followed by 3 changed Rows alone. The next Tab visibly focused Columns. Shift+Space showed editor hints. UI Automation reported root Search focus despite the visible editor focus and keyboard routing. The query stayed `dashboard`. The draft was discarded through confirmation and PID 25012 exited 0.
+
+Stock required initial focus on root Search. After `dashboard` and Return, the first two Tabs reached the root File and Settings controls respectively. Shift+Space nevertheless displayed editor hints. PID 34744 exited 0.
+
+The earlier missed first chord did not recur in these flows. Attached UI Automation focus reporting and the differing Tab sequence remain open. No source change or additional capture was made. All Dashboard files retained SHA-256 `206203B76BD3CAEAD2D491D9B97726699DD5659FC6344A697D9BEAA3D27AB7A9`.
