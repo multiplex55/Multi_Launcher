@@ -1,44 +1,30 @@
 //! Pinned saved actions use actions.json, independently of the Folders provider.
 use super::{
     Action, ActionIdLookup, App, Arc, AtomicU64, Ordering, Origin, PinActivation, PinnedRow,
-    RootWindow, Window, row_is_current,
+    RootWindow, SavedActionKind, Window, row_is_current,
 };
-use crate::gpui_frontend::{external_launch, saved_folder};
 use multi_launcher::commands::ExternalCommand;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::gpui_frontend) enum SavedPinKind {
-    Application,
-    Folder,
-    Url,
-}
 
 pub(super) fn command(
     row: &PinnedRow,
     actions: &ActionIdLookup,
-) -> Option<(SavedPinKind, ExternalCommand)> {
+) -> Option<(SavedActionKind, ExternalCommand)> {
     if row.key.starts_with("fav:") || actions.get(&row.key) != Some(&row.action) {
         return None;
     }
-    if let Some(url) = external_launch::saved_url(&row.action) {
-        return Some((SavedPinKind::Url, url));
-    }
-    if let Some(application) = external_launch::saved_local_application(&row.action) {
-        return Some((SavedPinKind::Application, application));
-    }
-    saved_folder::candidate(&row.action).map(|folder| (SavedPinKind::Folder, folder))
+    SavedActionKind::classify(&row.action)
 }
 
 #[derive(Clone)]
 pub(in crate::gpui_frontend) struct SavedPinOrigin {
     pin: Origin,
-    pub(in crate::gpui_frontend) kind: SavedPinKind,
+    pub(in crate::gpui_frontend) kind: SavedActionKind,
     canonical: Arc<[Action]>,
     catalog_epoch: Arc<AtomicU64>,
 }
 
 impl SavedPinOrigin {
-    pub(super) fn new(pin: Origin, kind: SavedPinKind, root: &RootWindow) -> Self {
+    pub(super) fn new(pin: Origin, kind: SavedActionKind, root: &RootWindow) -> Self {
         Self {
             pin,
             kind,
@@ -117,7 +103,7 @@ mod tests {
         Action, ActionIdLookup, FavEntry, Origin, PinActivation, PinnedCommandsConfig,
         PinnedLayout, Source, pin_activation, project, row_is_current,
     };
-    use super::{SavedPinKind, SavedPinOrigin, handoff_epoch};
+    use super::{SavedActionKind, SavedPinOrigin, handoff_epoch};
     use crate::gpui_frontend::{saved_folder, wake::HashWakeSignal};
     use std::sync::{Arc, atomic::AtomicU64};
 
@@ -136,7 +122,7 @@ mod tests {
         };
         let first = folder("Café Alpha");
         let second = folder("Beta");
-        check_saved_pins(temp, first, second, SavedPinKind::Folder);
+        check_saved_pins(temp, first, second, SavedActionKind::Folder);
     }
 
     #[test]
@@ -151,7 +137,7 @@ mod tests {
             tempfile::tempdir().unwrap(),
             url("Alpha"),
             url("Beta"),
-            SavedPinKind::Url,
+            SavedActionKind::Url,
         );
     }
 
@@ -167,7 +153,7 @@ mod tests {
             tempfile::tempdir().unwrap(),
             app("Alpha"),
             app("Beta"),
-            SavedPinKind::Application,
+            SavedActionKind::Application,
         );
     }
 
@@ -191,7 +177,7 @@ mod tests {
         };
         let literal = "HTTPS://Example.COM:443/a.txt?query=Mixed%2fValue#Part";
         assert!(matches!(classify(literal, Some("  ")),
-            Some(PinActivation::Saved(SavedPinKind::Url, command)) if command.target == literal));
+            Some(PinActivation::Saved(SavedActionKind::Url, command)) if command.target == literal));
         assert!(classify(literal, Some("--extra")).is_none());
         for invalid in [
             "https://example.com/a b",
@@ -209,16 +195,16 @@ mod tests {
         temp: tempfile::TempDir,
         first: Action,
         second: Action,
-        kind: SavedPinKind,
+        kind: SavedActionKind,
     ) {
         let catalog = vec![first.clone(), second.clone()];
         let verified = match kind {
-            SavedPinKind::Folder => {
+            SavedActionKind::Folder => {
                 let rows = saved_folder::verified_actions(&catalog);
                 assert_eq!(rows, catalog);
                 rows
             }
-            SavedPinKind::Url | SavedPinKind::Application => vec![],
+            SavedActionKind::Url | SavedActionKind::Application => vec![],
         };
         let actions = ActionIdLookup::new(Arc::new(catalog.clone()));
         let favorites = vec![FavEntry {
@@ -242,7 +228,7 @@ mod tests {
             matches!(pin_activation(row, &actions, &verified), Some(PinActivation::Saved(actual, command))
                 if actual == kind && command.target == first.action && command.args == first.args)
         );
-        if kind == SavedPinKind::Folder {
+        if kind == SavedActionKind::Folder {
             assert!(pin_activation(row, &actions, &[]).is_none());
         }
         assert!(pin_activation(&rows[3], &actions, &[rows[3].action.clone()]).is_none());
@@ -253,7 +239,7 @@ mod tests {
         changed.action_ids.swap(1, 2);
         assert!(!row_is_current(row, &changed, &actions, &favorites));
         let mut replaced = catalog.clone();
-        if kind == SavedPinKind::Application {
+        if kind == SavedActionKind::Application {
             replaced[0].args = Some("--changed".into());
         } else {
             replaced[0].label.push('x');

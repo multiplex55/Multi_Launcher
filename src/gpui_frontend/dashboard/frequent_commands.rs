@@ -1,4 +1,4 @@
-//! Stock Frequent Commands projection and checked query, document and application activation.
+//! Stock Frequent Commands projection and checked activation of ranked rows.
 use super::*;
 use multi_launcher::actions::load_actions;
 use multi_launcher::dashboard::widgets::FrequentCommandsConfig;
@@ -50,9 +50,15 @@ fn project(count: usize, usage: &HashMap<String, u32>, actions: &[Action]) -> Ve
     }).collect()
 }
 
-fn saved_application_for_row(row: &FrequentRow) -> Option<multi_launcher::commands::ExternalCommand> {
+fn saved_command_for_row(row: &FrequentRow) -> Option<(SavedActionKind, multi_launcher::commands::ExternalCommand)> {
+    // A fallback wire never acquires saved-action authority. The first exact
+    // Action wins, including when that row is not supported.
     row.saved_index?;
-    external_launch::saved_local_application(&row.action)
+    SavedActionKind::classify(&row.action)
+}
+
+fn available_command(row: &FrequentRow, verified: &[Action]) -> Option<(SavedActionKind, multi_launcher::commands::ExternalCommand)> {
+    saved_command_for_row(row).filter(|(kind, _)| kind.available(&row.action, verified))
 }
 
 fn saved_document_for_row(row: &FrequentRow) -> Option<multi_launcher::commands::ExternalCommand> {
@@ -170,18 +176,20 @@ struct UsagePublication {
 }
 
 #[derive(Clone)]
-pub(in crate::gpui_frontend) struct ApplicationOrigin {
+pub(in crate::gpui_frontend) struct SavedOrigin {
     origin: Origin,
+    pub(in crate::gpui_frontend) kind: SavedActionKind,
     canonical: Arc<[Action]>,
     catalog_epoch: Arc<AtomicU64>,
     usage: Arc<HashMap<String, u32>>,
     publication: Arc<OnceLock<UsagePublication>>,
 }
 
-impl ApplicationOrigin {
-    fn new(origin: Origin, root: &RootWindow) -> Self {
+impl SavedOrigin {
+    fn new(origin: Origin, kind: SavedActionKind, root: &RootWindow) -> Self {
         Self {
             origin,
+            kind,
             canonical: root.search_catalog.canonical_saved.clone(),
             catalog_epoch: root.search_catalog.canonical_epoch.clone(),
             usage: Arc::new(root.search_catalog.usage.clone()),
@@ -206,21 +214,25 @@ impl ApplicationOrigin {
 
     pub(in crate::gpui_frontend) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
         self.origin.current(root, window, cx) && self.usage.as_ref() == &root.search_catalog.usage
+            && self.kind.available(self.action(), &root.search_catalog.verified_folders)
     }
 
     pub(in crate::gpui_frontend) fn layout_current(&self) -> bool {
         self.catalog_epoch.load(Ordering::Acquire) == self.origin.catalog_revision && self.origin.layout_current()
     }
 
-    pub(in crate::gpui_frontend) fn durable_application(
+    pub(in crate::gpui_frontend) fn durable_association(
         &self, command: &multi_launcher::commands::ExternalCommand,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(saved_application_for_row(&self.origin.row).as_ref() == Some(command),
-            "Frequent application changed.");
-        self.check_usage_at(crate::gpui_frontend::add_action::ACTIONS_FILE, USAGE_FILE)
+        self.durable_association_at(command, crate::gpui_frontend::add_action::ACTIONS_FILE, USAGE_FILE)
     }
 
-    fn check_usage_at(&self, actions_path: &str, usage_path: &str) -> anyhow::Result<()> {
+    fn durable_association_at(
+        &self, command: &multi_launcher::commands::ExternalCommand, actions_path: &str, usage_path: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(saved_command_for_row(&self.origin.row)
+            .is_some_and(|(kind, actual)| kind == self.kind && &actual == command),
+            "Frequent saved action changed.");
         self.origin.check_durable_at(&self.canonical, actions_path, usage_path, |usage| {
             if usage == self.usage.as_ref() {
                 return true;
@@ -255,6 +267,7 @@ impl ApplicationOrigin {
             || (!window.is_window_active() && root.dashboard_epoch == epoch.wrapping_add(1)))
             && Arc::ptr_eq(&self.origin.source, &root.dashboard_source)
             && self.layout_current()
+            && self.kind.available(self.action(), &root.search_catalog.verified_folders)
             && self.completed_usage(&root.search_catalog.usage)
     }
 }
@@ -278,7 +291,7 @@ impl RootWindow {
         for row in rows {
             let label = row.action.label.clone();
             let supported = query_for(&row.action).is_some() || saved_document_for_row(&row).is_some()
-                || saved_application_for_row(&row).is_some();
+                || available_command(&row, &self.search_catalog.verified_folders).is_some();
             let origin = Origin {
                 source: self.dashboard_source.clone(),
                 slot: slot.identity.clone(),
@@ -292,7 +305,9 @@ impl RootWindow {
                 .h(px(metrics.row_min_height)).px(px(metrics.button_padding_x)).max_w_full()
                 .disabled(!supported).tab_stop(supported)
                 .on_click(cx.listener(move |root, _, window, cx| {
-                    root.activate_dashboard_frequent_command(origin.clone(), window, cx);
+                    if supported {
+                        root.activate_dashboard_frequent_command(origin.clone(), window, cx);
+                    }
                 })));
         }
         card.into_any_element()
@@ -311,9 +326,9 @@ impl RootWindow {
             self.start_dashboard_document(command, DocumentOrigin::frequent(origin, self), window, cx);
             return;
         }
-        if let Some(command) = saved_application_for_row(&origin.row) {
-            let origin = ApplicationOrigin::new(origin, self);
-            self.start_dashboard_frequent_application(command, origin, window, cx);
+        if let Some((kind, command)) = available_command(&origin.row, &self.search_catalog.verified_folders) {
+            let origin = SavedOrigin::new(origin, kind, self);
+            self.start_dashboard_frequent_saved(command, origin, window, cx);
             return;
         }
         if query_for(&origin.row.action).is_none() {
@@ -391,10 +406,12 @@ mod tests {
         let usage = HashMap::from([(wire.to_owned(), 4), ("query:other".into(), 5)]);
         let catalog = [action(wire, Some("--first")), action(wire, Some("--never"))];
         let fallback = project(2, &usage, &[]).remove(1);
-        assert!(super::saved_application_for_row(&fallback).is_none());
+        assert!(super::saved_command_for_row(&fallback).is_none());
         let row = project(2, &usage, &catalog).remove(1);
         assert_eq!(row.saved_index, Some(0));
-        assert_eq!(super::saved_application_for_row(&row).unwrap().args.as_deref(), Some("--first"));
+        let (kind, command) = super::saved_command_for_row(&row).unwrap();
+        assert_eq!(kind, super::SavedActionKind::Application);
+        assert_eq!(command.args.as_deref(), Some("--first"));
         assert!(!row_current(&row, 1, &usage, &catalog));
         assert!(!row_current(&row, 2, &usage, &catalog[1..]));
         let mut reordered = usage;
@@ -404,14 +421,62 @@ mod tests {
             let actions = [action(invalid, Some("--first")), action(invalid, None)];
             let row = project(1, &HashMap::from([(invalid.into(), 1)]), &actions).remove(0);
             assert_eq!(row.saved_index, Some(0));
-            assert!(super::saved_application_for_row(&row).is_none());
+            assert!(super::saved_command_for_row(&row).is_none());
         }
     }
 
     #[cfg(windows)]
     #[test]
     fn frequent_application_rechecks_durable_snapshot_and_tracks_only_its_own_rank_change() {
-        use super::{ApplicationOrigin, Origin, Source};
+        check_saved_ranking(super::SavedActionKind::Application, r"C:\Fixture\app.exe", Some("--first"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frequent_folder_and_url_recheck_durable_snapshot_and_own_usage_reorder() {
+        check_saved_ranking(super::SavedActionKind::Folder, r"C:\Fixture\Café Alpha", None);
+        check_saved_ranking(super::SavedActionKind::Url,
+            "http://127.0.0.1:38123/fixture%20path?probe=Alpha%2fTag", None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frequent_folder_and_url_require_first_saved_match_and_verified_folder_membership() {
+        use super::{SavedActionKind, available_command};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let url = "HTTPS://Example.COM:443/a.txt?probe=Mixed%2fValue#Part";
+        for (wire, kind) in [(path, SavedActionKind::Folder), (url, SavedActionKind::Url)] {
+            let usage = HashMap::from([(wire.into(), 7)]);
+            let saved = action(wire, Some("  "));
+            let mut later = action(wire, None);
+            later.label.push_str(" duplicate");
+            let verified = if kind == SavedActionKind::Folder {
+                crate::gpui_frontend::saved_folder::verified_actions(&[saved.clone(), later.clone()])
+            } else {
+                vec![]
+            };
+            let fallback = project(1, &usage, &[]).remove(0);
+            assert!(available_command(&fallback, &verified).is_none());
+            let ranked = project(1, &usage, &[saved, later.clone()]).remove(0);
+            let (actual, command) = available_command(&ranked, &verified).unwrap();
+            assert_eq!((actual, command.target.as_str()), (kind, wire));
+            assert_eq!(ranked.saved_index, Some(0));
+            if kind == SavedActionKind::Folder {
+                assert!(available_command(&ranked, &[later.clone()]).is_none());
+            }
+            let unsupported = project(1, &usage, &[action(wire, Some("--unsupported")), later]).remove(0);
+            assert!(available_command(&unsupported, &verified).is_none());
+        }
+        for raw in ["https://user:pwd@example.com", "https://host/%2Z", "ftp://host/", r"\\host\share\folder"] {
+            let row = project(1, &HashMap::from([(raw.into(), 1)]), &[action(raw, None)]).remove(0);
+            assert!(available_command(&row, &[row.action.clone()]).is_none(), "{raw}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn check_saved_ranking(kind: super::SavedActionKind, wire: &str, args: Option<&str>) {
+        use super::{Origin, SavedOrigin, Source};
         use crate::gpui_frontend::wake::HashWakeSignal;
         use multi_launcher::usage::{load_usage, save_usage};
         use std::sync::{Arc, OnceLock, atomic::{AtomicU64, Ordering}};
@@ -427,8 +492,7 @@ mod tests {
             }]}).to_string()).unwrap();
         };
         write_layout(2);
-        let wire = r"C:\Fixture\app.exe";
-        let catalog = vec![action(wire, Some("--first")), action(wire, Some("--second"))];
+        let catalog = vec![action(wire, args), action(wire, Some("--second"))];
         let usage = HashMap::from([(wire.to_owned(), 4), ("query:other".to_owned(), 5)]);
         std::fs::write(&actions, serde_json::to_vec(&catalog).unwrap()).unwrap();
         save_usage(path, &usage).unwrap();
@@ -442,7 +506,8 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         };
-        let receipt = ApplicationOrigin {
+        let receipt = SavedOrigin {
+            kind,
             origin: Origin {
                 source: source.clone(), slot: snapshot.slots[0].identity.clone(),
                 generation: snapshot.generation, epoch: 3, revision: 4, catalog_revision: 5,
@@ -451,8 +516,13 @@ mod tests {
             canonical: catalog.clone().into(), catalog_epoch: Arc::new(AtomicU64::new(5)),
             usage: Arc::new(usage.clone()), publication: Arc::new(OnceLock::new()),
         };
-        let fresh = || ApplicationOrigin { publication: Arc::new(OnceLock::new()), ..receipt.clone() };
-        let check = |origin: &ApplicationOrigin| origin.check_usage_at(actions.to_str().unwrap(), path);
+        let fresh = || SavedOrigin { publication: Arc::new(OnceLock::new()), ..receipt.clone() };
+        let (selected_kind, command) = super::saved_command_for_row(&receipt.origin.row).unwrap();
+        assert_eq!(selected_kind, kind);
+        let check = |origin: &SavedOrigin| origin.durable_association_at(&command, actions.to_str().unwrap(), path);
+        let mut wrong = command.clone();
+        wrong.target.push('x');
+        assert!(receipt.durable_association_at(&wrong, actions.to_str().unwrap(), path).is_err());
         check(&receipt).unwrap();
         assert!(receipt.layout_current());
         receipt.catalog_epoch.store(6, Ordering::Release);

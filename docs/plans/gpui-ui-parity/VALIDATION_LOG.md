@@ -5074,3 +5074,17 @@ The exact own one-key saturating increment permits alias completion across the a
 ~~~text
 cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/^usage::tests::|gpui_frontend::dashboard::(frequent_commands|pinned_commands)::|gpui_frontend::external_launch::tests::(dashboard_frequent_application|dashboard_document_claim|dashboard_pinned_saved_|os_deactivation_preserves|ordinary_executable_admission|blank_saved_launch_history|bookkeeping_attempts_both|usage_repair_gate)/)'
 ~~~
+
+## P1.03 Dashboard Frequent Commands saved folders and HTTP URLs
+
+Frequent Commands admits the first exact canonical saved Folder or HTTP(S) Action under its own ranked wire, index, count, full Usage and layout authority. A synthesized fallback wire cannot acquire saved Action authority. The shared saved Action classifier retains the existing literal URL validation and checked local directory, ancestor and reparse rules. Folder availability requires the current verified folder evidence. URL activation uses the original literal value without parameters.
+
+The final effect checks the durable ranked snapshot and catalog authority. The existing single effect gate and success-only History and Usage audit apply. Worker-staged Usage recovery handles preclaim mismatch and committed audit maps without synthetic increments. The exact own increment permits alias completion across its own reorder, with other writers blocking stale Search completion. Existing Pinned, document and query paths remain separate.
+
+**Focused verification.** Grouped Nextest c85f3a7c-9572-4164-8aa4-de7fb4e20962 passed 39/39 after 1m21s compilation and 2.420s execution. Independent source review found no blocker.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::dashboard::(frequent_commands|pinned_commands)::|gpui_frontend::saved_folder::tests::|gpui_frontend::external_launch::tests::(dashboard_frequent_|dashboard_document_claim|dashboard_pinned_saved_|saved_url|saved_association_dispatch|saved_document|os_deactivation_preserves|blank_saved_launch_history|bookkeeping_attempts_both|usage_repair_gate)/)'
+~~~
+
+**Native gate pending.** No candidate native build, paired replay, fixture launch or listener was attempted. The read-only desktop inventory remained unchanged under the existing foreground blocker. Future paired verification should use owned local folders and an owned loopback URL, checking exact selected Action, History and Usage. Other action families, compact scrolling and original acceptance gates remain open.

@@ -3,7 +3,7 @@
 ## Current checkpoint
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The verified preceding checkpoint is `3bffe04c23ef1697bebf706b0cad8be143fe4755`. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- The verified preceding checkpoint is `a37b2fffccb2fdbc8d7c6a0cbf5d0887e020c07d`. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 
 ## Active order
@@ -91,3 +91,5 @@ P1.03/G23 [Pinned Commands saved HTTP(S) URLs](VALIDATION_LOG.md#p103-dashboard-
 P1.03/G23 [Pinned Commands saved local application](VALIDATION_LOG.md#p103-dashboard-pinned-commands-saved-local-application) passed 44/44 focused tests. Checked direct launch retains authored arguments and records History and Usage only on success. Native paired verification remains pending. Continue with Frequent Commands exact usage-ranked canonical saved local application activation. Other actions and original acceptance gates remain open.
 
 P1.03/G23 [Frequent Commands saved local application](VALIDATION_LOG.md#p103-dashboard-frequent-commands-saved-local-application) passed 37/37 focused tests, including corrected Usage recovery. Exact ranked authority protects direct launch and success-only audit. Native paired verification remains pending. Continue with scoped Frequent saved local Folder and HTTP(S) activation using the same ranked proof and Usage recovery. Other actions and original acceptance gates remain open.
+
+P1.03/G23 [Frequent Commands saved folders and HTTP URLs](VALIDATION_LOG.md#p103-dashboard-frequent-commands-saved-folders-and-http-urls) passed 39/39 focused tests. Exact ranked saved Actions retain checked activation and Usage recovery. Native paired verification remains pending. Other action families, compact scrolling and original acceptance gates remain open.

@@ -1,7 +1,7 @@
 //! Ordered projection and checked activation for the Pinned Commands card.
 use super::*;
 mod saved_pin;
-pub(in crate::gpui_frontend) use saved_pin::{SavedPinKind, SavedPinOrigin};
+pub(in crate::gpui_frontend) use saved_pin::SavedPinOrigin;
 use crate::gpui_frontend::scoped_jump::{self, ScopedJump};
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 use std::{cell::RefCell, rc::Rc};
@@ -371,7 +371,7 @@ fn saved_document_for_row(
 enum PinActivation {
     Query,
     Document(multi_launcher::commands::ExternalCommand),
-    Saved(SavedPinKind, multi_launcher::commands::ExternalCommand),
+    Saved(SavedActionKind, multi_launcher::commands::ExternalCommand),
 }
 
 fn pin_activation(row: &PinnedRow, actions: &ActionIdLookup, verified: &[Action]) -> Option<PinActivation> {
@@ -382,7 +382,7 @@ fn pin_activation(row: &PinnedRow, actions: &ActionIdLookup, verified: &[Action]
         return Some(PinActivation::Query);
     }
     let (kind, command) = saved_pin::command(row, actions)?;
-    if kind == SavedPinKind::Folder && !verified.contains(&row.action) {
+    if !kind.available(&row.action, verified) {
         return None;
     }
     Some(PinActivation::Saved(kind, command))

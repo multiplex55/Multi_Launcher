@@ -15,3 +15,9 @@ The [paired Windows replay](../evidence/visual/dashboard/README.md#frequent-comm
 The [saved application receipt](../VALIDATION_LOG.md#p103-dashboard-frequent-commands-saved-local-application) covers the exact first canonical saved Action under ranked wire, index, count, Usage and layout authority. The checked direct launch preserves authored argv and verifies the file and ancestors at effect time.
 
 Worker-staged Usage recovers the current ranking after a preclaim mismatch. Successful audits publish the committed map only against the same baseline. Failed audits do not invent increments. Native paired verification remains pending while foreground access is unavailable.
+
+## Saved folders and HTTP(S) URLs
+
+The [saved Folder and URL receipt](../VALIDATION_LOG.md#p103-dashboard-frequent-commands-saved-folders-and-http-urls) passed 39/39 focused tests. The first exact canonical saved Action is checked against the ranked wire, index, count, full Usage and layout. Folders require verified local directory evidence. URLs use the strict literal validator. Fallback wires carry no saved Action authority.
+
+The checked effect retains success-only History and Usage and the existing worker-staged Usage recovery. Native paired verification remains pending under the foreground blocker.

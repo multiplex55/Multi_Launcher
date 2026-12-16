@@ -636,7 +636,7 @@ pub(super) enum DiagnosticKind {
 pub(super) enum DashboardAssociation {
     Document(super::dashboard::DocumentOrigin),
     SavedPin(super::dashboard::SavedPinOrigin),
-    FrequentApplication(super::dashboard::FrequentApplicationOrigin),
+    FrequentSaved(super::dashboard::FrequentSavedOrigin),
     PinnedFolder(super::dashboard::PinnedResultOrigin),
     Weather(super::dashboard::WeatherOrigin),
 }
@@ -646,7 +646,7 @@ impl DashboardAssociation {
         match self {
             Self::Document(origin) => origin.revision(),
             Self::SavedPin(origin) => origin.revision(),
-            Self::FrequentApplication(origin) => origin.revision(),
+            Self::FrequentSaved(origin) => origin.revision(),
             Self::PinnedFolder(origin) => origin.revision(),
             Self::Weather(origin) => origin.revision,
         }
@@ -656,7 +656,7 @@ impl DashboardAssociation {
         match self {
             Self::Document(origin) => origin.action(),
             Self::SavedPin(origin) => origin.action(),
-            Self::FrequentApplication(origin) => origin.action(),
+            Self::FrequentSaved(origin) => origin.action(),
             Self::PinnedFolder(origin) => origin.action(),
             Self::Weather(origin) => &origin.projected.action,
         }
@@ -666,7 +666,7 @@ impl DashboardAssociation {
         match self {
             Self::Document(origin) => Some(&origin.action().label),
             Self::SavedPin(origin) => Some(&origin.action().label),
-            Self::FrequentApplication(origin) => Some(&origin.action().label),
+            Self::FrequentSaved(origin) => Some(&origin.action().label),
             Self::PinnedFolder(origin) => Some(&origin.action().label),
             Self::Weather(origin) => origin.projected.query_override.as_deref(),
         }
@@ -676,7 +676,7 @@ impl DashboardAssociation {
         match self {
             Self::Document(origin) => origin.current(root, window, cx),
             Self::SavedPin(origin) => origin.current(root, window, cx),
-            Self::FrequentApplication(origin) => origin.current(root, window, cx),
+            Self::FrequentSaved(origin) => origin.current(root, window, cx),
             Self::PinnedFolder(origin) => origin.folder_command().is_some() && origin.current(root, window, cx),
             Self::Weather(origin) => origin.current(root, window, cx),
         }
@@ -686,7 +686,7 @@ impl DashboardAssociation {
         match self {
             Self::Document(origin) => origin.handoff_current(root, window),
             Self::SavedPin(origin) => origin.handoff_current(root, window),
-            Self::FrequentApplication(origin) => origin.handoff_current(root, window),
+            Self::FrequentSaved(origin) => origin.handoff_current(root, window),
             Self::PinnedFolder(origin) => origin.folder_handoff_current(root, window),
             Self::Weather(origin) => origin.layout_current(),
         }
@@ -1334,7 +1334,8 @@ fn checked_dashboard_application(
     admit(&command.target)
 }
 
-fn claim_dashboard_frequent_application(
+fn claim_dashboard_saved_action(
+    kind: super::dashboard::SavedActionKind,
     action: &Action,
     expected: &Action,
     command: &ExternalCommand,
@@ -1342,33 +1343,16 @@ fn claim_dashboard_frequent_application(
     current: impl Fn() -> bool,
     durable: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(action == expected && current(), "Frequent application is no longer current.");
-    durable()?;
-    checked_dashboard_application(action, command, |_| {
-        anyhow::ensure!(gate.claim(&current) && current(), "Frequent application is no longer current.");
-        Ok(())
-    })
-}
-
-fn claim_dashboard_saved_pin(
-    kind: super::dashboard::SavedPinKind,
-    action: &Action,
-    expected: &Action,
-    command: &ExternalCommand,
-    gate: &EffectGate,
-    current: impl Fn() -> bool,
-    durable: impl FnOnce() -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(action == expected && current(), "Pinned saved action is no longer current.");
+    anyhow::ensure!(action == expected && current(), "Dashboard saved action is no longer current.");
     durable()?;
     let admit = |_: &str| {
-        anyhow::ensure!(gate.claim(&current) && current(), "Pinned saved action is no longer current.");
+        anyhow::ensure!(gate.claim(&current) && current(), "Dashboard saved action is no longer current.");
         Ok(())
     };
     match kind {
-        super::dashboard::SavedPinKind::Application => checked_dashboard_application(action, command, admit),
-        super::dashboard::SavedPinKind::Folder => super::saved_folder::checked_association_with(action, command, admit),
-        super::dashboard::SavedPinKind::Url => checked_saved_url_with(action, command, admit),
+        super::dashboard::SavedActionKind::Application => checked_dashboard_application(action, command, admit),
+        super::dashboard::SavedActionKind::Folder => super::saved_folder::checked_association_with(action, command, admit),
+        super::dashboard::SavedActionKind::Url => checked_saved_url_with(action, command, admit),
     }
 }
 
@@ -1393,10 +1377,20 @@ fn dashboard_weather_with(
 // Validate after shell preparation, immediately before the association handoff.
 fn launch_checked_dashboard_association(
     command: &ExternalCommand,
-    claim: impl FnOnce() -> anyhow::Result<()>,
+    claim: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    launch_dashboard_association_with(command, claim, |target, admit| {
+        multi_launcher::actions::exec::launch_association_if_current(target, admit)
+    })
+}
+
+fn launch_dashboard_association_with(
+    command: &ExternalCommand,
+    mut claim: impl FnMut() -> anyhow::Result<()>,
+    launch: impl FnOnce(&str, &mut dyn FnMut() -> bool) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut admission = Ok(());
-    let launched = multi_launcher::actions::exec::launch_association_if_current(&command.target, || {
+    let launched = launch(&command.target, &mut || {
         admission = claim();
         admission.is_ok()
     });
@@ -1424,6 +1418,19 @@ fn launch_dashboard_application_with(
     admission.and(launched)
 }
 
+fn launch_dashboard_saved_action(
+    kind: super::dashboard::SavedActionKind,
+    command: &ExternalCommand,
+    claim: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match kind {
+        super::dashboard::SavedActionKind::Application =>
+            launch_dashboard_application_with(command, claim, spawn_dashboard_application),
+        super::dashboard::SavedActionKind::Folder | super::dashboard::SavedActionKind::Url =>
+            launch_checked_dashboard_association(command, claim),
+    }
+}
+
 impl ExternalCommandHost for DashboardDocumentHost<'_> {
     fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
         match self.origin {
@@ -1447,28 +1454,20 @@ impl ExternalCommandHost for DashboardDocumentHost<'_> {
                     || origin.durable_document(action, command),
                 )
             }),
-            DashboardAssociation::SavedPin(origin) => {
-                let claim = || claim_dashboard_saved_pin(
+            DashboardAssociation::SavedPin(origin) => launch_dashboard_saved_action(origin.kind, command, || {
+                claim_dashboard_saved_action(
                     origin.kind, action, origin.action(), command, &self.guard.effect_gate,
                     || self.guard.current() && origin.layout_current(),
                     || origin.durable_association(command),
-                );
-                match origin.kind {
-                    super::dashboard::SavedPinKind::Application =>
-                        launch_dashboard_application_with(command, claim, spawn_dashboard_application),
-                    super::dashboard::SavedPinKind::Folder | super::dashboard::SavedPinKind::Url =>
-                        launch_checked_dashboard_association(command, claim),
-                }
-            }
-            DashboardAssociation::FrequentApplication(origin) => launch_dashboard_application_with(
-                command,
-                || claim_dashboard_frequent_application(
-                    action, origin.action(), command, &self.guard.effect_gate,
+                )
+            }),
+            DashboardAssociation::FrequentSaved(origin) => launch_dashboard_saved_action(origin.kind, command, || {
+                claim_dashboard_saved_action(
+                    origin.kind, action, origin.action(), command, &self.guard.effect_gate,
                     || self.guard.current() && origin.layout_current(),
-                    || origin.durable_application(command),
-                ),
-                spawn_dashboard_application,
-            ),
+                    || origin.durable_association(command),
+                )
+            }),
         }
     }
 
@@ -2165,7 +2164,7 @@ pub(super) fn run(request: &Request) -> WorkerResult {
         |key| {
             let path = multi_launcher::usage::USAGE_FILE;
             match &request.command {
-                RunCommand::DashboardDocument { origin: DashboardAssociation::FrequentApplication(origin), .. } =>
+                RunCommand::DashboardDocument { origin: DashboardAssociation::FrequentSaved(origin), .. } =>
                     origin.record_usage(path, key),
                 _ => multi_launcher::usage::record_usage(path, key),
             }.map_err(|error| error.to_string())
@@ -2864,14 +2863,14 @@ impl RootWindow {
         self.start_dashboard_association(command, DashboardAssociation::Document(origin), window, cx);
     }
 
-    pub(super) fn start_dashboard_frequent_application(
+    pub(super) fn start_dashboard_frequent_saved(
         &mut self,
         command: ExternalCommand,
-        origin: super::dashboard::FrequentApplicationOrigin,
+        origin: super::dashboard::FrequentSavedOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_dashboard_association(command, DashboardAssociation::FrequentApplication(origin), window, cx);
+        self.start_dashboard_association(command, DashboardAssociation::FrequentSaved(origin), window, cx);
     }
 
     pub(super) fn start_dashboard_saved_pin(
@@ -3471,7 +3470,7 @@ impl RootWindow {
             self.restart_status = None;
         }
         let frequent_usage = match &receipt.request.command {
-            RunCommand::DashboardDocument { origin: DashboardAssociation::FrequentApplication(origin), .. } =>
+            RunCommand::DashboardDocument { origin: DashboardAssociation::FrequentSaved(origin), .. } =>
                 Some(origin.publish_usage(&mut self.search_catalog.usage)),
             _ => None,
         };
@@ -3625,7 +3624,7 @@ impl RootWindow {
                 && (favorite_shell_handoff || guard.current()),
             // A successful Frequent launch may move its own row. Only the exact
             // transaction witness can admit success, even at a saturated count.
-            RunCommand::DashboardDocument { origin: DashboardAssociation::FrequentApplication(_), .. }
+            RunCommand::DashboardDocument { origin: DashboardAssociation::FrequentSaved(_), .. }
                 if receipt.result.outcome.is_ok() && !frequent_audit_failed => dashboard_shell_handoff,
             RunCommand::DashboardDocument { origin, guard, .. } => dashboard_shell_handoff
                 || (guard.current() && origin.current(self, window, cx)),
@@ -4955,6 +4954,60 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn dashboard_frequent_associations_require_current_rank_and_handoff_literal_once() {
+        use crate::gpui_frontend::dashboard::SavedActionKind;
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("Café witness");
+        std::fs::create_dir(&folder).unwrap();
+        for (kind, raw) in [
+            (SavedActionKind::Url, "http://127.0.0.1:38123/fixture%20path?probe=Mixed%2fValue"),
+            (SavedActionKind::Folder, folder.to_str().unwrap()),
+        ] {
+            let action = Action {
+                label: "Frequent alias".into(), desc: "Original".into(),
+                action: raw.into(), args: Some("  ".into()),
+            };
+            let command = match kind {
+                SavedActionKind::Url => super::saved_url(&action),
+                SavedActionKind::Folder => crate::gpui_frontend::saved_folder::candidate(&action),
+                SavedActionKind::Application => unreachable!(),
+            }.unwrap();
+            let gate = EffectGate::default();
+            let mut launches = vec![];
+            let mut attempt = |command: &super::ExternalCommand, ranked: bool, retire: bool| {
+                let live = std::cell::Cell::new(true);
+                super::launch_dashboard_association_with(command, || {
+                    super::claim_dashboard_saved_action(kind, &action, &action, command, &gate,
+                        || live.get(), || {
+                            anyhow::ensure!(ranked, "rank changed");
+                            live.set(!retire);
+                            Ok(())
+                        })
+                }, |target, admit| {
+                    anyhow::ensure!(admit(), "denied");
+                    launches.push(target.to_owned());
+                    Ok(())
+                })
+            };
+            assert!(attempt(&command, false, false).is_err());
+            assert!(attempt(&command, true, true).is_err());
+            let mut wrong = command.clone();
+            wrong.target.push('x');
+            assert!(attempt(&wrong, true, false).is_err());
+            if kind == SavedActionKind::Folder {
+                std::fs::remove_dir(&folder).unwrap();
+                assert!(attempt(&command, true, false).is_err());
+                std::fs::create_dir(&folder).unwrap();
+            }
+            assert!(!gate.is_entered());
+            attempt(&command, true, false).unwrap();
+            assert!(attempt(&command, true, false).is_err());
+            assert_eq!(launches, [raw]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn dashboard_frequent_application_launch_requires_exact_ranked_action_and_live_claim() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("Ranked fixture.exe");
@@ -4971,7 +5024,8 @@ mod tests {
             let command = super::saved_local_application(action).unwrap();
             let live = std::cell::Cell::new(true);
             super::launch_dashboard_application_with(&command, || {
-                super::claim_dashboard_frequent_application(action, &first, &command, &gate,
+                super::claim_dashboard_saved_action(crate::gpui_frontend::dashboard::SavedActionKind::Application,
+                    action, &first, &command, &gate,
                     || live.get(), || {
                         anyhow::ensure!(ranked, "rank changed");
                         live.set(!revoke);
@@ -5018,7 +5072,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn dashboard_pinned_saved_application_checks_after_argv_and_forwards_spawn_failure() {
-        use crate::gpui_frontend::dashboard::SavedPinKind::Application;
+        use crate::gpui_frontend::dashboard::SavedActionKind::Application;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("Café fixture.exe");
         let action = Action {
@@ -5032,7 +5086,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let attempt = |command: &super::ExternalCommand, gate: &EffectGate, retire: bool, fail: bool| {
             super::launch_dashboard_application_with(command, || {
-                super::claim_dashboard_saved_pin(Application, &action, &action, command, gate,
+                super::claim_dashboard_saved_action(Application, &action, &action, command, gate,
                     || live.get(), || { if retire { live.set(false); } Ok(()) })
             }, |target, args, admit| {
                 anyhow::ensure!(admit(), "denied");
@@ -5053,7 +5107,7 @@ mod tests {
         assert!(attempt(&wrong, &gate, false, false).is_err());
         assert!(attempt(&command, &gate, true, false).is_err());
         live.set(true);
-        assert!(super::claim_dashboard_saved_pin(Application, &action, &action, &command, &gate,
+        assert!(super::claim_dashboard_saved_action(Application, &action, &action, &command, &gate,
             || true, || anyhow::bail!("catalog retired")).is_err());
         assert!(!gate.is_entered());
         assert_eq!(calls.get(), 0);
@@ -5072,7 +5126,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn dashboard_pinned_saved_application_refuses_reparse_leaf_and_ancestor_when_available() {
-        use crate::gpui_frontend::dashboard::SavedPinKind::Application;
+        use crate::gpui_frontend::dashboard::SavedActionKind::Application;
         use std::os::windows::fs::{symlink_dir, symlink_file};
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().join("real");
@@ -5085,7 +5139,7 @@ mod tests {
             };
             let command = super::saved_local_application(&action).unwrap();
             let gate = EffectGate::default();
-            assert!(super::claim_dashboard_saved_pin(Application, &action, &action,
+            assert!(super::claim_dashboard_saved_action(Application, &action, &action,
                 &command, &gate, || true, || Ok(())).is_err());
             assert!(!gate.is_entered());
         };
@@ -5101,7 +5155,7 @@ mod tests {
 
     #[test]
     fn dashboard_pinned_saved_url_claim_preserves_literal_and_rejects_stale_or_changed_targets() {
-        use crate::gpui_frontend::dashboard::SavedPinKind;
+        use crate::gpui_frontend::dashboard::SavedActionKind;
         let action = Action {
             label: "Fixture alias".into(), desc: "URL".into(),
             action: "http://127.0.0.1:38123/fixture%20path?probe=Mixed%2fValue#Part".into(),
@@ -5111,24 +5165,24 @@ mod tests {
         let gate = EffectGate::default();
         let live = std::cell::Cell::new(true);
         let claim = |kind, actual: &Action, command: &super::ExternalCommand| {
-            super::claim_dashboard_saved_pin(kind, actual, &action, command, &gate, || live.get(), || Ok(()))
+            super::claim_dashboard_saved_action(kind, actual, &action, command, &gate, || live.get(), || Ok(()))
         };
         let mut changed = action.clone();
         changed.label.push('x');
-        assert!(claim(SavedPinKind::Url, &changed, &command).is_err());
+        assert!(claim(SavedActionKind::Url, &changed, &command).is_err());
         let mut wrong = command.clone();
         wrong.target = wrong.target.replace("%2f", "%2F");
-        assert!(claim(SavedPinKind::Url, &action, &wrong).is_err());
-        assert!(claim(SavedPinKind::Folder, &action, &command).is_err());
-        assert!(super::claim_dashboard_saved_pin(SavedPinKind::Url, &action, &action, &command, &gate,
+        assert!(claim(SavedActionKind::Url, &action, &wrong).is_err());
+        assert!(claim(SavedActionKind::Folder, &action, &command).is_err());
+        assert!(super::claim_dashboard_saved_action(SavedActionKind::Url, &action, &action, &command, &gate,
             || live.get(), || { live.set(false); Ok(()) }).is_err());
         live.set(true);
-        assert!(super::claim_dashboard_saved_pin(SavedPinKind::Url, &action, &action, &command, &gate,
+        assert!(super::claim_dashboard_saved_action(SavedActionKind::Url, &action, &action, &command, &gate,
             || true, || anyhow::bail!("catalog changed")).is_err());
         assert!(!gate.is_entered());
         let mut launched = vec![];
         for _ in 0..2 {
-            if claim(SavedPinKind::Url, &action, &command).is_ok() {
+            if claim(SavedActionKind::Url, &action, &command).is_ok() {
                 launched.push(command.target.clone());
             }
         }
@@ -5139,7 +5193,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn dashboard_pinned_saved_folder_rechecks_literal_directory_and_enters_once() {
-        use crate::gpui_frontend::dashboard::SavedPinKind;
+        use crate::gpui_frontend::dashboard::SavedActionKind;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Café pinned folder");
         std::fs::create_dir(&path).unwrap();
@@ -5151,7 +5205,7 @@ mod tests {
         let gate = EffectGate::default();
         let live = std::cell::Cell::new(true);
         let claim = |target: &Action, command: &super::ExternalCommand| {
-            super::claim_dashboard_saved_pin(SavedPinKind::Folder, target, &action, command, &gate, || live.get(), || Ok(()))
+            super::claim_dashboard_saved_action(SavedActionKind::Folder, target, &action, command, &gate, || live.get(), || Ok(()))
         };
         let mut changed = action.clone();
         changed.label.push('x');
@@ -5162,10 +5216,10 @@ mod tests {
         wrong = command.clone();
         wrong.args = Some("--unexpected".into());
         assert!(claim(&action, &wrong).is_err());
-        assert!(super::claim_dashboard_saved_pin(SavedPinKind::Folder, &action, &action, &command, &gate,
+        assert!(super::claim_dashboard_saved_action(SavedActionKind::Folder, &action, &action, &command, &gate,
             || live.get(), || { live.set(false); Ok(()) }).is_err());
         live.set(true);
-        assert!(super::claim_dashboard_saved_pin(SavedPinKind::Folder, &action, &action, &command, &gate,
+        assert!(super::claim_dashboard_saved_action(SavedActionKind::Folder, &action, &action, &command, &gate,
             || true, || anyhow::bail!("catalog changed")).is_err());
         std::fs::remove_dir(&path).unwrap();
         assert!(claim(&action, &command).is_err());

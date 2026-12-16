@@ -28,15 +28,40 @@ use multi_launcher::dashboard::widgets::{PinnedQueryResultsConfig, QueryListConf
 mod quick_tools;
 pub(super) use pinned_commands::Draft as DashboardJumpDraft;
 mod frequent_commands;
-pub(super) use frequent_commands::ApplicationOrigin as FrequentApplicationOrigin;
+pub(super) use frequent_commands::SavedOrigin as FrequentSavedOrigin;
 mod clipboard_snippets;
 mod clipboard_history;
 mod system_snapshot;
 pub(super) use clipboard_history::CopyOrigin as ClipboardHistoryCopyOrigin;
 pub(super) use clipboard_snippets::Origin as ClipboardSnippetOrigin;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
-pub(super) use pinned_commands::{DocumentOrigin, SavedPinKind, SavedPinOrigin};
+pub(super) use pinned_commands::{DocumentOrigin, SavedPinOrigin};
 pub(super) use tempfiles::Origin as TempfilesOrigin;
+
+/// Only the target classifier is shared. Each card still proves its own exact
+/// saved catalog row and source (configured pin or usage-ranked command).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SavedActionKind {
+    Application,
+    Folder,
+    Url,
+}
+
+impl SavedActionKind {
+    fn classify(action: &Action) -> Option<(Self, multi_launcher::commands::ExternalCommand)> {
+        if let Some(url) = external_launch::saved_url(action) {
+            return Some((Self::Url, url));
+        }
+        if let Some(application) = external_launch::saved_local_application(action) {
+            return Some((Self::Application, application));
+        }
+        super::saved_folder::candidate(action).map(|folder| (Self::Folder, folder))
+    }
+
+    fn available(self, action: &Action, verified_folders: &[Action]) -> bool {
+        self != Self::Folder || verified_folders.contains(action)
+    }
+}
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(super) enum SlotIdentity {
