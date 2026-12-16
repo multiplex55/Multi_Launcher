@@ -5088,3 +5088,22 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_l
 ~~~
 
 **Native gate pending.** No candidate native build, paired replay, fixture launch or listener was attempted. The read-only desktop inventory remained unchanged under the existing foreground blocker. Future paired verification should use owned local folders and an owned loopback URL, checking exact selected Action, History and Usage. Other action families, compact scrolling and original acceptance gates remain open.
+
+## P1.04 File Search configured editor
+
+The configured editor row action retains the exact selected Filename or Content receipt, mount, projection, menu serial and editor settings. Content uses the selected match line and one-based column when available. Filename supplies no line or column. Current settings and row authority are checked again immediately before spawn.
+
+The shared editor invocation expands file, parent, line and column after splitting the authored argument templates. Empty templates default to the file. The executable is checked for availability and launched with ordinary arguments. Errors remain tied to the originating row menu. Stale rows, mounts or editor settings cannot authorize the effect. Independent review found no blocker.
+
+**Native gate pending.** Prepared profiles in target/mux-file-search-editor-20261216/{egui,gpui} contain Search Corpus/Café Needle.txt with chosen parityneedle line at line 2. The stable fixture accepts a --window title containing the file, line and column as one argument. Both Paste shortcuts are null. Foreground remains unavailable. No candidate native launch or evidence was produced.
+
+**Focused verification.** The initial sandbox run da1889a9-1430-4646-9b0f-f2b4a673e3d7 compiled in 7m45s. Eleven passed and one existing Explorer exact-string assertion failed because the sandbox TEMP path used openai.codex while the admitted path resolved OpenAI.Codex. Fail-fast left 37 unrun. No source or test changed.
+
+Setting process TEMP and TMP to the resolved target/mux-file-search-editor-20261216/nextest-temp directory and using no-fail-fast produced 49/49 twice. The second successful run 95f0d80c-e075-4f1b-8441-41bb03bcd36d compiled from cache in 2.16s and ran in 3.199s.
+
+~~~text
+$tempRoot = (Resolve-Path target/mux-file-search-editor-20261216/nextest-temp).Path
+$env:TEMP = $tempRoot
+$env:TMP = $tempRoot
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(/file_search::actions::tests::|gpui_frontend::file_search::(typed_tests::|row_menu::|result_sort::|refinement::)/)'
+~~~

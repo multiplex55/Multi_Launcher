@@ -169,6 +169,57 @@ fn installed_preview_source_current(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DefaultResultAction { Explorer, Preview }
 
+#[derive(Clone)]
+enum ResultLaunch {
+    Explorer(SelectionReceipt),
+    Editor(row_menu::EditorRequest),
+}
+
+impl ResultLaunch {
+    fn row(&self) -> &SelectionReceipt {
+        match self {
+            Self::Explorer(row) => row,
+            Self::Editor(request) => request.row(),
+        }
+    }
+
+    fn current(&self, view: &FileSearchView, owner: EntityId) -> bool {
+        match self {
+            Self::Explorer(row) => view.receipt_is_current(row, owner),
+            Self::Editor(request) => request.is_current(view, owner),
+        }
+    }
+
+    fn pending_message(&self) -> &'static str {
+        match self {
+            Self::Explorer(_) => "Opening in Explorer…",
+            Self::Editor(_) => "Opening in configured editor…",
+        }
+    }
+
+    fn run(self, current: impl Fn() -> bool) -> anyhow::Result<()> {
+        anyhow::ensure!(current(), "File Search result is no longer current.");
+        match self {
+            Self::Editor(request) => request.run(current),
+            Self::Explorer(receipt) => {
+                #[cfg(windows)]
+                {
+                    let directory = receipt.kind == FileKind::Directory;
+                    anyhow::ensure!(directory || receipt.kind == FileKind::File, "Unsupported result type");
+                    if directory {
+                        let target = multi_launcher::file_search::actions::checked_explorer_target(&receipt.path, true)?;
+                        multi_launcher::actions::exec::launch_association_if_current(target.as_os_str(), current)
+                    } else {
+                        multi_launcher::file_search::actions::reveal_checked_file_if_current(&receipt.path, current)
+                    }
+                }
+                #[cfg(not(windows))]
+                { let _ = receipt; anyhow::bail!("Explorer requires Windows"); }
+            }
+        }
+    }
+}
+
 fn default_result_action(kind: SearchKind) -> DefaultResultAction {
     match kind {
         SearchKind::Filename => DefaultResultAction::Explorer,
@@ -327,8 +378,8 @@ pub(super) struct FileSearchView {
     preview_needs_baseline: bool,
     preview_retiring: Vec<RetiringHashWindow>,
     preview_owner: utility_mount::MountOwner,
-     explorer_authority: Arc<AtomicBool>,
-    explorer_pending: bool,
+    launch_authority: Arc<AtomicBool>,
+    pending_launch: Option<ResultLaunch>,
     escape_waiting_for_release: bool,
     generation: u64,
     active: Option<SearchId>,
@@ -373,11 +424,11 @@ impl FileSearchView {
             cx.observe_window_activation(window, |this, window, _| {
                 if !window.is_window_active() {
                     this.escape_waiting_for_release = false;
-                    this.explorer_authority.store(false, Ordering::Release);
+                    this.launch_authority.store(false, Ordering::Release);
                 }
             }),
             cx.on_blur(&explorer_focus, window, |this, _, _| {
-                this.explorer_authority.store(false, Ordering::Release);
+                this.launch_authority.store(false, Ordering::Release);
             }),
         ];
         {
@@ -446,8 +497,8 @@ impl FileSearchView {
             preview_needs_baseline: false,
             preview_retiring: Vec::new(),
             preview_owner: utility_mount::MountOwner::default(),
-             explorer_authority: Arc::new(AtomicBool::new(false)),
-            explorer_pending: false,
+            launch_authority: Arc::new(AtomicBool::new(false)),
+            pending_launch: None,
             escape_waiting_for_release: false,
             generation: 0,
             active: None,
@@ -656,6 +707,7 @@ impl FileSearchView {
         self.term.focus_handle(cx).is_focused(window)
     }
     pub(super) fn set_host_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        if value { self.retire_explorer(); }
         self.rehosting = value;
         self.term.update(cx, |input, cx| input.set_readonly(value, cx));
         self.filter.update(cx, |input, cx| input.set_readonly(value, cx));
@@ -677,7 +729,7 @@ impl FileSearchView {
         }
     }
     pub(super) fn host_effect_pending(&self, cx: &App) -> bool {
-        self.form.picker_pending || self.explorer_pending || self.export_state.pending || self.preview_host_pending
+        self.form.picker_pending || self.pending_launch.is_some() || self.export_state.pending || self.preview_host_pending
             || self.preview_retiring.iter().any(|item| item.native_window.is_none())
             || self.preview.as_ref().is_some_and(|preview| preview.read(cx).effect_pending())
     }
@@ -686,7 +738,7 @@ impl FileSearchView {
     }
 
     fn request_rehost_from(&mut self, popout: bool, manual: bool, cx: &mut Context<Self>) {
-        if !self.open || self.rehosting || self.form.picker_pending || self.preview_host_pending || self.explorer_pending
+        if !self.open || self.rehosting || self.form.picker_pending || self.preview_host_pending || self.pending_launch.is_some()
             || self.export_state.pending || self.admission.is_fenced() || self.popout == popout || !self.mount_receipt.is_current() { return; }
         if !self.settle_request_filter_inputs(cx) { return; }
         let filter = self.filter.read(cx);
@@ -768,7 +820,7 @@ impl FileSearchView {
     }
 
     pub(super) fn retire_explorer(&self) {
-        self.explorer_authority.store(false, Ordering::Release);
+        self.launch_authority.store(false, Ordering::Release);
         self.row_menu.revoke_copy();
     }
 
@@ -861,7 +913,7 @@ impl FileSearchView {
     }
 
     fn select_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.explorer_authority.store(false, Ordering::Release);
+        self.launch_authority.store(false, Ordering::Release);
         self.set_selection(Some(index), cx);
         cx.notify();
     }
@@ -901,7 +953,7 @@ impl FileSearchView {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rehosting || self.form.picker_pending || self.explorer_pending || self.export_state.pending
+        if self.rehosting || self.form.picker_pending || self.pending_launch.is_some() || self.export_state.pending
             || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
             || self.root.upgrade().is_some_and(|root| root.read(cx).external_launch.auxiliary_effect_pending()) { return; }
         if self.popout {
@@ -1888,13 +1940,21 @@ impl FileSearchView {
     }
 
     fn open_selected_in_explorer(&mut self, receipt: SelectionReceipt, window: &mut Window, cx: &mut Context<Self>) {
-        if self.explorer_pending || self.rehosting || !self.is_mounted_in(window.window_handle().window_id(), self.popout) || !window.is_window_active() || self.admission.is_fenced()
-            || !self.receipt_is_current(&receipt, cx.entity_id()) { return; }
-        self.explorer_focus.focus(window, cx);
+        self.open_result(ResultLaunch::Explorer(receipt), self.explorer_focus.clone(), window, cx);
+    }
+
+    fn open_result(&mut self, launch: ResultLaunch, focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_launch.is_some() || self.rehosting || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
+            || !window.is_window_active() || self.admission.is_fenced() || !launch.current(self, cx.entity_id()) { return; }
+        match &launch {
+            ResultLaunch::Explorer(_) => focus.focus(window, cx),
+            ResultLaunch::Editor(_) if !focus.is_focused(window) => return,
+            ResultLaunch::Editor(_) => {}
+        }
         let root = self.root.clone();
         let source = cx.entity().downgrade();
         window.defer(cx, move |window, app| {
-            let _ = root.update(app, |root, cx| root.open_file_search_explorer(source, receipt, window, cx));
+            let _ = root.update(app, |root, cx| root.open_file_search_result(source, launch, focus, window, cx));
         });
     }
 
@@ -1910,12 +1970,15 @@ impl FileSearchView {
         }
     }
 
-    fn begin_explorer(&mut self, receipt: SelectionReceipt, visibility: RootVisibility, revision: u64,
-        native: Option<NativeWindow>, permit: EffectPermit, cx: &mut Context<Self>) {
-        if self.explorer_pending { return; }
-        self.explorer_pending = true;
+    fn begin_result_launch(&mut self, launch: ResultLaunch, focus: FocusHandle, visibility: RootVisibility,
+        revision: u64, permit: EffectPermit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_launch.is_some() { return; }
         let authority = Arc::new(AtomicBool::new(true));
-        self.explorer_authority = authority.clone();
+        self.launch_authority = authority.clone();
+        let blur_lease = authority.clone();
+        let blur = cx.on_blur(&focus, window, move |_, _, _| blur_lease.store(false, Ordering::Release));
+        let native = self.native;
+        self.pending_launch = Some(launch.clone());
         let admission = self.admission.clone();
         let mount = self.mount_receipt.clone();
         let popout = self.popout;
@@ -1927,29 +1990,26 @@ impl FileSearchView {
                     && native.is_some_and(|native| native_window_is_valid(native)
                         && current_foreground_identity() == Some(native.identity))
             };
-            #[cfg(windows)]
-            let result = (|| -> anyhow::Result<()> {
-                let directory = receipt.kind == FileKind::Directory;
-                anyhow::ensure!(directory || receipt.kind == FileKind::File, "Unsupported result type");
-                if directory {
-                    let target = multi_launcher::file_search::actions::checked_explorer_target(&receipt.path, true)?;
-                    multi_launcher::actions::exec::launch_association_if_current(target.as_os_str(), current)
-                } else {
-                    multi_launcher::file_search::actions::reveal_checked_file_if_current(&receipt.path, current)
-                }
-            })();
-            #[cfg(not(windows))]
-            let result: anyhow::Result<()> = { let _ = current; Err(anyhow::anyhow!("Explorer requires Windows")) };
+            let result = launch.run(current);
             drop(permit);
             result
         });
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
+            let _blur = blur;
             let result = task.await;
             let _ = owner.update(cx, |this, cx| {
-                this.explorer_pending = false;
-                if authority.load(Ordering::Acquire) {
-                    this.status = match result { Ok(()) => "Opened in Explorer.".into(), Err(error) => format!("Could not open in Explorer: {error:#}") };
+                if !Arc::ptr_eq(&authority, &this.launch_authority) { return; }
+                if let Some(launch) = this.pending_launch.take()
+                    && authority.load(Ordering::Acquire) && launch.current(this, cx.entity_id())
+                {
+                    match launch {
+                        ResultLaunch::Explorer(_) => this.status = match result {
+                            Ok(()) => "Opened in Explorer.".into(),
+                            Err(error) => format!("Could not open in Explorer: {error:#}"),
+                        },
+                        ResultLaunch::Editor(request) => request.finish(this, result),
+                    }
                 }
                 cx.notify();
             });
@@ -2225,6 +2285,7 @@ impl FileSearchView {
 
 impl Drop for FileSearchView {
     fn drop(&mut self) {
+        self.retire_explorer();
         self.coordinator.cancel_and_retire();
     }
 }
@@ -2305,7 +2366,7 @@ impl FileSearchView {
         let can_clear = self.running() || self.active.is_some() || self.preview.is_some()
             || !self.filter.read(cx).value().is_empty();
         let can_open = selected.is_some() && match default_result_action(self.kind) {
-            DefaultResultAction::Explorer => !self.explorer_pending,
+            DefaultResultAction::Explorer => self.pending_launch.is_none(),
             DefaultResultAction::Preview => !self.preview_host_pending,
         };
         let selected = selected.cloned();
@@ -2498,7 +2559,7 @@ impl FileSearchView {
                 .tab_stop(true)
                 .track_focus(&self.explorer_focus)
                 .label("Open in Explorer")
-                .disabled(selected_receipt.is_none() || self.explorer_pending)
+                .disabled(selected_receipt.is_none() || self.pending_launch.is_some())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if explorer_mount.is_current()
                         && this.is_mounted_in(window.window_handle().window_id(), this.popout)
@@ -2519,7 +2580,7 @@ impl FileSearchView {
         Button::new("file-search-rehost")
             .label(if pop_out { "Pop Out" } else { "Dock" })
             .small()
-            .disabled(self.rehosting || self.explorer_pending || self.form.picker_pending)
+            .disabled(self.rehosting || self.pending_launch.is_some() || self.form.picker_pending)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if rehost_mount.is_current()
                     && this.is_mounted_in(window.window_handle().window_id(), !pop_out)
@@ -2675,6 +2736,12 @@ impl FileSearchView {
 impl Render for FileSearchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_filter_inputs(window, cx);
+        if self.pending_launch.as_ref().is_some_and(|launch| !launch.current(self, cx.entity_id())
+            || self.rehosting || self.form.picker_pending || !window.is_window_active()
+            || window.has_active_dialog(cx) || window.has_active_prompt())
+        {
+            self.retire_explorer();
+        }
         let row_menu = self.render_row_menu(window, cx);
         if self.file_lock_error.as_ref().is_some_and(|(receipt, _)| !self.receipt_is_current(receipt, cx.entity_id())) {
             self.file_lock_error = None;
@@ -2786,12 +2853,12 @@ impl Render for FileSearchView {
             })
             .when_some(self.geometry_error.clone(), |pane, error| pane.child(Label::new(error)))
             .child(self.render_search_diagnostics(cx))
-            .when(self.explorer_pending || !self.status.is_empty(), |pane| {
-                pane.child(Label::new(if self.explorer_pending {
-                    "Opening in Explorer\u{2026}".to_owned()
-                } else {
-                    self.status.clone()
-                }).id("file-search-feedback"))
+            .when(self.pending_launch.is_some() || !self.status.is_empty(), |pane| {
+                let message = self.pending_launch.as_ref()
+                    .filter(|_| self.launch_authority.load(Ordering::Acquire))
+                    .map(|launch| launch.pending_message().to_owned())
+                    .unwrap_or_else(|| self.status.clone());
+                pane.child(Label::new(message).id("file-search-feedback"))
             })
             .when(self.refinement.active(), |pane| pane.child(Label::new(
                 format!("Filter shows {shown} of {} returned {}", self.row_count(),
@@ -3082,28 +3149,37 @@ impl RootWindow {
         true
     }
 
-    fn open_file_search_explorer(&mut self, source: WeakEntity<FileSearchView>, receipt: SelectionReceipt,
-        window: &mut Window, cx: &mut Context<Self>) {
+    fn open_file_search_result(&mut self, source: WeakEntity<FileSearchView>, launch: ResultLaunch,
+        focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = source.upgrade() else { return; };
+        if window.has_active_dialog(cx) || window.has_active_prompt()
+            || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
         let source = view.read(cx);
-        let contexts = window.context_stack();
+        let host = window.window_handle().window_id();
+        let current_host = if source.popout {
+            self.file_search_popup.as_ref().is_some_and(|popup| {
+                popup.window.window_id() == host && popup.native == source.native
+            })
+        } else {
+            !source.collapsed && self.root_window.is_some_and(|window| window.window_id() == host)
+                && self.native_window == source.native
+                && self.floating_workspace.mounted_identity(FLOATING_KEY)
+                    .is_some_and(|mount| source.floating_mount_is_current(mount))
+        };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
-        if !self.file_search.as_ref().is_some_and(|mounted| mounted.entity_id() == receipt.owner)
-            || view.entity_id() != receipt.owner
+        if !current_host || !self.file_search.as_ref().is_some_and(|mounted| mounted.entity_id() == launch.row().owner)
+            || view.entity_id() != launch.row().owner
             || !source.is_mounted_in(window.window_handle().window_id(), source.popout) || source.rehosting
             || (!source.popout && !self.root_visibility.is_current(revision, true)) || !window.is_window_active()
-            || self.action_sheet.is_some() || self.context_favorite_popup.is_some()
-            || context_stack_has_primary(&contexts, "PopupMenu")
-            || context_stack_has_primary(&contexts, "AlertDialog")
-            || context_stack_has_primary(&contexts, "Dialog")
-            || !source.explorer_focus.is_focused(window) || source.explorer_pending
-            || !source.receipt_is_current(&receipt, view.entity_id()) { return; }
+            || source.form.picker_pending || source.pending_launch.is_some()
+            || !launch.current(source, view.entity_id())
+            || matches!(&launch, ResultLaunch::Editor(request) if !request.settings_match(&self.file_search_settings))
+        { return; }
         if !source.native.is_some_and(|native| native_window_is_valid(native)
             && current_foreground_identity() == Some(native.identity)) { return; }
         let Some(permit) = self.restart_admission.admit() else { return; };
         let visibility = self.root_visibility.clone();
-        let native = source.native;
-        view.update(cx, |view, cx| view.begin_explorer(receipt, visibility, revision, native, permit, cx));
+        view.update(cx, |view, cx| view.begin_result_launch(launch, focus, visibility, revision, permit, window, cx));
     }
 
     pub(super) fn start_file_search_probe(&mut self, query: String, other: Vec<(String, Action)>, scroll: bool, cx: &mut Context<Self>) {

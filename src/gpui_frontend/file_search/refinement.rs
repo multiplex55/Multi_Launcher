@@ -269,6 +269,8 @@ impl FileSearchView {
         if !self.refinement.set_query(query, self.selected) {
             return;
         }
+        // The same selected row can survive a change to its mounted projection.
+        self.retire_explorer();
         self.invalidate_export_projection();
         self.refinement
             .append(0, self.kind, &self.results, &self.content_rows);

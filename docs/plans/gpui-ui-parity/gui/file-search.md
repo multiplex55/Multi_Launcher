@@ -69,3 +69,9 @@ Bare `fs` and admitted quoted searches use the same remembered presentation. Doc
 Analyze folder size delivers the exact current directory selection to Folder Size and leaves scanning to the destination's Scan control. The popup source uses checked inherited hosting. [Folder Size prefill evidence](../CHECKPOINTS.md#g10-checked-file-search-directory-prefill)
 
 [Paired Windows evidence for the ordinary Filename table and Preview action grouping](../evidence/visual/file-search/README.md#stock-filename-table-and-preview-grouping).
+
+## Configured editor
+
+The [configured editor receipt](../VALIDATION_LOG.md#p104-file-search-configured-editor) passed 49/49 focused tests after correcting the process temporary directory casing and covers checked row-menu activation for Filename and Content. The exact selected match supplies line and one-based column when available. The shared invocation expands the authored templates after splitting, defaults to the file for empty templates and launches with ordinary arguments.
+
+The final check retains the current row, mount and editor settings. Failure feedback stays with the originating menu. Paired Windows verification remains pending while foreground access is unavailable.

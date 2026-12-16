@@ -249,14 +249,29 @@ pub fn terminal_invocation(
 }
 
 pub fn spawn_invocation(invocation: CommandInvocation) -> anyhow::Result<()> {
+    spawn_invocation_if_current(invocation, || true)
+}
+
+/// Prepare the exact configured argv before the owner makes its last admission check.
+pub fn spawn_invocation_if_current(
+    invocation: CommandInvocation,
+    current: impl FnOnce() -> bool,
+) -> anyhow::Result<()> {
+    spawn_invocation_with(invocation, current, |command| command.spawn().map(|_| ()))
+}
+
+fn spawn_invocation_with(
+    invocation: CommandInvocation,
+    current: impl FnOnce() -> bool,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
     let mut command = Command::new(&invocation.executable);
     command.args(&invocation.args);
     if let Some(dir) = &invocation.working_dir {
         command.current_dir(dir);
     }
-    command
-        .spawn()
-        .with_context(|| format!("run {}", invocation.executable.display()))?;
+    anyhow::ensure!(current(), "File Search result is no longer current.");
+    spawn(&mut command).with_context(|| format!("run {}", invocation.executable.display()))?;
     Ok(())
 }
 
@@ -690,6 +705,31 @@ mod tests {
                 "/tmp/space dir"
             ]
         );
+    }
+
+    #[test]
+    fn configured_editor_spawn_checks_the_owner_after_preparing_literal_argv() {
+        let exe = std::env::current_exe().unwrap();
+        let mut settings = executable_settings(&exe);
+        settings.preferred_editor_args = vec!["--goto '{file}:{line}:{column}'".into()];
+        let invocation = editor_invocation(&settings, InvocationTarget {
+            file: Path::new("fixtures/Café & 雪.txt"), line: Some(12), column: Some(5),
+        }).unwrap();
+        assert!(spawn_invocation_with(invocation.clone(), || false, |_| panic!("stale launch")).is_err());
+        let checked = std::cell::Cell::new(false);
+        spawn_invocation_with(invocation.clone(), || { checked.set(true); true }, |command| {
+            assert!(checked.get());
+            assert_eq!(command.get_program(), exe.as_os_str());
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["--goto", "fixtures/Café & 雪.txt:12:5"]);
+            assert_eq!(command.get_current_dir(), None);
+            Ok(())
+        }).unwrap();
+        let err = spawn_invocation_with(invocation, || true, |_| Err(std::io::Error::other("fixture refused"))).unwrap_err();
+        assert!(format!("{err:#}").contains("fixture refused"));
+        settings.preferred_editor_args = vec!["--open 'unterminated".into()];
+        assert!(editor_invocation(&settings, InvocationTarget {
+            file: Path::new("fixtures/one.txt"), line: None, column: None,
+        }).unwrap_err().to_string().contains("invalid argument template"));
     }
 
     #[test]

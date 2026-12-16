@@ -6,6 +6,7 @@ struct RowMenuReceipt {
     mount: utility_mount::MountReceipt,
     projection: (u64, u64, usize),
     row: SelectionReceipt,
+    settings: Arc<FileSearchSettings>,
 }
 
 impl RowMenuReceipt {
@@ -21,6 +22,63 @@ impl RowMenuReceipt {
             && self.mount.matches(mount)
             && self.projection == projection
             && row == Some(&self.row)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct EditorRequest {
+    menu: RowMenuReceipt,
+    line: Option<usize>,
+    column: Option<usize>,
+}
+
+impl EditorRequest {
+    fn capture(menu: RowMenuReceipt, content: &[ContentRow]) -> Option<Self> {
+        let (line, column) = match &menu.row.content_key {
+            None => (None, None),
+            Some(key) => {
+                let row = content.get(menu.row.index)?;
+                if &row.key != key || row.path != menu.row.path {
+                    return None;
+                }
+                (Some(row.found.line_number), row.found.column.map(|value| value.saturating_add(1)))
+            }
+        };
+        Some(Self { menu, line, column })
+    }
+
+    pub(super) fn row(&self) -> &SelectionReceipt {
+        &self.menu.row
+    }
+
+    pub(super) fn settings_match(&self, settings: &FileSearchSettings) -> bool {
+        self.menu.settings.preferred_editor_command == settings.preferred_editor_command
+            && self.menu.settings.preferred_editor_args == settings.preferred_editor_args
+    }
+
+    pub(super) fn is_current(&self, view: &FileSearchView, owner: EntityId) -> bool {
+        view.row_menu_current(&self.menu, owner) && self.settings_match(&view.settings)
+    }
+
+    fn target(&self) -> multi_launcher::file_search::actions::InvocationTarget<'_> {
+        multi_launcher::file_search::actions::InvocationTarget {
+            file: &self.menu.row.path,
+            line: self.line,
+            column: self.column,
+        }
+    }
+
+    pub(super) fn run(&self, current: impl FnOnce() -> bool) -> anyhow::Result<()> {
+        use multi_launcher::file_search::actions::{editor_invocation, spawn_invocation_if_current};
+        let invocation = editor_invocation(&self.menu.settings, self.target())?;
+        spawn_invocation_if_current(invocation, current)
+    }
+
+    pub(super) fn finish(self, view: &mut FileSearchView, result: anyhow::Result<()>) {
+        // Stock reports editor failures only. Keep the message tied to this row menu.
+        view.row_menu.feedback = result.err().map(|error| {
+            (self.menu, format!("Failed to open in configured editor: {error:#}"))
+        });
     }
 }
 
@@ -83,6 +141,7 @@ impl CopyField {
 
 #[derive(Clone, Copy)]
 enum Choice {
+    Editor,
     Preview,
     Explorer,
     FileUsers,
@@ -163,16 +222,19 @@ impl FileSearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.retire_explorer();
         self.row_menu.serial = self.row_menu.serial.wrapping_add(1);
         let receipt = RowMenuReceipt {
             serial: self.row_menu.serial,
             mount: self.mount_receipt.clone(),
             projection: self.page_revision(),
             row,
+            settings: Arc::new(self.settings.clone()),
         };
         let plain_file = receipt.row.kind == FileKind::File && receipt.row.content_key.is_none();
         let directory = receipt.row.kind == FileKind::Directory;
         let choices = [
+            ("Open in configured editor", Choice::Editor, true),
             ("Preview", Choice::Preview, true),
             ("Open file or directory", Choice::Explorer, true),
             ("Reveal in Explorer", Choice::Explorer, true),
@@ -323,6 +385,11 @@ impl FileSearchView {
         cx: &mut Context<Self>,
     ) {
         match choice {
+            Choice::Editor => {
+                if let Some(request) = EditorRequest::capture(receipt, &self.content_rows) {
+                    self.open_result(ResultLaunch::Editor(request), row_focus, window, cx);
+                }
+            }
             Choice::Preview => self.open_preview(receipt.row, window, cx),
             Choice::Explorer => self.open_selected_in_explorer(receipt.row, window, cx),
             Choice::FileUsers => self.inspect_file_users(receipt.row, window, cx),
@@ -457,11 +524,13 @@ impl FileSearchView {
 
 #[cfg(test)]
 mod tests {
-    use super::{CopyField, RowMenuReceipt};
+    use super::{ContentRow, CopyField, EditorRequest, RowMenuReceipt};
     use crate::gpui_frontend::file_search::SelectionReceipt;
     use crate::gpui_frontend::utility_mount::MountOwner;
     use gpui_kit::EntityId;
-    use multi_launcher::file_search::model::{FileKind, SearchId};
+    use multi_launcher::file_search::model::{
+        ContentMatch, FileKind, FileSearchResultKey, PathIdentity, SearchId,
+    };
     use std::path::Path;
 
     #[test]
@@ -483,6 +552,7 @@ mod tests {
             mount: mount.clone(),
             projection: (3, 2, 0),
             row: row.clone(),
+            settings: Default::default(),
         };
         assert!(menu.is_current(8, &mount, (3, 2, 0), Some(&row)));
         assert!(!menu.is_current(9, &mount, (3, 2, 0), Some(&row)));
@@ -502,6 +572,74 @@ mod tests {
         assert!(!menu.is_current(8, &mount, (3, 2, 0), Some(&adjacent)));
         let remount = owner.attach();
         assert!(!menu.is_current(8, &remount, (3, 2, 0), Some(&row)));
+    }
+
+    #[test]
+    fn file_search_editor_uses_exact_content_occurrence_and_current_configuration() {
+        let owner = MountOwner::default();
+        let path = Path::new("fixtures/Café & 雪.txt");
+        let mut rows = [0, 1].map(|occurrence| ContentRow {
+            path: path.into(),
+            key: FileSearchResultKey::Content {
+                path: PathIdentity::from_path(path),
+                line_number: 23,
+                byte_start: 4,
+                byte_end: 7,
+                occurrence,
+            },
+            found: ContentMatch::new(23, "    hit".into(), 4, 7),
+            heading: String::new(),
+            group_start: 0,
+        });
+        let mut menu = RowMenuReceipt {
+            serial: 8,
+            mount: owner.attach(),
+            projection: (3, 2, 0),
+            row: SelectionReceipt {
+                owner: EntityId::from(5),
+                search: SearchId(7),
+                generation: 3,
+                selection_revision: 4,
+                index: 1,
+                path: path.into(),
+                kind: FileKind::File,
+                content_key: Some(rows[1].key.clone()),
+            },
+            settings: Default::default(),
+        };
+        let request = EditorRequest::capture(menu.clone(), &rows).unwrap();
+        let target = request.target();
+        assert_eq!(target.file, path);
+        assert_eq!((target.line, target.column), (Some(23), Some(5)));
+        assert!(request.settings_match(&menu.settings));
+        let mut changed = (*menu.settings).clone();
+        changed.preferred_editor_args.push("--different".into());
+        assert!(!request.settings_match(&changed));
+        changed = (*menu.settings).clone();
+        changed.preferred_editor_command.push_str("-changed");
+        assert!(!request.settings_match(&changed));
+
+        assert!(EditorRequest::capture(menu.clone(), &rows[..1]).is_none());
+        rows[1].found.column = Some(usize::MAX);
+        let saturated = EditorRequest::capture(menu.clone(), &rows).unwrap();
+        assert_eq!(saturated.target().column, Some(usize::MAX));
+        rows[1].found.column = None;
+        let absent = EditorRequest::capture(menu.clone(), &rows).unwrap();
+        assert_eq!(absent.target().column, None);
+        rows.swap(0, 1);
+        assert!(EditorRequest::capture(menu.clone(), &rows).is_none());
+        rows.swap(0, 1);
+        rows[1].path = "fixtures/other.txt".into();
+        assert!(EditorRequest::capture(menu.clone(), &rows).is_none());
+
+        menu.row.content_key = None;
+        for kind in [FileKind::File, FileKind::Directory] {
+            menu.row.kind = kind;
+            let filename = EditorRequest::capture(menu.clone(), &[]).unwrap();
+            let target = filename.target();
+            assert_eq!(target.file, path);
+            assert_eq!((target.line, target.column), (None, None));
+        }
     }
 
     #[test]
