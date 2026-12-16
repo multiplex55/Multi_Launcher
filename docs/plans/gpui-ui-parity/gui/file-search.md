@@ -75,3 +75,9 @@ Analyze folder size delivers the exact current directory selection to Folder Siz
 The [configured editor receipt](../VALIDATION_LOG.md#p104-file-search-configured-editor) passed 49/49 focused tests after correcting the process temporary directory casing and covers checked row-menu activation for Filename and Content. The exact selected match supplies line and one-based column when available. The shared invocation expands the authored templates after splitting, defaults to the file for empty templates and launches with ordinary arguments.
 
 The final check retains the current row, mount and editor settings. Failure feedback stays with the originating menu. Paired Windows verification remains pending while foreground access is unavailable.
+
+## Configured terminal
+
+The [configured terminal receipt](../VALIDATION_LOG.md#p104-file-search-configured-terminal) passed 50/50 focused tests and covers the exact selected row and current terminal settings. For file and directory rows, the containing directory supplies `{file}` and the working directory. Its parent supplies `{parent}`. The shared invocation retains the configured or default terminal route.
+
+Native paired verification remains pending while foreground access is unavailable.

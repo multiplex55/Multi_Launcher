@@ -5107,3 +5107,20 @@ $env:TEMP = $tempRoot
 $env:TMP = $tempRoot
 cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(/file_search::actions::tests::|gpui_frontend::file_search::(typed_tests::|row_menu::|result_sort::|refinement::)/)'
 ~~~
+
+## P1.04 File Search configured terminal
+
+The checked row-menu action uses the selected result containing directory for both file and directory rows. The stock terminal template uses that directory for `{file}`, its parent for `{parent}`, and the actual containing directory as the process working directory. The shared invocation retains the configured command and arguments or the stock default terminal route.
+
+The exact row, mount, menu and terminal settings are checked before spawn. Independent source review found no blocker.
+
+**Native gate pending.** Prepared profiles in target/mux-file-search-terminal-20261216/{egui,gpui} configure the stable fixture with `--window` and literal `Terminal {file}` as one argument. Each profile has a local Café Parent with Terminal Needle.txt and Terminal Folder. Both Paste shortcuts are null. No process or desktop attempt was made. The title can witness substitution, while actual working directory requires the focused fake-backend check. Foreground access remains unavailable.
+
+**Focused verification.** Nextest 6fbdbafa-b8e8-420d-b04d-e3ff8ae90143 passed 50/50 across three binaries, with 11161 skipped. Compilation took 6m08s and execution 3.271s. The existing configured_terminal_uses_containing_directory_as_working_directory test verified exact fake-backend cwd, argv and claim. Row tests cover files, directories and exact settings.
+
+~~~text
+$tempRoot = (Resolve-Path target/mux-file-search-editor-20261216/nextest-temp).Path
+$env:TEMP = $tempRoot
+$env:TMP = $tempRoot
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(/file_search::actions::tests::|gpui_frontend::file_search::(typed_tests::|row_menu::|result_sort::|refinement::)/)'
+~~~

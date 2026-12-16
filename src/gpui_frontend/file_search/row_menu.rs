@@ -26,14 +26,22 @@ impl RowMenuReceipt {
 }
 
 #[derive(Clone)]
-pub(super) struct EditorRequest {
+pub(super) struct ConfiguredRequest {
     menu: RowMenuReceipt,
-    line: Option<usize>,
-    column: Option<usize>,
+    action: ConfiguredAction,
 }
 
-impl EditorRequest {
-    fn capture(menu: RowMenuReceipt, content: &[ContentRow]) -> Option<Self> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfiguredAction {
+    Editor {
+        line: Option<usize>,
+        column: Option<usize>,
+    },
+    Terminal,
+}
+
+impl ConfiguredRequest {
+    fn editor(menu: RowMenuReceipt, content: &[ContentRow]) -> Option<Self> {
         let (line, column) = match &menu.row.content_key {
             None => (None, None),
             Some(key) => {
@@ -41,10 +49,30 @@ impl EditorRequest {
                 if &row.key != key || row.path != menu.row.path {
                     return None;
                 }
-                (Some(row.found.line_number), row.found.column.map(|value| value.saturating_add(1)))
+                (
+                    Some(row.found.line_number),
+                    row.found.column.map(|value| value.saturating_add(1)),
+                )
             }
         };
-        Some(Self { menu, line, column })
+        Some(Self {
+            menu,
+            action: ConfiguredAction::Editor { line, column },
+        })
+    }
+
+    fn terminal(menu: RowMenuReceipt) -> Self {
+        Self {
+            menu,
+            action: ConfiguredAction::Terminal,
+        }
+    }
+
+    pub(super) fn pending_message(&self) -> &'static str {
+        match self.action {
+            ConfiguredAction::Editor { .. } => "Opening in configured editor…",
+            ConfiguredAction::Terminal => "Opening terminal…",
+        }
     }
 
     pub(super) fn row(&self) -> &SelectionReceipt {
@@ -52,33 +80,64 @@ impl EditorRequest {
     }
 
     pub(super) fn settings_match(&self, settings: &FileSearchSettings) -> bool {
-        self.menu.settings.preferred_editor_command == settings.preferred_editor_command
-            && self.menu.settings.preferred_editor_args == settings.preferred_editor_args
+        let captured = &self.menu.settings;
+        match self.action {
+            ConfiguredAction::Editor { .. } => {
+                captured.preferred_editor_command == settings.preferred_editor_command
+                    && captured.preferred_editor_args == settings.preferred_editor_args
+            }
+            ConfiguredAction::Terminal => {
+                captured.preferred_terminal_command == settings.preferred_terminal_command
+                    && captured.preferred_terminal_args == settings.preferred_terminal_args
+            }
+        }
     }
 
     pub(super) fn is_current(&self, view: &FileSearchView, owner: EntityId) -> bool {
         view.row_menu_current(&self.menu, owner) && self.settings_match(&view.settings)
     }
 
-    fn target(&self) -> multi_launcher::file_search::actions::InvocationTarget<'_> {
-        multi_launcher::file_search::actions::InvocationTarget {
-            file: &self.menu.row.path,
-            line: self.line,
-            column: self.column,
+    fn invocation(
+        &self,
+    ) -> anyhow::Result<multi_launcher::file_search::actions::CommandInvocation> {
+        use multi_launcher::file_search::actions::{
+            InvocationTarget, containing_directory, editor_invocation, terminal_invocation,
+        };
+        let path = &self.menu.row.path;
+        match self.action {
+            ConfiguredAction::Editor { line, column } => editor_invocation(
+                &self.menu.settings,
+                InvocationTarget {
+                    file: path,
+                    line,
+                    column,
+                },
+            ),
+            ConfiguredAction::Terminal => {
+                // A directory result also opens its parent, just like the stock menu.
+                let dir = containing_directory(path).ok_or_else(|| {
+                    anyhow::anyhow!("{} has no containing directory", path.display())
+                })?;
+                terminal_invocation(&self.menu.settings, &dir)
+            }
         }
     }
 
     pub(super) fn run(&self, current: impl FnOnce() -> bool) -> anyhow::Result<()> {
-        use multi_launcher::file_search::actions::{editor_invocation, spawn_invocation_if_current};
-        let invocation = editor_invocation(&self.menu.settings, self.target())?;
-        spawn_invocation_if_current(invocation, current)
+        multi_launcher::file_search::actions::spawn_invocation_if_current(
+            self.invocation()?,
+            current,
+        )
     }
 
     pub(super) fn finish(self, view: &mut FileSearchView, result: anyhow::Result<()>) {
-        // Stock reports editor failures only. Keep the message tied to this row menu.
-        view.row_menu.feedback = result.err().map(|error| {
-            (self.menu, format!("Failed to open in configured editor: {error:#}"))
-        });
+        let action = match self.action {
+            ConfiguredAction::Editor { .. } => "open in configured editor",
+            ConfiguredAction::Terminal => "open terminal",
+        };
+        view.row_menu.feedback = result
+            .err()
+            .map(|error| (self.menu, format!("Failed to {action}: {error:#}")));
     }
 }
 
@@ -148,6 +207,7 @@ enum Choice {
     FolderSize,
     Copy(CopyField),
     Hash,
+    Terminal,
 }
 
 impl FileSearchView {
@@ -257,6 +317,11 @@ impl FileSearchView {
                 "Copy matching line",
                 Choice::Copy(CopyField::MatchingLine),
                 receipt.row.content_key.is_some(),
+            ),
+            (
+                "Open terminal in containing directory",
+                Choice::Terminal,
+                true,
             ),
         ];
         let selected = Rc::new(RefCell::new(None));
@@ -385,9 +450,15 @@ impl FileSearchView {
         cx: &mut Context<Self>,
     ) {
         match choice {
+            Choice::Terminal => self.open_result(
+                ResultLaunch::Configured(ConfiguredRequest::terminal(receipt)),
+                row_focus,
+                window,
+                cx,
+            ),
             Choice::Editor => {
-                if let Some(request) = EditorRequest::capture(receipt, &self.content_rows) {
-                    self.open_result(ResultLaunch::Editor(request), row_focus, window, cx);
+                if let Some(request) = ConfiguredRequest::editor(receipt, &self.content_rows) {
+                    self.open_result(ResultLaunch::Configured(request), row_focus, window, cx);
                 }
             }
             Choice::Preview => self.open_preview(receipt.row, window, cx),
@@ -524,7 +595,7 @@ impl FileSearchView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContentRow, CopyField, EditorRequest, RowMenuReceipt};
+    use super::{ConfiguredAction, ConfiguredRequest, ContentRow, CopyField, RowMenuReceipt};
     use crate::gpui_frontend::file_search::SelectionReceipt;
     use crate::gpui_frontend::utility_mount::MountOwner;
     use gpui_kit::EntityId;
@@ -607,10 +678,15 @@ mod tests {
             },
             settings: Default::default(),
         };
-        let request = EditorRequest::capture(menu.clone(), &rows).unwrap();
-        let target = request.target();
-        assert_eq!(target.file, path);
-        assert_eq!((target.line, target.column), (Some(23), Some(5)));
+        let request = ConfiguredRequest::editor(menu.clone(), &rows).unwrap();
+        assert_eq!(request.row().path, path);
+        assert_eq!(
+            request.action,
+            ConfiguredAction::Editor {
+                line: Some(23),
+                column: Some(5)
+            }
+        );
         assert!(request.settings_match(&menu.settings));
         let mut changed = (*menu.settings).clone();
         changed.preferred_editor_args.push("--different".into());
@@ -619,27 +695,118 @@ mod tests {
         changed.preferred_editor_command.push_str("-changed");
         assert!(!request.settings_match(&changed));
 
-        assert!(EditorRequest::capture(menu.clone(), &rows[..1]).is_none());
+        assert!(ConfiguredRequest::editor(menu.clone(), &rows[..1]).is_none());
         rows[1].found.column = Some(usize::MAX);
-        let saturated = EditorRequest::capture(menu.clone(), &rows).unwrap();
-        assert_eq!(saturated.target().column, Some(usize::MAX));
+        let saturated = ConfiguredRequest::editor(menu.clone(), &rows).unwrap();
+        assert_eq!(
+            saturated.action,
+            ConfiguredAction::Editor {
+                line: Some(23),
+                column: Some(usize::MAX)
+            }
+        );
         rows[1].found.column = None;
-        let absent = EditorRequest::capture(menu.clone(), &rows).unwrap();
-        assert_eq!(absent.target().column, None);
+        let absent = ConfiguredRequest::editor(menu.clone(), &rows).unwrap();
+        assert_eq!(
+            absent.action,
+            ConfiguredAction::Editor {
+                line: Some(23),
+                column: None
+            }
+        );
         rows.swap(0, 1);
-        assert!(EditorRequest::capture(menu.clone(), &rows).is_none());
+        assert!(ConfiguredRequest::editor(menu.clone(), &rows).is_none());
         rows.swap(0, 1);
         rows[1].path = "fixtures/other.txt".into();
-        assert!(EditorRequest::capture(menu.clone(), &rows).is_none());
+        assert!(ConfiguredRequest::editor(menu.clone(), &rows).is_none());
 
         menu.row.content_key = None;
         for kind in [FileKind::File, FileKind::Directory] {
             menu.row.kind = kind;
-            let filename = EditorRequest::capture(menu.clone(), &[]).unwrap();
-            let target = filename.target();
-            assert_eq!(target.file, path);
-            assert_eq!((target.line, target.column), (None, None));
+            let filename = ConfiguredRequest::editor(menu.clone(), &[]).unwrap();
+            assert_eq!(filename.row().path, path);
+            assert_eq!(
+                filename.action,
+                ConfiguredAction::Editor {
+                    line: None,
+                    column: None
+                }
+            );
         }
+    }
+
+    #[test]
+    fn file_search_terminal_uses_parent_for_files_and_directories_and_exact_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("Café & 雪");
+        std::fs::create_dir(&dir).unwrap();
+        let mut settings = super::FileSearchSettings::default();
+        settings.preferred_terminal_command =
+            std::env::current_exe().unwrap().display().to_string();
+        settings.preferred_terminal_args =
+            vec!["--cwd '{file}' '{parent}' '{line}:{column}'".into()];
+        let owner = MountOwner::default();
+        let mut menu = RowMenuReceipt {
+            serial: 1,
+            mount: owner.attach(),
+            projection: (1, 0, 0),
+            row: SelectionReceipt {
+                owner: EntityId::from(5),
+                search: SearchId(7),
+                generation: 1,
+                selection_revision: 1,
+                index: 0,
+                path: dir.join("file.txt"),
+                kind: FileKind::File,
+                content_key: None,
+            },
+            settings: settings.clone().into(),
+        };
+        for kind in [FileKind::File, FileKind::Directory] {
+            menu.row.kind = kind;
+            if kind == FileKind::Directory {
+                menu.row.path = dir.join("child");
+                std::fs::create_dir(&menu.row.path).unwrap();
+            } else {
+                std::fs::write(&menu.row.path, "fixture").unwrap();
+            }
+            let request = ConfiguredRequest::terminal(menu.clone());
+            let invocation = request.invocation().unwrap();
+            assert_eq!(invocation.working_dir.as_deref(), Some(dir.as_path()));
+            assert_eq!(
+                invocation.args,
+                [
+                    "--cwd".to_owned(),
+                    dir.display().to_string(),
+                    temp.path().display().to_string(),
+                    ":".to_owned(),
+                ]
+            );
+            assert!(request.settings_match(&settings));
+            let mut changed = settings.clone();
+            changed.preferred_terminal_command.push_str("-changed");
+            assert!(!request.settings_match(&changed));
+            changed = settings.clone();
+            changed.preferred_terminal_args.clear();
+            assert!(!request.settings_match(&changed));
+            changed = settings.clone();
+            changed.preferred_editor_args.push("--editor".into());
+            assert!(request.settings_match(&changed));
+        }
+        menu.row.path = dir.join("absent").join("child");
+        assert!(
+            ConfiguredRequest::terminal(menu.clone())
+                .invocation()
+                .is_err()
+        );
+        menu.row.path = Path::new("/").into();
+        assert!(
+            ConfiguredRequest::terminal(menu)
+                .invocation()
+                .unwrap_err()
+                .to_string()
+                .contains("no containing directory")
+        );
     }
 
     #[test]

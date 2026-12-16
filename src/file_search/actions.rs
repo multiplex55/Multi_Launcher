@@ -797,6 +797,22 @@ mod tests {
             invocation.args,
             vec!["--cwd".to_string(), temp.path().display().to_string()]
         );
+        assert!(spawn_invocation_with(invocation.clone(), || false, |_| panic!("stale terminal")).is_err());
+        let claims = std::cell::Cell::new(0);
+        spawn_invocation_with(invocation, || {
+            claims.set(claims.get() + 1);
+            true
+        }, |command| {
+            assert_eq!(claims.get(), 1);
+            assert_eq!(command.get_program(), exe.as_os_str());
+            assert_eq!(command.get_current_dir(), Some(temp.path()));
+            assert_eq!(command.get_args().collect::<Vec<_>>(), [
+                std::ffi::OsStr::new("--cwd"),
+                temp.path().as_os_str(),
+            ]);
+            Ok(())
+        }).unwrap();
+        assert_eq!(claims.get(), 1);
     }
     #[test]
     fn file_resolves_to_reveal() {

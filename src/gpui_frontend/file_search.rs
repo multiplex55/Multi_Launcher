@@ -172,35 +172,35 @@ enum DefaultResultAction { Explorer, Preview }
 #[derive(Clone)]
 enum ResultLaunch {
     Explorer(SelectionReceipt),
-    Editor(row_menu::EditorRequest),
+    Configured(row_menu::ConfiguredRequest),
 }
 
 impl ResultLaunch {
     fn row(&self) -> &SelectionReceipt {
         match self {
             Self::Explorer(row) => row,
-            Self::Editor(request) => request.row(),
+            Self::Configured(request) => request.row(),
         }
     }
 
     fn current(&self, view: &FileSearchView, owner: EntityId) -> bool {
         match self {
             Self::Explorer(row) => view.receipt_is_current(row, owner),
-            Self::Editor(request) => request.is_current(view, owner),
+            Self::Configured(request) => request.is_current(view, owner),
         }
     }
 
     fn pending_message(&self) -> &'static str {
         match self {
             Self::Explorer(_) => "Opening in Explorer…",
-            Self::Editor(_) => "Opening in configured editor…",
+            Self::Configured(request) => request.pending_message(),
         }
     }
 
     fn run(self, current: impl Fn() -> bool) -> anyhow::Result<()> {
         anyhow::ensure!(current(), "File Search result is no longer current.");
         match self {
-            Self::Editor(request) => request.run(current),
+            Self::Configured(request) => request.run(current),
             Self::Explorer(receipt) => {
                 #[cfg(windows)]
                 {
@@ -1948,8 +1948,8 @@ impl FileSearchView {
             || !window.is_window_active() || self.admission.is_fenced() || !launch.current(self, cx.entity_id()) { return; }
         match &launch {
             ResultLaunch::Explorer(_) => focus.focus(window, cx),
-            ResultLaunch::Editor(_) if !focus.is_focused(window) => return,
-            ResultLaunch::Editor(_) => {}
+            ResultLaunch::Configured(_) if !focus.is_focused(window) => return,
+            ResultLaunch::Configured(_) => {}
         }
         let root = self.root.clone();
         let source = cx.entity().downgrade();
@@ -2008,7 +2008,7 @@ impl FileSearchView {
                             Ok(()) => "Opened in Explorer.".into(),
                             Err(error) => format!("Could not open in Explorer: {error:#}"),
                         },
-                        ResultLaunch::Editor(request) => request.finish(this, result),
+                        ResultLaunch::Configured(request) => request.finish(this, result),
                     }
                 }
                 cx.notify();
@@ -3173,7 +3173,7 @@ impl RootWindow {
             || (!source.popout && !self.root_visibility.is_current(revision, true)) || !window.is_window_active()
             || source.form.picker_pending || source.pending_launch.is_some()
             || !launch.current(source, view.entity_id())
-            || matches!(&launch, ResultLaunch::Editor(request) if !request.settings_match(&self.file_search_settings))
+            || matches!(&launch, ResultLaunch::Configured(request) if !request.settings_match(&self.file_search_settings))
         { return; }
         if !source.native.is_some_and(|native| native_window_is_valid(native)
             && current_foreground_identity() == Some(native.identity)) { return; }
