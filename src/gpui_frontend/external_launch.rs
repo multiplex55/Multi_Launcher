@@ -673,7 +673,7 @@ impl DashboardAssociation {
 
     fn handoff_current(&self, root: &RootWindow, window: &Window) -> bool {
         match self {
-            Self::Document(origin) => origin.layout_current(),
+            Self::Document(origin) => origin.handoff_current(root, window),
             Self::PinnedFolder(origin) => origin.folder_handoff_current(root, window),
             Self::Weather(origin) => origin.layout_current(),
         }

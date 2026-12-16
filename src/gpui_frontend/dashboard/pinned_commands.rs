@@ -429,6 +429,13 @@ impl DocumentOrigin {
         }
     }
 
+    pub(in crate::gpui_frontend) fn handoff_current(&self, root: &RootWindow, window: &Window) -> bool {
+        match &self.row {
+            DocumentRow::Result(row) => row.document_handoff_current(root, window),
+            DocumentRow::Pinned(_) | DocumentRow::Frequent(_) => self.layout_current(),
+        }
+    }
+
     pub(in crate::gpui_frontend) fn layout_current(&self) -> bool {
         let revision = self.catalog_epoch.load(Ordering::Acquire);
         match &self.row {

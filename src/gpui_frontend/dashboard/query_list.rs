@@ -1,19 +1,62 @@
-//! The local read-only Folder list is the first supported Query List provider.
-//! Keep stock token filtering, but do not broaden `f` into a provider search.
+//! Explicit Query List providers. The stored query never becomes a command.
 use super::*;
 use multi_launcher::common::query::{QueryFilters, apply_action_filters, split_action_filters};
 
-const UNSUPPORTED: &str = "Query List currently supports only f list queries.";
+const UNSUPPORTED: &str = "Query List supports f list and o list saved documents.";
 const DISABLED: &str = "Folders search is disabled in plugin settings.";
 const UNAVAILABLE: &str = "Folders search is unavailable.";
+const OMNI_DISABLED: &str = "Omni Search is disabled in plugin settings.";
+const OMNI_UNAVAILABLE: &str = "Omni Search apps are unavailable.";
 
-fn parse(query: &str) -> Option<(String, QueryFilters)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    Folders,
+    OmniApps,
+}
+
+impl Route {
+    pub(super) fn engine(self) -> &'static str {
+        match self {
+            Self::Folders => "folders",
+            Self::OmniApps => "omni_search",
+        }
+    }
+
+    fn disabled(self) -> &'static str {
+        match self {
+            Self::Folders => DISABLED,
+            Self::OmniApps => OMNI_DISABLED,
+        }
+    }
+
+    fn unavailable(self) -> &'static str {
+        match self {
+            Self::Folders => UNAVAILABLE,
+            Self::OmniApps => OMNI_UNAVAILABLE,
+        }
+    }
+}
+
+fn parse(query: &str) -> Option<(Route, String, QueryFilters)> {
     let (clean, filters) = split_action_filters(query.trim());
     let mut tokens = clean.split_whitespace();
-    if !tokens.next()?.eq_ignore_ascii_case("f") || !tokens.next()?.eq_ignore_ascii_case("list") {
+    let (route, prefix) = match tokens.next()? {
+        "f" | "F" => (Route::Folders, "f list"),
+        "o" | "O" => (Route::OmniApps, "o list"),
+        _ => return None,
+    };
+    if !tokens.next()?.eq_ignore_ascii_case("list") {
         return None;
     }
-    Some((clean, filters))
+    // split_action_filters joins the original raw tokens with one space.
+    // Normalize just the prefix so quoted search terms remain byte-exact.
+    let mut wire = clean;
+    wire.replace_range(..prefix.len(), prefix);
+    Some((route, wire, filters))
+}
+
+pub(super) fn route(query: &str) -> Option<Route> {
+    parse(query).map(|(route, _, _)| route)
 }
 
 pub(super) fn read<T>(
@@ -21,11 +64,11 @@ pub(super) fn read<T>(
     enabled: bool,
     search: impl FnOnce(&str, &str) -> Result<(Vec<Action>, T), &'static str>,
 ) -> Result<(Vec<Action>, T), String> {
-    let (query, filters) = parse(&config.query).ok_or(UNSUPPORTED)?;
+    let (route, query, filters) = parse(&config.query).ok_or(UNSUPPORTED)?;
     if !enabled {
-        return Err(DISABLED.into());
+        return Err(route.disabled().into());
     }
-    let (actions, receipt) = search("folders", &query).map_err(|_| UNAVAILABLE)?;
+    let (actions, receipt) = search(route.engine(), &query).map_err(|_| route.unavailable())?;
     // Stock distinguishes no provider matches from a nonempty cache with Count 0.
     // Cap the visible rows (and their authority) only when constructing controls.
     Ok((apply_action_filters(actions, &filters), receipt))
@@ -33,13 +76,15 @@ pub(super) fn read<T>(
 
 pub(super) fn caption(config: &QueryListConfig, enabled: bool, installed: bool) -> &'static str {
     if config.query.trim().is_empty() {
-        "Set a query in settings to show results."
-    } else if parse(&config.query).is_none() {
-        UNSUPPORTED
-    } else if !enabled {
-        DISABLED
+        return "Set a query in settings to show results.";
+    }
+    let Some(route) = route(&config.query) else {
+        return UNSUPPORTED;
+    };
+    if !enabled {
+        route.disabled()
     } else if !installed {
-        UNAVAILABLE
+        route.unavailable()
     } else {
         "No results."
     }
@@ -93,7 +138,11 @@ mod tests {
             "folders list",
             "f rm",
             "F ADD C:/test",
-            "o list alpha",
+            "o",
+            "o alpha",
+            "o listings",
+            "omni_search list",
+            "o rm beta",
             "q f list",
         ] {
             config.query = query.into();
@@ -124,7 +173,7 @@ mod tests {
             args: None,
         };
         let (rows, receipt) = read(&config, true, |name, query| {
-            assert_eq!((name, query), ("folders", "F LisT MuxQueryList"));
+            assert_eq!((name, query), ("folders", "f list MuxQueryList"));
             Ok((vec![row("other"), row("Alpha"), row("Beta")], 7))
         })
         .unwrap();
@@ -144,6 +193,37 @@ mod tests {
             1,
             "Count caps actual buttons, not the matching cache"
         );
+    }
+
+    #[test]
+    fn query_list_omni_only_normalizes_route_and_keeps_filters_and_terms() {
+        let mut config = QueryListConfig {
+            query: "  O\tLiSt   \"Café Alpha\" kind:muxdoc ".into(),
+            ..Default::default()
+        };
+        let literal = config.query.clone();
+        let (rows, _) = read(&config, true, |name, query| {
+            assert_eq!((name, query), ("omni_search", "o list \"Café Alpha\""));
+            let row = |desc: &str| Action {
+                label: desc.into(),
+                action: desc.into(),
+                desc: desc.into(),
+                args: None,
+            };
+            Ok((vec![row("other"), row("muxdoc")], ()))
+        })
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].desc, "muxdoc");
+        assert_eq!(config.query, literal);
+        config.query = "o list".into();
+        assert_eq!(caption(&config, false, true), super::OMNI_DISABLED);
+        assert_eq!(caption(&config, true, false), super::OMNI_UNAVAILABLE);
+        let _ = read(&config, true, |name, query| {
+            assert_eq!((name, query), ("omni_search", "o list"));
+            Ok((Vec::new(), ()))
+        })
+        .unwrap();
     }
 
     #[test]

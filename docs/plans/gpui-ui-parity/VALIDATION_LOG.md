@@ -4954,3 +4954,21 @@ The stock schedule retains its 250 ms floor. Manual refresh runs on request or r
 ~~~text
 cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/dashboard::widgets::(query_list|pinned_query_results)::|gpui_frontend::dashboard::(query_list|pinned_query_results)::|gpui_frontend::external_launch::tests::(guarded_folder_rechecks|dashboard_folder_handoff|os_deactivation_preserves)|plugins::folders::tests::(folder_query_projection|current_folder_search_row)/)'
 ~~~
+
+## P1.03 Dashboard Query List Omni saved documents
+
+The explicit `o list` branch uses the installed apps-only Omni lane without invoking child providers or publishing Search. The exact Folder and Omni grammar and stock action filters are retained. Apps must be included. The canonical saved prefix, app ordinal and lease identify the source. Only the existing checked saved local document classifier admits rows before Count. Activation uses the original typed Dashboard document action and checks the persisted layout and catalog. Direct Folder and existing Pinned behavior remain in scope.
+
+**Initial verification.** Nextest c26b1a5b-306e-418a-9f39-ef9e1bd68c3f passed 23/23 after 1m22s compilation and 1.442s execution. Review found the inherited post-shell Search update race. The scoped correction passed the expanded focused run below.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::dashboard::(query_list|pinned_query_results)::|gpui_frontend::omni_search::tests::(apps_only_query|projection_retains|category_updates|omni_routing|watched_folder_alias)|gpui_frontend::external_launch::tests::(dashboard_document_claim|saved_document|guarded_folder_rechecks|dashboard_folder_handoff)/)'
+~~~
+
+**Native gate pending.** Fresh paired profiles in target/mux-dashboard-query-list-omni-20261216/{egui,gpui} contain apps-only Omni categories, two .txt actions for muxdoc, an unrelated saved folder, and a 2×2 layout with Manual, Auto descriptions and Count, no-origin and blank cases. Layout SHA-256 is 9AD650F96373D454A6C67453A68CB3CE1BDAD6EB2721B49A59023E28E50155FB and settings SHA-256 is 00618839989984DA2300D2E36E7261109E37CF88E873D73712CF288C96AC6F2A. Paste shortcuts are null. Foreground access is required for paired verification. No candidate action or native evidence was produced.
+
+**Corrected verification.** Expanded Nextest a4b89bcd-58b9-4e73-97aa-8f39811d0e73 passed 25/25 after 41.71s compilation and 1.599s execution. Independent re-review cleared the correction. Search completion for exact Query List and Pinned Results document rows uses the existing success and entered visible lease, one inactive epoch and exact page, row, provider and catalog. Effect admission remains strict. Pinned and Frequent Commands retain their earlier per-origin check. No candidate Windows build or native action was attempted. Desktop inventory was unchanged. Alias readback remains pending. Continue with Query List Properties parent Jump.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::dashboard::(query_list|pinned_query_results)::|gpui_frontend::omni_search::tests::(apps_only_query|projection_retains|category_updates|omni_routing|watched_folder_alias)|gpui_frontend::external_launch::tests::(dashboard_document_claim|saved_document|guarded_folder_rechecks|dashboard_folder_handoff|os_deactivation_preserves)/)'
+~~~

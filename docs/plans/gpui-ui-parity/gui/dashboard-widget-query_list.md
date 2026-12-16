@@ -23,3 +23,7 @@ The [Properties receipt](../VALIDATION_LOG.md#p102-dashboard-editor-query-list-p
 The [runtime receipt](../VALIDATION_LOG.md#p103-dashboard-query-list-runtime-stage-2) passed 20/20 grouped focused tests and covers the typed per-slot worker and exact stock `f list` read subset. Full filtered results precede Count, including zero. Descriptions are optional. Manual, automatic and throttled scheduling retain the stock policy.
 
 Explicit activation is limited to an exact canonical unique saved Folder through the shared checked one-shot path. Provider invocation is read-only. Other commands, providers, actions and Jump remain open. Paired Windows verification remains pending while foreground control is unavailable.
+
+## Omni saved documents
+
+The [Omni receipt](../VALIDATION_LOG.md#p103-dashboard-query-list-omni-saved-documents) covers explicit `o list` through the installed apps-only lane. The checked saved local document classifier applies before Count. Activation uses the original typed Dashboard action and exact persisted layout and catalog checks. The corrected grouped run passed 25/25. Other providers and actions remain open. Paired native verification is pending.

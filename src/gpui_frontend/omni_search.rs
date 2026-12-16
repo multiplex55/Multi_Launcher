@@ -362,6 +362,9 @@ impl Owner {
             .flatten()
             .filter(|current| current.load(Ordering::Acquire))
     }
+    pub(super) fn app_lease(&self) -> Option<(u64, Arc<AtomicBool>)> {
+        self.current_authority().map(|authority| (self.generation, authority))
+    }
     pub fn current_authority(&self) -> Option<Arc<AtomicBool>> {
         self.authority(self.generation)
     }
@@ -703,6 +706,37 @@ impl Provider {
         (self.catalog_revision.load(Ordering::Acquire), self.settings_revision.load(Ordering::Acquire))
     }
 
+    fn index_rows(rows: Vec<OmniRow>) -> (Vec<Action>, HashMap<u64, Vec<OmniRow>>) {
+        let actions = rows.iter().map(|row| row.action.clone()).collect();
+        let mut indexed = HashMap::<u64, Vec<OmniRow>>::new();
+        for row in rows {
+            indexed
+                .entry(action_hash(&row.action))
+                .or_default()
+                .push(row);
+        }
+        (actions, indexed)
+    }
+
+    /// A Query List reads only the installed app catalog. It must not acquire
+    /// child snapshots, issue child searches or publish over launcher Search.
+    pub(super) fn project_apps_only(&self, query: &str) -> Option<(Vec<Action>, Arc<Projection>)> {
+        let (settings, revision) = self.settings.read().ok().map(|settings| {
+            (settings.clone(), self.settings_revision.load(Ordering::Acquire))
+        })?;
+        if !settings.include_apps { return None; }
+        let catalog = self.catalog.read().ok()?.clone()?;
+        let rows = project_omni(query, &settings, &OmniSources {
+            apps: Some(&catalog),
+            folders: None, bookmarks: None, notes: None, todos: None, calendar: None,
+        });
+        let (actions, rows) = Self::index_rows(rows);
+        Some((actions, Arc::new(Projection {
+            query: query.to_owned(), rows, notes: None, todos: None, calendar: None,
+            settings_revision: (self.settings_revision.clone(), revision),
+        })))
+    }
+
     /// Dashboard requests retain their own projection without replacing Search's receipt.
     pub(super) fn project_isolated(&self, query: &str) -> (Vec<Action>, Arc<Projection>) {
         let (settings, settings_revision) = self.settings.read().map(|settings| (settings.clone(), self.settings_revision.load(Ordering::Acquire))).unwrap_or_else(|_| (OmniSearchSettings::default(), self.settings_revision.load(Ordering::Acquire)));
@@ -737,14 +771,7 @@ impl Provider {
         }
         rows.retain(|row| row.source != OmniSource::Todo || todo_owner.as_ref().zip(todo_snapshot.as_ref())
             .is_some_and(|(owner, snapshot)| owner.receipt(snapshot, &row.action).is_some()));
-        let actions = rows.iter().map(|row| row.action.clone()).collect();
-        let mut indexed = HashMap::<u64, Vec<OmniRow>>::new();
-        for row in rows {
-            indexed
-                .entry(action_hash(&row.action))
-                .or_default()
-                .push(row);
-        }
+        let (actions, indexed) = Self::index_rows(rows);
         let projection = Arc::new(Projection {
             query: query.to_owned(),
             rows: indexed,
@@ -883,6 +910,40 @@ mod tests {
         assert!(!super::child_enabled(&OmniSource::Bookmark, &settings, Some(&HashSet::new()), None));
         let no_omni_search = HashMap::from([("omni_search".to_owned(), Vec::new())]);
         assert!(!super::child_enabled(&OmniSource::Folder, &settings, Some(&enabled), Some(&no_omni_search)));
+    }
+
+    #[test]
+    fn apps_only_query_does_not_mix_in_installed_folder_rows_or_replace_search() {
+        use multi_launcher::plugins::folders;
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("folders.json");
+        let store = store.to_str().unwrap();
+        folders::save_folders(store, &[folders::FolderEntry {
+            label: "shared folder".into(),
+            path: dir.path().join("shared").to_string_lossy().into_owned(),
+            alias: None,
+        }]).unwrap();
+        let provider = Provider::new(
+            Some(Arc::new(folders::FoldersPlugin::new_for_path_with_wake(store, None))),
+            None,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Default::default()),
+        );
+        let app = Action {
+            label: "shared document".into(), desc: "muxdoc".into(),
+            action: dir.path().join("shared.txt").to_string_lossy().into_owned(), args: None,
+        };
+        provider.install(Some(Arc::new(
+            OmniAppCatalog::build(Arc::new(vec![app.clone()]), 19, || true).unwrap(),
+        )));
+        let all = provider.search("o shared");
+        let original = provider.projection("o shared").unwrap();
+        assert!(all.iter().any(|row| original.source_for(row) == Some(OmniSource::Folder)));
+        let (apps, receipt) = provider.project_apps_only("o list shared").unwrap();
+        assert_eq!(apps, [app.clone()]);
+        assert_eq!(receipt.source_for(&app), Some(OmniSource::App { generation: 19, ordinal: 0 }));
+        assert!(Arc::ptr_eq(&original, &provider.projection("o shared").unwrap()));
+        assert!(provider.projection("o list shared").is_none());
     }
 
     #[test]
