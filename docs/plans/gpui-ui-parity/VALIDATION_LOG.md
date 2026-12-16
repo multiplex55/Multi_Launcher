@@ -4487,3 +4487,30 @@ Both lists showed only A Open note panel, B Open note dialog and C Fill query on
 With rows collapsed and the attached editor scrolled, E and a separate Return opened the same three options. C then Return applied Fill query only and left the chooser open. With hints inactive, Escape closed the stock editor. Reopening showed Count 7, Tag `fixture-tag` and Dialog. GPUI closed only the chooser. The stock replay repeated Count 50, Tag `fixture-tagx` and Fill query only, then clicked outside the list to dismiss it. Both Pop Out routes retained the edited draft without reopening the chooser. The GPUI trigger and list were wider in each host. Badge styling and the stock instruction banner differed.
 
 No note opened, no command ran and neither editor saved the Dashboard. Both profiles retained Dashboard SHA-256 `63E6C01429ACC93F30D547643986F005A0325432360FD99C5D1E2452A4609ED7`, Todo `A5338D955B09046EC0B16F3A9625B7955C763AAE07DC722E474E6078745F932F` and settings `C5AEFC39A451B503C5998A31F90A934B07D086CB5CDE44E97996EC073F885C81`. GPUI PID 7980 and stock PID 24372 both exited 0.
+
+## P102 Dashboard Editor Weather Properties
+
+P1.02/G23 adds ordinary Weather settings before P0.19/G05 hint registration. Both frontends use the same typed default materialization. The GPUI editor reads `dashboard_source.settings.default_location` from startup settings. No same-process GPUI preference writer exists. Location and URL template use retained inputs on the selected slot and mount. The checked draft merges only the typed members into the existing object. Wrong field types report a parse error and project typed defaults. A non-null, non-object payload requires explicit Reset under the checked editor policy. A malformed Dashboard document still fails to load. Independent review found no blocking issue.
+
+```text
+cargo nextest run --locked --cargo-profile fast-dev --lib --bin multi_launcher -E 'test(/gpui_frontend::(dashboard_editor|scoped_jump)::|dashboard::checked_editor::tests::weather_/)'
+cargo build --locked --profile fast-dev --bin multi_launcher
+```
+
+**Prior stock calibration.** These observations used an earlier executable. No Dashboard Save or URL activation occurred.
+
+| Dashboard default | Observed stock editor behavior |
+| --- | --- |
+| `Fixture City` | Selecting Weather filled Location and `https://www.google.com/search?q=weather+Fixture City`. After Location changed to `other city` and URL template to `fixture`, Use default restored only Location. |
+| JSON `null` | Both fields started blank and the default row was absent. Typing `x` immediately filled the URL ending in `+x`. Typing `y` retained that URL. Clearing URL template while focused refilled it with the suffix `+xy`. |
+| Empty string | The default row appeared with a blank value and Use default. The generated URL ended in `weather+`. |
+
+**Accessibility regression.** Initial Nextest run `6bca6adb-474f-4bff-b638-d5c204527988` passed 56/56. On the first GPUI native Weather selection with accessibility active, executable SHA-256 `4B84E0636C8E6FC0ADF0351FFB5D5385B62C0AB6F4C70FBDB467E032EF5AB739` exited with `0xC0000409`. The backtrace identified a duplicate accessibility node ID in `gpui-pre-0.3.12/src/window/a11y.rs:415`. The two labels inherited the same call-site ID. The correction gives each label its own indexed ID. The input controls already use distinct entity IDs.
+
+Final Nextest run `e3bbbc0e-c39a-43c0-9981-a887fa37085c` passed 56/56. The locked fast-dev build took 41.50 seconds. Both frontends used `target/fast-dev/multi_launcher.exe` with SHA-256 `D8DD7995BA373FC186797326B14BF4873BB0FCCF39714AABABACE89CE8E3F1EB` in disposable profiles under `target/mux-dashboard-weather-properties-20261215`. The [18 paired captures](evidence/visual/dashboard-editor/README.md#p102-dashboard-editor-weather-properties) cover all three default cases. GPUI selection with accessibility active succeeded in all three.
+
+**Configured default.** Both editors filled `Fixture City` and the literal Google weather query above. After independent edits to `other city` and `fixture`, Use default changed only Location. After Dock, GPUI retained URL focus and the stock replay clicked the URL input. Appending `x` then popping out preserved both fields. The Dashboard file retained SHA-256 `9AD1549AB0A4F369EA4046DE5885A758BA1D581BF198841C423035283D45DBB7` before Save. Both complete saved layouts decoded identically with `location = "Fixture City"`, `url = "fixturex"` and the opaque and Timers witnesses intact. Stock saved SHA-256 `0061B566EEE54FAFD07F9CBBEFA5D096C2C43964401E224967982A4587AD9BBB` and GPUI saved `BBAEB6937CAD17E2A701B05BD1AED871C8A60631F68070672498C3FC05505398`.
+
+**Missing and explicitly empty defaults.** With JSON `null`, both editors started with blank fields and no Use default action. Typing `x` immediately seeded the URL ending in `+x`. Both retained it after Location became `xy`. Clearing URL template regenerated the suffix `+xy` immediately in stock and on blur in GPUI. An explicitly empty default produced blank Location, a visible Use default control and a URL ending in `weather+`.
+
+All four profiles that discarded the draft retained the original Dashboard SHA-256 `9AD1549AB0A4F369EA4046DE5885A758BA1D581BF198841C423035283D45DBB7`. PowerShell compared both decoded saves with the entire expected baseline and found only the two Weather edits. All six final processes closed successfully. The non-object Reset policy, URL refill timing, focus and visual differences remain open. Weather Jump targets and runtime tile activation were outside this replay.

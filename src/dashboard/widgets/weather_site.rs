@@ -6,10 +6,36 @@ use crate::dashboard::dashboard::{DashboardContext, WidgetActivation};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WeatherSiteConfig {
     pub location: Option<String>,
     pub url: Option<String>,
+}
+
+impl WeatherSiteConfig {
+    /// The URL is seeded once. Later location changes leave the literal template intact.
+    pub(crate) fn materialize(&mut self, default_location: Option<&str>) -> bool {
+        let mut changed = false;
+        if self.location.is_none()
+            && let Some(location) = default_location
+        {
+            self.location = Some(location.to_owned());
+            changed = true;
+        }
+        if self.url.is_none()
+            && let Some(location) = &self.location
+        {
+            self.url = Some(format!(
+                "https://www.google.com/search?q=weather+{location}"
+            ));
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn edited_text(text: String) -> Option<String> {
+        (!text.trim().is_empty()).then_some(text)
+    }
 }
 
 #[derive(Default)]
@@ -28,20 +54,8 @@ impl WeatherSiteWidget {
         ctx: &WidgetSettingsContext<'_>,
     ) -> WidgetSettingsUiResult {
         edit_typed_settings(ui, value, ctx, |ui, cfg: &mut WeatherSiteConfig, ctx| {
-            let mut changed = false;
+            let mut changed = cfg.materialize(ctx.default_location);
             let default_location = ctx.default_location.map(str::to_string);
-            if cfg.location.is_none()
-                && let Some(loc) = &default_location
-            {
-                cfg.location = Some(loc.clone());
-                changed = true;
-            }
-            if cfg.url.is_none()
-                && let Some(loc) = cfg.location.clone().or_else(|| default_location.clone())
-            {
-                cfg.url = Some(format!("https://www.google.com/search?q=weather+{loc}"));
-                changed = true;
-            }
             ui.horizontal(|ui| {
                 ui.label("Location");
                 let mut text = cfg.location.clone().unwrap_or_default();
@@ -54,11 +68,7 @@ impl WeatherSiteWidget {
                     crate::gui::jump_mode::TargetKind::TextEntry,
                 );
                 if response.changed() {
-                    cfg.location = if text.trim().is_empty() {
-                        None
-                    } else {
-                        Some(text)
-                    };
+                    cfg.location = WeatherSiteConfig::edited_text(text);
                     changed = true;
                 }
             });
@@ -92,11 +102,7 @@ impl WeatherSiteWidget {
                     crate::gui::jump_mode::TargetKind::TextEntry,
                 );
                 if response.changed() {
-                    cfg.url = if url.trim().is_empty() {
-                        None
-                    } else {
-                        Some(url)
-                    };
+                    cfg.url = WeatherSiteConfig::edited_text(url);
                     changed = true;
                 }
             });

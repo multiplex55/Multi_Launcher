@@ -259,3 +259,19 @@ All 16 captures use SHA-256 `FA884BA05FCA4D6F31E40E127B1C511847106DFB22DF75A7A54
 | Pop Out with the edited draft | [Stock](egui/p019-jump-recent-notes-mode-rehost.jpg) | [GPUI](gpui/p019-jump-recent-notes-mode-rehost.jpg) |
 
 All 14 captures use SHA-256 `6CF47E068FBA821E6A2F2B3AC5959D8A7F20DB5F82D0F7816ACDFCA03887B117`. The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-recent-notes-open-mode-jump) matched A/B/C, focus before selection and the separate keyboard and pointer outcomes. GPUI has a wider trigger and list in both hosts. Badge styling and the stock instruction banner differ. The stock Pop Out capture follows a repeat of the edits after Escape closed the attached editor.
+
+## P102 Dashboard Editor Weather Properties
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Configured default | [Stock](egui/p019-jump-weather-properties-default.jpg) | [GPUI](gpui/p019-jump-weather-properties-default.jpg) |
+| Use default with a custom URL | [Stock](egui/p019-jump-weather-properties-use-default.jpg) | [GPUI](gpui/p019-jump-weather-properties-use-default.jpg) |
+| Docked editor | [Stock](egui/p019-jump-weather-properties-docked.jpg) | [GPUI](gpui/p019-jump-weather-properties-docked.jpg) |
+| Pop Out after the URL edit | [Stock](egui/p019-jump-weather-properties-rehost.jpg) | [GPUI](gpui/p019-jump-weather-properties-rehost.jpg) |
+| Saved layout | [Stock](egui/p019-jump-weather-properties-saved.jpg) | [GPUI](gpui/p019-jump-weather-properties-saved.jpg) |
+| Missing default | [Stock](egui/p019-jump-weather-properties-no-default.jpg) | [GPUI](gpui/p019-jump-weather-properties-no-default.jpg) |
+| URL retained after typing a second character | [Stock](egui/p019-jump-weather-properties-no-default-kept-url.jpg) | [GPUI](gpui/p019-jump-weather-properties-no-default-kept-url.jpg) |
+| URL refilled for the full location | [Stock](egui/p019-jump-weather-properties-no-default-refilled.jpg) | [GPUI](gpui/p019-jump-weather-properties-no-default-refilled.jpg) |
+| Explicitly empty default | [Stock](egui/p019-jump-weather-properties-empty-default.jpg) | [GPUI](gpui/p019-jump-weather-properties-empty-default.jpg) |
+
+All 18 captures use SHA-256 `D8DD7995BA373FC186797326B14BF4873BB0FCCF39714AABABACE89CE8E3F1EB`. The [paired replay](../../../VALIDATION_LOG.md#p102-dashboard-editor-weather-properties) covers the ordinary controls before Weather hint registration. The configured pair retained the custom URL across Use default and both host changes. Stock needed a click in the docked URL field for the replay. GPUI retained input focus. The refilled URL captures show the same final text after different timing, immediate in stock and on blur in GPUI.

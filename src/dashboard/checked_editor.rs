@@ -6,7 +6,7 @@ use super::placement::{
 };
 use super::widgets::{
     FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig,
-    QuickToolEntry, QuickToolsConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetRegistry,
+    QuickToolEntry, QuickToolsConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, WeatherSiteConfig, WidgetRegistry,
 };
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
 use serde_json::value::{RawValue, to_raw_value};
@@ -256,6 +256,20 @@ pub struct DashboardDraft {
     committed_unverified: bool,
 }
 
+pub enum WeatherProperty {
+    Materialize,
+    /// None leaves that field untouched. A blank submitted string clears it.
+    Edit { location: Option<String>, url: Option<String> },
+    UseDefault,
+    Reset,
+}
+
+pub struct WeatherEdit {
+    pub changed: bool,
+    pub config: WeatherSiteConfig,
+    pub parse_error: Option<String>,
+}
+
 pub enum RecentNotesProperty {
     Count(usize),
     FilterTag(String),
@@ -432,6 +446,63 @@ impl DashboardDraft {
         self.set_grid(proposed);
         self.publish_placements(updates);
         Ok(true)
+    }
+
+    pub fn set_weather_property(
+        &mut self,
+        token: SlotToken,
+        expected: &SlotConfig,
+        default_location: Option<&str>,
+        property: WeatherProperty,
+    ) -> anyhow::Result<WeatherEdit> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "weather_site", "Weather slot changed");
+        let mut parse_error = None;
+        let (mut config, mut raw) = if matches!(property, WeatherProperty::Reset) || slot.slot.settings.is_null() {
+            (WeatherSiteConfig::default(), RawObject::new())
+        } else {
+            // Keep raw opaque members intact. Non-object data requires explicit Reset.
+            let value = slot.raw.get("settings", 6).ok_or_else(|| anyhow::anyhow!("Weather settings changed"))?;
+            let raw = unique_object(value.get().as_bytes())?;
+            let config = match serde_json::from_value(slot.slot.settings.clone()) {
+                Ok(config) => config,
+                Err(error) if matches!(property, WeatherProperty::Materialize) => {
+                    parse_error = Some(format!("Failed to parse settings: {error}"));
+                    WeatherSiteConfig::default()
+                }
+                Err(error) => return Err(error.into()),
+            };
+            (config, raw)
+        };
+        match property {
+            WeatherProperty::Materialize | WeatherProperty::Reset => {}
+            WeatherProperty::Edit { location, url } => {
+                if let Some(location) = location {
+                    config.location = WeatherSiteConfig::edited_text(location);
+                }
+                if let Some(url) = url {
+                    config.url = WeatherSiteConfig::edited_text(url);
+                }
+            }
+            WeatherProperty::UseDefault => {
+                let location = default_location.ok_or_else(|| anyhow::anyhow!("Dashboard default location unavailable"))?;
+                config.location = Some(location.to_owned());
+            }
+        }
+        // Stock fills missing fields on the next settings pass, before any further edit.
+        config.materialize(default_location);
+        raw.insert("location".into(), to_raw_value(&config.location)?);
+        raw.insert("url".into(), to_raw_value(&config.url)?);
+        let updated = to_raw_value(&raw)?;
+        let settings = serde_json::from_str(updated.get())?;
+        let changed = slot.slot.settings != settings;
+        if changed {
+            slot.slot.settings = settings;
+            slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+            self.slots_changed = true;
+        }
+        Ok(WeatherEdit { changed, config, parse_error })
     }
 
     pub fn set_recent_notes_property(
@@ -1530,6 +1601,106 @@ mod tests {
     use super::{DashboardDraft, FrequentCommandsProperty, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
     use super::DashboardPlacementProblem;
     use super::{ClipboardSnippetsProperty, QuickToolsProperty, TimersProperty};
+
+    #[test]
+    fn weather_defaults_literal_edits_and_reset_preserve_exact_checked_target() {
+        use super::WeatherProperty as Prop;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let original = br#"{"slots":[{"id":"first","widget":"weather_site","row":0,"col":0,"settings":{"opaque":{ "witness": [1,2] }}},{"widget":"timers","row":0,"col":1,"settings":{"count":7}}]}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+        let sibling = draft.slots()[1].raw.raw().unwrap();
+        let (other, other_slot) = (draft.slots()[1].token, draft.slots()[1].slot.clone());
+        let default = Some("Fixture City");
+        assert!(draft.set_weather_property(other, &other_slot, default, Prop::Materialize).is_err());
+        let result = draft.set_weather_property(token, &expected, default, Prop::Materialize).unwrap();
+        assert!(result.changed && result.parse_error.is_none());
+        assert_eq!(result.config.location.as_deref(), default);
+        assert_eq!(result.config.url.as_deref(), Some("https://www.google.com/search?q=weather+Fixture City"));
+        assert!(draft.set_weather_property(token, &expected, default, Prop::Reset).is_err());
+        let apply = |draft: &mut DashboardDraft, property| {
+            let live = draft.slots()[0].slot.clone();
+            draft.set_weather_property(token, &live, default, property).unwrap()
+        };
+        assert!(!apply(&mut draft, Prop::Materialize).changed);
+        let result = apply(&mut draft, Prop::Edit {
+            location: Some("  other city  ".into()), url: Some(" fixture ".into()),
+        });
+        assert_eq!(result.config.location.as_deref(), Some("  other city  "));
+        let result = apply(&mut draft, Prop::UseDefault);
+        assert_eq!(result.config.location.as_deref(), default);
+        assert_eq!(result.config.url.as_deref(), Some(" fixture "));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(sibling.get(), draft.slots()[1].raw.raw().unwrap().get());
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r#"{ "witness": [1,2] }"#));
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["slots"][0]["settings"]["url"], " fixture ");
+        assert_eq!(saved["slots"][1]["settings"]["count"], 7);
+        let result = apply(&mut draft, Prop::Reset);
+        assert_eq!(result.config.location.as_deref(), default);
+        assert_eq!(result.config.url.as_deref(), Some("https://www.google.com/search?q=weather+Fixture City"));
+        assert!(draft.slots()[0].slot.settings.get("opaque").is_none());
+    }
+
+    #[test]
+    fn weather_none_empty_and_first_typed_location_have_distinct_default_semantics() {
+        use super::WeatherProperty as Prop;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, r#"{"slots":[{"widget":"weather_site","row":0,"col":0,"settings":null}]}"#).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let mut apply = |default, property| {
+            let expected = draft.slots()[0].slot.clone();
+            draft.set_weather_property(token, &expected, default, property)
+        };
+        let blank = apply(None, Prop::Materialize).unwrap();
+        assert!(blank.changed && blank.config.location.is_none() && blank.config.url.is_none());
+        assert!(apply(None, Prop::UseDefault).is_err());
+        let loc = |text: &str| Prop::Edit { location: Some(text.into()), url: None };
+        let url = |text: &str| Prop::Edit { location: None, url: Some(text.into()) };
+        let seeded = apply(None, loc("x")).unwrap().config;
+        assert_eq!(seeded.url.as_deref(), Some("https://www.google.com/search?q=weather+x"));
+        let later = apply(None, loc("xy")).unwrap().config;
+        assert_eq!(later.location.as_deref(), Some("xy"));
+        assert_eq!(later.url, seeded.url);
+        let rematerialized = apply(None, url("  ")).unwrap().config;
+        assert_eq!(rematerialized.url.as_deref(), Some("https://www.google.com/search?q=weather+xy"));
+        assert!(apply(None, loc(" ")).unwrap().config.location.is_none());
+        assert!(apply(None, url("")).unwrap().config.url.is_none());
+        let empty = apply(Some(""), Prop::Materialize).unwrap().config;
+        assert_eq!(empty.location.as_deref(), Some(""));
+        assert_eq!(empty.url.as_deref(), Some("https://www.google.com/search?q=weather+"));
+        let cleared = apply(Some("New City"), loc("")).unwrap().config;
+        assert_eq!(cleared.location.as_deref(), Some("New City"));
+        assert_eq!(cleared.url, empty.url);
+    }
+
+    #[test]
+    fn weather_wrong_field_warns_and_merges_but_non_object_requires_reviewed_reset() {
+        use super::WeatherProperty as Prop;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, r#"{"slots":[{"widget":"weather_site","row":0,"col":0,"settings":{"location":7,"url":"bad projection","opaque":true}},{"widget":"weather_site","row":0,"col":1,"settings":[1,2]}]}"#).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+        let result = draft.set_weather_property(token, &expected, Some("Home"), Prop::Materialize).unwrap();
+        assert!(result.parse_error.unwrap().contains("Failed to parse settings"));
+        assert_eq!(result.config.location.as_deref(), Some("Home"));
+        assert_eq!(result.config.url.as_deref(), Some("https://www.google.com/search?q=weather+Home"));
+        assert_eq!(draft.slots()[0].slot.settings["opaque"], true);
+        let (token, expected) = (draft.slots()[1].token, draft.slots()[1].slot.clone());
+        assert!(draft.set_weather_property(token, &expected, None, Prop::Materialize).is_err());
+        assert_eq!(draft.slots()[1].slot, expected);
+        assert!(draft.set_weather_property(token, &expected, None, Prop::Reset).unwrap().changed);
+        assert_eq!(draft.slots()[1].slot.settings, serde_json::json!({"location":null,"url":null}));
+        std::fs::write(&path, b"{").unwrap();
+        assert!(DashboardDraft::load(&path).is_err());
+    }
 
     #[test]
     fn dashboard_clipboard_snippets_materializes_and_preserves_exact_settings() {

@@ -452,6 +452,7 @@ impl WidgetMenuReceipt {
         let selected = view.selected == Some(self.token);
         if selected
             && (view.recent_notes_composing(cx)
+                || view.weather_composing(cx)
                 || view.todo_has_composition(cx))
         {
             view.status = Some(
@@ -506,6 +507,7 @@ impl WidgetMenuReceipt {
         });
         if selected && changed {
             view.recent_notes_fields = None;
+            view.weather_fields = None;
             view.todo_fields = None;
             view.recent_commands_fields = None;
             view.timers_fields = None;

@@ -36,7 +36,7 @@ With both slots expanded, no selection, Show remove and Show swap enabled, the n
 | ID, Remove, Select, Swap, disclosure | Q, R, S, T, U | ZC, ZD, ZE, ZF, ZG |
 | Widget type, Row, Column, Row span, Column span, Overflow | V, W, X, Y, ZA, ZB | ZH, ZI, ZJ, ZK, ZL, ZM |
 
-The disclosure appears visually first. Its logical position follows Swap. Selecting another slot adds Swap with selected before Swap when Show swap is enabled. Collapsing a slot removes the second group. [Paired evidence](../VALIDATION_LOG.md#p019-dashboard-editor-slot-jump-mode) verifies separate activation and the selected branch. Selected widget fields and Reset can change the hint sequence. GPUI still lacks the ordinary Weather property fields. Stock’s `DashboardEditorDialog::preview` at `src/gui/dashboard_editor_dialog.rs` line 2818 handles pointer selection and drag without registering cell hints. General Preview acceptance remains separate.
+The disclosure appears visually first. Its logical position follows Swap. Selecting another slot adds Swap with selected before Swap when Show swap is enabled. Collapsing a slot removes the second group. [Paired evidence](../VALIDATION_LOG.md#p019-dashboard-editor-slot-jump-mode) verifies separate activation and the selected branch. Selected widget fields and Reset can change the hint sequence. [Weather Properties](#weather-properties) are available in the ordinary editor. Their Jump targets remain open. Stock’s `DashboardEditorDialog::preview` at `src/gui/dashboard_editor_dialog.rs` line 2818 handles pointer selection and drag without registering cell hints. General Preview acceptance remains separate.
 
 ## Chooser Jump Mode
 
@@ -130,3 +130,13 @@ Dock clamped a pending 59 to 50. GPUI restored Count focus after Dock and Tag fo
 The Open Mode trigger and its popup have separate focus handles on each mount. Opening the chooser settles Tag and Count against the captured inputs and binds the resulting draft revision. Active composition, a replaced input or an unrelated revision prevents adoption. A child hint focuses a measured option. Fresh Return or Space updates only the selected slot’s Open Mode and keeps the chooser open. Pointer selection applies and closes. No note opens and no query runs through this settings path.
 
 The [paired Windows replay](../VALIDATION_LOG.md#p019-dashboard-editor-recent-notes-open-mode-jump) verified the pending Count clamp and retained Tag when opening the list, focus before activation, keyboard and pointer selection, and transfer without the popup. In both native editors the first Escape cleared active hints and the second closed the list. With no hints active in the attached list, Escape closed the stock editor and lost the unsaved edits. GPUI closed only the list. The stock transfer replay repeated the edits and clicked outside the list before Pop Out. GPUI’s list and trigger are wider in both hosts.
+
+## Weather Properties
+
+The selected `weather_site` slot exposes Location, Dashboard default with Use default when a preference is present, and URL template. The editor reads the startup Dashboard settings. GPUI has no live writer for the default location. A missing default omits the entire default row. An explicitly empty default still shows Use default.
+
+A missing URL takes the literal Google weather query for the first available location. Later Location edits and Use default preserve an existing URL. Nonblank edits retain their original text. Clearing a field permits defaults to fill it again. The checked draft preserves unrelated object members. A wrong field type reports a parse problem and projects typed defaults. Non-object settings require reviewed Reset, which replaces the slot settings.
+
+Both retained inputs participate in composition, pending edits, transfer and review checks. The [paired Windows replay](../VALIDATION_LOG.md#p102-dashboard-editor-weather-properties) verified that Use default restored `Fixture City` while retaining a custom URL. An edit made after Dock survived Pop Out and both saved layouts matched after decoding. GPUI retained URL focus after Dock. The stock replay clicked the field before typing.
+
+Without a default, both editors inferred the URL from the first typed character and retained it as Location grew. After clearing the URL, stock repopulated it immediately and GPUI repopulated it on blur. Non-object settings still require explicit GPUI Reset. Visual and focus equivalence, Weather hints and runtime tile activation remain open.

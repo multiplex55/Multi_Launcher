@@ -190,6 +190,7 @@ impl Scope {
                 || editor.timers_count_composing(cx)
                 || editor.recent_notes_drag_active()
                 || editor.recent_notes_composing(cx)
+                || editor.weather_composing(cx)
                 || editor.quick_tools_drag_active()
                 || editor.quick_tools_composing(cx)
                 || editor.command_count_drag_active()
