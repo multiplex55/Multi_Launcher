@@ -5000,3 +5000,17 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_l
 ~~~
 
 **Native gate pending.** The existing target/mux-dashboard-query-list-jump-20261216/{egui,gpui} fixture retains the selected Throttled Query List and untouched timer neighbor. Layout SHA-256 is 7BAD20915A8C7FEB0094971EB199759BC0B2AA79E2F668B961D700AD911A3A02. Foreground access remains unavailable. No candidate build or paired action was performed. When available, verify pointer opening from dirty Query, checked state and Escape in both hosts, including Dock and Pop Out. Continue with runtime row Jump separately.
+
+## P0.19 P1.03 Dashboard Query List runtime Jump
+
+The stock Refresh header and one intrinsic button per measured visible row participate in Jump. Descriptions are excluded. Dynamic labels retain exact query, action and occurrence identity. Stock body and header order includes overlap ties, Count and clipping. Missing origin, stale and disabled targets are excluded. Equivalent repaints retain handles. A changed page retires old hints.
+
+A hint focuses the control only. Fresh activation uses the existing exact checked Folder or Omni saved local document effect. Dispatch and provider selection are unchanged. Guarded regression checks passed. Independent review found no blocker.
+
+**Focused verification.** Nextest f3d7a37e-9887-4f10-8939-6b5d005fe8d9 passed 32/32 after 1m22s compilation and 1.936s execution.
+
+~~~text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher -E 'test(/gpui_frontend::dashboard::(query_list::|pinned_query_results::|pinned_commands::tests::dashboard_|tempfiles::tests::dashboard_|active_timers::tests::dashboard_)|gpui_frontend::scoped_jump::|gpui_frontend::external_launch::tests::(dashboard_document_claim|saved_document|guarded_folder_rechecks|dashboard_folder_handoff|os_deactivation_preserves)/)'
+~~~
+
+**Native gate pending.** Existing paired Folder profiles are in target/mux-dashboard-query-list-runtime-20261216 and saved document profiles in target/mux-dashboard-query-list-omni-20261216. Foreground inventory remains held elsewhere. No candidate native build or action was performed. Native hint placement and fresh row activation remain open. Continue with the separate Pinned Commands exact canonical saved local folder activation scope.

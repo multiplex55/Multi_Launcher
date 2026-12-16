@@ -39,3 +39,9 @@ The mode popup suppresses the parent as soon as its list owns focus. Stale slot 
 The [child Jump receipt](../VALIDATION_LOG.md#p019-dashboard-editor-query-list-refresh-mode-child-jump) passed 85/85 focused tests. The shared checked chooser retains exact Query List inputs and mount identity. Focus precedes activation. Keyboard activation keeps the menu open, pointer selection closes it, and Escape clears hints before closing the chooser. Manual to Auto retains the stock no-op behavior.
 
 Native paired verification remains pending. The next scoped runtime Jump covers Refresh and a single checked Folder or saved local document row.
+
+## Runtime Jump
+
+The [runtime Jump receipt](../VALIDATION_LOG.md#p019-p103-dashboard-query-list-runtime-jump) passed 32/32 focused tests. Refresh and each measured intrinsic row button participate in stock order. Descriptions are excluded. Equivalent repaints retain exact handles; changed pages retire stale hints. Focus precedes separate checked Folder or saved local document activation.
+
+Native paired verification remains pending while foreground access is unavailable. No dispatch or provider selection changed.

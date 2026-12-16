@@ -335,13 +335,7 @@ impl Provider {
                         action.label.clone(),
                     ))
                     .or_insert(0);
-                let key = opaque_dashboard_action_identity(&jump_action_identity(
-                    &action,
-                    Some(config.query()),
-                    Some(&action.label),
-                    None,
-                    *occurrence,
-                ));
+                let key = result_key(&action, config.query(), *occurrence);
                 *occurrence += 1;
                 Some(Arc::new(Row {
                     action,
@@ -386,6 +380,17 @@ fn direct_folder_source(page: &Arc<[FolderEntry]>, action: &Action) -> Option<Ro
     })
 }
 
+fn result_key(action: &Action, query: &str, occurrence: usize) -> String {
+    opaque_dashboard_action_identity(&jump_action_identity(
+        action,
+        Some(query),
+        Some(&action.label),
+        None,
+        occurrence,
+    ))
+}
+
+#[derive(PartialEq, Eq)]
 struct Row {
     action: Action,
     source: Option<RowSource>,
@@ -397,6 +402,23 @@ struct Publication {
     provider: Provider,
     stamp: Stamp,
     rows: Result<Vec<Arc<Row>>, String>,
+}
+
+impl Publication {
+    fn visible(&self) -> &[Arc<Row>] {
+        let Some(rows) = self.rows.as_ref().ok() else {
+            return &[];
+        };
+        &rows[..self.config.visible_rows(rows.len())]
+    }
+
+    // A periodic refresh can replace the publication without changing a
+    // single control. Never transfer a live hint to changed source data.
+    fn same_jump_page(&self, next: &Self) -> bool {
+        Arc::ptr_eq(&self.config, &next.config)
+            && self.stamp == next.stamp
+            && self.visible() == next.visible()
+    }
 }
 
 // A fresh Arc identifies one demand, even across removal and reuse of the same slot ID.
@@ -559,6 +581,10 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    fn mounted(&self, card: &Card) -> bool {
+        self.generation == card.generation && Arc::ptr_eq(&self.config, &card.config)
+    }
+
     fn contains(&self, slots: &[Slot]) -> bool {
         slots
             .iter()
@@ -589,9 +615,39 @@ pub(super) enum Target {
 }
 
 impl Target {
-    pub(super) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+    pub(super) fn metadata(&self) -> (String, String, usize) {
+        use super::pinned_commands::stock_target_name;
         match self {
-            Self::Refresh(scope) => scope.current(root, window, cx),
+            Self::Refresh(scope) => (
+                stock_target_name(&scope.slot, "header", "refresh"),
+                "Refresh".into(),
+                0,
+            ),
+            Self::Row(origin) => (
+                stock_target_name(&origin.scope.slot, "body", &origin.row.key),
+                match origin.scope.config.as_ref() {
+                    Spec::Pinned(_) => "Pinned result".to_owned(),
+                    Spec::QueryList(_) => origin.action().label.clone(),
+                },
+                origin.index,
+            ),
+        }
+    }
+
+    pub(super) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        if root.external_launch.operation_pending() || window.has_active_prompt() {
+            return false;
+        }
+        match self {
+            Self::Refresh(scope) => {
+                scope.current(root, window, cx)
+                    && root
+                        .dashboard_ui
+                        .pinned_results
+                        .cards
+                        .get(&scope.slot)
+                        .is_some_and(|card| scope.mounted(card))
+            }
             Self::Row(origin) => origin.current(root, window, cx),
         }
     }
@@ -626,9 +682,6 @@ impl Origin {
         cx: &App,
     ) -> bool {
         self.scope.current(root, window, cx)
-            && self.authority.load(Ordering::Acquire)
-            && Arc::ptr_eq(&self.publication.config, &self.scope.config)
-            && Provider::installed(root, &self.scope.config).stamp() == self.publication.stamp
             && root
                 .dashboard_ui
                 .pinned_results
@@ -636,19 +689,38 @@ impl Origin {
                 .get(&self.scope.slot)
                 .and_then(|card| card.publication.as_ref())
                 .is_some_and(|live| Arc::ptr_eq(live, &self.publication))
+            && self.offered(
+                true,
+                Provider::installed(root, &self.scope.config).stamp(),
+                || self.document(root).is_some(),
+            )
+    }
+
+    fn offered(
+        &self,
+        enabled: bool,
+        installed: Stamp,
+        live_document: impl FnOnce() -> bool,
+    ) -> bool {
+        enabled
+            && self.authority.load(Ordering::Acquire)
+            && self.publication.stamp == installed
+            && self.published_row()
             && (self.scope.config.click() == ClickBehavior::FillQuery
                 || self.folder_command().is_some()
-                || self.document(root).is_some())
+                || (matches!(
+                    self.row.source,
+                    Some(RowSource::Omni(OmniSource::App { .. }))
+                ) && live_document()))
     }
 
     fn published_row(&self) -> bool {
         Arc::ptr_eq(&self.publication.config, &self.scope.config)
-            && self.publication.rows.as_ref().is_ok_and(|rows| {
-                self.index < self.scope.config.visible_rows(rows.len())
-                    && rows
-                        .get(self.index)
-                        .is_some_and(|row| Arc::ptr_eq(row, &self.row))
-            })
+            && self
+                .publication
+                .visible()
+                .get(self.index)
+                .is_some_and(|row| Arc::ptr_eq(row, &self.row))
     }
 
     fn document_receipt(&self) -> Option<(u64, usize)> {
@@ -891,7 +963,19 @@ impl RootWindow {
                 if !live {
                     card.retire();
                 } else {
-                    card.publish(&ticket, publication, installed);
+                    let prior = card.publication.clone();
+                    if card.publish(&ticket, publication, installed)
+                        && matches!(scope.config.as_ref(), Spec::QueryList(_))
+                        && let Some(prior) = prior
+                        && !prior.visible().is_empty()
+                        && let Some(next) = card.publication.as_ref()
+                        && !prior.same_jump_page(next)
+                    {
+                        root.dashboard_ui.pinned_commands.retire_query_list_rows(
+                            &scope.slot,
+                            prior.visible().iter().map(|row| row.key.as_str()),
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -910,7 +994,6 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
-        let jump = jump.filter(|_| matches!(config, Spec::Pinned(_)));
         let provider = Provider::installed(self, config);
         let stamp = provider.stamp();
         let card = self
@@ -950,14 +1033,17 @@ impl RootWindow {
             .disabled(!enabled)
             .tab_stop(enabled)
             .on_click(cx.listener(move |root, _, window, cx| {
-                if !window.has_active_dialog(cx)
+                if enabled
+                    && !window.has_active_dialog(cx)
                     && !window.has_active_prompt()
+                    && !root.external_launch.operation_pending()
                     && refresh_scope.current(root, window, cx)
                     && let Some(card) = root
                         .dashboard_ui
                         .pinned_results
                         .cards
                         .get_mut(&refresh_scope.slot)
+                    && refresh_scope.mounted(card)
                 {
                     card.requested = true;
                     cx.notify();
@@ -966,10 +1052,7 @@ impl RootWindow {
         let refresh = if let Some(draft) = jump.clone().filter(|_| enabled) {
             self.dashboard_ui.pinned_commands.wrap_result(
                 refresh,
-                &slot.identity,
                 Target::Refresh(scope.clone()),
-                "refresh",
-                0,
                 draft,
                 cx,
             )
@@ -1035,11 +1118,7 @@ impl RootWindow {
                 index,
                 row: row.clone(),
             };
-            let supported = enabled
-                && publication.stamp == stamp
-                && (config.click() == ClickBehavior::FillQuery
-                    || origin.folder_command().is_some()
-                    || origin.document(self).is_some());
+            let supported = origin.offered(enabled, stamp, || origin.document(self).is_some());
             let click = origin.clone();
             let button = match config {
                 Spec::Pinned(_) => Button::new(("pinned-result", index)),
@@ -1055,20 +1134,22 @@ impl RootWindow {
             .disabled(!supported)
             .tab_stop(supported)
             .on_click(cx.listener(move |root, _, window, cx| {
-                root.activate_pinned_result(click.clone(), window, cx);
+                if supported {
+                    root.activate_pinned_result(click.clone(), window, cx);
+                }
             }));
-            body = if let Spec::QueryList(list) = config {
-                body.child(query_list::result_row(list, index, &row.action, button))
-            } else if let Some(draft) = jump.clone().filter(|_| supported) {
-                body.child(self.dashboard_ui.pinned_commands.wrap_result(
+            let button = if let Some(draft) = jump.clone().filter(|_| supported) {
+                self.dashboard_ui.pinned_commands.wrap_result(
                     button,
-                    &slot.identity,
                     Target::Row(origin),
-                    &row.key,
-                    index,
                     draft,
                     cx,
-                ))
+                )
+            } else {
+                button.into_any_element()
+            };
+            body = if let Spec::QueryList(list) = config {
+                body.child(query_list::result_row(list, index, &row.action, button))
             } else {
                 body.child(button)
             };
@@ -1366,6 +1447,11 @@ mod tests {
         };
         assert_eq!(origin.document_receipt(), Some((31, 0)));
         assert!(origin.folder_command().is_none());
+        let stamp = origin.publication.stamp;
+        assert!(origin.offered(true, stamp, || origin.document_receipt().is_some()));
+        assert!(!origin.offered(false, stamp, || true));
+        assert!(!origin.offered(true, Stamp::Disabled, || true));
+        assert!(!origin.offered(true, stamp, || false));
         let mut replaced = origin.clone();
         replaced.row = hidden;
         assert_eq!(replaced.document_receipt(), None);
@@ -1375,6 +1461,7 @@ mod tests {
             None,
             "Count excludes this valid app row"
         );
+        assert!(!replaced.offered(true, stamp, || true));
         let command = super::external_launch::saved_document(origin.action()).unwrap();
         let check = || {
             origin
@@ -1757,6 +1844,104 @@ mod tests {
         assert!(persisted_page_matches(store, &defaults));
     }
 
+    fn assert_query_list_jump_order(list: &super::Origin) {
+        use super::{Row, SlotIdentity, Target, result_key};
+        use crate::gpui_frontend::{
+            JumpGeometryDraft, JumpModeController, PhysicalKeydown, clipped_jump_geometry,
+            scoped_jump,
+        };
+        use gpui_kit::{Bounds, Modifiers, point, px, size};
+        use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
+        use multi_launcher::launcher::jump_mode::{HintMap, TargetKind, TargetMetadata};
+
+        let target = |target: Target| {
+            let (name, label, order) = target.metadata();
+            TargetMetadata::new(
+                scoped_jump::target_id("dashboard-pinned", 7, name),
+                label,
+                TargetKind::Button,
+                order as u64,
+            )
+        };
+        let first = target(Target::Row(list.clone()));
+        let header = target(Target::Refresh(list.scope.clone()));
+        assert_eq!(first.label(), list.action().label);
+        assert_eq!(first.visual_order(), 0);
+        assert_eq!(header.visual_order(), 0);
+        assert_eq!(header.label(), "Refresh");
+        let key = result_key(list.action(), list.scope.config.query(), 0);
+        assert_eq!(list.row.key, key);
+        assert!(!key.contains(&list.action().action));
+        assert_ne!(key, result_key(list.action(), "another query", 0));
+        let mut other = list.clone();
+        if let SlotIdentity::Id { occurrence, .. } = &mut other.scope.slot {
+            *occurrence += 1;
+        }
+        assert_ne!(first.id(), target(Target::Row(other.clone())).id());
+        assert_ne!(header.id(), target(Target::Refresh(other.scope)).id());
+        let mut duplicate = list.clone();
+        duplicate.index = 1;
+        duplicate.row = Arc::new(Row {
+            action: list.action().clone(),
+            source: None,
+            key: result_key(list.action(), list.scope.config.query(), 1),
+        });
+        let duplicate = target(Target::Row(duplicate));
+        assert_ne!(first.id(), duplicate.id());
+        let controls = [duplicate.clone(), header.clone(), first.clone()];
+        // Header and first result both use zero. Stock's length-prefixed
+        // body namespace precedes header when visual order ties.
+        let hints = HintMap::assign_with_alphabet(controls.clone(), &Default::default()).unwrap();
+        assert_eq!(
+            hints
+                .assignments()
+                .iter()
+                .map(|a| a.target().id())
+                .collect::<Vec<_>>(),
+            [first.id(), header.id(), duplicate.id()]
+        );
+        let mut draft = JumpGeometryDraft::new(7);
+        let viewport = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(64.)));
+        for (y, metadata) in [64., 0., 32.].into_iter().zip(controls) {
+            let bounds = Bounds::new(point(px(0.), px(y)), size(px(100.), px(32.)));
+            draft
+                .targets
+                .extend(clipped_jump_geometry(metadata, bounds, viewport));
+        }
+        let mut controller = JumpModeController::new(true, Default::default(), Default::default());
+        let frame = draft.finish(
+            None,
+            &[],
+            &controller.alphabet,
+            resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
+        );
+        assert!(!frame.has_target(duplicate.id()));
+        for (letter, id) in [(b'A', first.id()), (b'B', header.id())] {
+            assert!(controller.start(&frame));
+            let key = PhysicalKeydown {
+                hwnd: 1,
+                virtual_key: letter.into(),
+                scan_code: 0,
+                extended: false,
+                modifiers: Modifiers::default(),
+                held: false,
+            };
+            let selected = controller.process_key_down(key, Some(&frame), 7);
+            assert_eq!(selected.selected_target.as_ref(), Some(id));
+            let held =
+                controller.process_key_down(PhysicalKeydown { held: true, ..key }, Some(&frame), 7);
+            assert!(held.consumed && held.selected_target.is_none());
+            for virtual_key in [0x0d, 0x20] {
+                let fresh = controller.process_key_down(
+                    PhysicalKeydown { virtual_key, ..key },
+                    Some(&frame),
+                    7,
+                );
+                assert!(!fresh.consumed && fresh.selected_target.is_none());
+            }
+        }
+    }
+
     #[test]
     fn direct_folder_run_requires_the_published_row_raw_page_and_current_layout() {
         use super::{Origin, Row, RowSource, Scope, Source, Widget, folders};
@@ -1883,8 +2068,29 @@ mod tests {
             index: 0,
         };
         list_card.publication = Some(list.publication.clone());
+        assert_query_list_jump_order(&list);
         assert_eq!(list.folder_command().unwrap().target, entry.path);
         assert!(list.durable_folder_at(store));
+        assert!(list.offered(true, stamp, || panic!("folder must not route to document")));
+        assert!(list.scope.mounted(&list_card));
+        assert!(!list.scope.mounted(&card));
+        let mut missing_origin = list.clone();
+        missing_origin.row = unsupported[0].clone();
+        missing_origin.publication = Arc::new(Publication {
+            config: list_card.config.clone(),
+            provider: provider.clone(),
+            stamp,
+            rows: Ok(unsupported),
+        });
+        assert!(missing_origin.published_row());
+        assert!(!missing_origin.offered(true, stamp, || true));
+        assert!(!list.publication.same_jump_page(&missing_origin.publication));
+        assert!(list.publication.same_jump_page(&Publication {
+            config: list_card.config.clone(),
+            provider: provider.clone(),
+            stamp,
+            rows: provider.query_with_folder_store(&list_spec, store),
+        }));
         assert!(list.handoff_page(&list_card, 1, true));
         assert!(!list.handoff_page(&card, 1, true));
         let mut mixed = list.clone();

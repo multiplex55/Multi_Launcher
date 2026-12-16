@@ -140,7 +140,7 @@ fn painted_target<T: Clone>(
 
 impl PinnedJump {
     fn command_button(
-        &mut self, button: Button, name: String, label: &'static str, order: usize,
+        &mut self, button: Button, name: String, label: &str, order: usize,
         origin: JumpOrigin, draft: Draft, cx: &App,
     ) -> AnyElement {
         let id = self.core.id(name.clone());
@@ -168,13 +168,23 @@ pub(super) struct UiState {
 
 impl UiState {
     pub(super) fn wrap_result(
-        &mut self, button: Button, slot: &SlotIdentity, target: super::pinned_query_results::Target,
-        local: &str, index: usize, draft: Draft, cx: &App,
+        &mut self, button: Button, target: super::pinned_query_results::Target, draft: Draft, cx: &App,
     ) -> AnyElement {
-        let Some(state) = self.jump.as_mut() else { return button.into_any_element(); };
-        let (layer, label) = if local == "refresh" { ("header", "Refresh") } else { ("body", "Pinned result") };
-        state.command_button(button, stock_target_name(slot, layer, local), label,
-            index, JumpOrigin::Result(target), draft, cx)
+        let Some(state) = self.jump.as_mut().filter(|state| state.core.generation == draft.borrow().generation)
+            else { return button.into_any_element(); };
+        let (name, label, order) = target.metadata();
+        state.command_button(button, name, &label, order, JumpOrigin::Result(target), draft, cx)
+    }
+
+    pub(super) fn retire_query_list_rows<'a>(&mut self, slot: &SlotIdentity, keys: impl Iterator<Item = &'a str>) {
+        let Some(state) = self.jump.as_mut() else { return; };
+        for key in keys {
+            let id = state.core.id(stock_target_name(slot, "body", key));
+            state.focuses.remove(&id);
+            state.rows.remove(&id);
+        }
+        *state.core.frame.borrow_mut() = None;
+        state.retire();
     }
 
     pub(super) fn wrap_recent_command(

@@ -98,14 +98,16 @@ pub(super) fn result_row(
     config: &QueryListConfig,
     index: usize,
     action: &Action,
-    button: Button,
+    button: AnyElement,
 ) -> AnyElement {
     div()
         .flex()
         .flex_shrink_0()
         .gap_2()
         .items_center()
-        .child(button.flex_shrink_0())
+        // The Jump measurement wrapper and the unwrapped button must keep
+        // the same intrinsic width in the two-axis result viewport.
+        .child(div().flex_shrink_0().child(button))
         .when_some(description(config, action), |row, text| {
             row.child(
                 Label::new(text.to_owned())
