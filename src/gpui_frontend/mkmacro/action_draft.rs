@@ -2,8 +2,9 @@ use super::*;
 use multi_launcher::mkmacro::{
     MkClickWithinRegionPayload, MkCondition, MkCoordinateTarget, MkErrorPolicy, MkKey,
     MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload, MkMouseScrollAxis,
-    MkNotifyPayload, MkPlaySoundPayload, MkPoint, MkRetry, MkStep, MkStepMetadata, MkTextMode,
-    MkCallMacroPayload, MkReturnPayload, MkTextPayload, MkValue, MkValueSource, MkWaitOptions, MkWindowMatcher, ScreenRect,
+    MkLauncherCommandPayload, MkNotifyPayload, MkPlaySoundPayload, MkPoint, MkRetry, MkStep,
+    MkStepMetadata, MkTextMode, MkCallMacroPayload, MkReturnPayload, MkTextPayload, MkValue,
+    MkValueSource, MkWaitOptions, MkWindowMatcher, ScreenRect,
     keyboard::{display_name, key_inventory, key_validation_error},
     validate_window_matcher,
     variables::validate_variable_name,
@@ -79,6 +80,7 @@ pub(super) enum Kind {
     While,
     Notify,
     PlaySound,
+    LauncherCommand,
     WaitUntil,
     SetVariable,
     UnsetVariable,
@@ -90,13 +92,14 @@ pub(super) const CALL_DESCRIPTION: &str = "Call a reusable macro";
 pub(super) const RETURN_DESCRIPTION: &str = "Return from the current macro";
 pub(super) const NOTIFY_DESCRIPTION: &str = "Display a silent Windows notification";
 pub(super) const EMPTY_NOTIFY_TITLE: &str = "Notification title cannot be empty";
+pub(super) const LAUNCHER_COMMAND_DESCRIPTION: &str = "Run a launcher command";
 pub(super) const PLAY_SOUND_DESCRIPTION: &str = "Start sound playback and continue the macro";
 pub(super) const WAIT_UNTIL_DESCRIPTION: &str = "Wait for a condition";
 pub(super) const SET_VARIABLE_DESCRIPTION: &str = "Store a value";
 pub(super) const UNSET_VARIABLE_DESCRIPTION: &str = "Remove a value";
 
 impl Kind {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -120,6 +123,7 @@ impl Kind {
         Self::While,
         Self::SetVariable,
         Self::UnsetVariable,
+        Self::LauncherCommand,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -146,6 +150,7 @@ impl Kind {
             Self::UnsetVariable => 20,
             Self::Return => 21,
             Self::CallMacro => 22,
+            Self::LauncherCommand => 23,
         }
     }
     pub fn name(self) -> &'static str {
@@ -173,6 +178,7 @@ impl Kind {
             Self::UnsetVariable => "Unset Variable",
             Self::Return => "Return",
             Self::CallMacro => "Call Macro",
+            Self::LauncherCommand => "Launcher Command",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -200,6 +206,7 @@ impl Kind {
             MkAction::UnsetVariable { .. } => Some(Self::UnsetVariable),
             MkAction::Return(_) => Some(Self::Return),
             MkAction::CallMacro(_) => Some(Self::CallMacro),
+            MkAction::LauncherCommand(_) => Some(Self::LauncherCommand),
             _ => None,
         }
     }
@@ -214,6 +221,10 @@ impl Kind {
             Self::PlaySound => MkAction::PlaySound(MkPlaySoundPayload::default()),
             Self::Return => MkAction::Return(MkReturnPayload::default()),
             Self::CallMacro => MkAction::CallMacro(Default::default()),
+            Self::LauncherCommand => MkAction::LauncherCommand(MkLauncherCommandPayload {
+                query: "note list".into(),
+                legacy_resolved_action: None,
+            }),
             Self::Press => MkAction::KeyPress(MkKey::Enter),
             Self::Down => MkAction::KeyDown(MkKey::Enter),
             Self::Up => MkAction::KeyUp(MkKey::Enter),
@@ -271,6 +282,7 @@ impl Kind {
         match self {
             Self::Delay | Self::WaitUntil => "Timing",
             Self::Notify | Self::PlaySound => "Notifications",
+            Self::LauncherCommand => "Programs & Launcher",
             Self::SetVariable | Self::UnsetVariable => "Variables",
             Self::Repeat | Self::If | Self::While | Self::Return | Self::CallMacro => "Logic",
             Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
@@ -296,6 +308,9 @@ impl Kind {
                 && SET_VARIABLE_DESCRIPTION.to_ascii_lowercase().contains(query))
             || (self == Self::UnsetVariable
                 && UNSET_VARIABLE_DESCRIPTION.to_ascii_lowercase().contains(query))
+            || (self == Self::LauncherCommand
+                && (LAUNCHER_COMMAND_DESCRIPTION.to_ascii_lowercase().contains(query)
+                    || ["run", "launch"].iter().any(|term| term.contains(query))))
     }
 }
 
@@ -732,6 +747,7 @@ pub(super) enum Payload {
     Text(MkTextPayload),
     Notify(MkNotifyPayload),
     PlaySound(MkPlaySoundPayload),
+    LauncherCommand(MkLauncherCommandPayload),
     CallMacro(MkCallMacroPayload),
     Return(MkReturnPayload),
     MouseClick {
@@ -812,6 +828,7 @@ impl Payload {
             MkAction::Text(payload) => Self::Text(payload),
             MkAction::Notify(payload) => Self::Notify(payload),
             MkAction::PlaySound(payload) => Self::PlaySound(payload),
+            MkAction::LauncherCommand(payload) => Self::LauncherCommand(payload),
             MkAction::Return(payload) => Self::Return(payload),
             MkAction::CallMacro(payload) => Self::CallMacro(payload),
             MkAction::MouseClick(payload) => Self::MouseClick {
@@ -856,6 +873,7 @@ impl Payload {
             Self::Text(_) => Vec::new(),
             Self::Notify(payload) => vec![payload.title.clone()],
             Self::PlaySound(_) => Vec::new(),
+            Self::LauncherCommand(payload) => vec![payload.query.clone()],
             Self::Return(payload) => payload.outputs.iter()
                 .flat_map(|binding| source_fields(&binding.source)).collect(),
             Self::CallMacro(payload) => payload.arguments.iter()
@@ -979,6 +997,7 @@ impl Payload {
                     | Kind::PlaySound
                     | Kind::Return
                     | Kind::CallMacro
+                    | Kind::LauncherCommand
                     | Kind::MouseScroll
                     | Kind::MouseClick
                     | Kind::MouseDown
@@ -1050,6 +1069,20 @@ impl Payload {
                     binding.caller_variable = (*name).to_owned();
                 }
                 Ok(MkAction::CallMacro(draft))
+            }
+            Self::LauncherCommand(original) => {
+                let [query] = fields else {
+                    return Err("Launcher Command fields changed.");
+                };
+                let query = *query;
+                Ok(MkAction::LauncherCommand(MkLauncherCommandPayload {
+                    query: query.to_owned(),
+                    legacy_resolved_action: if query == original.query.as_str() {
+                        original.legacy_resolved_action.clone()
+                    } else {
+                        None
+                    },
+                }))
             }
             Self::Return(payload) => {
                 if fields.len() != payload.outputs.len() * 2 {
@@ -1144,6 +1177,13 @@ impl Payload {
                     name: (*name).to_owned(),
                 })
             }
+        }
+    }
+
+    pub fn mark_launcher_query_edited(&mut self) -> bool {
+        match self {
+            Self::LauncherCommand(payload) => payload.legacy_resolved_action.take().is_some(),
+            _ => false,
         }
     }
 
@@ -1306,8 +1346,77 @@ mod tests {
     };
     use super::super::action_edit_matches;
     use multi_launcher::mkmacro::{
-        MkAction, MkCondition, MkPoint, MkStepAccent, MkValue, MkWaitOptions,
+        MkAction, MkCondition, MkLauncherCommandPayload, MkPoint, MkStepAccent, MkValue,
+        MkWaitOptions,
     };
+    use multi_launcher::actions::Action;
+
+    #[test]
+    fn mkmacro_launcher_command_catalog_uses_stock_default_and_canonical_payload() {
+        let kind = Kind::LauncherCommand;
+        assert_eq!(kind.name(), "Launcher Command");
+        assert_eq!(kind.category(), "Programs & Launcher");
+        assert!(Kind::ALL.contains(&kind));
+        for term in ["launcher command", "programs", "run", "launch"] {
+            assert!(kind.matches_query(term), "missing catalog match for {term}");
+        }
+
+        let expected = MkAction::LauncherCommand(MkLauncherCommandPayload {
+            query: "note list".into(),
+            legacy_resolved_action: None,
+        });
+        assert_eq!(kind.default_action(), expected);
+        assert_eq!(Kind::of(&expected), Some(kind));
+
+        let draft = Payload::from_action(expected.clone()).unwrap();
+        assert_eq!(draft.values(), ["note list"]);
+        assert_eq!(draft.compose(["note list"]), Ok(expected.clone()));
+        let edited = draft.compose(["note open daily-note"]).unwrap();
+        assert!(action_edit_matches(&expected, &edited));
+        assert_eq!(
+            edited,
+            MkAction::LauncherCommand(MkLauncherCommandPayload {
+                query: "note open daily-note".into(),
+                legacy_resolved_action: None,
+            }),
+        );
+        assert!(draft.compose([]).is_err());
+        assert!(draft.compose(["note list", "unexpected"]).is_err());
+    }
+
+    #[test]
+    fn mkmacro_launcher_command_preserves_only_an_unedited_migrated_action() {
+        let original = MkAction::LauncherCommand(MkLauncherCommandPayload {
+            query: " old query ".into(),
+            legacy_resolved_action: Some(Action {
+                label: "Old".into(),
+                desc: String::new(),
+                action: "old.exe".into(),
+                args: Some("--flag".into()),
+            }),
+        });
+        let draft = Payload::from_action(original.clone()).unwrap();
+        assert_eq!(draft.values(), [" old query "]);
+        assert_eq!(draft.compose([" old query "]), Ok(original.clone()));
+        assert_eq!(
+            draft.compose(["old query"]),
+            Ok(MkAction::LauncherCommand(MkLauncherCommandPayload {
+                query: "old query".into(),
+                legacy_resolved_action: None,
+            })),
+        );
+
+        let mut edited_then_restored = Payload::from_action(original).unwrap();
+        assert!(edited_then_restored.mark_launcher_query_edited());
+        assert!(!edited_then_restored.mark_launcher_query_edited());
+        assert_eq!(
+            edited_then_restored.compose([" old query "]),
+            Ok(MkAction::LauncherCommand(MkLauncherCommandPayload {
+                query: " old query ".into(),
+                legacy_resolved_action: None,
+            })),
+        );
+    }
 
     #[test]
     fn mkmacro_wait_until_catalog_uses_stock_timing_defaults() {
@@ -1848,6 +1957,7 @@ mod tests {
                 | Kind::PlaySound
                 | Kind::Return
                 | Kind::CallMacro
+                | Kind::LauncherCommand
                 | Kind::MouseScroll
                 | Kind::MouseClick
                 | Kind::MouseDown

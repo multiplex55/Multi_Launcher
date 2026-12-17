@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::input::InputEvent;
 use floating_workspace::{
     FittedFloatingRect, FloatingWindowKey, MountIdentity, PointerCapturePayload, PointerKind,
 };
@@ -197,6 +198,7 @@ pub(in crate::gpui_frontend) struct Pane {
     filter: Option<Entity<InputState>>,
     _filter_observer: Option<Subscription>,
     click_matcher_observers: Vec<Subscription>,
+    _launcher_query_observer: Option<Subscription>,
     editor: Option<Editor>,
     position_picker: Option<position_picker::PositionPicker>,
     region_pick: Option<region::RegionPick>,
@@ -330,6 +332,7 @@ impl Pane {
             filter: None,
             _filter_observer: None,
             click_matcher_observers: Vec::new(),
+            _launcher_query_observer: None,
             editor: None,
             position_picker: None,
             region_pick: None,
@@ -442,6 +445,7 @@ impl Pane {
             error: None,
         });
         pane.observe_click_matcher(window, cx);
+        pane.observe_launcher_query(window, cx);
         pane
     }
 
@@ -485,6 +489,46 @@ impl Pane {
                 )
             })
             .collect();
+    }
+
+    fn observe_launcher_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._launcher_query_observer = None;
+        let Some(editor) = &self.editor else { return; };
+        if !matches!(&editor.payload, action_draft::Payload::LauncherCommand(_)) {
+            return;
+        }
+        let query_field = editor.fields[0].clone();
+        let query_field_id = query_field.entity_id();
+        let receipt = self.receipt;
+        let mount = self.mount.clone();
+        self._launcher_query_observer = Some(cx.subscribe_in(
+            &query_field,
+            window,
+            move |pane, source, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change)
+                    || source.entity_id() != query_field_id
+                    || pane.receipt != receipt
+                    || !mount.is_current()
+                    || !mount.matches(&pane.mount)
+                    || !pane.in_host(window)
+                    || !pane.interactive(cx)
+                {
+                    return;
+                }
+                let Some(editor) = pane.editor.as_mut() else { return; };
+                if editor
+                    .fields
+                    .first()
+                    .is_none_or(|field| field.entity_id() != query_field_id)
+                {
+                    return;
+                }
+                if editor.payload.mark_launcher_query_edited() {
+                    editor.error = None;
+                    cx.notify();
+                }
+            },
+        ));
     }
 
     #[inline(never)]
@@ -544,6 +588,70 @@ impl Pane {
                         }),
                     ),
             )
+            .into_any_element()
+    }
+
+    fn launcher_command_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        let action_draft::Payload::LauncherCommand(payload) = &editor.payload else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        div()
+            .id("mkmacro-launcher-command-fields")
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .p_2()
+            .child(
+                Label::new("Launcher Command")
+                    .id("mkmacro-launcher-command-heading")
+                    .text_size(px(18.)),
+            )
+            .child(
+                div()
+                    .id("mkmacro-launcher-command-row")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Command").id("mkmacro-launcher-command-label"))
+                    .child(
+                        div().w(px(420.)).max_w_full().child(
+                            Input::new(&editor.fields[0])
+                                .aria_label("Command")
+                                .disabled(!enabled),
+                        ),
+                    ),
+            )
+            .child(
+                Label::new(
+                    "Executes this text through Multi Launcher's normal search/command system.",
+                )
+                .id("mkmacro-launcher-command-help")
+                .text_sm()
+                .whitespace_normal(),
+            )
+            .child(
+                Label::new(
+                    "Examples: note list · note open daily-note · bm list · bm github · f list · calc 12 * 4 · Notepad",
+                )
+                .id("mkmacro-launcher-command-examples")
+                .text_sm()
+                .whitespace_normal(),
+            )
+            .when(payload.legacy_resolved_action.is_some(), |form| {
+                form.child(
+                    Label::new(
+                        "This action was migrated from the older resolved-action format. Editing the Command converts it to normal Launcher-query behavior.",
+                    )
+                    .id("mkmacro-launcher-command-legacy")
+                    .text_sm()
+                    .whitespace_normal(),
+                )
+            })
             .into_any_element()
     }
 
@@ -1167,6 +1275,7 @@ impl Pane {
                     (2, "Mouse"),
                     (1, "Timing"),
                     (4, "Notifications"),
+                    (6, "Programs & Launcher"),
                     (5, "Variables"),
                     (3, "Logic"),
                 ]
@@ -1225,6 +1334,9 @@ impl Pane {
                                 })
                                 .when(kind == action_draft::Kind::UnsetVariable, |button| {
                                     button.tooltip(action_draft::UNSET_VARIABLE_DESCRIPTION)
+                                })
+                                .when(kind == action_draft::Kind::LauncherCommand, |button| {
+                                    button.tooltip(action_draft::LAUNCHER_COMMAND_DESCRIPTION)
                                 })
                                 .when(logic, |button| button.small().h(px(28.)))
                                 .track_focus(&self.triggers[kind.index()])
@@ -2436,6 +2548,8 @@ impl Pane {
                             "This legacy action is unavailable for editing; its saved payload is preserved.",
                         ))
                         .into_any_element()
+                } else if matches!(delay.payload, action_draft::Payload::LauncherCommand(_)) {
+                    self.launcher_command_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::Notify(_)) {
                     self.notify_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::PlaySound(_)) {

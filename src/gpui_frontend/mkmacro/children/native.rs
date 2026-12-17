@@ -433,6 +433,7 @@ impl Pane {
         self.field_host = window.window_handle().window_id();
         self.transfer = None;
         self.observe_click_matcher(window, cx);
+        self.observe_launcher_query(window, cx);
         cx.notify();
         Ok(())
     }

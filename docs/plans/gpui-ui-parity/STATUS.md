@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **P1.08/G19 Launcher Command:** GPUI supports checked text authoring and preserves legacy compatibility only for untouched migrated queries. Focused Nextest passed 10/10 (`245714b4-6e28-4d8f-abb1-9041aa09fd86`). Native rehosting and the target picker remain open; execution is unchanged.
+
 - **P1.08/G19 Apply and Open Target:** Checked Apply precedes exact target navigation; failed Apply leaves staged playback untouched, and successful navigation retires the caller catalog. Re-review cleared both findings; focused Nextest passed 7/7 (`1ce882ac-b53a-4ddd-8be4-ad9ef4819839`). Paired Windows detached-editor foreground handoff remains pending.
 
 - **P1.08/G19 Call Macro bindings:** GPUI supports checked target selection, confirmed binding replacement, typed inputs and output mappings. Corrected Nextest passed 8/8 (`a0a239d2-6306-4b8f-a4ea-260a0ed27d77`), including same-target preservation and duplicate-name identity. Apply and Open Target and paired Windows authoring remain open.
