@@ -22,7 +22,7 @@ pub(crate) use store::LauncherClosePreferences;
 pub use store::{
     LauncherHotkeySnapshot, PlaybackChordSnapshot,
     OmniPreferencesSnapshot, OmniPreferencesAcknowledgement, OmniCommittedUnverified,
-    ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement, ScopedSettingsError,
+    FileSearchConfiguration, ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement, ScopedSettingsError,
     ScreenshotPreference, ScreenshotPreferencesAcknowledgement, ScreenshotPreferencesError,
     ScreenshotPreferencesSnapshot,
     PluginCapabilityError, PluginCapabilityLeaf, PluginCapabilitySaveAcknowledgement, PluginCapabilitySaveRequest,

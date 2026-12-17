@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **File Search Plugin Settings:** GPUI uses checked canonical settings, exact path spelling, background validation and scoped tool diagnostics. Focused Nextest passed 10/10 (`138fc2f8-fa31-43fa-b493-cc1c13e0eea0`). Indexed collection editing differs from stock simultaneous rows; paired Windows picker, host transfer and live Apply remain pending.
+
 - **G23-B Calendar runtime:** GPUI projects configured Calendar views with shared event filtering, navigation, Jump, checked occurrence Open and all-day Add. Focused Nextest passed 20/20 (`156a5c9e-f8de-4306-a1b8-23854561df3e`) after review corrections for stale events, transaction ordering and query policy. Paired Windows navigation, live refresh, Jump focus, occurrence Open and quick-add remain pending.
 
 - **G23-B Recent Clipboard Count:** Checked editor Count, reviewed Reset and Jump are implemented. Loaded values clamp to 1–50; duplicate settings expose Reset only. Corrected focused Nextest passed 10/10 (`bd5c8ed0-7cb9-4a8c-9c65-07bc6c56e41a`). Paired Windows Save/reopen, Reset and retained Count/focus through Pop Out/Dock remain pending.

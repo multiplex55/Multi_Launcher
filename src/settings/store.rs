@@ -1,7 +1,7 @@
 #[path = "scoped_preferences.rs"]
 mod scoped_preferences;
 pub use scoped_preferences::{
-    ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement,
+    FileSearchConfiguration, ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement,
     ScopedSettingsError, ScreenshotPreference, ScreenshotPreferencesAcknowledgement,
     ScreenshotPreferencesError, ScreenshotPreferencesSnapshot,
 };

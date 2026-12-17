@@ -430,6 +430,15 @@ pub(super) struct FileSearchView {
 }
 
 impl FileSearchView {
+    pub(super) fn apply_configuration(&mut self, settings: FileSearchSettings, cx: &mut Context<Self>) {
+        self.cancel_search(cx);
+        self.coordinator.reconfigure_from_settings(settings.clone());
+        self.form.match_options.case_sensitive = settings.case_sensitive;
+        self.form.match_options.include_hidden = settings.include_hidden_files;
+        self.settings = settings;
+        cx.notify();
+    }
+
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,

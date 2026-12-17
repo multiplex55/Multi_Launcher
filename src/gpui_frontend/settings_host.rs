@@ -748,6 +748,7 @@ pub(super) enum InputSlot {
     LauncherHotkey,
     ScreenshotDirectory,
     ColorPickerChannel(u8),
+    FileSearch(settings_file_search::Control),
 }
 
 #[derive(Clone)]
@@ -787,8 +788,8 @@ pub(super) struct ValidatedInputPair {
     transfer: ValidatedInputTransfer,
 }
 
-pub(super) fn expected_slots() -> [InputSlot; 16] {
-    [
+pub(super) fn expected_slots() -> [InputSlot; 16 + settings_file_search::INPUTS.len()] {
+    let existing = [
         InputSlot::Navigation,
         InputSlot::Search(0),
         InputSlot::Search(1),
@@ -805,7 +806,10 @@ pub(super) fn expected_slots() -> [InputSlot; 16] {
         InputSlot::ColorPickerChannel(1),
         InputSlot::ColorPickerChannel(2),
         InputSlot::ColorPickerChannel(3),
-    ]
+    ];
+    std::array::from_fn(|index| existing.get(index).copied().unwrap_or_else(|| {
+        InputSlot::FileSearch(settings_file_search::INPUTS[index - existing.len()])
+    }))
 }
 
 pub(super) fn input_slot_contract_matches(
@@ -1073,6 +1077,7 @@ impl RootWindow {
             || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).owns_focus(window))
             || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.settings_file_search.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
     }
 
@@ -2514,6 +2519,7 @@ impl RootWindow {
                 .read(cx)
                 .native_transfer_controls(cx),
         );
+        controls.extend(self.settings_file_search.as_ref()?.read(cx).transfer_controls(cx));
         Some(controls)
     }
 
@@ -2547,6 +2553,7 @@ impl RootWindow {
         controls.extend(color_picker.update(cx, |view, cx| {
             view.stage_native_transfer_controls(window, cx)
         }));
+        controls.extend(self.settings_file_search.clone()?.update(cx, |view, cx| view.stage_controls(window, cx)));
         Some(controls)
     }
 
@@ -2639,6 +2646,7 @@ impl RootWindow {
             || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_file_search.as_ref().is_some_and(|view| view.read(cx).busy())
     }
 
     pub(super) fn install_settings_transfer_controls(
@@ -2660,7 +2668,8 @@ impl RootWindow {
         let actions = controls[9].input.clone();
         let hotkey = controls[10].input.clone();
         let screenshot = controls[11].input.clone();
-        let color_picker_controls = &controls[12..];
+        let color_picker_controls = &controls[12..16];
+        let file_search_owner = self.settings_file_search.clone().ok_or_else(|| "File Search Settings closed before input commit.".to_owned())?;
         let navigation_owner = self.settings_navigation.clone().ok_or_else(|| "Settings navigation closed before input commit.".to_owned())?;
         let search_owner = self.settings_search.clone().ok_or_else(|| "Search settings closed before input commit.".to_owned())?;
         let actions_owner = self.settings_actions.clone().ok_or_else(|| "Actions settings closed before input commit.".to_owned())?;
@@ -2673,6 +2682,7 @@ impl RootWindow {
         hotkey_owner.update(cx, |view, cx| view.install_native_transfer_control(hotkey, window, cx));
         screenshot_owner.update(cx, |view, cx| view.install_native_transfer_control(screenshot, cx));
         color_picker_owner.update(cx, |view, _| view.install_native_transfer_controls(color_picker_controls))?;
+        file_search_owner.update(cx, |view, cx| view.install_controls(&controls[16..], cx));
         self.restore_settings_transfer_controls_readonly(controls, cx);
         Ok(())
     }
@@ -2685,6 +2695,7 @@ impl RootWindow {
             && self.settings_hotkey.is_some()
             && self.settings_screenshot.is_some()
             && self.settings_color_picker.is_some()
+            && self.settings_file_search.is_some()
     }
 }
 
@@ -2692,7 +2703,7 @@ impl RootWindow {
 mod tests {
     use super::{
         DeferredMenuEntryDecision, State, Target, deferred_menu_entry_decision,
-        expected_slots, input_slot_contract_matches,
+        expected_slots, input_slot_contract_matches, InputSlot, settings_file_search,
     };
     use crate::gpui_frontend::{
         ForegroundIdentity, NativeWindow, WindowId,
@@ -2700,9 +2711,10 @@ mod tests {
     };
 
     #[test]
-    fn settings_transfer_inventory_is_exactly_sixteen_ordered_controls() {
+    fn settings_transfer_inventory_includes_ordered_file_search_controls() {
         let slots = expected_slots();
-        assert_eq!(slots.len(), 16);
+        assert_eq!(slots.len(), 28);
+        assert_eq!(&slots[16..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
         assert!(input_slot_contract_matches(&slots, &slots));
 
         let mut wrong_order = slots;

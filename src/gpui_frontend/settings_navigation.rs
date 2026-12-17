@@ -48,6 +48,7 @@ pub(super) enum Target {
     ScreenshotAutoSave,
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    FileSearch(settings_file_search::Control),
     NoteSaveOnClose,
     NoteConfirmDiscard,
     NoteAlwaysOverwrite,
@@ -118,6 +119,7 @@ impl Target {
             "plugin.screenshot.auto_save" => Self::ScreenshotAutoSave,
             "plugin.color_picker.color" => Self::ColorPickerColor,
             "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
+            id if id.starts_with("plugin.file_search.") => Self::FileSearch(settings_file_search::Control::from_id(id)?),
             "notes.save_on_close" => Self::NoteSaveOnClose,
             "notes.confirm_discard" => Self::NoteConfirmDiscard,
             "notes.always_overwrite" => Self::NoteAlwaysOverwrite,
@@ -157,6 +159,7 @@ impl Target {
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
+            Self::FileSearch(_) => Some(MainSection::FileSearch),
             Self::NoteSaveOnClose | Self::NoteConfirmDiscard | Self::NoteAlwaysOverwrite
             | Self::NoteImagesAsLinks | Self::NoteRichMarkdown | Self::NoteSplitView
             | Self::NoteTaskLists | Self::NoteInteractiveCheckboxes | Self::NoteCollapsibleSections
@@ -278,6 +281,7 @@ impl SettingsNavigation {
         screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
         color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
         calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
+        file_search: Option<Entity<settings_file_search::FileSearchSection>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -304,6 +308,7 @@ impl SettingsNavigation {
         if let Some(screenshot) = screenshot { watchers.push(cx.observe(&screenshot, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(color_picker) = color_picker { watchers.push(cx.observe(&color_picker, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(calculator) = calculator { watchers.push(cx.observe(&calculator, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(file_search) = file_search { watchers.push(cx.observe(&file_search, |_: &mut Self, _, cx| cx.notify())); }
         Self {
             root,
             host,
@@ -836,6 +841,9 @@ impl NavigationDelivery {
                 }),
                 // The dedicated gesture editor receives navigation before inline delivery.
                 MainSection::MouseGestures => false,
+                MainSection::FileSearch => root.settings_file_search.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
                 MainSection::Calculator => root.settings_calculator.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(window, cx))
                 }),
@@ -884,6 +892,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::Screenshot) => root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::ColorPicker) => root.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Calculator) => root.settings_calculator.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::FileSearch) => root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).enabled()),
         Some(MainSection::MouseGestures) => false,
     }
 }
@@ -1298,6 +1307,21 @@ mod tests {
         assert_eq!(entry.label, "Color picker selected color");
         assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::ColorPickerColor));
         assert_eq!(Target::ColorPickerColor.main_section(), Some(MainSection::ColorPicker));
+    }
+
+    #[test]
+    fn file_search_settings_routes_stock_collection_and_ripgrep_targets() {
+        use super::settings_file_search::Control;
+        let catalog = SettingsCatalog::default();
+        for (query, id, field) in [
+            ("global file search roots", "plugin.file_search.global_roots", Control::Roots),
+            ("ripgrep", "plugin.file_search.ripgrep", Control::Ripgrep),
+        ] {
+            let entry = catalog.search(query).into_iter().find(|entry| entry.id.as_str() == id).unwrap();
+            let target = Target::from_id(entry.id.as_str()).unwrap();
+            assert_eq!(target, Target::FileSearch(field));
+            assert_eq!(target.main_section(), Some(MainSection::FileSearch));
+        }
     }
 
     #[test]

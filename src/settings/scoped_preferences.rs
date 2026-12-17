@@ -116,6 +116,7 @@ pub enum ScopedSetting {
     ClipboardModifyHideAfterApply,
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    FileSearchConfiguration,
     NoteSaveOnClose,
     NoteConfirmDiscard,
     NoteAlwaysOverwrite,
@@ -137,8 +138,31 @@ pub enum ScopedSetting {
     PasteSequencesEscapeCancelEnabled,
 }
 
+/// Path equality normalizes components. Settings edits, conflicts and
+/// acknowledgements must also distinguish the original spelling on disk.
+#[derive(Clone, Debug)]
+pub struct FileSearchConfiguration(pub Box<crate::file_search::settings::FileSearchSettings>);
+
+impl FileSearchConfiguration {
+    pub fn matches(
+        left: &crate::file_search::settings::FileSearchSettings,
+        right: &crate::file_search::settings::FileSearchSettings,
+    ) -> bool {
+        left == right
+            && left.ripgrep_executable_path.as_os_str() == right.ripgrep_executable_path.as_os_str()
+            && left.everything_executable_path.as_os_str() == right.everything_executable_path.as_os_str()
+            && left.global_search_roots.iter().zip(&right.global_search_roots)
+                .all(|(a, b)| a.as_os_str() == b.as_os_str())
+    }
+}
+
+impl PartialEq for FileSearchConfiguration {
+    fn eq(&self, other: &Self) -> bool { Self::matches(&self.0, &other.0) }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScopedSettingValue {
+    FileSearch(FileSearchConfiguration),
     Bool(bool),
     Float(f32),
     Count(usize),
@@ -267,6 +291,7 @@ impl ScopedSetting {
             Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
             Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
             Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
+            Self::FileSearchConfiguration => ("plugin_settings", Some("file_search")),
             Self::NoteSaveOnClose => ("note_save_on_close", None),
             Self::NoteConfirmDiscard => ("note_confirm_discard_unsaved_changes", None),
             Self::NoteAlwaysOverwrite => ("note_always_overwrite", None),
@@ -323,6 +348,14 @@ impl ScopedSetting {
             Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
             Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
             Self::CalculatorSaveOnEnter => Bool(settings.plugin_settings.get("calculator").and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
+            Self::FileSearchConfiguration => {
+                // The search window owns ui_preferences, including changes during editing.
+                let mut config = settings.plugin_settings.get("file_search")
+                    .and_then(|value| serde_json::from_value::<crate::file_search::settings::FileSearchSettings>(value.clone()).ok())
+                    .unwrap_or_default();
+                config.ui_preferences = Default::default();
+                FileSearch(FileSearchConfiguration(Box::new(config)))
+            }
             Self::NoteSaveOnClose => Bool(settings.note_save_on_close),
             Self::NoteConfirmDiscard => Bool(settings.note_confirm_discard_unsaved_changes),
             Self::NoteAlwaysOverwrite => Bool(settings.note_always_overwrite),
@@ -395,6 +428,12 @@ impl ScopedSetting {
                 Bool(_),
             ) => true,
             (Self::ColorPickerColor, Color(_)) => true,
+            (Self::FileSearchConfiguration, FileSearch(FileSearchConfiguration(config))) => {
+                config.validate_max_values().is_empty()
+                    && config.max_search_results <= 10_000
+                    && config.max_matches_per_content_file <= 1_000
+                    && config.ui_preferences == Default::default()
+            }
             (Self::NoteDefaultViewMode, NoteViewMode(_)) => true,
             (Self::NoteExternalOpen, NoteExternalOpen(_)) => true,
             (Self::NoteMaxOutlineDepth, Count(depth)) => (1..=6).contains(depth),
@@ -421,6 +460,7 @@ impl ScopedSettingValue {
     fn raw(&self) -> Result<Box<serde_json::value::RawValue>, ScopedSettingsError> {
         let text = match self {
             Self::Bool(value) => serde_json::to_string(value),
+            Self::FileSearch(value) => serde_json::to_string(&value.0),
             Self::Float(value) => serde_json::to_string(value),
             Self::Count(value) => serde_json::to_string(value),
             Self::Strings(value) => serde_json::to_string(value),
@@ -544,6 +584,21 @@ fn color_picker_objects(
             .map_err(|error| ScopedSettingsError::Store(format!("Invalid Color Picker RGBA channels: {error}")))?;
     }
     Ok((plugins, color_picker))
+}
+
+fn file_search_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let object = |value: Option<&Box<serde_json::value::RawValue>>| {
+        value.map(|value| super::omni_preferences::unique_object(value.get()))
+            .transpose().map(Option::unwrap_or_default)
+            .map_err(|error| ScopedSettingsError::Store(error.to_string()))
+    };
+    let plugins = object(root.get("plugin_settings"))?;
+    let config = object(plugins.get("file_search"))?;
+    if let Some(raw) = plugins.get("file_search") {
+        serde_json::from_str::<crate::file_search::settings::FileSearchSettings>(raw.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid File Search settings: {error}")))?;
+    }
+    Ok((plugins, config))
 }
 
 fn calculator_objects(
@@ -1207,6 +1262,7 @@ impl Settings {
         let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
+        let file_search_group = seen.contains(&ScopedSetting::FileSearchConfiguration);
         let note_preview_field = [ScopedSetting::NoteRichMarkdownEnabled, ScopedSetting::NoteSplitViewEnabled,
             ScopedSetting::NoteTaskListsEnabled, ScopedSetting::NoteInteractiveCheckboxesEnabled,
             ScopedSetting::NoteCollapsibleSectionsEnabled, ScopedSetting::NoteCollapsedSectionsPersist,
@@ -1221,7 +1277,7 @@ impl Settings {
             .or(seen.contains(&ScopedSetting::NoteShowDetails).then_some(ScopedSetting::NoteShowDetails));
         let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
+        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || file_search_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
@@ -1232,6 +1288,8 @@ impl Settings {
             ScopedSetting::ColorPickerColor
         } else if calculator_group {
             ScopedSetting::CalculatorSaveOnEnter
+        } else if file_search_group {
+            ScopedSetting::FileSearchConfiguration
         } else if let Some(field) = branding_field {
             field
         } else if let Some(field) = note_field {
@@ -1299,11 +1357,12 @@ impl Settings {
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
             color_picker_objects(&root)?;
         }
-        if calculator_group && !bytes.iter().all(u8::is_ascii_whitespace) {
+        if (calculator_group || file_search_group) && !bytes.iter().all(u8::is_ascii_whitespace) {
             let root = if let Some(root) = &positional_root { root.clone() }
                 else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
-            calculator_objects(&root)?;
+            if calculator_group { calculator_objects(&root)?; }
+            if file_search_group { file_search_objects(&root)?; }
         }
         if mouse_group && !bytes.iter().all(u8::is_ascii_whitespace) {
             let root: RawSettingsObject = if let Some(root) = &positional_root { root.clone() }
@@ -1379,6 +1438,22 @@ impl Settings {
                 let (mut plugins, mut note, _) = note_external_objects(&root)?;
                 note.insert("external_open".into(), change.desired.raw()?);
                 plugins.insert("note".into(), raw_value(&note).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if change.field == ScopedSetting::FileSearchConfiguration {
+                let (mut plugins, mut config) = file_search_objects(&root)?;
+                let fields = |value: &ScopedSettingValue| {
+                    serde_json::from_str::<RawSettingsObject>(value.raw()?.get())
+                        .map_err(|error| ScopedSettingsError::Store(error.to_string()))
+                };
+                let baseline = fields(&change.baseline)?;
+                for (key, value) in fields(&change.desired)? {
+                    if key == "ui_preferences" || baseline.get(&key).is_some_and(|old| old.get() == value.get()) { continue; }
+                    if key == "global_search_roots" { config.remove("global_content_search_roots"); }
+                    config.insert(key, value);
+                }
+                plugins.insert("file_search".into(), raw_value(&config).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 continue;
             }
@@ -1515,6 +1590,66 @@ mod tests {
     use super::{
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, *,
     };
+
+    #[test]
+    fn file_search_configuration_checked_patch_preserves_live_ui_and_opaque_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"plugin_settings":{"file_search":{"global_content_search_roots":["old"]}}}"#).unwrap();
+        let field = Field::FileSearchConfiguration;
+        let baseline = field.value(&Settings::read_current(&path).unwrap());
+        let Value::FileSearch(FileSearchConfiguration(mut config)) = baseline.clone() else { panic!() };
+        config.global_search_roots = vec!["new".into()];
+        config.max_search_results = 17;
+        let change = Change { field, baseline, desired: Value::FileSearch(FileSearchConfiguration(config)) };
+        std::fs::write(&path, br#"{"plugin_settings":{"file_search":{"global_content_search_roots":["old"],"ui_preferences":{"whole_word":true,"future":3},"future":7},"other":4}}"#).unwrap();
+        let ack = Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&change)).unwrap();
+        assert_eq!(ack.values, vec![(field, change.desired.clone())]);
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(saved.plugin_settings["file_search"], serde_json::json!({
+            "global_search_roots":["new"],"max_search_results":17,"future":7,
+            "ui_preferences":{"whole_word":true,"future":3}
+        }));
+        assert_eq!(saved.plugin_settings["other"], 4);
+        for invalid in [r#"{"max_search_results":18}"#, r#"{"max_search_results":"bad"}"#, r#"{"case_sensitive":true,"case_sensitive":false}"#] {
+            let source = format!(r#"{{"plugin_settings":{{"file_search":{invalid}}}}}"#);
+            std::fs::write(&path, &source).unwrap();
+            assert!(Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&change)).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn file_search_configuration_preserves_spelling_for_dirty_conflict_and_readback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let field = Field::FileSearchConfiguration;
+        for key in ["ripgrep_executable_path", "everything_executable_path", "global_search_roots"] {
+            let source = |spelling: &str| {
+                let value = if key == "global_search_roots" { serde_json::json!([spelling]) } else { serde_json::json!(spelling) };
+                serde_json::json!({"plugin_settings":{"file_search":{(key):value}}}).to_string()
+            };
+            let read = || field.value(&Settings::read_current(&path).unwrap());
+            std::fs::write(&path, source("dir/item")).unwrap();
+            let baseline = read();
+            std::fs::write(&path, source("dir//item")).unwrap();
+            let desired = read();
+            assert_ne!(baseline, desired);
+            let change = Change { field, baseline, desired: desired.clone() };
+            let concurrent = source("dir/./item");
+            std::fs::write(&path, &concurrent).unwrap();
+            assert_eq!(Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&change)),
+                Err(ScopedSettingsError::Conflict(field)));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), concurrent);
+            std::fs::write(&path, source("dir/item")).unwrap();
+            let ack = Settings::save_scoped_preferences_checked(&path, &[change]).unwrap();
+            assert!(ack.persisted);
+            assert_eq!(ack.values, vec![(field, desired.clone())]);
+            assert_eq!(read(), desired);
+            let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(raw, serde_json::from_str::<serde_json::Value>(&source("dir//item")).unwrap());
+        }
+    }
 
     #[test]
     fn launcher_branding_persists_only_changed_keys_and_rejects_invalid_source() {
