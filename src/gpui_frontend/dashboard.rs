@@ -20,6 +20,7 @@ mod tempfiles;
 mod weather;
 pub(super) use weather::WeatherOrigin;
 mod recent_commands;
+mod command_history;
 mod pinned_commands;
 mod pinned_query_results;
 mod query_list;
@@ -84,6 +85,7 @@ pub(super) enum Widget {
     ClipboardSnippets(ClipboardSnippetsConfig),
     RecentNotes(RecentNotesConfig),
     RecentCommands(RecentCommandsConfig),
+    CommandHistory(multi_launcher::dashboard::widgets::CommandHistoryConfig),
     PinnedCommands(PinnedCommandsConfig),
     PinnedResults(PinnedQueryResultsConfig),
     QueryList(QueryListConfig),
@@ -136,6 +138,7 @@ pub(super) struct UiState {
     todo: todo::UiState,
     tempfiles: tempfiles::UiState,
     pinned_commands: pinned_commands::UiState,
+    command_history: command_history::UiState,
     pinned_results: pinned_query_results::UiState,
     quick_tool_echo: Option<quick_tools::SearchEcho>,
 }
@@ -311,6 +314,9 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
                 "recent_notes" => Widget::RecentNotes(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "command_history" => Widget::CommandHistory(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
                 "recent_commands" => Widget::RecentCommands(
@@ -1006,7 +1012,8 @@ impl RootWindow {
                                     || ((!root.dashboard_source.reduce_work_when_unfocused
                                         || root.root_visibility.active.load(Ordering::Acquire))
                                         && (root.dashboard_ui.tempfiles.needs_tick(&snapshot)
-                                            || root.dashboard_ui.pinned_results.needs_tick()))
+                                             || command_history::enabled(&snapshot)
+                                             || root.dashboard_ui.pinned_results.needs_tick()))
                             });
                         if !keep {
                             root.dashboard_ticking = false;
@@ -1128,7 +1135,10 @@ impl RootWindow {
         } else {
             None
         };
-        let history = snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentCommands(_)))
+        let has_history_card = command_history::enabled(&snapshot);
+        self.refresh_dashboard_history_pins(has_history_card, window, cx);
+        let history = snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentCommands(_))
+            || matches!(&slot.widget, Widget::CommandHistory(config) if !config.show_pinned_only))
             .then(recent_commands::history_snapshot).flatten();
         if jump.is_some() {
             self.bind_dashboard_command_jump(history.as_ref(), snapshot.pinned_favorites_stamp, cx);
@@ -1154,7 +1164,7 @@ impl RootWindow {
             let framed_card_padding_x = 6.0;
             let framed_card = matches!(
                 &slot.widget,
-                Widget::RecentCommands(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
+                Widget::RecentCommands(_) | Widget::CommandHistory(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
                     | Widget::ClipboardSnippets(_) | Widget::QuickTools { .. } | Widget::Weather(_)
                     | Widget::PinnedResults(_) | Widget::QueryList(_)
             );
@@ -1241,6 +1251,14 @@ impl RootWindow {
                     let viewport = command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_weather_tile(slot, config, generation, epoch, revision, cx));
                     card = card.child(viewport);
+                }
+                Widget::CommandHistory(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_command_history_tile(
+                            slot, config, generation, epoch, revision, history.as_ref(), jump.clone(), window, cx,
+                        )));
                 }
                 Widget::RecentCommands(config) => {
                     live_slots.insert(slot.identity.clone());
@@ -1525,7 +1543,8 @@ impl RootWindow {
         self.dashboard_ui.todo.retain(&live_slots);
         self.dashboard_ui.tempfiles.retain(&live_slots);
         self.dashboard_ui.pinned_results.retain(&live_slots);
-        if (self.dashboard_ui.tempfiles.needs_tick(&snapshot) || self.dashboard_ui.pinned_results.needs_tick())
+        self.dashboard_ui.command_history.retain(&live_slots);
+        if (has_history_card || self.dashboard_ui.tempfiles.needs_tick(&snapshot) || self.dashboard_ui.pinned_results.needs_tick())
             && self.root_visibility.visible.load(Ordering::Acquire)
             && (!self.dashboard_source.reduce_work_when_unfocused || window.is_window_active())
         {

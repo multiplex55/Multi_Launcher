@@ -348,6 +348,52 @@ pub fn update_pins(
     })
 }
 
+/// Pin exactly the reviewed durable history row. Both path permits precede
+/// either transaction lock. The pins owner takes its usual lock first, then
+/// History (a leaf: append/clear/save never acquire the pins lock). Neither
+/// callback may re-enter a store. Keep both locks through atomic replacement.
+pub fn checked_pin_history_entry(
+    pins_path: &str,
+    history_path: &Path,
+    expected: &VecDeque<HistoryEntry>,
+    index: usize,
+    pins_current: impl Fn(&[HistoryPin]) -> bool,
+    current: impl Fn() -> bool,
+) -> anyhow::Result<Vec<HistoryPin>> {
+    let entry = expected
+        .get(index)
+        .ok_or_else(|| anyhow::anyhow!("History row unavailable"))?;
+    let _permit = crate::common::repair_watch::require_path_read(history_path)?;
+    update_pins_with_save(
+        pins_path,
+        |pins| {
+            anyhow::ensure!(
+                pins_current(pins) && !pins.iter().any(|pin| pin.matches_action(&entry.action)),
+                "History pins changed; choose the row again"
+            );
+            pins.push(HistoryPin::from_history(entry));
+            Ok(true)
+        },
+        |path, pins| {
+            let _history = history_transaction_guard();
+            anyhow::ensure!(
+                current() && load_history_from_path(history_path)? == *expected,
+                "History changed; choose the row again"
+            );
+            let bytes = serde_json::to_vec_pretty(pins)?;
+            // Non-owner edits can still occur while staging or retrying a replace.
+            crate::common::atomic_file::save_atomic_if(Path::new(path), &bytes, || {
+                current()
+                    && load_pins_typed_unfenced(path).is_ok_and(|state| match state {
+                        LoadState::Missing | LoadState::Empty => pins_current(&[]),
+                        LoadState::Loaded(rows) => pins_current(&rows),
+                    })
+                    && load_history_from_path(history_path).is_ok_and(|rows| rows == *expected)
+            })
+        },
+    )
+}
+
 fn update_pins_with_save(
     path: &str,
     mutate: impl FnOnce(&mut Vec<HistoryPin>) -> anyhow::Result<bool>,
@@ -494,6 +540,46 @@ mod tests {
         assert!(checked_clear_snapshot(&path, || true).is_err());
         assert!(checked_clear_at(&path, &VecDeque::new(), newer, 10, || true, || true, false).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn checked_pin_history_entry_refuses_racing_history_before_replace() {
+        let dir = tempdir().unwrap();
+        let history = dir.path().join(HISTORY_FILE);
+        let pins = dir.path().join(HISTORY_PINS_FILE);
+        let row = HistoryEntry {
+            query: "Exact query".into(),
+            query_lc: "exact query".into(),
+            action: Action {
+                label: "Generated".into(),
+                desc: "Fixture".into(),
+                action: "query:fixture".into(),
+                args: Some(String::new()),
+            },
+            source: None,
+            timestamp: 42,
+        };
+        let expected = VecDeque::from([row.clone()]);
+        std::fs::write(&history, serde_json::to_vec(&expected).unwrap()).unwrap();
+        std::fs::write(&pins, b"[]").unwrap();
+        let mut newer = row;
+        newer.query = "Replacement".into();
+        let replacement = serde_json::to_vec(&[newer]).unwrap();
+        let checked = std::cell::Cell::new(false);
+        let result = checked_pin_history_entry(
+            pins.to_str().unwrap(), &history, &expected, 0, |rows| rows.is_empty(),
+            || {
+                assert!(matches!(PINS_TRANSACTION.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                assert!(matches!(HISTORY_TRANSACTION.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                if checked.replace(true) {
+                    std::fs::write(&history, &replacement).unwrap();
+                }
+                true
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(history).unwrap(), replacement);
+        assert_eq!(std::fs::read(pins).unwrap(), b"[]");
     }
 
     #[test]

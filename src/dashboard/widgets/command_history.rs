@@ -147,7 +147,7 @@ impl CommandHistoryWidget {
         }
     }
 
-    fn format_timestamp(ts: i64) -> String {
+    pub fn format_timestamp(ts: i64) -> String {
         if ts <= 0 {
             return "Unknown time".into();
         }

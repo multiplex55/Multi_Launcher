@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **G23-B Command History runtime:** GPUI projects the widget with count, pinned-only and filter behavior, duplicate-aware rows, checked pin writes and saved-action replay, and Jump targets. Focused fast-dev Nextest passed 22/22 (`9c1f8ae7-1307-4557-8d69-345a26191d34`); after the final review correction to resolve display by ID independently of replay, the widget rerun passed 5/5 (`9ff7710c-4c5e-4186-85ba-677a05de85e0`). Editor Properties, wider command replay, and paired Windows filter/Jump focus, pin and visual verification remain open.
+
 - **G23-B Calendar Properties:** GPUI uses the checked layout draft for stock fields and Reset, with retained input and existing Jump bindings. The bounded implementer delivered the form; the complex implementer resolved three review findings, and re-review cleared them. Scoped fast-dev Nextest passed 12/12 (`dfd0682b-9777-41ed-9ddd-cda47ef069e4`). Paired Windows replay remains pending for Close/Reload with invalid text and IME, discard cancellation, Pop Out/Dock focus and text, Jump focus versus fresh activation, and Save preserving unrelated settings. No usage allowance was measured.
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.

@@ -14,6 +14,8 @@ enum JumpOrigin {
     Pin(Origin),
     Result(super::pinned_query_results::Target),
     Recent(super::recent_commands::JumpRow),
+    History(super::command_history::Target),
+    HistoryFilter(super::command_history::Target),
     Todo(super::todo::JumpTarget),
     Tempfile(super::tempfiles::JumpTarget),
     Timer(super::active_timers::Target),
@@ -39,6 +41,7 @@ impl JumpOrigin {
             Self::Pin(origin) => origin.current(root, window, cx) && origin.activation(root).is_some(),
             Self::Result(target) => target.current(root, window, cx),
             Self::Recent(row) => row.current(root, window, cx),
+            Self::History(row) | Self::HistoryFilter(row) => row.current(root, window, cx),
             Self::Todo(target) => target.current(root, window, cx),
             Self::Tempfile(target) => target.current(root, window, cx),
             Self::Timer(target) => target.current(root, window, cx),
@@ -106,6 +109,7 @@ struct PinnedJump {
     timer_cards: HashMap<SlotIdentity, Rc<super::active_timers::Projection>>,
     focuses: HashMap<TargetId, FocusHandle>,
     history: Option<super::recent_commands::History>,
+    history_pins: Option<super::recent_commands::History>,
     favorites_stamp: Option<(u64, u64)>,
 }
 
@@ -128,6 +132,10 @@ pub(super) fn stock_target_name(slot: &SlotIdentity, layer: &str, local: &str) -
         }
     };
     format!("{namespace}/{}:{layer}/{}:{local}{discriminator}", layer.len(), local.len())
+}
+
+fn history_filter_target(slot: &SlotIdentity) -> (String, &'static str, TargetKind, u64) {
+    (stock_target_name(slot, "body", "filter"), "History filter", TargetKind::TextEntry, 0)
 }
 
 fn painted_target<T: Clone>(
@@ -169,6 +177,27 @@ pub(super) struct UiState {
 }
 
 impl UiState {
+    pub(super) fn wrap_history_button(
+        &mut self, button: Button, slot: &SlotIdentity, target: super::command_history::Target,
+        local: &str, label: &str, order: usize, draft: Draft, cx: &App,
+    ) -> AnyElement {
+        let Some(state) = self.jump.as_mut().filter(|state| state.core.generation == draft.borrow().generation)
+            else { return button.into_any_element(); };
+        state.command_button(button, stock_target_name(slot, "body", local), label, order,
+            JumpOrigin::History(target), draft, cx)
+    }
+
+    pub(super) fn wrap_history_filter(
+        &mut self, input: AnyElement, focus: FocusHandle, slot: &SlotIdentity,
+        target: super::command_history::Target, draft: Draft, cx: &App,
+    ) -> AnyElement {
+        let Some(state) = self.jump.as_mut().filter(|state| state.core.generation == draft.borrow().generation)
+            else { return input; };
+        let (name, label, kind, order) = history_filter_target(slot);
+        state.rows.insert(state.core.id(name.clone()), (JumpOrigin::HistoryFilter(target), focus));
+        state.core.wrap(input, name, label, kind, order, Some(draft), cx)
+    }
+
     pub(super) fn wrap_result(
         &mut self, button: Button, target: super::pinned_query_results::Target, draft: Draft, cx: &App,
     ) -> AnyElement {
@@ -546,7 +575,7 @@ impl RootWindow {
             *jump = Some(PinnedJump {
                 core: ScopedJump::new("dashboard-pinned", controller),
                 scope, opening_focus: None, blur: None, rows: HashMap::new(), focuses: HashMap::new(), timer_focuses: HashMap::new(),
-                history: None, favorites_stamp: None, timer_cards: HashMap::new(),
+                history: None, history_pins: None, favorites_stamp: None, timer_cards: HashMap::new(),
             });
         }
         let state = jump.as_mut()?;
@@ -561,8 +590,10 @@ impl RootWindow {
         let Some(state) = self.dashboard_ui.pinned_commands.jump.as_mut() else { return; };
         // A reordered history can have precisely the same set of semantic IDs.
         // Retire that session before installing any controls from the new pass.
-        if state.history.as_ref() != history || state.favorites_stamp != favorites_stamp {
+        let pins = self.dashboard_ui.command_history.pins.as_ref();
+        if state.history.as_ref() != history || state.history_pins.as_ref() != pins || state.favorites_stamp != favorites_stamp {
             state.history = history.cloned();
+            state.history_pins = pins.cloned();
             state.favorites_stamp = favorites_stamp;
             state.focuses.clear();
             *state.core.frame.borrow_mut() = None;
@@ -665,7 +696,7 @@ impl RootWindow {
             || state.rows.values().any(|(origin, row_focus)| match origin {
                 JumpOrigin::Todo(target) => (*row_focus == focus || target.card_focused(&focus))
                     && target.current(self, window, cx),
-                JumpOrigin::Recent(_) | JumpOrigin::Pin(_) | JumpOrigin::Result(_)
+                JumpOrigin::Recent(_) | JumpOrigin::History(_) | JumpOrigin::HistoryFilter(_) | JumpOrigin::Pin(_) | JumpOrigin::Result(_)
                 | JumpOrigin::Timer(_) | JumpOrigin::Tempfile(_) => *row_focus == focus
                     && origin.current(self, window, cx),
                 _ => *row_focus == focus,
@@ -693,7 +724,7 @@ impl RootWindow {
             return scoped_jump::consume_owned_held(&mut state.core.controller, receipt);
         }
         if receipt.held && matches!(receipt.virtual_key, 0x0d | 0x20)
-            && state.rows.values().any(|(origin, focus)| !matches!(origin, JumpOrigin::Search(_)) && focus.is_focused(window))
+            && state.rows.values().any(|(origin, focus)| !matches!(origin, JumpOrigin::Search(_) | JumpOrigin::HistoryFilter(_)) && focus.is_focused(window))
         { return true; }
         if !state.core.controller.should_process_key_down(receipt) { return false; }
         let frame_slot = state.core.frame.clone();
@@ -877,6 +908,26 @@ mod tests {
         checked_query, project, query_invocation};
     use multi_launcher::commands::{ActivationSource, QueryPolicy};
     use std::sync::Arc;
+
+    #[test]
+    fn dashboard_command_history_jump_keeps_filter_first_and_scopes_duplicate_slots() {
+        use super::{SlotIdentity, TargetKind, history_filter_target, scoped_jump, stock_target_name};
+        use multi_launcher::launcher::jump_mode::{HintMap, TargetMetadata};
+        let slot = |occurrence| SlotIdentity::Id {
+            widget: "command_history".into(), id: "history".into(), occurrence,
+        };
+        let (name, label, kind, order) = history_filter_target(&slot(0));
+        assert_eq!(kind, TargetKind::TextEntry);
+        assert_ne!(name, history_filter_target(&slot(1)).0);
+        let id = |name| scoped_jump::target_id("dashboard-pinned", 1, name);
+        let map = HintMap::assign_with_alphabet([
+            TargetMetadata::new(id(stock_target_name(&slot(0), "body", "opaque/run")), "Run", TargetKind::Button, 2),
+            TargetMetadata::new(id(stock_target_name(&slot(0), "body", "opaque/pin")), "Star", TargetKind::Button, 1),
+            TargetMetadata::new(id(name), label, kind, order),
+        ], &Default::default()).unwrap();
+        assert_eq!(map.assignments().iter().map(|a| a.target().label()).collect::<Vec<_>>(),
+            ["History filter", "Star", "Run"]);
+    }
 
     #[test]
     fn dashboard_jump_command_order_uses_stock_occurrences_and_only_painted_rows() {

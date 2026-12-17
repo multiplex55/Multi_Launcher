@@ -6,12 +6,18 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Clone)]
 pub(in crate::gpui_frontend) struct ReplayOrigin {
-    source: Arc<Source>,
-    slot: SlotIdentity,
-    generation: u64,
-    epoch: u64,
-    revision: u64,
-    count: usize,
+    pub(super) source: Arc<Source>,
+    pub(super) slot: SlotIdentity,
+    pub(super) generation: u64,
+    pub(super) epoch: u64,
+    pub(super) revision: u64,
+    pub(super) card: Card,
+}
+
+#[derive(Clone)]
+pub(super) enum Card {
+    Recent(usize),
+    CommandHistory(Arc<AtomicBool>),
 }
 
 impl ReplayOrigin {
@@ -20,7 +26,11 @@ impl ReplayOrigin {
             snapshot.generation == self.generation
                 && snapshot.slots.iter().any(|slot| {
                     slot.identity == self.slot
-                        && matches!(&slot.widget, Widget::RecentCommands(config) if config.count == self.count)
+                        && match (&slot.widget, &self.card) {
+                            (Widget::RecentCommands(config), Card::Recent(count)) => config.count == *count,
+                            (Widget::CommandHistory(_), Card::CommandHistory(lease)) => lease.load(Ordering::Acquire),
+                            _ => false,
+                        }
                 })
         })
     }
@@ -51,13 +61,14 @@ fn current_history_row(
 
 impl JumpRow {
     pub(super) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        let Card::Recent(count) = &self.origin.card else { return false; };
         !root.external_launch.operation_pending()
             && root.dashboard_recent_command_origin_current(&self.origin, window, cx)
             && multi_launcher::history::with_history(|history| {
                 current_history_row(
                     &self.receipt,
                     history,
-                    self.origin.count,
+                    *count,
                     root.search_catalog.canonical_revision,
                     &root.search_catalog.verified_folders,
                 )
@@ -133,7 +144,7 @@ impl RootWindow {
             generation,
             epoch,
             revision,
-            count: config.count,
+            card: Card::Recent(config.count),
         };
         let mut occurrences = HashMap::new();
         for (index, entry) in visible_history(history, config.count).enumerate() {
@@ -243,6 +254,16 @@ impl RootWindow {
             cx.notify();
             return;
         };
+        self.replay_dashboard_history(origin, Arc::new(receipt), window, cx);
+    }
+
+    pub(super) fn replay_dashboard_history(
+        &mut self,
+        origin: ReplayOrigin,
+        receipt: Arc<history_search::Receipt>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(native) = self.native_window else {
             return;
         };
@@ -255,7 +276,7 @@ impl RootWindow {
             native,
             admission: self.restart_admission.clone(),
         };
-        self.start_dashboard_history_replay(Arc::new(receipt), origin, guard, window, cx);
+        self.start_dashboard_history_replay(receipt, origin, guard, window, cx);
     }
 }
 

@@ -7,7 +7,37 @@ use std::{
 use multi_launcher::{actions::Action, history::HistoryEntry, plugin::Plugin};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ReplayStore {
+    History,
+    // Mixed cards also depend on which ordinary entries were suppressed.
+    Mixed(Arc<VecDeque<HistoryEntry>>),
+    Pins,
+}
+
+// HistoryPin equality only compares target and args. Use the complete, ordered
+// entry representation for painted snapshots, mutation checks and replay.
+pub(super) fn pin_entries(pins: &[multi_launcher::history::HistoryPin]) -> VecDeque<HistoryEntry> {
+    pins.iter().map(|pin| HistoryEntry {
+        action: Action {
+            action: pin.action_id.clone(),
+            args: pin.args.clone(),
+            label: pin.label.clone(),
+            desc: pin.desc.clone(),
+        },
+        query: pin.query.clone(),
+        query_lc: pin.query.to_lowercase(),
+        timestamp: pin.timestamp,
+        source: None,
+    }).collect()
+}
+
+pub(super) fn read_pins(path: &str) -> anyhow::Result<VecDeque<HistoryEntry>> {
+    multi_launcher::history::load_pins(path).map(|pins| pin_entries(&pins))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Receipt {
+    pub store: ReplayStore,
     pub snapshot: Arc<VecDeque<HistoryEntry>>,
     pub index: usize,
     pub entry: HistoryEntry,
@@ -90,20 +120,27 @@ pub(super) fn checked_entry(
             && unique_saved(&receipt.entry, &rows) == Some((&receipt.inner, receipt.kind)),
         "Saved applications changed; refresh App Editor and try again"
     );
-    anyhow::ensure!(
-        multi_launcher::history::checked_history_snapshot_matches(
-            history_path,
-            &receipt.snapshot,
-            receipt.index,
-            &receipt.entry,
-            &current,
-        )
-        .map_err(|error| anyhow::anyhow!(
-            "Cannot read History; manually relaunch to reload it: {error}"
-        ))?,
-        "History changed on disk; manually relaunch to reload it"
-    );
+    if !matches!(receipt.store, ReplayStore::Pins) {
+        anyhow::ensure!(
+            multi_launcher::history::checked_history_snapshot_matches(
+                history_path,
+                &receipt.snapshot,
+                receipt.index,
+                &receipt.entry,
+                &current,
+            )
+            .map_err(|error| anyhow::anyhow!(
+                "Cannot read History; manually relaunch to reload it: {error}"
+            ))?,
+            "History changed on disk; manually relaunch to reload it"
+        );
+    }
     preclaim(shortcut_paths)?;
+    if !matches!(receipt.store, ReplayStore::History) {
+        let path = history_path.with_file_name(multi_launcher::history::HISTORY_PINS_FILE);
+        let pins = read_pins(path.to_str().ok_or_else(|| anyhow::anyhow!("Invalid pin path"))?)?;
+        anyhow::ensure!(receipt.pins_current(&pins), "History pins changed; choose the row again");
+    }
     anyhow::ensure!(
         current() && claim() && current(),
         "History result changed; search History again"
@@ -151,6 +188,14 @@ impl Projection {
 }
 
 impl Receipt {
+    pub(super) fn pins_current(&self, pins: &VecDeque<HistoryEntry>) -> bool {
+        match &self.store {
+            ReplayStore::History => true,
+            ReplayStore::Mixed(expected) => expected.as_ref() == pins,
+            ReplayStore::Pins => self.snapshot.as_ref() == pins && pins.get(self.index) == Some(&self.entry),
+        }
+    }
+
     pub(super) fn from_snapshot(
         snapshot: Arc<VecDeque<HistoryEntry>>,
         index: usize,
@@ -165,6 +210,7 @@ impl Receipt {
         }
         let inner = inner.clone();
         Some(Self {
+            store: ReplayStore::History,
             snapshot,
             index,
             entry,
@@ -385,6 +431,7 @@ mod tests {
         let app = saved();
         let row = entry(app.clone());
         let receipt = Receipt {
+            store: ReplayStore::History,
             snapshot: Arc::new(VecDeque::from([row.clone()])),
             index: 0,
             entry: row.clone(),
@@ -432,7 +479,7 @@ mod tests {
         let history_path = directory.path().join("history.json");
         let url = Action { label: "Site".into(), desc: "Saved".into(), action: "https://example.com/".into(), args: None };
         let row = entry(url.clone());
-        let receipt = Receipt { snapshot: Arc::new(VecDeque::from([row.clone()])), index: 0, entry: row.clone(), inner: url.clone(), kind: SavedKind::Url, canonical: vec![url.clone()].into(), canonical_revision: 1 };
+        let receipt = Receipt { store: ReplayStore::History, snapshot: Arc::new(VecDeque::from([row.clone()])), index: 0, entry: row.clone(), inner: url.clone(), kind: SavedKind::Url, canonical: vec![url.clone()].into(), canonical_revision: 1 };
         std::fs::write(&actions_path, serde_json::to_vec(&[url]).unwrap()).unwrap();
         std::fs::write(&history_path, serde_json::to_vec(&[row]).unwrap()).unwrap();
         let claimed = std::cell::Cell::new(false);

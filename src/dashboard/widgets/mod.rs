@@ -60,7 +60,7 @@ pub use clipboard_snippets::{
     clipboard_history_widget_action, snippet_button_label, snippet_button_tooltip,
     snippet_widget_action,
 };
-pub use command_history::CommandHistoryWidget;
+pub use command_history::{CommandHistoryConfig, CommandHistoryWidget};
 pub use context_links::ContextLinksWidget;
 pub use diagnostics::DiagnosticsWidget;
 pub use frequent_commands::{FrequentCommandsConfig, FrequentCommandsWidget};
