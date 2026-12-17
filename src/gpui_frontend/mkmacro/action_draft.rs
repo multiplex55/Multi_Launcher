@@ -96,6 +96,8 @@ pub(super) const EMPTY_NOTIFY_TITLE: &str = "Notification title cannot be empty"
 pub(super) const LAUNCHER_COMMAND_DESCRIPTION: &str = "Run a launcher command";
 pub(super) const RUN_PROGRAM_DESCRIPTION: &str = "Start a program";
 pub(super) const PROCESS_ARGUMENTS_FIELD: usize = 1;
+pub(super) const PROCESS_WORKING_DIRECTORY_FIELD: usize = 2;
+pub(super) const PROCESS_FIELD_COUNT: usize = 3;
 pub(super) const PLAY_SOUND_DESCRIPTION: &str = "Start sound playback and continue the macro";
 pub(super) const WAIT_UNTIL_DESCRIPTION: &str = "Wait for a condition";
 pub(super) const SET_VARIABLE_DESCRIPTION: &str = "Store a value";
@@ -1253,6 +1255,17 @@ impl Payload {
             }
             _ => false,
         }
+    }
+
+    pub fn convert_process_to_launcher_query(&mut self, query: String) -> bool {
+        if !matches!(self, Self::Process { .. }) {
+            return false;
+        }
+        *self = Self::LauncherCommand(MkLauncherCommandPayload {
+            query,
+            legacy_resolved_action: None,
+        });
+        true
     }
 
     pub fn compose_text(&self, value: &str) -> Result<MkAction, &'static str> {

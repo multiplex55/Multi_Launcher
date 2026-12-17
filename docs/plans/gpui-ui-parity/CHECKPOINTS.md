@@ -3974,6 +3974,10 @@ The Review-owned editor uses the ordinary checked Action Editor workspace lane, 
 
 Review admits exact recorded Mouse Scroll, Mouse Down and Mouse Up through its retained Action Editor. Button choices route to the exact Review pane. Wheel direction validates host, mount, receipt and draft before changing that row. Untouched raw deltas and metadata are preserved. Luna Max implemented the routes. Sol Low review identified the Review menu owner and stale native direction callback. The implementer corrected both, and the coordinator fixed per-direction mount capture from the compiler diagnostic. Locked Nextest `bdf87c35-cd9a-475b-8498-aebf02f64228` passed all 10 focused cases. [Paired replay](VALIDATION_LOG.md#g19-paired-recorded-wheel-and-button-edit)
 
+## P1.08 G19 saved Program transfer and explicit conversion
+
+Choose Launcher Action now transfers a saved Program selection or explicitly accepted conversion into the exact typed Run Program draft. Untouched parsed argument boundaries and working directory are preserved; stale or retired picker requests cannot mutate a replacement draft. Independent review completed. The hosted test exercised actual editor fields and shared transfer receipts; fast-dev Nextest passed 14/14 in run `19d958e6-42d9-4e28-9954-8dfef9ec9471` (23.57 s build, 0.746 s tests). No Program was executed. Native Apply/Cancel, rehosted argument input, stale-callback replay, and matched visual evidence remain pending. [Validation](VALIDATION_LOG.md#g19-saved-program-transfer-and-explicit-conversion)
+
 
 ## P1.09 Inherited Hash native comparison
 

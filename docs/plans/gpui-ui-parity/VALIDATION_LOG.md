@@ -5181,3 +5181,11 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin m
 ~~~
 
 **Native gate pending.** Reuse target/mux-file-search-terminal-20261216/{egui,gpui} with Café Parent, Terminal Folder and Terminal Needle.txt. The match term is terminal. No desktop or Explorer attempt was made. Paired verification remains pending under the foreground blocker.
+
+## G19 saved Program transfer and explicit conversion
+
+Choose Launcher Action transfers a saved Program selection and an explicitly chosen conversion into the checked typed Run Program draft. The authoring path preserves untouched parsed argument boundaries and working directory, requires the user's conversion decision, and rejects stale or retired picker requests rather than changing a replacement draft. This does not alter Program execution.
+
+**Focused verification and review.** The supplied handoff reports independent review completed and targeted fast-dev Nextest passing 14/14 in run `19d958e6-42d9-4e28-9954-8dfef9ec9471` (23.57 s build; 0.746 s test execution). The hosted test exercised actual editor fields and shared transfer receipts. No Program was executed. The exact filter, source/candidate identity and review-record link were not included in the supplied receipt.
+
+**Native and visual gates pending.** Native Apply/Cancel, rehosted argument input, stale-callback replay and matched visual comparison have not been evidenced. This receipt is focused hosted-test and review evidence only; it does not establish native acceptance or full G19 acceptance.

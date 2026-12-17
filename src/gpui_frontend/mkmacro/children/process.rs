@@ -50,6 +50,33 @@ impl Pane {
                 )
                 .into_any_element()
         };
+        let program = div()
+            .id(("mkmacro-process-field", 0u64))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(Label::new("Program").id(("mkmacro-process-field-label", 0u64)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .max_w(px(420.))
+                    .child(
+                        Input::new(&editor.fields[0])
+                            .aria_label("Program")
+                            .disabled(!enabled),
+                    ),
+            )
+            .child(
+                Button::new("mkmacro-choose-launcher-program")
+                    .label("Choose From Launcher…")
+                    .disabled(!enabled || self.review.is_some())
+                    .on_click(cx.listener(|pane, _, window, cx| {
+                        pane.open_launcher_program_picker(window, cx);
+                    })),
+            );
 
         div()
             .id("mkmacro-run-program-fields")
@@ -63,9 +90,12 @@ impl Pane {
                     .id("mkmacro-run-program-heading")
                     .text_size(px(18.)),
             )
-            .child(field(0, "Program"))
+            .child(program)
             .child(field(action_draft::PROCESS_ARGUMENTS_FIELD, "Arguments"))
-            .child(field(2, "Working directory"))
+            .child(field(
+                action_draft::PROCESS_WORKING_DIRECTORY_FIELD,
+                "Working directory",
+            ))
             .child(
                 Checkbox::new("mkmacro-run-program-wait")
                     .checked(wait)
@@ -108,6 +138,23 @@ impl Pane {
                     ),
             )
             .into_any_element()
+    }
+
+    pub(super) fn convert_process_draft_to_launcher_query(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let converted = self.editor.as_mut().is_some_and(|editor| {
+            editor.convert_process_to_launcher_query(query, window, cx)
+        });
+        if converted {
+            self._process_arguments_observer = None;
+            self._launcher_query_observer = None;
+            self.observe_launcher_query(window, cx);
+        }
+        converted
     }
 }
 

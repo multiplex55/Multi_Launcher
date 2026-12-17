@@ -164,6 +164,40 @@ struct Editor {
     error: Option<String>,
 }
 
+#[derive(Clone)]
+struct EditorDraftReceipt {
+    draft: EntityId,
+    fields: Vec<(EntityId, SharedString)>,
+}
+
+impl EditorDraftReceipt {
+    fn capture(editor: &Editor, fields: &[Entity<InputState>], app: &App) -> Self {
+        Self {
+            draft: editor.comment.entity_id(),
+            fields: fields
+                .iter()
+                .map(|field| (field.entity_id(), field.read(app).value()))
+                .collect(),
+        }
+    }
+
+    fn matches(
+        &self,
+        editor: &Editor,
+        fields: &[Entity<InputState>],
+        app: &App,
+    ) -> bool {
+        editor.comment.entity_id() == self.draft
+            && fields.len() == self.fields.len()
+            && fields
+                .iter()
+                .zip(&self.fields)
+                .all(|(field, (id, value))| {
+                    field.entity_id() == *id && field.read(app).value() == *value
+                })
+    }
+}
+
 impl Editor {
     fn notify_title_empty(&self, cx: &App) -> bool {
         matches!(self.payload, action_draft::Payload::Notify(_))

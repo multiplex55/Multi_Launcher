@@ -44,7 +44,7 @@ enum Slot {
 
 enum Selection {
     Window(MkWindowMatcher),
-    Query(usize),
+    LauncherAction { index: usize, convert: bool },
 }
 
 impl Slot {
@@ -59,14 +59,42 @@ impl Slot {
                 editor.fields.get(start..start + 4)
             }
             Self::Condition(target) => Some(target.fields(pane, app)?.as_slice()),
-            Self::Launcher(_) => {
+            Self::Launcher(source) => {
                 let editor = pane.editor.as_ref()?;
-                if !matches!(editor.payload, action_draft::Payload::LauncherCommand(_))
-                    || editor.fields.first()?.read(app).has_active_composition()
-                {
-                    return None;
+                match source.purpose {
+                    launcher::Purpose::Process => {
+                        if editor.payload_field_count != action_draft::PROCESS_FIELD_COUNT
+                            || !matches!(
+                                editor.payload,
+                                action_draft::Payload::Process { .. }
+                            )
+                        {
+                            return None;
+                        }
+                        let fields = editor
+                            .fields
+                            .get(..action_draft::PROCESS_FIELD_COUNT)?;
+                        if fields
+                            .iter()
+                            .any(|field| field.read(app).has_active_composition())
+                        {
+                            return None;
+                        }
+                        Some(fields)
+                    }
+                    launcher::Purpose::LauncherCommand => {
+                        if editor.payload_field_count != 1
+                            || !matches!(
+                                editor.payload,
+                                action_draft::Payload::LauncherCommand(_)
+                            )
+                            || editor.fields.first()?.read(app).has_active_composition()
+                        {
+                            return None;
+                        }
+                        editor.fields.get(..1)
+                    }
                 }
-                editor.fields.get(..1)
             }
         }
     }
@@ -78,10 +106,9 @@ struct Destination {
     host: AnyWindowHandle,
     mount: utility_mount::MountReceipt,
     receipt: Receipt,
-    draft: EntityId,
+    editor_draft: EditorDraftReceipt,
     slot: Slot,
     fields: Vec<Entity<InputState>>,
-    before: Vec<SharedString>,
 }
 
 impl Destination {
@@ -104,13 +131,9 @@ impl Destination {
                 .as_ref()
                 .is_some_and(|view| view.entity_id() == picker)
             && pane.editor.as_ref().is_some_and(|editor| {
-                editor.comment.entity_id() == self.draft
-                    && self.slot.fields(pane, app).is_some_and(|fields| {
-                        fields.len() == self.fields.len() && fields.iter().enumerate().all(|(index, field)| {
-                            field.entity_id() == self.fields[index].entity_id()
-                                && field.read(app).value() == self.before[index]
-                        })
-                    })
+                self.slot
+                    .fields(pane, app)
+                    .is_some_and(|fields| self.editor_draft.matches(editor, fields, app))
             })
     }
 }
@@ -138,6 +161,7 @@ pub(super) struct Picker {
     process_path: String,
     rows: Vec<WindowCandidate>,
     selected: Option<usize>,
+    conversion_confirmation: Option<usize>,
     epoch: u64,
     loading: bool,
     error: Option<String>,
@@ -196,16 +220,15 @@ impl Pane {
         let Some(fields) = slot.fields(self, cx) else {
             return;
         };
-        let before = fields.iter().map(|field| field.read(cx).value()).collect();
+        let editor_draft = EditorDraftReceipt::capture(editor, fields, cx);
         let destination = Destination {
             pane: cx.weak_entity(),
             pane_id: cx.entity_id(),
             host: self.host,
             mount: self.mount.clone(),
             receipt: self.receipt,
-            draft: editor.comment.entity_id(),
+            editor_draft,
             slot,
-            before,
             fields: fields.to_vec(),
         };
         let initial_host = self.host;
@@ -238,6 +261,7 @@ impl Pane {
             process_path: String::new(),
             rows: Vec::new(),
             selected: None,
+            conversion_confirmation: None,
             epoch: 0,
             loading: false,
             error: None,
@@ -337,8 +361,16 @@ impl Picker {
             .input
             .iter()
             .map(|input| {
-                cx.subscribe(input, |_: &mut Self, _, event: &InputEvent, cx| {
+                cx.subscribe(input, |view: &mut Self, source, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
+                        if source.entity_id() == view.input[0].entity_id()
+                            && let Slot::Launcher(source_slot) = &view.destination.slot
+                        {
+                            view.conversion_confirmation = None;
+                            if source_slot.purpose == launcher::Purpose::Process {
+                                view.error = None;
+                            }
+                        }
                         cx.notify();
                     }
                 })
@@ -499,21 +531,68 @@ impl Picker {
                     };
                     let current = view.read(cx).destination.current(id, pane, cx);
                     let fields = view.read(cx).destination.fields.clone();
+                    let mut return_field = fields.first().cloned();
                     pane.window_picker = None;
-                    if let Some(Selection::Query(index)) = selection
-                        && let Slot::Launcher(source) = &view.read(cx).destination.slot
-                        && let Some(editor) = pane.editor.as_mut()
+                    let launcher_destination = {
+                        let state = view.read(cx);
+                        match &state.destination.slot {
+                            Slot::Launcher(source) => Some((
+                                source.clone(),
+                                state.destination.editor_draft.clone(),
+                            )),
+                            _ => None,
+                        }
+                    };
+                    if let (
+                        Some(Selection::LauncherAction { index, convert }),
+                        Some((source, editor_draft)),
+                    ) = (&selection, launcher_destination)
                     {
-                        // Recheck the saved-action revision at delivery in the parent host.
-                        if let Some(query) = source.deliver(current, index, &mut editor.payload) {
-                            editor.error = None;
-                            fields[0].update(cx, |input, cx| input.set_value(query, window, cx));
-                        } else if current {
-                            editor.error = Some(launcher::STALE.into());
+                        // The editor receipt and its exact fields are rechecked at
+                        // delivery, in addition to this parent/window admission.
+                        let delivered = if current {
+                            pane.editor.as_mut().map(|editor| {
+                                editor.deliver_launcher_action(
+                                    &editor_draft,
+                                    &source,
+                                    *index,
+                                    *convert,
+                                    window,
+                                    cx,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        match delivered {
+                            Some(Ok(launcher::Delivery::Process(_)
+                            | launcher::Delivery::LauncherQuery(_))) => {}
+                            Some(Ok(launcher::Delivery::Convert(query))) => {
+                                if pane.convert_process_draft_to_launcher_query(
+                                    query,
+                                    window,
+                                    cx,
+                                ) {
+                                    return_field = pane
+                                        .editor
+                                        .as_ref()
+                                        .and_then(|editor| editor.fields.first().cloned());
+                                } else if let Some(editor) = pane.editor.as_mut() {
+                                    editor.error = Some(
+                                        "The Run Program draft changed. Reopen Choose Launcher Action."
+                                            .into(),
+                                    );
+                                }
+                            }
+                            Some(Err(error)) if current => {
+                                if let Some(editor) = pane.editor.as_mut() {
+                                    editor.error = Some(error.message(source.purpose).into());
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     if current {
-                        let return_field = fields[0].clone();
                         if let Some(Selection::Window(matcher)) = selection
                             && !matches!(view.read(cx).destination.slot, Slot::Launcher(_))
                         {
@@ -533,7 +612,9 @@ impl Picker {
                                 });
                             }
                         }
-                        return_field.focus_handle(cx).focus(window, cx);
+                        if let Some(return_field) = return_field {
+                            return_field.focus_handle(cx).focus(window, cx);
+                        }
                     }
                     cx.notify();
                     current
