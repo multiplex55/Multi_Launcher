@@ -78,6 +78,10 @@ impl Field {
         }
     }
 
+    fn edit(self, playback: &MkPlayback, raw: &str) -> Option<Option<u32>> {
+        (raw != self.value(playback).to_string()).then(|| self.parse(raw))
+    }
+
     fn set(self, playback: &mut MkPlayback, value: u32) {
         match self {
             Self::Speed => playback.speed_percent = value,
@@ -85,6 +89,18 @@ impl Field {
             Self::Offset => playback.random_offset_px = value,
         }
     }
+}
+
+// Navigation replaces the controls, so only the settled model values survive.
+// Keep them off the live draft until the caller's checked edit has succeeded.
+fn staged_playback(original: &MkPlayback, raw: [&str; 3]) -> MkPlayback {
+    let mut staged = original.clone();
+    for (field, text) in Field::ALL.into_iter().zip(raw) {
+        if let Some(Some(value)) = field.edit(original, text) {
+            field.set(&mut staged, value);
+        }
+    }
+    staged
 }
 
 #[derive(Default)]
@@ -260,6 +276,16 @@ impl Manager {
         })
     }
 
+    pub(super) fn playback_for_navigation(&self, cx: &App) -> Option<MkPlayback> {
+        let playback = &self.selected()?.playback;
+        let inputs = Field::ALL.map(|field| self.fields[field.index()].read(cx));
+        if inputs.iter().any(|input| input.has_active_composition()) {
+            return None;
+        }
+        let raw = inputs.map(|input| input.value());
+        Some(staged_playback(playback, raw.each_ref().map(|text| text.as_str())))
+    }
+
     pub(super) fn settle_playback_values(
         &mut self,
         window: &mut Window,
@@ -278,8 +304,7 @@ impl Manager {
         }
         let values = Field::ALL.map(|field| {
             let raw = self.fields[field.index()].read(cx).value();
-            let original = field.value(playback);
-            (raw.as_str() != original.to_string().as_str()).then(|| field.parse(raw.as_str()))
+            field.edit(playback, raw.as_str())
         });
         for (field, value) in Field::ALL.into_iter().zip(values) {
             match value {
@@ -603,6 +628,17 @@ mod tests {
         assert!(!receipt.matches(Some(17), &Arc::new(())));
     }
     use multi_launcher::mkmacro::MkPlayback;
+
+    #[test]
+    fn mkmacro_call_navigation_stages_playback_without_mutating_caller() {
+        let caller = MkPlayback { random_delay_ms: 90_000, random_offset_px: 17, ..Default::default() };
+        let before = caller.clone();
+        let staged = super::staged_playback(&caller, ["125.6", "90000", "-"]);
+        assert_eq!(caller, before);
+        assert_eq!(staged.speed_percent, 126);
+        assert_eq!(staged.random_delay_ms, 90_000);
+        assert_eq!(staged.random_offset_px, 17);
+    }
 
     #[test]
     fn playback_numbers_clamp_and_apply_only_the_requested_field() {

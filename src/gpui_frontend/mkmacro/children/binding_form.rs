@@ -49,6 +49,23 @@ pub(in crate::gpui_frontend::mkmacro) struct BindingContext {
     pending: Option<u64>,
 }
 
+pub(super) struct OpenTarget {
+    pub(super) id: u64,
+    controls: Arc<()>,
+}
+
+impl OpenTarget {
+    pub(super) fn current(&self, context: &BindingContext, draft: &Payload, action: &MkAction) -> bool {
+        Arc::ptr_eq(&self.controls, &context.controls)
+            && context.pending.is_none()
+            && self.id != context.owner
+            && self.id != 0
+            && context.targets.iter().filter(|t| t.id == self.id).count() == 1
+            && matches!(draft, Payload::CallMacro(call) if call.macro_id == self.id)
+            && matches!(action, MkAction::CallMacro(call) if call.macro_id == self.id)
+    }
+}
+
 impl BindingContext {
     pub(in crate::gpui_frontend::mkmacro) fn capture(
         manager: &Manager,
@@ -206,6 +223,7 @@ fn literal_for_definition(kind: Option<MkValueType>) -> MkValueSource {
 }
 
 enum Change {
+    OpenTarget(u64),
     Provide(usize),
     Remove(usize),
     Source(usize, MkValueSource),
@@ -231,7 +249,8 @@ impl Pane {
             let mount = self.mount.clone();
             let draft = editor.comment.entity_id();
             let controls = context.controls.clone();
-            let disabled = !enabled || matches!(change, Change::Select(id) if id == context.owner);
+            let disabled = !enabled || matches!(change, Change::Select(id) if id == context.owner)
+                || matches!(change, Change::OpenTarget(id) if context.pending.is_some() || id == context.owner);
             Button::new((id, index as u64))
                 .small()
                 .label(label)
@@ -257,6 +276,10 @@ impl Pane {
                     }
                     let Some(context) = editor.binding_context.as_mut() else { return };
                     if !Arc::ptr_eq(&controls, &context.controls) {
+                        return;
+                    }
+                    if let Change::OpenTarget(id) = change {
+                        pane.apply(Some(OpenTarget { id, controls: controls.clone() }), window, cx);
                         return;
                     }
                     let inputs = |source: &MkValueSource, window: &mut Window, cx: &mut Context<Self>| {
@@ -383,6 +406,12 @@ impl Pane {
                     .child(div().flex().flex_wrap().gap_1()
                         .child(button("replace", 0, "Replace Target & Clear Bindings".into(), false, Change::Confirm(id)))
                         .child(button("cancel-target", 0, "Cancel Target Change".into(), false, Change::Cancel)));
+                }
+                if let Some(target) = target && self.review.is_none() {
+                    form = form.child(button(
+                        "mkmacro-call-open-target", 0, "Apply and Open Target".into(), false,
+                        Change::OpenTarget(target.id),
+                    ));
                 }
                 form = form.child(Label::new("Arguments").text_size(px(18.)));
                 let parameters = target.map(|t| t.signature.parameters.as_slice()).unwrap_or_default();
@@ -595,6 +624,36 @@ mod tests {
         let choices = targets(&document);
         assert_eq!(choices[1].caption, "First · #2 · Unfiled");
         assert_eq!(choices[2].caption, "First · #3 · Unfiled");
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_call_open_target_requires_current_confirmed_draft_and_composed_destination() {
+        let document = call_document();
+        let mut context = BindingContext {
+            revision: Arc::new(()),
+            controls: Arc::new(()),
+            owner: 1,
+            outputs: vec![],
+            variables: VariableCatalog::before_macro(&document, 1, 0),
+            targets: targets(&document),
+            pending: None,
+        };
+        let request = OpenTarget { id: 2, controls: context.controls.clone() };
+        let call = |macro_id| MkCallMacroPayload { macro_id, ..Default::default() };
+        let draft = Payload::CallMacro(call(2));
+        let composed = MkAction::CallMacro(call(2));
+        assert!(request.current(&context, &draft, &composed));
+        assert!(!request.current(&context, &draft, &MkAction::CallMacro(call(3))));
+        assert!(!request.current(&context, &Payload::CallMacro(call(3)), &composed));
+        for id in [0, 1, 99] {
+            let invalid = OpenTarget { id, controls: context.controls.clone() };
+            assert!(!invalid.current(&context, &Payload::CallMacro(call(id)), &MkAction::CallMacro(call(id))));
+        }
+        context.pending = Some(3);
+        assert!(!request.current(&context, &draft, &composed));
+        context.pending = None;
+        context.controls = Arc::new(());
+        assert!(!request.current(&context, &draft, &composed));
     }
 
     #[::core::prelude::v1::test]

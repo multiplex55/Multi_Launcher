@@ -1708,10 +1708,10 @@ impl Manager {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let children::Receipt::Manager { origin: Child::Editor { step, .. }, .. } = preview else {
-            return Ok(());
+            return Err("This editor no longer owns the action.".into());
         };
         if !preview.matches(self.selected, self.child) {
-            return Ok(());
+            return Err("The selected macro or editor changed.".into());
         }
         if matches!(payload, MkAction::Return(_) | MkAction::CallMacro(_)) {
             let context = self.action_editor.as_ref()
@@ -1732,13 +1732,13 @@ impl Manager {
         }
 
         let Some(item) = self.selected_mut() else {
-            return Ok(());
+            return Err("The selected macro no longer exists.".into());
         };
         if let Some(id) = step {
             let Some(step) = item.steps.iter_mut().find(|step| {
                 step.id == id && action_edit_matches(&step.action, &payload)
             }) else {
-                return Ok(());
+                return Err("The edited step changed. Cancel and reopen the editor.".into());
             };
             step.action = payload;
             common.apply(step);

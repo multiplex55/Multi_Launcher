@@ -96,10 +96,14 @@ impl CatalogOffer {
         self.matches(manager.selected, manager.draft.revision(), &manager.step_selection_epoch, &manager.mount)
     }
 
-    fn matches(&self, selected: Option<u64>, revision: &Arc<()>, selection: &Arc<()>, mount: &utility_mount::MountReceipt) -> bool {
+    fn belongs_to(&self, selected: Option<u64>, mount: &utility_mount::MountReceipt) -> bool {
         self.manager_mount.is_current()
             && self.manager_mount.matches(mount)
             && selected == Some(self.macro_id)
+    }
+
+    fn matches(&self, selected: Option<u64>, revision: &Arc<()>, selection: &Arc<()>, mount: &utility_mount::MountReceipt) -> bool {
+        self.belongs_to(selected, mount)
             && Arc::ptr_eq(&self.revision, revision)
             && Arc::ptr_eq(&self.selection, selection)
     }
@@ -221,7 +225,13 @@ enum Action {
     Open(action_draft::Kind, CatalogOffer, utility_mount::MountReceipt),
     InsertElse(else_authoring::Intent, CatalogOffer, utility_mount::MountReceipt),
     Close,
-    Apply(MkAction, step_fields::Common, action_draft::StepSettings, Option<repeat_authoring::Intent>),
+    Apply(
+        MkAction,
+        step_fields::Common,
+        action_draft::StepSettings,
+        Option<repeat_authoring::Intent>,
+        Option<binding_form::OpenTarget>,
+    ),
 }
 
 #[derive(Clone)]
@@ -806,6 +816,10 @@ impl Pane {
         }
         let Some(manager) = self.manager.upgrade() else { return; };
         let dispatch_epoch = manager.read(cx).child_dispatch_epoch.clone();
+        let manager_host = manager.read(cx).host;
+        let manager_mount = manager.read(cx).mount.clone();
+        let navigate = matches!(&action, Action::Apply(_, _, _, _, Some(_)));
+        let editor_native = self.native_host;
         let owner = self.manager.clone();
         let receipt = self.receipt;
         let mount = self.mount.clone();
@@ -818,7 +832,26 @@ impl Pane {
             _ => None,
         };
         window.defer(cx, move |window, app| {
-            let _ = owner.update(app, |manager, cx| {
+            let Some(owner) = owner.upgrade() else { return };
+            let source_host = window.window_handle();
+            if navigate && (!window.is_window_active() || window.has_active_dialog(app)
+                || window.has_active_prompt() || context_stack_has_primary(&window.context_stack(), "PopupMenu"))
+            {
+                return;
+            }
+            let return_from = if navigate && source_host != manager_host && cfg!(windows) {
+                let Some(native) = editor_native else { return };
+                if checked_native_window(window) != Ok(Some(native))
+                    || !native_window_is_valid(native)
+                    || current_foreground_identity() != Some(native.identity)
+                {
+                    return;
+                }
+                Some(native)
+            } else {
+                None
+            };
+            let dispatch = |manager: &mut Manager, window: &mut Window, cx: &mut Context<Manager>| {
                 let pane = if receipt.catalog() {
                     manager.catalog.as_ref()
                 } else {
@@ -835,7 +868,7 @@ impl Pane {
                     || !pane.is_some_and(|pane| {
                         let shown = pane.read(cx);
                         pane.entity_id() == entity && shown.mount.matches(&mount)
-                            && shown.in_host(window) && !shown.rehosting
+                            && shown.host == source_host && !shown.rehosting
                             && (if receipt.catalog() {
                                 manager.child == Child::Catalog
                             } else {
@@ -881,12 +914,48 @@ impl Pane {
                             manager.rebase_catalog(source, cx);
                         }
                     }
-                    Action::Apply(payload, common, settings, block_intent) => {
+                    Action::Apply(payload, common, settings, block_intent, target) => {
+                        if let Some(target) = &target {
+                            if !manager.live(&manager_mount, window)
+                                || manager.host != manager_host
+                                || manager.field_host != window.window_handle().window_id()
+                                || window.has_active_dialog(cx) || window.has_active_prompt()
+                                || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                                || !pane.is_some_and(|pane| pane.read(cx).editor.as_ref().is_some_and(|editor| {
+                                    editor.binding_context.as_ref().is_some_and(|context| {
+                                        target.current(context, &editor.payload, &payload)
+                                    })
+                                }))
+                                || manager.preserves_numeric_text(cx)
+                                || manager.description.read(cx).has_active_composition()
+                                || manager.fields[NAME].read(cx).has_active_composition()
+                            {
+                                return;
+                            }
+                        }
                         let source = pane.and_then(|pane| pane.read(cx).editor.as_ref())
                             .and_then(|editor| editor.catalog_source.clone());
                         if source.as_ref().is_some_and(|source| !manager.catalog_source_current(source, cx)) {
                             return;
                         }
+                        let navigation = if let Some(target) = target {
+                            let Some(playback) = manager.playback_for_navigation(cx) else { return };
+                            if return_from.is_some() && !manager.native.is_some_and(|native| {
+                                checked_native_window(window) == Ok(Some(native)) && native_window_is_valid(native)
+                            }) {
+                                return;
+                            }
+                            let retire_catalog = manager.catalog.as_ref().is_some_and(|catalog| {
+                                let catalog = catalog.read(cx);
+                                catalog.catalog_offer.as_ref().is_some_and(|offer| {
+                                    offer.belongs_to(manager.selected, &manager.mount)
+                                })
+                            });
+                            if retire_catalog && manager.children_moving(cx) { return; }
+                            Some((target.id, playback, retire_catalog))
+                        } else {
+                            None
+                        };
                         let before = manager.draft.revision().clone();
                         if let Err(error) = manager.apply_action(receipt, payload, common, settings, block_intent, cx) {
                             if let Some(pane) = manager.action_editor.as_ref() {
@@ -899,7 +968,35 @@ impl Pane {
                             }
                             return;
                         }
-                        if let Some(source) = source.filter(|_| !Arc::ptr_eq(&before, manager.draft.revision())) {
+                        if let Some((id, playback, retire_catalog)) = navigation {
+                            if let Some(caller) = manager.selected_mut() {
+                                caller.playback = playback;
+                            }
+                            manager.sync_description_draft_value(cx);
+                            manager.select(Some(id), window, cx);
+                            if retire_catalog && manager.child == Child::Catalog {
+                                manager.dismiss_child(cx);
+                            }
+                            if !manager.child_blocks_manager(cx) {
+                                // Return activation only from this exact foreground editor,
+                                // before its deferred retirement removes the native window.
+                                if let Some(editor) = return_from {
+                                    let Some(parent) = manager.native else { return };
+                                    if checked_native_window(window) != Ok(Some(parent))
+                                        || !native_window_is_valid(parent)
+                                        || !native_window_is_visible(parent).unwrap_or(false)
+                                        || !native_window_is_valid(editor)
+                                        || current_foreground_identity() != Some(editor.identity)
+                                        || activate_native_window(parent).is_err()
+                                        || current_foreground_identity() != Some(parent.identity)
+                                    {
+                                        return;
+                                    }
+                                }
+                                manager.focus_host(window, cx);
+                                return;
+                            }
+                        } else if let Some(source) = source.filter(|_| !Arc::ptr_eq(&before, manager.draft.revision())) {
                             manager.rebase_catalog(source, cx);
                         }
                     }
@@ -919,7 +1016,14 @@ impl Pane {
                     manager.focus_host(window, cx);
                 }
                 cx.notify();
-            });
+            };
+            // Resolve the exact manager window before committing anything. Its input
+            // entities must never be installed using the editor's native window.
+            if navigate && manager_host != source_host {
+                let _ = update_kit_window_content(manager_host, &owner, app, dispatch);
+            } else {
+                owner.update(app, |manager, cx| dispatch(manager, window, cx));
+            }
         });
     }
 
@@ -971,7 +1075,7 @@ impl Pane {
         }
     }
 
-    fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply(&mut self, target: Option<binding_form::OpenTarget>, window: &mut Window, cx: &mut Context<Self>) {
         if self.composing_review_text(cx) { return; }
         if self.position_picker.is_some() || self.selecting_region() { return; }
         let Some(editor) = self.editor.as_mut() else {
@@ -1013,7 +1117,7 @@ impl Pane {
         let block_intent = editor.block_intent.clone();
         match result {
             Ok((payload, common, settings)) => {
-                self.deliver(Action::Apply(payload, common, settings, block_intent), window, cx)
+                self.deliver(Action::Apply(payload, common, settings, block_intent, target), window, cx)
             }
             Err(error) => {
                 editor.error = Some(error.into());
@@ -2440,7 +2544,7 @@ impl Pane {
                     .tab_stop(!invalid_title)
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         if pane.mount.matches(&shown) && pane.in_host(window) && pane.interactive(cx) {
-                            pane.apply(window, cx);
+                            pane.apply(None, window, cx);
                         }
                     })),
             );
@@ -2485,10 +2589,13 @@ mod tests {
             manager_mount: mount.clone(),
         };
         assert!(offer.matches(Some(7), &revision, &selection, &mount));
+        assert!(offer.belongs_to(Some(7), &mount));
+        assert!(!offer.belongs_to(Some(8), &mount));
         assert!(!offer.matches(Some(8), &revision, &selection, &mount));
         assert!(!offer.matches(Some(7), &Arc::new(()), &selection, &mount));
         assert!(!offer.matches(Some(7), &revision, &Arc::new(()), &mount));
         let replacement = owner.attach();
+        assert!(!offer.belongs_to(Some(7), &replacement));
         assert!(!offer.matches(Some(7), &revision, &selection, &replacement));
     }
 

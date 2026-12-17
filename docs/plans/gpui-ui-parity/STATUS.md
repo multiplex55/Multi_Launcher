@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **P1.08/G19 Apply and Open Target:** Checked Apply precedes exact target navigation; failed Apply leaves staged playback untouched, and successful navigation retires the caller catalog. Re-review cleared both findings; focused Nextest passed 7/7 (`1ce882ac-b53a-4ddd-8be4-ad9ef4819839`). Paired Windows detached-editor foreground handoff remains pending.
+
 - **P1.08/G19 Call Macro bindings:** GPUI supports checked target selection, confirmed binding replacement, typed inputs and output mappings. Corrected Nextest passed 8/8 (`a0a239d2-6306-4b8f-a4ea-260a0ed27d77`), including same-target preservation and duplicate-name identity. Apply and Open Target and paired Windows authoring remain open.
 
 - **P1.08/G19 Return:** Checked GPUI authoring binds typed outputs to the owning signature and supports obsolete-binding repair. Corrected Nextest passed 7/7 (`9b84f819-ddad-47d0-b783-3e922152127c`). Paired Windows rehost and exact Apply/Cancel remain open. Call Macro target and binding authoring is next; macro execution is unchanged.
