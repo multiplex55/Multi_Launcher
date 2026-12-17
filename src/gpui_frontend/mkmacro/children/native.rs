@@ -434,6 +434,7 @@ impl Pane {
         self.transfer = None;
         self.observe_click_matcher(window, cx);
         self.observe_launcher_query(window, cx);
+        self.observe_process_arguments(window, cx);
         cx.notify();
         Ok(())
     }

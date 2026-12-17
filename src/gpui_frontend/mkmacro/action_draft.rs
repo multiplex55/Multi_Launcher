@@ -2,9 +2,9 @@ use super::*;
 use multi_launcher::mkmacro::{
     MkClickWithinRegionPayload, MkCondition, MkCoordinateTarget, MkErrorPolicy, MkKey,
     MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload, MkMouseScrollAxis,
-    MkLauncherCommandPayload, MkNotifyPayload, MkPlaySoundPayload, MkPoint, MkRetry, MkStep,
-    MkStepMetadata, MkTextMode, MkCallMacroPayload, MkReturnPayload, MkTextPayload, MkValue,
-    MkValueSource, MkWaitOptions, MkWindowMatcher, ScreenRect,
+    MkLauncherCommandPayload, MkNotifyPayload, MkPlaySoundPayload, MkPoint, MkProcessPayload,
+    MkRetry, MkStep, MkStepMetadata, MkTextMode, MkCallMacroPayload, MkReturnPayload,
+    MkTextPayload, MkValue, MkValueSource, MkWaitOptions, MkWindowMatcher, ScreenRect,
     keyboard::{display_name, key_inventory, key_validation_error},
     validate_window_matcher,
     variables::validate_variable_name,
@@ -80,6 +80,7 @@ pub(super) enum Kind {
     While,
     Notify,
     PlaySound,
+    Process,
     LauncherCommand,
     WaitUntil,
     SetVariable,
@@ -93,13 +94,15 @@ pub(super) const RETURN_DESCRIPTION: &str = "Return from the current macro";
 pub(super) const NOTIFY_DESCRIPTION: &str = "Display a silent Windows notification";
 pub(super) const EMPTY_NOTIFY_TITLE: &str = "Notification title cannot be empty";
 pub(super) const LAUNCHER_COMMAND_DESCRIPTION: &str = "Run a launcher command";
+pub(super) const RUN_PROGRAM_DESCRIPTION: &str = "Start a program";
+pub(super) const PROCESS_ARGUMENTS_FIELD: usize = 1;
 pub(super) const PLAY_SOUND_DESCRIPTION: &str = "Start sound playback and continue the macro";
 pub(super) const WAIT_UNTIL_DESCRIPTION: &str = "Wait for a condition";
 pub(super) const SET_VARIABLE_DESCRIPTION: &str = "Store a value";
 pub(super) const UNSET_VARIABLE_DESCRIPTION: &str = "Remove a value";
 
 impl Kind {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -123,6 +126,7 @@ impl Kind {
         Self::While,
         Self::SetVariable,
         Self::UnsetVariable,
+        Self::Process,
         Self::LauncherCommand,
     ];
     pub fn index(self) -> usize {
@@ -151,6 +155,7 @@ impl Kind {
             Self::Return => 21,
             Self::CallMacro => 22,
             Self::LauncherCommand => 23,
+            Self::Process => 24,
         }
     }
     pub fn name(self) -> &'static str {
@@ -178,6 +183,7 @@ impl Kind {
             Self::UnsetVariable => "Unset Variable",
             Self::Return => "Return",
             Self::CallMacro => "Call Macro",
+            Self::Process => "Run Program",
             Self::LauncherCommand => "Launcher Command",
         }
     }
@@ -206,6 +212,7 @@ impl Kind {
             MkAction::UnsetVariable { .. } => Some(Self::UnsetVariable),
             MkAction::Return(_) => Some(Self::Return),
             MkAction::CallMacro(_) => Some(Self::CallMacro),
+            MkAction::Process(_) => Some(Self::Process),
             MkAction::LauncherCommand(_) => Some(Self::LauncherCommand),
             _ => None,
         }
@@ -221,6 +228,12 @@ impl Kind {
             Self::PlaySound => MkAction::PlaySound(MkPlaySoundPayload::default()),
             Self::Return => MkAction::Return(MkReturnPayload::default()),
             Self::CallMacro => MkAction::CallMacro(Default::default()),
+            Self::Process => MkAction::Process(MkProcessPayload {
+                program: "program".into(),
+                arguments: vec![],
+                working_directory: None,
+                wait: false,
+            }),
             Self::LauncherCommand => MkAction::LauncherCommand(MkLauncherCommandPayload {
                 query: "note list".into(),
                 legacy_resolved_action: None,
@@ -282,7 +295,7 @@ impl Kind {
         match self {
             Self::Delay | Self::WaitUntil => "Timing",
             Self::Notify | Self::PlaySound => "Notifications",
-            Self::LauncherCommand => "Programs & Launcher",
+            Self::Process | Self::LauncherCommand => "Programs & Launcher",
             Self::SetVariable | Self::UnsetVariable => "Variables",
             Self::Repeat | Self::If | Self::While | Self::Return | Self::CallMacro => "Logic",
             Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
@@ -308,6 +321,9 @@ impl Kind {
                 && SET_VARIABLE_DESCRIPTION.to_ascii_lowercase().contains(query))
             || (self == Self::UnsetVariable
                 && UNSET_VARIABLE_DESCRIPTION.to_ascii_lowercase().contains(query))
+            || (self == Self::Process
+                && (RUN_PROGRAM_DESCRIPTION.to_ascii_lowercase().contains(query)
+                    || ["run", "launch"].iter().any(|term| term.contains(query))))
             || (self == Self::LauncherCommand
                 && (LAUNCHER_COMMAND_DESCRIPTION.to_ascii_lowercase().contains(query)
                     || ["run", "launch"].iter().any(|term| term.contains(query))))
@@ -747,6 +763,12 @@ pub(super) enum Payload {
     Text(MkTextPayload),
     Notify(MkNotifyPayload),
     PlaySound(MkPlaySoundPayload),
+    Process {
+        payload: MkProcessPayload,
+        /// Retained across child-window transfers because joined arguments are
+        /// ambiguous and edit intent cannot be inferred from displayed text.
+        arguments_edited: bool,
+    },
     LauncherCommand(MkLauncherCommandPayload),
     CallMacro(MkCallMacroPayload),
     Return(MkReturnPayload),
@@ -828,6 +850,10 @@ impl Payload {
             MkAction::Text(payload) => Self::Text(payload),
             MkAction::Notify(payload) => Self::Notify(payload),
             MkAction::PlaySound(payload) => Self::PlaySound(payload),
+            MkAction::Process(payload) => Self::Process {
+                payload,
+                arguments_edited: false,
+            },
             MkAction::LauncherCommand(payload) => Self::LauncherCommand(payload),
             MkAction::Return(payload) => Self::Return(payload),
             MkAction::CallMacro(payload) => Self::CallMacro(payload),
@@ -873,6 +899,11 @@ impl Payload {
             Self::Text(_) => Vec::new(),
             Self::Notify(payload) => vec![payload.title.clone()],
             Self::PlaySound(_) => Vec::new(),
+            Self::Process { payload, .. } => vec![
+                payload.program.clone(),
+                payload.arguments.join(" "),
+                payload.working_directory.clone().unwrap_or_default(),
+            ],
             Self::LauncherCommand(payload) => vec![payload.query.clone()],
             Self::Return(payload) => payload.outputs.iter()
                 .flat_map(|binding| source_fields(&binding.source)).collect(),
@@ -995,6 +1026,7 @@ impl Payload {
                     | Kind::Text
                     | Kind::Notify
                     | Kind::PlaySound
+                    | Kind::Process
                     | Kind::Return
                     | Kind::CallMacro
                     | Kind::LauncherCommand
@@ -1055,6 +1087,30 @@ impl Payload {
                     return Err("Play Sound fields changed.");
                 }
                 Ok(MkAction::PlaySound(payload.clone()))
+            }
+            Self::Process {
+                payload: original,
+                arguments_edited,
+            } => {
+                let [program, arguments, working_directory] = fields else {
+                    return Err("Run Program fields changed.");
+                };
+                let arguments = if *arguments_edited {
+                    shlex::split(*arguments).unwrap_or_else(|| vec![(*arguments).to_owned()])
+                } else {
+                    original.arguments.clone()
+                };
+                let working_directory = if working_directory.trim().is_empty() {
+                    None
+                } else {
+                    Some((*working_directory).to_owned())
+                };
+                Ok(MkAction::Process(MkProcessPayload {
+                    program: (*program).to_owned(),
+                    arguments,
+                    working_directory,
+                    wait: original.wait,
+                }))
             }
             Self::CallMacro(payload) => {
                 let count = payload.arguments.len() * 2;
@@ -1183,6 +1239,18 @@ impl Payload {
     pub fn mark_launcher_query_edited(&mut self) -> bool {
         match self {
             Self::LauncherCommand(payload) => payload.legacy_resolved_action.take().is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn mark_process_arguments_edited(&mut self) -> bool {
+        match self {
+            Self::Process {
+                arguments_edited, ..
+            } if !*arguments_edited => {
+                *arguments_edited = true;
+                true
+            }
             _ => false,
         }
     }
@@ -1955,6 +2023,7 @@ mod tests {
                 | Kind::Text
                 | Kind::Notify
                 | Kind::PlaySound
+                | Kind::Process
                 | Kind::Return
                 | Kind::CallMacro
                 | Kind::LauncherCommand

@@ -9,6 +9,7 @@ mod native;
 pub(super) mod review;
 mod condition;
 mod notify;
+mod process;
 mod play_sound;
 mod binding_form;
 pub(super) use binding_form::BindingContext;
@@ -199,6 +200,7 @@ pub(in crate::gpui_frontend) struct Pane {
     _filter_observer: Option<Subscription>,
     click_matcher_observers: Vec<Subscription>,
     _launcher_query_observer: Option<Subscription>,
+    _process_arguments_observer: Option<Subscription>,
     editor: Option<Editor>,
     position_picker: Option<position_picker::PositionPicker>,
     region_pick: Option<region::RegionPick>,
@@ -333,6 +335,7 @@ impl Pane {
             _filter_observer: None,
             click_matcher_observers: Vec::new(),
             _launcher_query_observer: None,
+            _process_arguments_observer: None,
             editor: None,
             position_picker: None,
             region_pick: None,
@@ -446,6 +449,7 @@ impl Pane {
         });
         pane.observe_click_matcher(window, cx);
         pane.observe_launcher_query(window, cx);
+        pane.observe_process_arguments(window, cx);
         pane
     }
 
@@ -524,6 +528,46 @@ impl Pane {
                     return;
                 }
                 if editor.payload.mark_launcher_query_edited() {
+                    editor.error = None;
+                    cx.notify();
+                }
+            },
+        ));
+    }
+
+    fn observe_process_arguments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._process_arguments_observer = None;
+        let Some(editor) = &self.editor else { return; };
+        if !matches!(&editor.payload, action_draft::Payload::Process { .. }) {
+            return;
+        }
+        let field = editor.fields[action_draft::PROCESS_ARGUMENTS_FIELD].clone();
+        let field_id = field.entity_id();
+        let receipt = self.receipt;
+        let mount = self.mount.clone();
+        self._process_arguments_observer = Some(cx.subscribe_in(
+            &field,
+            window,
+            move |pane, source, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change)
+                    || source.entity_id() != field_id
+                    || pane.receipt != receipt
+                    || !mount.is_current()
+                    || !mount.matches(&pane.mount)
+                    || !pane.in_host(window)
+                    || !pane.interactive(cx)
+                {
+                    return;
+                }
+                let Some(editor) = pane.editor.as_mut() else { return; };
+                if editor
+                    .fields
+                    .get(action_draft::PROCESS_ARGUMENTS_FIELD)
+                    .is_none_or(|field| field.entity_id() != field_id)
+                {
+                    return;
+                }
+                if editor.payload.mark_process_arguments_edited() {
                     editor.error = None;
                     cx.notify();
                 }
@@ -1345,6 +1389,9 @@ impl Pane {
                                 })
                                 .when(kind == action_draft::Kind::LauncherCommand, |button| {
                                     button.tooltip(action_draft::LAUNCHER_COMMAND_DESCRIPTION)
+                                })
+                                .when(kind == action_draft::Kind::Process, |button| {
+                                    button.tooltip(action_draft::RUN_PROGRAM_DESCRIPTION)
                                 })
                                 .when(logic, |button| button.small().h(px(28.)))
                                 .track_focus(&self.triggers[kind.index()])
@@ -2558,6 +2605,8 @@ impl Pane {
                         .into_any_element()
                 } else if matches!(delay.payload, action_draft::Payload::LauncherCommand(_)) {
                     self.launcher_command_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::Process { .. }) {
+                    self.process_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::Notify(_)) {
                     self.notify_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::PlaySound(_)) {

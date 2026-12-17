@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **P1.08/G19 Run Program authoring:** Checked GPUI draft editing preserves untouched argument boundaries and reparses explicit edits, including clearing a stored empty argument. Focused fast-dev Nextest passed 6/6 (`12ebd752-ba13-45f1-b39d-046d5273aef5`); independent re-review found no blocking issue. No process was started. Native Apply/Cancel, rehosted argument input and stale-callback rejection remain pending.
+
 - **P1.08/G19 Launcher Command picker:** Saved-action selection updates only the checked query draft and uses stock resolver eligibility. Corrected Nextest passed 7/7 (`64e0161c-8c06-486c-9475-661abb68db33`). Native picker delivery/rehost remains pending; Program transfer and conversion require Run Program authoring.
 
 - **P1.08/G19 Launcher Command:** GPUI supports checked text authoring and preserves legacy compatibility only for untouched migrated queries. Focused Nextest passed 10/10 (`245714b4-6e28-4d8f-abb1-9041aa09fd86`). Native rehosting and the target picker remain open; execution is unchanged.
