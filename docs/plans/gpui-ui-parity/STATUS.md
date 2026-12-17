@@ -5,6 +5,7 @@
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
 - The verified preceding checkpoint is `238cc51f62cf91f3088824f67b17ae51d486a418`. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
+- **Priority Zero native activation/focus:** `b49c6c02d` was pushed and verified on GitLab. Independent review cleared the corrected handoff and focused Nextest passed 7/7. Native first-keystroke delivery remains pending; see the [validation receipt](VALIDATION_LOG.md#priority-zero-native-activation-and-plugin-focus).
 
 ## Active order
 

@@ -8,6 +8,12 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### Priority Zero native activation and plugin focus
+
+Commit `b49c6c02d` covers owner-thread native activation, delayed foreground handoff, minimized-window toggle, and plugin focus. Independent re-review cleared both findings after one structural worker correction round; no escalation or measured allowance. Locked Nextest (`fast-dev`, `--bin multi_launcher`, focused root activation/visibility and Search History filter) passed 7/7 in run `4d89774e-4de5-45aa-99f8-0dddc96141b3`, superseding v1's 6/6. GitLab reported the exact source SHA on `feat/gpui-ui-parity-gitlab`. No native Computer Use tool was found in OpenCode, so no native replay is claimed here.
+
+Manual replay remains required using the same stable launcher artifact in separate disposable GPUI and egui profiles, with both Paste Sequences shortcuts disabled. Activate from another app and type immediately without clicking; repeat the hotkey, minimized-window, and virtual-desktop routes; compare plugin focus and query behavior with egui.
+
 ### File Search sorting, export and manual Pop Out
 
 The locked stable launcher `76E9CD7828CEF08352D0350748CC6FAA00220C7B1DF87BC298B589C9111302A9` linked in 2m 47s. The first test compile exited 101 on an untyped test map. After the test-only type annotation, Windows Nextest `78382cba-b64c-4fa1-b1b3-1a55d970b51b` passed all 11 selected tests with exit 0. The suite included sort identity through deduplication, checked preference and export transactions, metadata timing and the interim focus guard.
