@@ -198,6 +198,7 @@ impl Pane {
             if let Some(condition) = &delay.condition {
                 fields.extend(condition.inputs());
             }
+            fields.extend(self.filter.iter().cloned());
             fields
         } else {
             self.filter.iter().cloned().collect()
@@ -403,6 +404,13 @@ impl Pane {
                 TextareaRole::Comment => adopted_comment = Some(target),
             }
         }
+        if self.filter.is_some() {
+            let filter = adopted
+                .pop()
+                .ok_or_else(|| "The action filter changed during transfer.".to_owned())?;
+            self._filter_observer = Some(cx.observe(&filter, |_, _, cx| cx.notify()));
+            self.filter = Some(filter);
+        }
         if let Some(delay) = self.editor.as_mut() {
             let field_count = delay.fields.len();
             let mut adopted = adopted.into_iter();
@@ -421,12 +429,6 @@ impl Pane {
             ) {
                 self._filter_observer = Some(cx.observe(&delay.fields[0], |_, _, cx| cx.notify()));
             }
-        } else {
-            let filter = adopted
-                .pop()
-                .ok_or_else(|| "The action filter changed during transfer.".to_owned())?;
-            self._filter_observer = Some(cx.observe(&filter, |_, _, cx| cx.notify()));
-            self.filter = Some(filter);
         }
         self.field_host = window.window_handle().window_id();
         self.transfer = None;

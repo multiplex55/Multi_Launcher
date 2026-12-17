@@ -3,7 +3,7 @@ use multi_launcher::mkmacro::{
     MkClickWithinRegionPayload, MkCondition, MkCoordinateTarget, MkErrorPolicy, MkKey,
     MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload, MkMouseScrollAxis,
     MkNotifyPayload, MkPlaySoundPayload, MkPoint, MkRetry, MkStep, MkStepMetadata, MkTextMode,
-    MkReturnPayload, MkTextPayload, MkValue, MkValueSource, MkWaitOptions, MkWindowMatcher, ScreenRect,
+    MkCallMacroPayload, MkReturnPayload, MkTextPayload, MkValue, MkValueSource, MkWaitOptions, MkWindowMatcher, ScreenRect,
     keyboard::{display_name, key_inventory, key_validation_error},
     validate_window_matcher,
     variables::validate_variable_name,
@@ -82,9 +82,11 @@ pub(super) enum Kind {
     WaitUntil,
     SetVariable,
     UnsetVariable,
+    CallMacro,
     Return,
 }
 
+pub(super) const CALL_DESCRIPTION: &str = "Call a reusable macro";
 pub(super) const RETURN_DESCRIPTION: &str = "Return from the current macro";
 pub(super) const NOTIFY_DESCRIPTION: &str = "Display a silent Windows notification";
 pub(super) const EMPTY_NOTIFY_TITLE: &str = "Notification title cannot be empty";
@@ -94,7 +96,7 @@ pub(super) const SET_VARIABLE_DESCRIPTION: &str = "Store a value";
 pub(super) const UNSET_VARIABLE_DESCRIPTION: &str = "Remove a value";
 
 impl Kind {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -111,6 +113,7 @@ impl Kind {
         Self::Notify,
         Self::PlaySound,
         Self::WaitUntil,
+        Self::CallMacro,
         Self::Return,
         Self::If,
         Self::Repeat,
@@ -142,6 +145,7 @@ impl Kind {
             Self::SetVariable => 19,
             Self::UnsetVariable => 20,
             Self::Return => 21,
+            Self::CallMacro => 22,
         }
     }
     pub fn name(self) -> &'static str {
@@ -168,6 +172,7 @@ impl Kind {
             Self::SetVariable => "Set Variable",
             Self::UnsetVariable => "Unset Variable",
             Self::Return => "Return",
+            Self::CallMacro => "Call Macro",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -194,6 +199,7 @@ impl Kind {
             MkAction::SetVariable { .. } => Some(Self::SetVariable),
             MkAction::UnsetVariable { .. } => Some(Self::UnsetVariable),
             MkAction::Return(_) => Some(Self::Return),
+            MkAction::CallMacro(_) => Some(Self::CallMacro),
             _ => None,
         }
     }
@@ -207,6 +213,7 @@ impl Kind {
             Self::Notify => MkAction::Notify(MkNotifyPayload::default()),
             Self::PlaySound => MkAction::PlaySound(MkPlaySoundPayload::default()),
             Self::Return => MkAction::Return(MkReturnPayload::default()),
+            Self::CallMacro => MkAction::CallMacro(Default::default()),
             Self::Press => MkAction::KeyPress(MkKey::Enter),
             Self::Down => MkAction::KeyDown(MkKey::Enter),
             Self::Up => MkAction::KeyUp(MkKey::Enter),
@@ -265,7 +272,7 @@ impl Kind {
             Self::Delay | Self::WaitUntil => "Timing",
             Self::Notify | Self::PlaySound => "Notifications",
             Self::SetVariable | Self::UnsetVariable => "Variables",
-            Self::Repeat | Self::If | Self::While | Self::Return => "Logic",
+            Self::Repeat | Self::If | Self::While | Self::Return | Self::CallMacro => "Logic",
             Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
             Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
         }
@@ -274,6 +281,7 @@ impl Kind {
         self.name().to_ascii_lowercase().contains(query)
             || self.category().to_ascii_lowercase().contains(query)
             || (self == Self::Return && RETURN_DESCRIPTION.to_ascii_lowercase().contains(query))
+            || (self == Self::CallMacro && CALL_DESCRIPTION.to_ascii_lowercase().contains(query))
             || (self == Self::WaitUntil && WAIT_UNTIL_DESCRIPTION.to_ascii_lowercase().contains(query))
             || (self == Self::MouseDrag && "drag while holding a mouse button".contains(query))
             || (self == Self::Notify
@@ -724,6 +732,7 @@ pub(super) enum Payload {
     Text(MkTextPayload),
     Notify(MkNotifyPayload),
     PlaySound(MkPlaySoundPayload),
+    CallMacro(MkCallMacroPayload),
     Return(MkReturnPayload),
     MouseClick {
         draft: MouseClickDraft,
@@ -746,6 +755,25 @@ pub(super) enum Payload {
 
 // Keep two input slots per source so changing its type never shifts another
 // binding's unfinished text or the common step fields during host transfers.
+fn compose_source(source: &mut MkValueSource, pair: &[&str]) -> Result<(), &'static str> {
+    match source {
+        MkValueSource::Variable { name } => *name = pair[0].to_owned(),
+        MkValueSource::Literal(value) => match value {
+            MkValue::String(text) => *text = pair[0].to_owned(),
+            MkValue::Number(number) => {
+                *number = pair[0].trim().parse::<f64>().ok()
+                    .filter(|n| n.is_finite()).ok_or("Enter a finite number.")?;
+            }
+            MkValue::Point(point) => {
+                point.x = pair[0].trim().parse().map_err(|_| "Enter a whole X coordinate.")?;
+                point.y = pair[1].trim().parse().map_err(|_| "Enter a whole Y coordinate.")?;
+            }
+            MkValue::Boolean(_) | MkValue::Null => {}
+        },
+    }
+    Ok(())
+}
+
 pub(super) fn source_fields(source: &MkValueSource) -> [String; 2] {
     let first = match source {
         MkValueSource::Variable { name } | MkValueSource::Literal(MkValue::String(name)) => name.clone(),
@@ -785,6 +813,7 @@ impl Payload {
             MkAction::Notify(payload) => Self::Notify(payload),
             MkAction::PlaySound(payload) => Self::PlaySound(payload),
             MkAction::Return(payload) => Self::Return(payload),
+            MkAction::CallMacro(payload) => Self::CallMacro(payload),
             MkAction::MouseClick(payload) => Self::MouseClick {
                 clicks: payload.clicks,
                 draft: MouseClickDraft::new(&payload),
@@ -829,6 +858,10 @@ impl Payload {
             Self::PlaySound(_) => Vec::new(),
             Self::Return(payload) => payload.outputs.iter()
                 .flat_map(|binding| source_fields(&binding.source)).collect(),
+            Self::CallMacro(payload) => payload.arguments.iter()
+                .flat_map(|binding| source_fields(&binding.source))
+                .chain(payload.outputs.iter().map(|binding| binding.caller_variable.clone()))
+                .collect(),
             Self::MouseClick { draft, clicks } => draft.values(*clicks),
             Self::MouseMove(draft) => draft.values(),
             Self::MouseDrag(draft) => draft.values(),
@@ -945,6 +978,7 @@ impl Payload {
                     | Kind::Notify
                     | Kind::PlaySound
                     | Kind::Return
+                    | Kind::CallMacro
                     | Kind::MouseScroll
                     | Kind::MouseClick
                     | Kind::MouseDown
@@ -1003,27 +1037,27 @@ impl Payload {
                 }
                 Ok(MkAction::PlaySound(payload.clone()))
             }
+            Self::CallMacro(payload) => {
+                let count = payload.arguments.len() * 2;
+                if fields.len() != count + payload.outputs.len() {
+                    return Err("Call Macro fields changed.");
+                }
+                let mut draft = payload.clone();
+                for (binding, pair) in draft.arguments.iter_mut().zip(fields[..count].chunks_exact(2)) {
+                    compose_source(&mut binding.source, pair)?;
+                }
+                for (binding, name) in draft.outputs.iter_mut().zip(&fields[count..]) {
+                    binding.caller_variable = (*name).to_owned();
+                }
+                Ok(MkAction::CallMacro(draft))
+            }
             Self::Return(payload) => {
                 if fields.len() != payload.outputs.len() * 2 {
                     return Err("Return fields changed.");
                 }
                 let mut draft = payload.clone();
                 for (binding, pair) in draft.outputs.iter_mut().zip(fields.chunks_exact(2)) {
-                    match &mut binding.source {
-                        MkValueSource::Variable { name } => *name = pair[0].to_owned(),
-                        MkValueSource::Literal(value) => match value {
-                            MkValue::String(text) => *text = pair[0].to_owned(),
-                            MkValue::Number(number) => {
-                                *number = pair[0].trim().parse::<f64>().ok()
-                                    .filter(|n| n.is_finite()).ok_or("Enter a finite number.")?;
-                            }
-                            MkValue::Point(point) => {
-                                point.x = pair[0].trim().parse().map_err(|_| "Enter a whole X coordinate.")?;
-                                point.y = pair[1].trim().parse().map_err(|_| "Enter a whole Y coordinate.")?;
-                            }
-                            MkValue::Boolean(_) | MkValue::Null => {}
-                        },
-                    }
+                    compose_source(&mut binding.source, pair)?;
                 }
                 Ok(MkAction::Return(draft))
             }
@@ -1813,6 +1847,7 @@ mod tests {
                 | Kind::Notify
                 | Kind::PlaySound
                 | Kind::Return
+                | Kind::CallMacro
                 | Kind::MouseScroll
                 | Kind::MouseClick
                 | Kind::MouseDown
