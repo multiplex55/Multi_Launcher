@@ -5,9 +5,10 @@ use super::placement::{
     clamp_placement, compact_plan, nearest_fit, normalization_rejection, split_plan,
 };
 use super::widgets::{
-    CommandHistoryConfig, FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, PinnedLayout,
-    RecentCommandsConfig, RecentNotesConfig, QuickToolEntry, QuickToolsConfig, TodoSort,
-    TodoStatusFilter, TodoWidgetConfig, WeatherSiteConfig, WidgetRegistry,
+    ClipboardRecentConfig, CommandHistoryConfig, FrequentCommandsConfig, NoteOpenMode,
+    PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig, QuickToolEntry,
+    QuickToolsConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, WeatherSiteConfig,
+    WidgetRegistry,
 };
 use serde::de::{Deserializer, Error, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -246,6 +247,26 @@ fn command_history_settings(
     Ok((config, settings))
 }
 
+fn clipboard_recent_settings(
+    slot: &DraftSlot,
+) -> anyhow::Result<(ClipboardRecentConfig, RawObject)> {
+    anyhow::ensure!(
+        slot.slot.widget == "clipboard_recent",
+        "Recent Clipboard Items slot changed"
+    );
+    match slot.raw.get("settings", 6) {
+        None => Ok((ClipboardRecentConfig::default(), RawObject::new())),
+        Some(value) if value.get().trim() == "null" => {
+            Ok((ClipboardRecentConfig::default(), RawObject::new()))
+        }
+        Some(value) => {
+            let raw = unique_object(value.get().as_bytes())?;
+            let config = serde_json::from_value(slot.slot.settings.clone())?;
+            Ok((config, raw))
+        }
+    }
+}
+
 /// Immutable receipt for the canonical file underlying a Dashboard draft.
 /// Presentation workers can carry it without retaining the draft mutex.
 #[derive(Clone, Debug)]
@@ -434,6 +455,13 @@ pub enum ClipboardSnippetsProperty {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum ClipboardRecentProperty {
+    Materialize,
+    Count(usize),
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum TimersProperty {
     Materialize,
     Count(usize),
@@ -553,6 +581,18 @@ impl DashboardDraft {
             .find(|slot| slot.token == token)
             .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
         command_history_settings(slot).map(|(config, _)| config)
+    }
+
+    pub fn clipboard_recent_config(
+        &self,
+        token: SlotToken,
+    ) -> anyhow::Result<ClipboardRecentConfig> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.token == token)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        clipboard_recent_settings(slot).map(|(config, _)| config)
     }
 
     pub fn durable_baseline(&self) -> DashboardBaselineReceipt {
@@ -1320,6 +1360,44 @@ impl DashboardDraft {
         };
         let settings = serde_json::from_str(updated.get())?;
         if slot.slot.settings == settings { return Ok(false); }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_clipboard_recent_property(
+        &mut self, token: SlotToken, expected: &SlotConfig, property: ClipboardRecentProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "clipboard_recent", "Recent Clipboard Items slot changed");
+
+        let reset = matches!(property, ClipboardRecentProperty::Reset);
+        let updated = if reset {
+            to_raw_value(&ClipboardRecentConfig::default())?
+        } else {
+            let (mut config, mut raw) = clipboard_recent_settings(slot)?;
+            match property {
+                ClipboardRecentProperty::Materialize => {
+                    config.count = config.count.clamp(1, 50);
+                }
+                ClipboardRecentProperty::Count(count) => {
+                    anyhow::ensure!((1..=50).contains(&count), "Show between 1 and 50 clipboard items.");
+                    config.count = count;
+                }
+                ClipboardRecentProperty::Reset => unreachable!(),
+            }
+            raw.insert("count".into(), to_raw_value(&config.count)?);
+            to_raw_value(&raw)?
+        };
+        let settings = serde_json::from_str(updated.get())?;
+        let duplicate_settings = reset
+            && slot.raw.get("settings", 6)
+                .is_some_and(|value| unique_object(value.get().as_bytes()).is_err());
+        if slot.slot.settings == settings && !duplicate_settings {
+            return Ok(false);
+        }
         slot.slot.settings = settings;
         slot.raw.set("settings", 6, Some(updated), &slot_defaults());
         self.slots_changed = true;
@@ -2109,7 +2187,9 @@ mod tests {
         RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty,
     };
     use super::DashboardPlacementProblem;
-    use super::{ClipboardSnippetsProperty, QuickToolsProperty, TimersProperty};
+    use super::{
+        ClipboardRecentProperty, ClipboardSnippetsProperty, QuickToolsProperty, TimersProperty,
+    };
 
     #[test]
     fn query_list_preserves_literal_query_raw_siblings_and_checked_refresh_policy() {
@@ -2714,6 +2794,188 @@ mod tests {
         assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), sibling_raw.get());
         draft.save(|| true).unwrap();
     }
+
+    #[test]
+    fn dashboard_clipboard_recent_count_edits_and_resets_only_the_exact_slot() {
+        use ClipboardRecentProperty as Prop;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let source = br#"{"root_opaque":{"keep":[1, 2]},"slots":[
+            {"id":"primary","widget":"clipboard_recent","row":0,"col":0,"settings":{"count":6,"opaque":{"keep":[1, 2]}}},
+            ["array-sibling","clipboard_recent",1,0,1,1,{"count":14,"neighbor":true}],
+            {"widget":"timers","row":2,"col":0,"settings":{"count":3,"sibling":true}}
+        ]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let selected = draft.slots()[0].token;
+        let other_recent = draft.slots()[1].token;
+        let timer = draft.slots()[2].token;
+        let sibling_raw = draft.slots()[1].raw.raw().unwrap();
+        let timer_slot = draft.slots()[2].slot.clone();
+        let initial_file = std::fs::read_to_string(&path).unwrap();
+
+        let stale = draft.slots()[0].slot.clone();
+        assert!(draft
+            .set_clipboard_recent_property(other_recent, &stale, Prop::Count(10))
+            .is_err());
+        assert!(draft
+            .set_clipboard_recent_property(timer, &timer_slot, Prop::Count(10))
+            .is_err());
+        for invalid in [0, 51] {
+            let expected = draft.slots()[0].slot.clone();
+            assert!(draft
+                .set_clipboard_recent_property(selected, &expected, Prop::Count(invalid))
+                .is_err());
+        }
+
+        assert!(draft
+            .set_clipboard_recent_property(selected, &stale, Prop::Count(1))
+            .unwrap());
+        assert!(draft
+            .set_clipboard_recent_property(selected, &stale, Prop::Count(20))
+            .is_err());
+        let live = draft.slots()[0].slot.clone();
+        assert!(draft
+            .set_clipboard_recent_property(selected, &live, Prop::Count(50))
+            .unwrap());
+        let live = draft.slots()[0].slot.clone();
+        assert!(!draft
+            .set_clipboard_recent_property(selected, &live, Prop::Count(50))
+            .unwrap());
+        assert_eq!(
+            draft.slots()[0].slot.settings["opaque"],
+            serde_json::json!({"keep":[1, 2]})
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial_file);
+
+        draft.save(|| true).unwrap();
+        let count_saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(count_saved["slots"][0]["settings"]["count"], 50);
+        assert_eq!(
+            count_saved["slots"][0]["settings"]["opaque"],
+            serde_json::json!({"keep":[1, 2]})
+        );
+        assert_eq!(count_saved["slots"][1][6]["count"], 14);
+        assert_eq!(
+            count_saved["slots"][1][6]["neighbor"],
+            serde_json::json!(true)
+        );
+
+        let expected = draft.slots()[0].slot.clone();
+        assert!(draft
+            .set_clipboard_recent_property(selected, &expected, Prop::Reset)
+            .unwrap());
+        assert_eq!(
+            draft.slots()[0].slot.settings,
+            serde_json::json!({"count": 6})
+        );
+        assert_eq!(draft.slots()[1].slot.settings["count"], 14);
+        assert_eq!(draft.slots()[2].slot, timer_slot);
+        assert_eq!(
+            draft.slots()[1].raw.raw().unwrap().get(),
+            sibling_raw.get()
+        );
+
+        draft.save(|| true).unwrap();
+        let saved_text = std::fs::read_to_string(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&saved_text).unwrap();
+        assert_eq!(saved["root_opaque"], serde_json::json!({"keep":[1, 2]}));
+        assert_eq!(saved["slots"][0]["settings"], serde_json::json!({"count": 6}));
+        assert_eq!(
+            saved["slots"][1][6],
+            serde_json::json!({"count": 14, "neighbor": true})
+        );
+        assert_eq!(
+            saved["slots"][2]["settings"],
+            serde_json::json!({"count": 3, "sibling": true})
+        );
+    }
+
+    #[test]
+    fn dashboard_clipboard_recent_count_materializes_defaults_and_reset_repairs_invalid_settings() {
+        use ClipboardRecentProperty as Prop;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let source = br#"{"slots":[
+            {"widget":"clipboard_recent","row":0,"col":0},
+            {"widget":"clipboard_recent","row":1,"col":0,"settings":null},
+            {"widget":"clipboard_recent","row":2,"col":0,"settings":{"opaque":{"keep":[1, 2]}}},
+            {"widget":"clipboard_recent","row":3,"col":0,"settings":{"count":"invalid","opaque":true}},
+            {"widget":"clipboard_recent","row":4,"col":0,"settings":{"count":6,"count":6}}
+        ]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+
+        for index in 0..3 {
+            let token = draft.slots()[index].token;
+            let expected = draft.slots()[index].slot.clone();
+            assert!(draft
+                .set_clipboard_recent_property(token, &expected, Prop::Materialize)
+                .unwrap());
+            assert_eq!(draft.slots()[index].slot.settings["count"], 6);
+            let materialized = draft.slots()[index].slot.clone();
+            assert!(!draft
+                .set_clipboard_recent_property(token, &materialized, Prop::Materialize)
+                .unwrap());
+        }
+        assert_eq!(
+            draft.slots()[2].slot.settings["opaque"],
+            serde_json::json!({"keep":[1, 2]})
+        );
+
+        for index in [3, 4] {
+            let token = draft.slots()[index].token;
+            let expected = draft.slots()[index].slot.clone();
+            assert!(draft.clipboard_recent_config(token).is_err());
+            assert!(draft
+                .set_clipboard_recent_property(token, &expected, Prop::Count(7))
+                .is_err());
+            assert!(draft
+                .set_clipboard_recent_property(token, &expected, Prop::Reset)
+                .unwrap());
+            assert_eq!(draft.slots()[index].slot.settings, serde_json::json!({"count": 6}));
+        }
+    }
+
+    #[test]
+    fn dashboard_clipboard_recent_materialize_clamps_loaded_counts_to_stock_range() {
+        use ClipboardRecentProperty as Prop;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let source = br#"{"slots":[
+            {"widget":"clipboard_recent","row":0,"col":0,"settings":{"count":0,"opaque":"low"}},
+            {"widget":"clipboard_recent","row":1,"col":0,"settings":{"count":51,"opaque":"high"}}
+        ]}"#;
+        std::fs::write(&path, source).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        for (index, expected_count) in [(0usize, 1usize), (1, 50)] {
+            let token = draft.slots()[index].token;
+            let expected = draft.slots()[index].slot.clone();
+            assert!(draft
+                .set_clipboard_recent_property(token, &expected, Prop::Materialize)
+                .unwrap());
+            assert_eq!(
+                draft.clipboard_recent_config(token).unwrap().count,
+                expected_count
+            );
+            let expected_opaque = if index == 0 {
+                serde_json::json!("low")
+            } else {
+                serde_json::json!("high")
+            };
+            assert_eq!(
+                draft.slots()[index].slot.settings["opaque"],
+                expected_opaque
+            );
+        }
+        draft.save(|| true).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["slots"][0]["settings"]["count"], 1);
+        assert_eq!(saved["slots"][1]["settings"]["count"], 50);
+    }
+
     use crate::dashboard::widgets::{NoteOpenMode, PinnedLayout, TodoSort, TodoStatusFilter, WidgetRegistry};
     use crate::dashboard::config::GridConfig;
     use crate::dashboard::placement::{Placement, PlacementError, PlacementOutcome, SplitDirection};

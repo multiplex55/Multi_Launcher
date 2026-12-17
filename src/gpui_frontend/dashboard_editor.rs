@@ -2011,6 +2011,7 @@ impl Editor {
             "frequent_commands" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "timers" => timers_properties::Properties { editor, disabled }.into_any_element(),
             "clipboard_snippets" => clipboard_snippets_properties::Properties { editor, disabled }.into_any_element(),
+            "clipboard_recent" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "pinned_commands" => pinned_commands_properties::Properties { editor, disabled }.into_any_element(),
             _ => return None,
         })

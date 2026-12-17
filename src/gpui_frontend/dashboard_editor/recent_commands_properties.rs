@@ -1,10 +1,11 @@
 use super::*;
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use multi_launcher::dashboard::checked_editor::{
-    CommandHistoryProperty, FrequentCommandsProperty, RecentCommandsProperty,
+    ClipboardRecentProperty, CommandHistoryProperty, FrequentCommandsProperty,
+    RecentCommandsProperty,
 };
 use multi_launcher::dashboard::widgets::{
-    CommandHistoryConfig, FrequentCommandsConfig, RecentCommandsConfig,
+    ClipboardRecentConfig, CommandHistoryConfig, FrequentCommandsConfig, RecentCommandsConfig,
 };
 use std::cell::RefCell;
 
@@ -13,6 +14,7 @@ pub(super) enum CountWidget {
     CommandHistory,
     RecentCommands,
     FrequentCommands,
+    ClipboardRecent,
 }
 
 impl CountWidget {
@@ -21,6 +23,7 @@ impl CountWidget {
             Self::CommandHistory => "command_history",
             Self::RecentCommands => "recent_commands",
             Self::FrequentCommands => "frequent_commands",
+            Self::ClipboardRecent => "clipboard_recent",
         }
     }
     fn label(self) -> &'static str {
@@ -28,6 +31,16 @@ impl CountWidget {
             Self::CommandHistory => "Command History",
             Self::RecentCommands => "Recent Commands",
             Self::FrequentCommands => "Frequent Commands",
+            Self::ClipboardRecent => "Recent Clipboard Items",
+        }
+    }
+
+    fn count_accessibility_label(self) -> &'static str {
+        match self {
+            Self::CommandHistory => "Command History count",
+            Self::RecentCommands => "Recent Commands count",
+            Self::FrequentCommands => "Frequent Commands count",
+            Self::ClipboardRecent => "Clipboard item count",
         }
     }
 }
@@ -66,22 +79,24 @@ pub(super) struct Fields {
     pub(super) kind: CountWidget,
     pub(super) mount: utility_mount::MountReceipt,
     pub(super) input: Entity<InputState>,
-    history_count_blur: Option<(u64, u64)>,
+    count_blur: Option<(u64, u64)>,
     drag: Rc<RefCell<Option<NumberDrag>>>,
     _events: Subscription,
 }
 
-fn history_count_blur(
+fn count_blur_revision(
     kind: CountWidget,
     event: &InputEvent,
     before: u64,
     after: u64,
 ) -> Option<(u64, u64)> {
-    (kind == CountWidget::CommandHistory && matches!(event, InputEvent::Blur) && before != after)
-        .then_some((before, after))
+    (matches!(kind, CountWidget::CommandHistory | CountWidget::ClipboardRecent)
+        && matches!(event, InputEvent::Blur)
+        && before != after)
+    .then_some((before, after))
 }
 
-fn history_revision_current(rendered: u64, current: u64, blur: Option<(u64, u64)>) -> bool {
+fn count_revision_current(rendered: u64, current: u64, blur: Option<(u64, u64)>) -> bool {
     rendered == current || blur == Some((rendered, current))
 }
 
@@ -112,6 +127,18 @@ fn history_config_for_slot(
     (slot.slot.widget == CountWidget::CommandHistory.widget_name()).then(|| {
         draft
             .command_history_config(token)
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn clipboard_recent_config_for_slot(
+    draft: &DashboardDraft,
+    token: SlotToken,
+) -> Option<Result<ClipboardRecentConfig, String>> {
+    let slot = draft.slots().iter().find(|slot| slot.token == token)?;
+    (slot.slot.widget == CountWidget::ClipboardRecent.widget_name()).then(|| {
+        draft
+            .clipboard_recent_config(token)
             .map_err(|error| error.to_string())
     })
 }
@@ -152,6 +179,14 @@ impl Editor {
         })
     }
 
+    pub(super) fn clipboard_recent_config(
+        &self,
+        token: SlotToken,
+    ) -> Option<Result<ClipboardRecentConfig, String>> {
+        let draft = self.draft.as_ref()?.try_lock().ok()?;
+        clipboard_recent_config_for_slot(&draft, token)
+    }
+
     fn count_configuration(
         &self,
         token: SlotToken,
@@ -170,14 +205,16 @@ impl Editor {
                     .map_err(|error| error.to_string()),
             ));
         }
-        self.frequent_commands_config(token).map(|config| {
-            (
+        if let Some(config) = self.frequent_commands_config(token) {
+            return Some((
                 CountWidget::FrequentCommands,
                 config
                     .map(|config| config.count)
                     .map_err(|error| error.to_string()),
-            )
-        })
+            ));
+        }
+        self.clipboard_recent_config(token)
+            .map(|config| (CountWidget::ClipboardRecent, config.map(|config| config.count)))
     }
 
     fn selected_count(&self, token: SlotToken) -> Option<(CountWidget, usize)> {
@@ -239,9 +276,28 @@ impl Editor {
         let Some(token) = self.selected else {
             return;
         };
-        let Some((kind, count)) = self.selected_count(token) else {
+        let Some((kind, mut count)) = self.selected_count(token) else {
             return;
         };
+        if kind == CountWidget::ClipboardRecent {
+            count = count.clamp(1, 50);
+            if !self.unverified && self.current(window, cx) && !window.has_active_dialog(cx) {
+                if !self.change_clipboard_recent_property(
+                    token,
+                    ClipboardRecentProperty::Materialize,
+                    cx,
+                ) {
+                    return;
+                }
+                let Some((materialized_kind, materialized_count)) = self.selected_count(token) else {
+                    return;
+                };
+                if materialized_kind != kind {
+                    return;
+                }
+                count = materialized_count;
+            }
+        }
         let input = cx.new(|cx| InputState::new(window, cx).default_value(count.to_string()));
         self.install_count_fields(token, kind, input, window, cx);
     }
@@ -287,12 +343,12 @@ impl Editor {
                         if !view.settle_recent_commands_count(window, cx) {
                             return;
                         }
-                        // Focus can leave Count before the same frame's checkbox fires.
-                        if let Some(blur) = history_count_blur(kind, event, before, view.revision)
+                        // Count blur may precede a sibling property action in the same frame.
+                        if let Some(blur) = count_blur_revision(kind, event, before, view.revision)
                             && let Some(fields) = &mut view.recent_commands_fields
                             && &fields.input == input
                         {
-                            fields.history_count_blur = Some(blur);
+                            fields.count_blur = Some(blur);
                         }
                         if matches!(event, InputEvent::PressEnter { .. })
                             && input.focus_handle(cx).is_focused(window)
@@ -309,7 +365,7 @@ impl Editor {
             kind,
             mount,
             input,
-            history_count_blur: None,
+            count_blur: None,
             drag: Default::default(),
             _events: events,
         });
@@ -370,6 +426,13 @@ impl Editor {
         count: usize,
         cx: &mut Context<Self>,
     ) -> bool {
+        if kind == CountWidget::ClipboardRecent {
+            return self.change_clipboard_recent_property(
+                token,
+                ClipboardRecentProperty::Count(count),
+                cx,
+            );
+        }
         let Some(draft) = self.draft.clone() else {
             return false;
         };
@@ -382,6 +445,7 @@ impl Editor {
                         .set_command_history_property(token, CommandHistoryProperty::Count(count)),
                     CountWidget::RecentCommands => draft.set_recent_commands_property(token, RecentCommandsProperty::Count(count)),
                     CountWidget::FrequentCommands => draft.set_frequent_commands_property(token, FrequentCommandsProperty::Count(count)),
+                    CountWidget::ClipboardRecent => unreachable!(),
                 }.map_err(|error| error.to_string())
             });
         match result {
@@ -390,6 +454,50 @@ impl Editor {
                     self.preview_pointer = None;
                     self.dirty = true;
                     self.revision = self.revision.wrapping_add(1);
+                    self.status = None;
+                }
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn change_clipboard_recent_property(
+        &mut self,
+        token: SlotToken,
+        property: ClipboardRecentProperty,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.selected != Some(token) {
+            return false;
+        }
+        let Some((expected, _)) = self.slot_metadata(token) else {
+            return false;
+        };
+        let Some(draft) = self.draft.clone() else {
+            return false;
+        };
+        let result = draft
+            .lock()
+            .map_err(|_| "Dashboard draft unavailable".to_owned())
+            .and_then(|mut draft| {
+                draft
+                    .set_clipboard_recent_property(token, &expected, property)
+                    .map_err(|error| error.to_string())
+            });
+        match result {
+            Ok(changed) => {
+                if changed {
+                    self.preview_pointer = None;
+                    self.dirty = true;
+                    let previous = self.revision;
+                    self.revision = self.revision.wrapping_add(1);
+                    self.rebase_unchanged_numeric_edits(previous);
                     self.status = None;
                 }
                 cx.notify();
@@ -460,9 +568,38 @@ impl Editor {
                     && fields.kind == CountWidget::CommandHistory
                     && fields.mount.matches(mount)
                     && &fields.input == input
-                    && history_revision_current(revision, self.revision, fields.history_count_blur)
+                    && count_revision_current(revision, self.revision, fields.count_blur)
             })
             && self.current(window, cx)
+    }
+
+    fn reset_count_controls_current(
+        &self,
+        token: SlotToken,
+        kind: CountWidget,
+        mount: &utility_mount::MountReceipt,
+        revision: u64,
+        input: Option<&Entity<InputState>>,
+    ) -> bool {
+        if self.selected != Some(token) || !self.mount_is_current(mount) {
+            return false;
+        }
+        match (self.recent_commands_fields.as_ref(), input) {
+            (Some(fields), Some(input))
+                if fields.token == token
+                    && fields.kind == kind
+                    && fields.mount.matches(mount)
+                    && &fields.input == input =>
+            {
+                if kind == CountWidget::ClipboardRecent {
+                    count_revision_current(revision, self.revision, fields.count_blur)
+                } else {
+                    self.revision == revision
+                }
+            }
+            (None, None) => self.revision == revision,
+            _ => false,
+        }
     }
 
     fn reset_recent_commands_properties(
@@ -521,12 +658,16 @@ impl Editor {
         let mount = self.mount.clone();
         let revision = self.revision;
         let disabled = disabled || self.rehosting;
+        let reset_input = fields
+            .filter(|fields| fields.kind == kind)
+            .map(|fields| fields.input.clone());
         let panel = div()
             .id(match kind {
                 CountWidget::CommandHistory => "dashboard-command-history-properties",
                 CountWidget::RecentCommands | CountWidget::FrequentCommands => {
                     "dashboard-recent-commands-properties"
                 }
+                CountWidget::ClipboardRecent => "dashboard-clipboard-recent-properties",
             })
             .flex()
             .flex_col()
@@ -546,12 +687,19 @@ impl Editor {
                             CountWidget::RecentCommands | CountWidget::FrequentCommands => {
                                 "dashboard-recent-commands-reset"
                             }
+                            CountWidget::ClipboardRecent => "dashboard-clipboard-recent-reset",
                         })
                             .small()
                             .label("Reset to defaults")
                             .disabled(disabled)
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                if view.mount_is_current(&mount) && view.revision == revision {
+                                if view.reset_count_controls_current(
+                                    token,
+                                    kind,
+                                    &mount,
+                                    revision,
+                                    reset_input.as_ref(),
+                                ) {
                                     view.reset_recent_commands_properties(token, kind, window, cx);
                                 }
                             })),
@@ -568,6 +716,9 @@ impl Editor {
                     CountWidget::RecentCommands | CountWidget::FrequentCommands => {
                         "Settings are invalid. Reset to defaults to edit this widget."
                     }
+                    CountWidget::ClipboardRecent => {
+                        "Recent Clipboard Items settings are invalid. Reset to defaults to edit this widget."
+                    }
                 };
                 return Some(
                     panel
@@ -579,20 +730,29 @@ impl Editor {
         let Some(fields) = fields.filter(|fields| fields.kind == kind) else {
             return Some(panel.into_any_element());
         };
-        let panel = panel.child(
-            div()
+        let count = self.jump_count_widget(
+            token,
+            kind,
+            disabled,
+            count_input(fields, kind, count, disabled, cx),
+            cx,
+        );
+        let count_row = match kind {
+            CountWidget::ClipboardRecent => div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(Label::new("Show").text_sm())
+                .child(count)
+                .child(Label::new("clipboard items").text_sm()),
+            _ => div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .child(Label::new("Count").text_sm())
-                .child(self.jump_command_count(
-                    token,
-                    kind,
-                    disabled,
-                    count_input(fields, kind, count, disabled, cx),
-                    cx,
-                )),
-        );
+                .child(count),
+        };
+        let panel = panel.child(count_row);
         if kind == CountWidget::CommandHistory {
             let Some(Ok(config)) = self.command_history_config(token) else {
                 return Some(panel.into_any_element());
@@ -695,12 +855,20 @@ impl Editor {
 
 impl Editor {
     fn reset_count_property(&mut self, token: SlotToken, kind: CountWidget, cx: &mut Context<Self>) -> bool {
+        if kind == CountWidget::ClipboardRecent {
+            return self.change_clipboard_recent_property(
+                token,
+                ClipboardRecentProperty::Reset,
+                cx,
+            );
+        }
         let Some(draft) = self.draft.clone() else { return false; };
         let result = draft.lock().map_err(|_| "Dashboard draft unavailable".to_owned()).and_then(|mut draft| {
             match kind {
                 CountWidget::CommandHistory => draft.set_command_history_property(token, CommandHistoryProperty::Reset),
                 CountWidget::RecentCommands => draft.set_recent_commands_property(token, RecentCommandsProperty::Reset),
                 CountWidget::FrequentCommands => draft.set_frequent_commands_property(token, FrequentCommandsProperty::Reset),
+                CountWidget::ClipboardRecent => unreachable!(),
             }.map_err(|error| error.to_string())
         });
         match result {
@@ -819,7 +987,7 @@ fn count_input(fields: &Fields, kind: CountWidget, value: usize, disabled: bool,
         .w(px(40.))
         .child(Styled::h(
             Input::new(&fields.input)
-                .aria_label(format!("{} count", kind.label()))
+                .aria_label(kind.count_accessibility_label())
                 .small()
                 .px(px(5.))
                 .text_align(gpui::TextAlign::Center)
@@ -834,7 +1002,8 @@ fn count_input(fields: &Fields, kind: CountWidget, value: usize, disabled: bool,
 mod tests {
     use super::{
         CommandHistoryProperty, CountWidget, DashboardDraft, HistoryToggle, InputEvent,
-        history_config_for_slot, history_count_blur, history_revision_current,
+        clipboard_recent_config_for_slot, count_blur_revision, count_revision_current,
+        history_config_for_slot,
     };
 
     #[test]
@@ -871,7 +1040,7 @@ mod tests {
                 HistoryToggle::ShowFilter => initial.show_filter,
             };
             let rendered = 5;
-            assert!(history_revision_current(rendered, rendered, None));
+            assert!(count_revision_current(rendered, rendered, None));
 
             // Count blur commits before dispatch of the already rendered checkbox.
             let count = if initial.count == 17 { 18 } else { 17 };
@@ -882,12 +1051,12 @@ mod tests {
             );
             let current = rendered + 1;
             let kind = CountWidget::CommandHistory;
-            let blur = history_count_blur(kind, &InputEvent::Blur, rendered, current);
+            let blur = count_blur_revision(kind, &InputEvent::Blur, rendered, current);
             let enter = InputEvent::PressEnter { secondary: false, shift: false };
-            assert_eq!(history_count_blur(kind, &enter, rendered, current), None);
-            assert!(!history_revision_current(rendered, current, None));
-            assert!(!history_revision_current(rendered - 1, current, blur));
-            assert!(history_revision_current(rendered, current, blur));
+            assert_eq!(count_blur_revision(kind, &enter, rendered, current), None);
+            assert!(!count_revision_current(rendered, current, None));
+            assert!(!count_revision_current(rendered - 1, current, blur));
+            assert!(count_revision_current(rendered, current, blur));
             assert!(
                 draft
                     .set_command_history_property(token, toggle.property(!checked))
@@ -899,7 +1068,63 @@ mod tests {
                 HistoryToggle::PinnedOnly => assert_eq!(config.show_pinned_only, !checked),
                 HistoryToggle::ShowFilter => assert_eq!(config.show_filter, !checked),
             }
-            assert!(!history_revision_current(rendered, current + 1, blur));
+            assert!(!count_revision_current(rendered, current + 1, blur));
         }
+    }
+
+    #[test]
+    fn clipboard_recent_reset_accepts_only_its_own_count_blur_revision() {
+        let kind = CountWidget::ClipboardRecent;
+        let rendered = 7;
+        let current = rendered + 1;
+        let blur = count_blur_revision(kind, &InputEvent::Blur, rendered, current);
+        assert_eq!(blur, Some((rendered, current)));
+        assert!(count_revision_current(rendered, current, blur));
+        assert!(!count_revision_current(rendered - 1, current, blur));
+        assert!(!count_revision_current(rendered, current + 1, blur));
+        assert_eq!(
+            count_blur_revision(
+                kind,
+                &InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                },
+                rendered,
+                current,
+            ),
+            None
+        );
+        assert_eq!(
+            count_blur_revision(
+                CountWidget::RecentCommands,
+                &InputEvent::Blur,
+                rendered,
+                current,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn clipboard_recent_config_uses_the_stock_default_and_stays_on_its_own_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let source = br#"{"slots":[
+            {"widget":"clipboard_recent","row":0,"col":0},
+            {"widget":"clipboard_recent","row":1,"col":0,"settings":{"count":12}},
+            {"widget":"clipboard_snippets","row":2,"col":0,"settings":{"clipboard_count":4}},
+            {"widget":"clipboard_recent","row":3,"col":0,"settings":{"count":"invalid"}},
+            {"widget":"clipboard_recent","row":4,"col":0,"settings":{"count":6,"count":6}}
+        ]}"#;
+        std::fs::write(&path, source).unwrap();
+        let draft = DashboardDraft::load(&path).unwrap();
+        let config = |index: usize| {
+            clipboard_recent_config_for_slot(&draft, draft.slots()[index].token)
+        };
+        assert_eq!(config(0).unwrap().unwrap().count, 6);
+        assert_eq!(config(1).unwrap().unwrap().count, 12);
+        assert!(config(2).is_none());
+        assert!(config(3).unwrap().is_err());
+        assert!(config(4).unwrap().is_err());
     }
 }
