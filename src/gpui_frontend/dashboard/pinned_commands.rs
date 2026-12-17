@@ -17,6 +17,7 @@ enum JumpOrigin {
     History(super::command_history::Target),
     HistoryFilter(super::command_history::Target),
     Todo(super::todo::JumpTarget),
+    Calendar(super::calendar::Target),
     Tempfile(super::tempfiles::JumpTarget),
     Timer(super::active_timers::Target),
     QuickTool(QuickToolOrigin),
@@ -43,6 +44,7 @@ impl JumpOrigin {
             Self::Recent(row) => row.current(root, window, cx),
             Self::History(row) | Self::HistoryFilter(row) => row.current(root, window, cx),
             Self::Todo(target) => target.current(root, window, cx),
+            Self::Calendar(target) => target.current(root, window, cx),
             Self::Tempfile(target) => target.current(root, window, cx),
             Self::Timer(target) => target.current(root, window, cx),
             Self::QuickTool(origin) => {
@@ -276,6 +278,19 @@ impl UiState {
         };
         state.rows.insert(state.core.id(name.clone()), (origin, focus.clone()));
         state.core.wrap(button.track_focus(&focus), name, label, TargetKind::Button, order as u64, Some(draft), cx)
+    }
+
+    pub(super) fn wrap_calendar(
+        &mut self, button: Button, slot: &SlotIdentity, target: super::calendar::Target,
+        focus: FocusHandle, local: &str, label: &'static str, kind: TargetKind, order: u64,
+        draft: Draft, cx: &App,
+    ) -> AnyElement {
+        let Some(state) = self.jump.as_mut().filter(|state| state.core.generation == draft.borrow().generation) else {
+            return button.into_any_element();
+        };
+        let name = stock_target_name(slot, "body", local);
+        state.rows.insert(state.core.id(name.clone()), (JumpOrigin::Calendar(target), focus));
+        state.core.wrap(button, name, label, kind, order, Some(draft), cx)
     }
 
     pub(super) fn wrap_todo(
@@ -697,7 +712,7 @@ impl RootWindow {
                 JumpOrigin::Todo(target) => (*row_focus == focus || target.card_focused(&focus))
                     && target.current(self, window, cx),
                 JumpOrigin::Recent(_) | JumpOrigin::History(_) | JumpOrigin::HistoryFilter(_) | JumpOrigin::Pin(_) | JumpOrigin::Result(_)
-                | JumpOrigin::Timer(_) | JumpOrigin::Tempfile(_) => *row_focus == focus
+                | JumpOrigin::Timer(_) | JumpOrigin::Tempfile(_) | JumpOrigin::Calendar(_) => *row_focus == focus
                     && origin.current(self, window, cx),
                 _ => *row_focus == focus,
             });

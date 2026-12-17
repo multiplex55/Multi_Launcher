@@ -721,17 +721,22 @@ fn instance_id(event_id: &str, start: NaiveDateTime) -> String {
 
 pub fn build_snapshot(now: NaiveDateTime) -> CalendarSnapshot {
     let events = CALENDAR_DATA.read().map(|d| d.clone()).unwrap_or_default();
+    build_snapshot_from_events(&events, now)
+}
+
+/// The same bounded Dashboard windows, without consulting the process-global profile.
+pub fn build_snapshot_from_events(events: &[CalendarEvent], now: NaiveDateTime) -> CalendarSnapshot {
     let today_start = NaiveDateTime::new(now.date(), NaiveTime::from_hms_opt(0, 0, 0).unwrap());
     let today_end = today_start + Duration::days(1);
     let week_end = now + Duration::days(7);
 
-    let events_today = expand_instances(&events, today_start, today_end, 128);
-    let events_next_7_days = expand_instances(&events, now, week_end, 256);
+    let events_today = expand_instances(events, today_start, today_end, 128);
+    let events_next_7_days = expand_instances(events, now, week_end, 256);
 
     let month_start = NaiveDate::from_ymd_opt(now.year(), now.month(), 1).unwrap_or(now.date());
     let next_month = add_months(month_start, 1);
     let month_instances = expand_instances(
-        &events,
+        events,
         NaiveDateTime::new(month_start, NaiveTime::from_hms_opt(0, 0, 0).unwrap()),
         NaiveDateTime::new(next_month, NaiveTime::from_hms_opt(0, 0, 0).unwrap()),
         512,
@@ -1038,11 +1043,21 @@ fn add_event_at(
     request: CalendarAddRequest,
     now: NaiveDateTime,
 ) -> anyhow::Result<CalendarEvent> {
+    let event = event_from_request(request, now);
+    let event_to_add = event.clone();
+    update_events(path, move |events| {
+        events.push(event_to_add);
+        Ok(true)
+    })?;
+    Ok(event)
+}
+
+fn event_from_request(request: CalendarAddRequest, now: NaiveDateTime) -> CalendarEvent {
     let start_time = request
         .time
         .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
     let start = NaiveDateTime::new(request.date, start_time);
-    let event = CalendarEvent {
+    CalendarEvent {
         id: next_event_id(),
         title: request.title,
         start,
@@ -1057,13 +1072,7 @@ fn add_event_at(
         created_at: now,
         updated_at: None,
         entity_refs: request.refs,
-    };
-    let event_to_add = event.clone();
-    update_events(path, move |events| {
-        events.push(event_to_add);
-        Ok(true)
-    })?;
-    Ok(event)
+    }
 }
 
 pub fn snooze_event(event_id: &str, duration: Duration) -> anyhow::Result<bool> {

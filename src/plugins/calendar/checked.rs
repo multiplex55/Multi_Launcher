@@ -138,6 +138,29 @@ impl CheckedCalendarOwner {
             return false;
         };
         let _transaction = calendar_event_transaction_guard();
+        self.matches_disk_locked(snapshot)
+    }
+
+    /// Final admission after a worker preflight. Do not queue behind a writer
+    /// on the UI thread. The dispatch must not re-enter Calendar transactions.
+    pub fn dispatch_if_current(
+        &self,
+        snapshot: &Arc<CheckedCalendarSnapshot>,
+        dispatch: impl FnOnce(),
+    ) -> bool {
+        let Ok(_operation) = self.operation_gate.try_lock() else { return false; };
+        let Some(_permit) = crate::common::repair_watch::try_read_path(&self.events_path) else {
+            return false;
+        };
+        let Ok(_transaction) = CALENDAR_EVENT_TRANSACTION.try_lock() else { return false; };
+        if !self.matches_disk_locked(snapshot) {
+            return false;
+        }
+        dispatch();
+        true
+    }
+
+    fn matches_disk_locked(&self, snapshot: &Arc<CheckedCalendarSnapshot>) -> bool {
         if !self.active.load(Ordering::Acquire)
             || !snapshot.actionable
             || !Arc::ptr_eq(&self.snapshot(), snapshot)
@@ -249,7 +272,11 @@ impl CheckedCalendarOwner {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _events_permit = crate::common::repair_watch::require_path_read(&self.events_path)?;
         let _permit = crate::common::repair_watch::require_path_read(&self.state_path)?;
-        let _transaction = CALENDAR_STATE_TRANSACTION
+        // Lock order: owner operation -> repair permits -> events -> state.
+        // Keep both transactions through publication: an event writer must
+        // not invalidate the checked preimage between admission and rename.
+        let _events_transaction = calendar_event_transaction_guard();
+        let _state_transaction = CALENDAR_STATE_TRANSACTION
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let valid = || {
@@ -286,26 +313,83 @@ impl CheckedCalendarOwner {
             live == original && events.as_ref() == snapshot.source.as_deref() && valid()
         };
         if original.is_none() {
-            // Stage on the profile volume before creating the optional Calendar
-            // directory; publication must never replace a concurrent creator.
-            let directory = self.state_path.parent().expect("calendar state has parent");
-            let root = directory.parent().expect("calendar directory has parent");
-            let mut staged = tempfile::NamedTempFile::new_in(root)?;
-            staged.write_all(&bytes)?;
-            staged.flush()?;
-            anyhow::ensure!(still_current(), "Calendar request is no longer current");
-            std::fs::create_dir_all(directory)?;
-            anyhow::ensure!(still_current(), "Calendar request is no longer current");
-            staged
-                .persist_noclobber(&self.state_path)
-                .map_err(|error| error.error)?;
+            Self::create_checked(&self.state_path, &bytes, still_current)
         } else {
-            crate::common::atomic_file::save_atomic_replaceable_if(
-                &self.state_path,
-                &bytes,
-                still_current,
-            )?;
+            crate::common::atomic_file::save_atomic_replaceable_if(&self.state_path, &bytes, still_current)
         }
+    }
+
+    /// Dashboard quick-add. Never initialize from last-good data after a read
+    /// failure, or overwrite a newer external revision with the painted one.
+    pub fn add_if_current(
+        &self,
+        snapshot: &Arc<CheckedCalendarSnapshot>,
+        request: CalendarAddRequest,
+        now: NaiveDateTime,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<()> {
+        let _operation = self.operation_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _permit = crate::common::repair_watch::require_path_read(&self.events_path)?;
+        let _callback = self.callback_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let transaction = calendar_event_transaction_guard();
+        let valid = || self.active.load(Ordering::Acquire)
+            && snapshot.actionable
+            && Arc::ptr_eq(&self.snapshot(), snapshot)
+            && current();
+        anyhow::ensure!(valid(), "Calendar request is no longer current");
+        let event = event_from_request(request, now);
+        anyhow::ensure!(!snapshot.events.iter().any(|row| row.id == event.id), "Duplicate Calendar event ID");
+        // Append to the validated array rather than reserializing existing
+        // events: extension fields and original timestamps must survive.
+        let mut bytes = snapshot.source.as_deref().cloned().unwrap_or_default();
+        if let Some(end) = bytes.iter().rposition(|byte| !byte.is_ascii_whitespace()) {
+            anyhow::ensure!(bytes[end] == b']', "Expected a Calendar event array");
+            bytes.truncate(end);
+            if !snapshot.events.is_empty() {
+                bytes.push(b',');
+            }
+        } else {
+            bytes.push(b'[');
+        }
+        serde_json::to_writer(&mut bytes, &event)?;
+        bytes.push(b']');
+        let still_current = || {
+            let live = match std::fs::read(&self.events_path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return false,
+            };
+            live.as_ref() == snapshot.source.as_deref() && valid()
+        };
+        if snapshot.source.is_none() {
+            Self::create_checked(&self.events_path, &bytes, still_current)?;
+        } else {
+            crate::common::atomic_file::save_atomic_if(&self.events_path, &bytes, still_current)?;
+        }
+        drop(transaction);
+        self.refresh_admitted();
+        Ok(())
+    }
+
+    fn create_checked(
+        path: &std::path::Path,
+        bytes: &[u8],
+        still_current: impl Fn() -> bool,
+    ) -> anyhow::Result<()> {
+        // Stage on the profile volume before creating the optional Calendar
+        // directory; publication must never replace a concurrent creator.
+        let directory = path.parent().expect("calendar file has parent");
+        let root = directory.parent().expect("calendar directory has parent");
+        let mut staged = tempfile::NamedTempFile::new_in(root)?;
+        staged.write_all(bytes)?;
+        staged.flush()?;
+        staged.as_file().sync_all()?;
+        anyhow::ensure!(still_current(), "Calendar request is no longer current");
+        std::fs::create_dir_all(directory)?;
+        anyhow::ensure!(still_current(), "Calendar request is no longer current");
+        staged
+            .persist_noclobber(path)
+            .map_err(|error| error.error)?;
         Ok(())
     }
 
@@ -391,6 +475,94 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_calendar_open_rejects_changed_disk_before_watcher_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let path = temp.path().join("calendar/events.json");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, br#"[{"id":"a","title":"One","start":"2026-09-06T09:30:00","created_at":"2026-09-06T09:30:00"}]"#).unwrap();
+        let owner = CheckedCalendarOwner::start(&root, Arc::new(|| {})).unwrap();
+        drop(owner.watcher.lock().unwrap().take());
+        let painted = owner.snapshot();
+        assert_eq!(painted.events.len(), 1);
+        assert!(owner.snapshot_is_current(&painted));
+        std::fs::write(&path, b"[]").unwrap();
+        assert!(Arc::ptr_eq(&painted, &owner.snapshot()));
+        assert!(!owner.snapshot_is_current(&painted));
+        assert!(!owner.state_path.exists());
+        owner.shutdown();
+    }
+
+    #[test]
+    fn dashboard_calendar_dispatch_rechecks_disk_after_successful_worker_preflight() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let path = temp.path().join("calendar/events.json");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let original = br#"[{"id":"a","title":"One","start":"2026-09-06T09:30:00","created_at":"2026-09-06T09:30:00"}]"#;
+        std::fs::write(&path, original).unwrap();
+        let owner = CheckedCalendarOwner::start(&root, Arc::new(|| {})).unwrap();
+        drop(owner.watcher.lock().unwrap().take());
+        let painted = owner.snapshot();
+        let worker = owner.clone();
+        let receipt = painted.clone();
+        let admitted = std::thread::spawn(move || worker.snapshot_is_current(&receipt)).join().unwrap();
+        assert!(admitted);
+        // The worker finished but its completion has not yet mounted the view.
+        std::fs::write(&path, b"[]").unwrap();
+        assert!(Arc::ptr_eq(&painted, &owner.snapshot()));
+        let mut mounted = false;
+        assert!(!owner.dispatch_if_current(&painted, || mounted = true));
+        assert!(!mounted);
+        assert!(!owner.state_path.exists());
+        std::fs::write(&path, original).unwrap();
+        assert!(owner.dispatch_if_current(&painted, || mounted = true));
+        assert!(mounted);
+        owner.shutdown();
+    }
+
+    #[test]
+    fn dashboard_calendar_state_replacement_excludes_interleaved_event_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let owner = CheckedCalendarOwner::start(&root, Arc::new(|| {})).unwrap();
+        drop(owner.watcher.lock().unwrap().take());
+        let now = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap().and_hms_opt(9, 30, 0).unwrap();
+        let snapshot = owner.snapshot();
+        owner.write_state_if_current(&snapshot, now.date(), now, || true).unwrap();
+        let next = now.date().succ_opt().unwrap();
+        let calls = std::cell::Cell::new(0);
+        let writer = std::cell::RefCell::new(None);
+        owner.write_state_if_current(&snapshot, next, now, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                // At the final pre-rename check, let a competing event writer
+                // try the shared transaction, then wait for normal admission.
+                let (send, receive) = std::sync::mpsc::channel();
+                let state_path = owner.state_path.clone();
+                let events_path = owner.events_path.clone();
+                writer.replace(Some(std::thread::spawn(move || {
+                    let excluded = matches!(
+                        super::CALENDAR_EVENT_TRANSACTION.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    );
+                    send.send(excluded).unwrap();
+                    let _events = super::calendar_event_transaction_guard();
+                    let state: super::CalendarState =
+                        serde_json::from_slice(&std::fs::read(state_path).unwrap()).unwrap();
+                    std::fs::write(events_path, b"[]").unwrap();
+                    state.last_viewed_day
+                })));
+                assert!(receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+            }
+            true
+        }).unwrap();
+        assert_eq!(writer.into_inner().unwrap().join().unwrap(), Some(next));
+        assert!(!owner.snapshot_is_current(&snapshot));
+        owner.shutdown();
+    }
+
+    #[test]
     fn first_state_write_does_not_clobber_a_late_creator() {
         let temp = tempfile::tempdir().unwrap();
         let root = AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
@@ -464,6 +636,51 @@ mod tests {
         std::fs::remove_file(&events).unwrap();
         owner.refresh().unwrap();
         assert!(!owner.snapshot().actionable);
+        owner.shutdown();
+    }
+
+    #[test]
+    fn dashboard_calendar_add_checks_authority_preserves_extensions_and_publishes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let owner = CheckedCalendarOwner::start(&root, Arc::new(|| {})).unwrap();
+        let path = temp.path().join("calendar/events.json");
+        let now = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap().and_hms_opt(9, 30, 0).unwrap();
+        let request = || super::parse_calendar_add("2026-09-08 all-day New event", now).unwrap();
+        let empty = owner.snapshot();
+        let calls = std::cell::Cell::new(0);
+        assert!(owner.add_if_current(&empty, request(), now, || {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        }).is_err());
+        assert!(!path.exists());
+        owner.add_if_current(&empty, request(), now, || true).unwrap();
+        let added = owner.snapshot();
+        assert_eq!(added.events.len(), 1);
+        let event = &added.events[0];
+        assert_eq!(event.title, "New event");
+        assert!(event.all_day && event.reminders.is_empty());
+        assert_eq!(event.start.to_string(), "2026-09-08 00:00:00");
+        let dashboard = super::build_snapshot_from_events(&added.events, now);
+        assert!(dashboard.events_today.is_empty());
+        assert_eq!(dashboard.events_next_7_days.len(), 1);
+        assert_eq!(dashboard.events_next_7_days[0].source_event_id, event.id);
+        assert_eq!(dashboard.month_markers, [event.start.date()]);
+        assert_eq!(dashboard.event_titles[&event.id], event.title);
+        assert!(owner.add_if_current(&empty, request(), now, || true).is_err());
+        let original = br#"[{"id":"a","title":"One","start":"2026-09-06T09:30:00","created_at":"2026-09-06T09:30:00","extension":[42]}] "#;
+        std::fs::write(&path, original).unwrap();
+        assert!(owner.add_if_current(&added, request(), now, || true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), original);
+        owner.refresh().unwrap();
+        owner.add_if_current(&owner.snapshot(), request(), now, || true).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved[0]["extension"][0], 42);
+        assert_eq!(owner.snapshot().events.len(), 2);
+        std::fs::write(&path, b"malformed").unwrap();
+        owner.refresh().unwrap();
+        assert!(owner.add_if_current(&owner.snapshot(), request(), now, || true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"malformed");
         owner.shutdown();
     }
 

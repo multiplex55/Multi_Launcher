@@ -15,6 +15,8 @@ use std::rc::Rc;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 mod active_timers;
+mod calendar;
+pub(super) use calendar::OpenOrigin as CalendarOpenOrigin;
 mod todo;
 mod tempfiles;
 mod weather;
@@ -81,6 +83,7 @@ pub(super) enum SlotIdentity {
 
 #[derive(Clone, Debug)]
 pub(super) enum Widget {
+    Calendar(calendar::Config),
     Timers(ActiveTimersConfig),
     ClipboardRecent { count: usize, valid: bool },
     ClipboardSnippets(ClipboardSnippetsConfig),
@@ -137,6 +140,7 @@ pub(super) struct UiState {
     recent_notes_target: Option<(u64, u64)>,
     recent_notes: Option<RecentNotesSnapshot>,
     todo: todo::UiState,
+    calendar: calendar::UiState,
     tempfiles: tempfiles::UiState,
     pinned_commands: pinned_commands::UiState,
     command_history: command_history::UiState,
@@ -283,13 +287,19 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
     // Timers and Clipboard + Snippets retain constructor settings. Recent
     // Clipboard accepts live settings but ignores malformed updates.
     let mut reusable: HashMap<_, _> = previous.iter()
-        .filter(|slot| matches!(&slot.widget, Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. }))
+        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. }))
         .map(|slot| (runtime_key(&slot.identity), slot))
         .collect();
     let mut retained_clipboard = Vec::new();
     for slot in next {
         let Some(previous) = reusable.remove(&runtime_key(&slot.identity)) else { continue; };
         match (&mut slot.widget, &previous.widget) {
+            (Widget::Calendar(config), Widget::Calendar(old)) if !config.valid
+                || (config.settings == old.settings && slot.row == previous.row
+                    && slot.col == previous.col && slot.row_span == previous.row_span
+                    && slot.col_span == previous.col_span && slot.overflow == previous.overflow) => {
+                config.runtime = old.runtime.clone();
+            }
             (Widget::Timers(config), Widget::Timers(old)) => *config = old.clone(),
             (Widget::ClipboardRecent { count, valid: false }, Widget::ClipboardRecent { count: old, .. }) => *count = *old,
             (Widget::ClipboardSnippets(config), Widget::ClipboardSnippets(old)) => {
@@ -309,6 +319,7 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
         .iter()
         .filter_map(|slot| {
             let widget = match slot.widget.as_str() {
+                "calendar" => Widget::Calendar(calendar::Config::new(&slot.settings)),
                 "timers" => Widget::Timers(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
@@ -930,6 +941,7 @@ impl RootWindow {
         self.dashboard_epoch = self.dashboard_epoch.wrapping_add(1);
         self.retire_dashboard_pinned_jump();
         self.dashboard_ui.todo.cancel_pending();
+        self.dashboard_ui.calendar.cancel_pending();
         self.dashboard_ui.tempfiles.cancel_pending();
         self.dashboard_ui.pinned_results.cancel_pending();
     }
@@ -1016,6 +1028,7 @@ impl RootWindow {
                                         || root.root_visibility.active.load(Ordering::Acquire))
                                         && (root.dashboard_ui.tempfiles.needs_tick(&snapshot)
                                              || command_history::enabled(&snapshot)
+                                             || calendar::enabled(&snapshot)
                                              || root.dashboard_ui.pinned_results.needs_tick()))
                             });
                         if !keep {
@@ -1131,6 +1144,7 @@ impl RootWindow {
             .flex_1()
             .min_h(px(0.0));
         let generation = snapshot.generation;
+        self.refresh_dashboard_calendar(&snapshot, cx);
         let jump = jump.filter(|draft| self.dashboard_jump_draft_matches(draft, generation));
         let system_snapshot = if snapshot.slots.iter().any(system_snapshot::enabled) {
             self.dashboard_source.system_snapshot.request(generation, &self.dashboard_source.sender);
@@ -1169,7 +1183,7 @@ impl RootWindow {
                 &slot.widget,
                 Widget::RecentCommands(_) | Widget::CommandHistory(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
                     | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::QuickTools { .. } | Widget::Weather(_)
-                    | Widget::PinnedResults(_) | Widget::QueryList(_)
+                    | Widget::PinnedResults(_) | Widget::QueryList(_) | Widget::Calendar(_)
             );
             let card_heading = framed_card.then(|| match &slot.identity {
                 SlotIdentity::Id { id, .. } => id.clone(),
@@ -1217,6 +1231,12 @@ impl RootWindow {
                 )
             });
             match &slot.widget {
+                Widget::Calendar(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_calendar_tile(slot, config, generation, epoch, revision, jump.clone(), cx)));
+                }
                 Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } => {
                     live_slots.insert(slot.identity.clone());
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
@@ -1551,6 +1571,7 @@ impl RootWindow {
             .retain(|key, _| live_clipboard_history.contains(key));
         self.dashboard_ui.clipboard_history_scroll.retain(|key, _| live_clipboard_history.contains(key));
         self.dashboard_ui.todo.retain(&live_slots);
+        self.dashboard_ui.calendar.retain(&live_slots);
         self.dashboard_ui.tempfiles.retain(&live_slots);
         self.dashboard_ui.pinned_results.retain(&live_slots);
         self.dashboard_ui.command_history.retain(&live_slots);

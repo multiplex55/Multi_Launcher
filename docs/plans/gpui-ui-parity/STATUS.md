@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **G23-B Calendar runtime:** GPUI projects configured Calendar views with shared event filtering, navigation, Jump, checked occurrence Open and all-day Add. Focused Nextest passed 20/20 (`156a5c9e-f8de-4306-a1b8-23854561df3e`) after review corrections for stale events, transaction ordering and query policy. Paired Windows navigation, live refresh, Jump focus, occurrence Open and quick-add remain pending.
+
 - **G23-B Recent Clipboard Count:** Checked editor Count, reviewed Reset and Jump are implemented. Loaded values clamp to 1–50; duplicate settings expose Reset only. Corrected focused Nextest passed 10/10 (`bd5c8ed0-7cb9-4a8c-9c65-07bc6c56e41a`). Paired Windows Save/reopen, Reset and retained Count/focus through Pop Out/Dock remain pending.
 
 - **G23-B Recent Clipboard Items runtime:** GPUI projects the standalone widget and reuses the checked watcher and copy path. Scoped Nextest passed 8/8, then 1/1 for the strengthened real file replacement test (`99b66b1a-2f35-420d-85c8-d8f5d5fea17f`). Count Properties and paired Windows scroll, tooltip and clipboard publication remain open.

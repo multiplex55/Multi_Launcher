@@ -180,10 +180,14 @@ fn same_agenda_receipt(a: &AgendaReceipt, b: &AgendaReceipt) -> bool {
 struct Details {
     receipt: AgendaReceipt,
 }
+enum OpenRoute {
+    Search { action: Action, origin: LauncherResultOrigin },
+    Dashboard(dashboard::CalendarOpenOrigin),
+}
+
 struct OpenReceipt {
     query: String,
-    action: Action,
-    origin: LauncherResultOrigin,
+    route: OpenRoute,
     source: Option<(
         Arc<CheckedCalendarSnapshot>,
         Arc<AtomicU64>,
@@ -347,8 +351,10 @@ impl CalendarView {
     fn arm_open(&mut self, receipt: OpenReceipt, window: &mut Window, cx: &mut Context<Self>) {
         self.revoke_open();
         self.open_query = Some(receipt.query.clone());
-        self.open_action = Some(receipt.action.clone());
-        self.open_omni = matches!(&receipt.origin, LauncherResultOrigin::Omni(_));
+        if let OpenRoute::Search { action, origin } = &receipt.route {
+            self.open_action = Some(action.clone());
+            self.open_omni = matches!(origin, LauncherResultOrigin::Omni(_));
+        }
         let lease = receipt.lease.clone();
         self.lease = Some(lease.clone());
         let blur = lease.clone();
@@ -509,17 +515,25 @@ impl CalendarView {
             return;
         };
         let root = root_entity.read(cx);
-        if root.query.read(cx).value().as_str() != receipt.query
-            || root.launcher_results.query != receipt.query
+        if root.query.read(cx).value().as_str() != receipt.query {
+            return;
+        }
+        if let OpenRoute::Dashboard(origin) = &receipt.route
+            && !origin.current(root, cx)
+        {
+            return;
+        }
+        if let OpenRoute::Search { action, origin } = &receipt.route
+            && (root.launcher_results.query != receipt.query
             || !root
                 .launcher_results
                 .actions
                 .iter()
-                .any(|result| result.action == receipt.action && result.origin == receipt.origin)
-            || match &receipt.origin {
+                .any(|result| &result.action == action && &result.origin == origin)
+            || match origin {
                 LauncherResultOrigin::Provider(name) if name == "calendar" => !current_provider(
                     &receipt.query,
-                    &receipt.action,
+                    action,
                     root.enabled_plugins.as_ref(),
                     root.enabled_capabilities.as_ref(),
                 ),
@@ -544,7 +558,7 @@ impl CalendarView {
                             .providers
                             .omni
                             .projection(&receipt.query)
-                            .and_then(|p| p.calendar_for(&receipt.action))
+                            .and_then(|p| p.calendar_for(action))
                             .is_none_or(|(_, snapshot, scope, revision)| {
                                 receipt.source.as_ref().is_none_or(
                                     |(expected, old_scope, old_revision, catalog)| {
@@ -557,7 +571,7 @@ impl CalendarView {
                             })
                 }
                 _ => true,
-            }
+            })
         {
             return;
         }
@@ -583,6 +597,11 @@ impl CalendarView {
         let completion_visibility = visibility.clone();
         let admission = root.restart_admission.clone();
         let snapshot = owner.snapshot();
+        if let OpenRoute::Dashboard(origin) = &receipt.route
+            && !origin.source_current(&snapshot)
+        {
+            return;
+        }
         if receipt
             .source
             .as_ref()
@@ -604,6 +623,10 @@ impl CalendarView {
             let _permit = permit;
             owner.write_state_if_current(&snapshot, receipt.now.date(), receipt.now, || {
                 lease.load(Ordering::Acquire)
+                    && match &receipt.route {
+                        OpenRoute::Dashboard(origin) => origin.source_current(&snapshot),
+                        OpenRoute::Search { .. } => true,
+                    }
                     && receipt
                         .source
                         .as_ref()
@@ -1014,6 +1037,9 @@ impl RootWindow {
                                 .map(|owner| (owner.clone(), owner.snapshot()))
                         });
                         root.calendar_results.observe_source(source);
+                        if root.dashboard_body_owned(cx) {
+                            cx.notify();
+                        }
                         if root.calendar_results.invalidate_source() {
                             let query = root.query.read(cx).value().to_string();
                             let layout = root
@@ -1111,6 +1137,29 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mount_calendar_view(query, OpenRoute::Search { action, origin }, source, window, cx);
+    }
+
+    pub(super) fn open_dashboard_calendar(
+        &mut self,
+        origin: dashboard::CalendarOpenOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if origin.current(self, cx) {
+            let query = self.query.read(cx).value().to_string();
+            self.mount_calendar_view(query, OpenRoute::Dashboard(origin), None, window, cx);
+        }
+    }
+
+    fn mount_calendar_view(
+        &mut self,
+        query: String,
+        route: OpenRoute,
+        source: Option<(Arc<CheckedCalendarSnapshot>, Arc<AtomicU64>, u64, Arc<AtomicBool>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !window.is_window_active()
@@ -1134,8 +1183,7 @@ impl RootWindow {
         let now = Local::now().naive_local();
         let receipt = OpenReceipt {
             query,
-            action,
-            origin,
+            route,
             source,
             now,
             native,

@@ -213,7 +213,7 @@ impl CalendarWidget {
         )
     }
 
-    fn resolve_default_date(&self, now: NaiveDate) -> NaiveDate {
+    pub fn resolve_default_date(&self, now: NaiveDate) -> NaiveDate {
         self.cfg
             .default_date
             .as_deref()
@@ -259,22 +259,44 @@ impl CalendarWidget {
         instances
     }
 
-    fn date_range(&self, selected_date: NaiveDate) -> (NaiveDate, NaiveDate) {
+    pub fn date_range(&self, selected_date: NaiveDate) -> (NaiveDate, NaiveDate) {
         let range_days = self.cfg.range_days.max(1) as i64;
         match self.cfg.mode {
             CalendarWidgetMode::Day => (selected_date, selected_date),
             CalendarWidgetMode::Week => (
                 selected_date,
-                selected_date + Duration::days(range_days.saturating_sub(1)),
+                selected_date.checked_add_days(chrono::Days::new((range_days - 1) as u64))
+                    .unwrap_or(NaiveDate::MAX),
             ),
             CalendarWidgetMode::Month => {
                 let month_start =
                     NaiveDate::from_ymd_opt(selected_date.year(), selected_date.month(), 1)
                         .unwrap_or(selected_date);
-                let month_end = add_months(month_start, 1) - Duration::days(1);
+                let month_end = month_start.checked_add_months(chrono::Months::new(1))
+                    .and_then(|next| next.pred_opt()).unwrap_or(NaiveDate::MAX);
                 (month_start, month_end)
             }
         }
+    }
+
+    /// `None` is the stock empty-range message; a zero limit can instead
+    /// produce a nonempty range with no displayed buttons.
+    pub fn displayed_events<'a>(
+        &self,
+        calendar: &'a CalendarSnapshot,
+        selected_date: NaiveDate,
+        now: NaiveDateTime,
+    ) -> Option<Vec<&'a EventInstance>> {
+        let (start, end) = self.date_range(selected_date);
+        let mut instances = self.collect_events(calendar, start, end, now.date());
+        if !self.cfg.show_completed {
+            instances.retain(|instance| !self.is_completed(now, instance));
+        }
+        if instances.is_empty() {
+            return None;
+        }
+        instances.truncate(self.cfg.max_items);
+        Some(instances)
     }
 
     fn render_header(
@@ -433,22 +455,14 @@ impl CalendarWidget {
         calendar: &CalendarSnapshot,
         selected_date: NaiveDate,
         now: NaiveDateTime,
-        today: NaiveDate,
         calendar_version: u64,
     ) -> Option<WidgetAction> {
         let mut action = None;
         let (start_date, end_date) = self.date_range(selected_date);
-        let mut instances = self.collect_events(calendar, start_date, end_date, today);
-        if !self.cfg.show_completed {
-            instances.retain(|instance| !self.is_completed(now, instance));
-        }
-        if instances.is_empty() {
+        let Some(instances) = self.displayed_events(calendar, selected_date, now) else {
             ui.label("No calendar snapshot data for this range.");
             return None;
-        }
-        if instances.len() > self.cfg.max_items {
-            instances.truncate(self.cfg.max_items);
-        }
+        };
         let text_style = if self.cfg.compact {
             egui::TextStyle::Small
         } else {
@@ -570,7 +584,6 @@ impl Widget for CalendarWidget {
             calendar,
             selected_date,
             now,
-            today,
             ctx.calendar_version,
         )
     }
@@ -682,7 +695,7 @@ fn month_grid(
         });
 }
 
-fn calendar_event_identity(
+pub fn calendar_event_identity(
     instance: &EventInstance,
     duplicate_occurrence: usize,
     calendar_version: u64,

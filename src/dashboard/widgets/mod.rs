@@ -53,7 +53,7 @@ mod windows_overview;
 
 pub use active_timers::{ActiveTimersConfig, ActiveTimersWidget};
 pub use browser_tabs::BrowserTabsWidget;
-pub use calendar::CalendarWidget;
+pub use calendar::{CalendarWidget, CalendarWidgetConfig, CalendarWidgetMode, calendar_event_identity};
 pub use clipboard_recent::{ClipboardRecentConfig, ClipboardRecentWidget};
 pub use clipboard_snippets::{
     ClipboardSnippetsConfig, ClipboardSnippetsWidget,
