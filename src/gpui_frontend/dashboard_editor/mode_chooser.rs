@@ -4,9 +4,15 @@ use super::*;
 use gpui_kit::base::actions::{Confirm, SelectDown, SelectUp};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Icon, IconName};
-use multi_launcher::dashboard::checked_editor::RecentNotesProperty;
+use multi_launcher::dashboard::checked_editor::{CalendarMode, CalendarProperty, RecentNotesProperty};
 use multi_launcher::dashboard::widgets::{NoteOpenMode, RefreshMode};
 use multi_launcher::launcher::jump_mode::TargetId;
+
+const CALENDAR_MODES: [(CalendarMode, &str, &str); 3] = [
+    (CalendarMode::Day, "Day", "mode/day"),
+    (CalendarMode::Week, "Week", "mode/week"),
+    (CalendarMode::Month, "Month", "mode/month"),
+];
 
 const MODES: [(NoteOpenMode, &str, &str); 3] = [
     (
@@ -55,6 +61,7 @@ const REFRESH_MODES: [(RefreshMode, &str, &str, &str); 3] = [
 
 #[derive(Clone, PartialEq, Eq)]
 enum Inputs {
+    Calendar([Entity<InputState>; 3]),
     Notes([Entity<InputState>; 2]),
     Tempfiles([Entity<InputState>; 3]),
     QueryList([Entity<InputState>; 4]),
@@ -66,6 +73,7 @@ impl Inputs {
     fn options(&self) -> Options {
         match self {
             Self::Notes(_) => MODES.map(|(_, label, id)| (label, id)),
+            Self::Calendar(_) => CALENDAR_MODES.map(|(_, label, id)| (label, id)),
             Self::Tempfiles(_) => REFRESH_MODES.map(|(_, label, id, _)| (label, id)),
             Self::QueryList(_) => REFRESH_MODES.map(|(_, label, _, id)| (label, id)),
         }
@@ -74,6 +82,7 @@ impl Inputs {
     fn pending(&self, editor: &Editor, cx: &App) -> bool {
         match self {
             Self::Notes(_) => editor.recent_notes_pending(cx),
+            Self::Calendar(_) => editor.calendar_pending(cx),
             Self::Tempfiles(_) => editor.tempfiles_pending(cx),
             Self::QueryList(_) => editor.query_list_pending(cx),
         }
@@ -82,6 +91,7 @@ impl Inputs {
     fn name(&self) -> &'static str {
         match self {
             Self::Notes(_) => "Open mode",
+            Self::Calendar(_) => "Calendar mode",
             Self::Tempfiles(_) | Self::QueryList(_) => "Refresh mode",
         }
     }
@@ -105,6 +115,17 @@ impl Receipt {
             && !editor.rehosting
             && self.revision == editor.revision
             && match &self.inputs {
+                Inputs::Calendar(inputs) => {
+                    editor.current_calendar_fields().is_some_and(|fields| {
+                        fields.valid
+                            && fields.token == self.token
+                            && fields.mount.matches(&self.mount)
+                            && &fields.inputs == inputs
+                            && fields.mode_focus == self.trigger
+                            && fields.mode_popup == self.popup
+                    }) && !editor.calendar_composing(cx)
+                        && editor.calendar_config(self.token).is_some()
+                }
                 Inputs::Notes(inputs) => {
                     editor.current_recent_notes_fields().is_some_and(|fields| {
                         fields.token == self.token
@@ -270,6 +291,7 @@ impl Editor {
         // Pointer press can blur a number before Popover announces opening.
         // Accept only the settlement of these exact retained fields.
         let current = match &receipt.inputs {
+            Inputs::Calendar(_) => receipt.current(self, cx),
             Inputs::Notes(inputs) => {
                 self.notes_control_current(&receipt.mount, receipt.revision, inputs)
             }
@@ -314,6 +336,7 @@ impl Editor {
             return;
         };
         let settled = match &receipt.inputs {
+            Inputs::Calendar(_) => !self.calendar_pending(cx) || self.settle_calendar_fields(window, cx),
             Inputs::Notes(_) => self.settle_recent_notes_fields(window, cx),
             Inputs::Tempfiles(_) => self.settle_tempfiles_fields(window, cx),
             Inputs::QueryList(_) => self.settle_query_list_fields(window, cx),
@@ -353,6 +376,27 @@ impl Editor {
             _activation: activation,
         });
         cx.notify();
+    }
+
+    pub(super) fn calendar_mode_menu(
+        &self,
+        fields: &calendar_properties::Fields,
+        mode: CalendarMode,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let receipt = Receipt {
+            token: fields.token,
+            mount: fields.mount.clone(),
+            revision: self.revision,
+            inputs: Inputs::Calendar(fields.inputs.clone()),
+            trigger: fields.mode_focus.clone(),
+            popup: fields.mode_popup.clone(),
+        };
+        let Some(index) = CALENDAR_MODES.iter().position(|(value, _, _)| *value == mode) else {
+            return Empty.into_any_element();
+        };
+        self.mode_menu(receipt, fields.mode_above.clone(), index, disabled, cx)
     }
 
     pub(super) fn notes_mode_menu(
@@ -433,6 +477,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (id, width) = match &receipt.inputs {
+            Inputs::Calendar(_) => ("dashboard-calendar-mode", 100.),
             Inputs::Notes(_) => ("dashboard-recent-notes-mode", 190.),
             Inputs::Tempfiles(_) => ("dashboard-tempfiles-mode", 100.),
             Inputs::QueryList(_) => ("query-list-mode", 120.),
@@ -551,6 +596,17 @@ impl Editor {
         // The exact popup owner authorizes the widget's existing checked edit.
         // Only the accepted effective value may rebind this opening.
         let accepted = match &receipt.inputs {
+            Inputs::Calendar(_) => {
+                let Some(&(mode, _, _)) = CALENDAR_MODES.get(index) else {
+                    return;
+                };
+                let Some(mut config) = self.calendar_config(receipt.token) else {
+                    return;
+                };
+                config.mode = mode;
+                self.set_calendar_property(receipt.token, CalendarProperty::Edit(config), cx)
+                    .is_some_and(|updated| updated.mode == mode)
+            }
             Inputs::Notes(_) => {
                 let Some(property) = choice(index) else {
                     return;
@@ -572,7 +628,7 @@ impl Editor {
                     Inputs::QueryList(_) => view
                         .query_list_config(receipt.token)
                         .map(|cfg| cfg.refresh_mode),
-                    Inputs::Notes(_) => None,
+                    Inputs::Notes(_) | Inputs::Calendar(_) => None,
                 };
                 let Some(before) = mode(self) else {
                     return;
@@ -582,7 +638,7 @@ impl Editor {
                         self.apply_tempfiles_fields(Some(requested), window, cx)
                     }
                     Inputs::QueryList(_) => self.apply_query_list_mode(requested, window, cx),
-                    Inputs::Notes(_) => false,
+                    Inputs::Notes(_) | Inputs::Calendar(_) => false,
                 };
                 applied
                     && mode(self).is_some_and(|after| {
@@ -728,7 +784,7 @@ impl Editor {
             }))
             .w(px(match &menu.receipt.inputs {
                 Inputs::Notes(_) => 200.,
-                Inputs::Tempfiles(_) | Inputs::QueryList(_) => 136.,
+                Inputs::Tempfiles(_) | Inputs::QueryList(_) | Inputs::Calendar(_) => 136.,
             }))
             .p(px(4.))
             .rounded(px(5.))
@@ -820,6 +876,17 @@ mod tests {
             "dashboard-mode-chooser",
             JumpModeController::new(true, Default::default(), Default::default()),
         )
+    }
+
+    #[test]
+    fn calendar_mode_hints_use_stock_choices_and_require_fresh_activation() {
+        use super::{CALENDAR_MODES, CalendarMode};
+        assert_eq!(CALENDAR_MODES, [
+            (CalendarMode::Day, "Day", "mode/day"),
+            (CalendarMode::Week, "Week", "mode/week"),
+            (CalendarMode::Month, "Month", "mode/month"),
+        ]);
+        check_hints(CALENDAR_MODES.map(|(_, label, id)| (label, id)));
     }
 
     #[test]

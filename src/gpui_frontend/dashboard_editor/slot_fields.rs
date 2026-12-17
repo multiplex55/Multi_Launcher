@@ -456,6 +456,7 @@ impl WidgetMenuReceipt {
                 || view.tempfiles_composing(cx)
                 || view.pinned_results_composing(cx)
                 || view.query_list_composing(cx)
+                || view.calendar_composing(cx)
                 || view.todo_has_composition(cx))
         {
             view.status = Some(
@@ -509,6 +510,7 @@ impl WidgetMenuReceipt {
             Ok(changed)
         });
         if selected && changed {
+            view.calendar_fields = None;
             view.recent_notes_fields = None;
             view.weather_fields = None;
             view.tempfiles_fields = None;

@@ -198,6 +198,7 @@ impl Scope {
                 || editor.tempfiles_composing(cx)
                 || editor.pinned_results_composing(cx)
                 || editor.query_list_composing(cx)
+                || editor.calendar_composing(cx)
                 || editor.tempfiles_drag_active()
                 || editor.pinned_results_drag_active()
                 || editor.query_list_drag_active()

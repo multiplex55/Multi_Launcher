@@ -69,6 +69,7 @@ enum PropertyKind {
     Tempfiles,
     PinnedResults,
     QueryList,
+    Calendar,
     Todo,
     RecentCommands,
     FrequentCommands,
@@ -108,6 +109,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let Some(token) = self.selected else {
+            self.calendar_fields = None;
             self.recent_notes_fields = None;
             self.weather_fields = None;
             self.tempfiles_fields = None;
@@ -125,6 +127,7 @@ impl Editor {
             || self.current_tempfiles_fields().is_some()
             || self.current_pinned_results_fields().is_some()
             || self.current_query_list_fields().is_some()
+            || self.current_calendar_fields().is_some()
             || self.todo_fields.as_ref()
                 .is_some_and(|fields| fields.token == token && self.mount_is_current(&fields.mount))
             || self.recent_commands_fields.as_ref()
@@ -159,6 +162,7 @@ impl Editor {
             return;
         }
         self.recent_notes_fields = None;
+        self.sync_calendar_fields(window, cx);
         self.sync_weather_fields(window, cx);
         self.sync_tempfiles_fields(window, cx);
         self.sync_pinned_results_fields(window, cx);
@@ -682,6 +686,13 @@ impl Editor {
             input.focus_handle(cx).focus(window, cx);
             return;
         }
+        if let Some(index) = self.calendar_focused_field.take()
+            && let Some(fields) = self.current_calendar_fields()
+            && let Some(input) = fields.inputs.get(index)
+        {
+            input.focus_handle(cx).focus(window, cx);
+            return;
+        }
         if let Some(index) = self.query_list_focused_field.take()
             && let Some(fields) = self.current_query_list_fields()
             && let Some(input) = fields.inputs.get(index)
@@ -738,6 +749,8 @@ impl Editor {
             (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.tempfiles_focused_field, PropertyKind::Tempfiles, None, None)
         } else if let Some(fields) = self.current_pinned_results_fields().filter(|fields| fields.valid) {
             (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.pinned_results_focused_field, PropertyKind::PinnedResults, None, None)
+        } else if let Some(fields) = self.current_calendar_fields().filter(|fields| fields.valid) {
+            (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.calendar_focused_field, PropertyKind::Calendar, None, None)
         } else if let Some(fields) = self.current_query_list_fields().filter(|fields| fields.valid) {
             (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.query_list_focused_field, PropertyKind::QueryList, None, None)
         } else if let Some(fields) = notes {
@@ -858,6 +871,10 @@ impl Editor {
                             .and_then(|token| self.pinned_results_fields.as_ref().filter(|fields| fields.token == token))
                             .is_some_and(|fields| fields.valid && fields.mount.matches(source)
                                 && fields.inputs.as_slice() == transfer.inputs.as_slice()),
+                        PropertyKind::Calendar => self.selected == transfer.token && transfer.token
+                            .and_then(|token| self.calendar_fields.as_ref().filter(|fields| fields.token == token))
+                            .is_some_and(|fields| fields.valid && fields.mount.matches(source)
+                                && fields.inputs.as_slice() == transfer.inputs.as_slice()),
                         PropertyKind::QueryList => self.selected == transfer.token && transfer.token
                             .and_then(|token| self.query_list_fields.as_ref().filter(|fields| fields.token == token))
                             .is_some_and(|fields| fields.valid && fields.mount.matches(source)
@@ -953,6 +970,8 @@ impl Editor {
             PropertyKind::Tempfiles => self.tempfiles_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| fields.inputs.to_vec()),
             PropertyKind::PinnedResults => self.pinned_results_fields.as_ref().filter(|fields| Some(fields.token) == token)
+                .map(|fields| fields.inputs.to_vec()),
+            PropertyKind::Calendar => self.calendar_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| fields.inputs.to_vec()),
             PropertyKind::QueryList => self.query_list_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| fields.inputs.to_vec()),
@@ -1053,6 +1072,14 @@ impl Editor {
                     .map_err(|_| "The prepared Pinned Query Results fields changed.".to_owned())?;
                 self.install_pinned_results_fields(token, inputs, true, window, cx);
             }
+            PropertyKind::Calendar => {
+                let token = slot()?;
+                self.calendar_config(token)
+                    .ok_or_else(|| "The selected Calendar slot changed.".to_owned())?;
+                let inputs = fields.try_into()
+                    .map_err(|_| "The prepared Calendar fields changed.".to_owned())?;
+                self.install_calendar_fields(token, inputs, true, window, cx);
+            }
             PropertyKind::QueryList => {
                 let token = slot()?;
                 self.query_list_config(token)
@@ -1152,6 +1179,7 @@ impl Editor {
             || self.current_tempfiles_fields().is_some()
             || self.current_pinned_results_fields().is_some()
             || self.current_query_list_fields().is_some()
+            || self.current_calendar_fields().is_some()
             || self.todo_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.recent_commands_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.timers_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))

@@ -8,7 +8,8 @@ use super::widgets::{
     FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig,
     QuickToolEntry, QuickToolsConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, WeatherSiteConfig, WidgetRegistry,
 };
-use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
+use serde::de::{Deserializer, Error, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -310,6 +311,55 @@ pub enum WeatherProperty {
 pub struct WeatherEdit {
     pub changed: bool,
     pub config: WeatherSiteConfig,
+    pub parse_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarMode {
+    Day,
+    #[default]
+    Week,
+    Month,
+}
+
+/// Typed Calendar settings carried by the checked Dashboard editor.
+/// Its serialized defaults are checked against the registered widget defaults.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalendarSettings {
+    pub mode: CalendarMode,
+    pub default_date: Option<String>,
+    pub range_days: u32,
+    pub show_completed: bool,
+    pub show_tags: bool,
+    pub max_items: usize,
+    pub compact: bool,
+}
+
+impl Default for CalendarSettings {
+    fn default() -> Self {
+        Self {
+            mode: CalendarMode::Week,
+            default_date: None,
+            range_days: 7,
+            show_completed: true,
+            show_tags: true,
+            max_items: 8,
+            compact: false,
+        }
+    }
+}
+
+pub enum CalendarProperty {
+    Materialize,
+    Edit(CalendarSettings),
+    Reset,
+}
+
+pub struct CalendarEdit {
+    pub changed: bool,
+    pub config: CalendarSettings,
     pub parse_error: Option<String>,
 }
 
@@ -761,6 +811,89 @@ impl DashboardDraft {
             self.slots_changed = true;
         }
         Ok(WeatherEdit { changed, config, parse_error })
+    }
+
+    pub fn set_calendar_property(
+        &mut self,
+        token: SlotToken,
+        expected: &SlotConfig,
+        property: CalendarProperty,
+    ) -> anyhow::Result<CalendarEdit> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "calendar", "Calendar slot changed");
+
+        let mut parse_error = None;
+        let reset = matches!(&property, CalendarProperty::Reset);
+        let (mut config, mut raw) = if reset || slot.slot.settings.is_null() {
+            (CalendarSettings::default(), RawObject::new())
+        } else if slot.slot.settings.is_object() {
+            let value = slot
+                .raw
+                .get("settings", 6)
+                .ok_or_else(|| anyhow::anyhow!("Calendar settings changed"))?;
+            let raw = unique_object(value.get().as_bytes())?;
+            let config = match serde_json::from_value::<CalendarSettings>(
+                slot.slot.settings.clone(),
+            ) {
+                Ok(config) => config,
+                Err(error) if matches!(&property, CalendarProperty::Materialize) => {
+                    parse_error = Some(format!("Failed to parse settings: {error}"));
+                    CalendarSettings::default()
+                }
+                Err(error) => return Err(error.into()),
+            };
+            (config, raw)
+        } else {
+            anyhow::ensure!(
+                matches!(&property, CalendarProperty::Materialize),
+                "Invalid Calendar settings; reset to defaults before editing"
+            );
+            parse_error = Some("Failed to parse settings: expected a Calendar object.".into());
+            (CalendarSettings::default(), RawObject::new())
+        };
+
+        match property {
+            CalendarProperty::Materialize | CalendarProperty::Reset => {}
+            CalendarProperty::Edit(edit) => {
+                anyhow::ensure!(
+                    (1..=30).contains(&edit.range_days),
+                    "Calendar range must be between 1 and 30 days."
+                );
+                anyhow::ensure!(
+                    (1..=50).contains(&edit.max_items),
+                    "Calendar item limit must be between 1 and 50."
+                );
+                config = edit;
+            }
+        }
+
+        // Match the stock bounded drag controls when a saved value is outside its
+        // range. Ordinary edits are validated above rather than silently clamped.
+        config.range_days = config.range_days.clamp(1, 30);
+        config.max_items = config.max_items.clamp(1, 50);
+        raw.extend(unique_object(to_raw_value(&config)?.get().as_bytes())?);
+
+        let updated = to_raw_value(&raw)?;
+        let settings = serde_json::from_str(updated.get())?;
+        // Decoding into Value hides duplicate keys. A confirmed reset must
+        // replace ambiguous raw settings even when the last values are defaults.
+        let changed = slot.slot.settings != settings
+            || (reset && slot.raw.get("settings", 6)
+                .is_some_and(|raw| unique_object(raw.get().as_bytes()).is_err()));
+        if changed {
+            slot.slot.settings = settings;
+            slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+            self.slots_changed = true;
+        }
+        Ok(CalendarEdit {
+            changed,
+            config,
+            parse_error,
+        })
     }
 
     pub fn set_recent_notes_property(
@@ -2213,6 +2346,233 @@ mod tests {
         assert_eq!(draft.slots()[1].slot.settings, serde_json::json!({"location":null,"url":null}));
         std::fs::write(&path, b"{").unwrap();
         assert!(DashboardDraft::load(&path).is_err());
+    }
+
+    #[test]
+    fn calendar_checked_edits_preserve_opaque_settings_sibling_and_slot_authority() {
+        use super::{CalendarMode, CalendarProperty as Prop, CalendarSettings};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let original = br#"{"slots":[{"id":"calendar","widget":"calendar","row":0,"col":0,"settings":{"mode":"week","default_date":"  today  ","opaque":{"witness":[1,2]}}},{"id":"timers","widget":"timers","row":0,"col":1,"settings":{"count":6,"opaque":{"sibling":true}}}]}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+        let (sibling_token, sibling_expected) =
+            (draft.slots()[1].token, draft.slots()[1].slot.clone());
+        let sibling_raw = draft.slots()[1].raw.raw().unwrap().get().to_owned();
+
+        assert!(
+            draft
+                .set_calendar_property(sibling_token, &sibling_expected, Prop::Materialize)
+                .is_err()
+        );
+        let materialized = draft
+            .set_calendar_property(token, &expected, Prop::Materialize)
+            .unwrap();
+        assert!(materialized.changed);
+        assert!(materialized.parse_error.is_none());
+        assert_eq!(
+            materialized.config,
+            CalendarSettings {
+                mode: CalendarMode::Week,
+                default_date: Some("  today  ".into()),
+                ..CalendarSettings::default()
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(CalendarSettings::default()).unwrap(),
+            crate::dashboard::widgets::WidgetRegistry::with_defaults()
+                .default_settings("calendar")
+                .unwrap()
+        );
+        assert!(
+            draft
+                .set_calendar_property(token, &expected, Prop::Reset)
+                .is_err(),
+                "the original slot receipt must be stale after materialization"
+        );
+
+        let mut unrelated_edit = materialized.config;
+        unrelated_edit.mode = CalendarMode::Day;
+        let live = draft.slots()[0].slot.clone();
+        let unrelated = draft
+            .set_calendar_property(token, &live, Prop::Edit(unrelated_edit))
+            .unwrap();
+        assert_eq!(
+            unrelated.config.default_date.as_deref(),
+            Some("  today  "),
+            "editing another property must not normalize an untouched date"
+        );
+
+        let mut edited = unrelated.config;
+        edited.mode = CalendarMode::Month;
+        edited.default_date = Some("next mon".into());
+        edited.range_days = 30;
+        edited.show_completed = false;
+        edited.show_tags = false;
+        edited.max_items = 12;
+        edited.compact = true;
+        let live = draft.slots()[0].slot.clone();
+        let result = draft
+            .set_calendar_property(token, &live, Prop::Edit(edited.clone()))
+            .unwrap();
+        assert!(result.changed);
+        assert_eq!(
+            result.config,
+            CalendarSettings {
+                default_date: Some("next mon".into()),
+                ..edited
+            }
+        );
+        assert_eq!(
+            draft.slots()[0].slot.settings["opaque"],
+            serde_json::json!({"witness":[1,2]})
+        );
+        assert_eq!(
+            sibling_raw,
+            draft.slots()[1].raw.raw().unwrap().get()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        draft.save(|| true).unwrap();
+        let saved_bytes = std::fs::read(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&saved_bytes).unwrap();
+        let settings = &saved["slots"][0]["settings"];
+        assert_eq!(settings["mode"], "month");
+        assert_eq!(settings["default_date"], "next mon");
+        assert_eq!(settings["range_days"], 30);
+        assert_eq!(settings["show_completed"], false);
+        assert_eq!(settings["show_tags"], false);
+        assert_eq!(settings["max_items"], 12);
+        assert_eq!(settings["compact"], true);
+        assert_eq!(settings["opaque"], serde_json::json!({"witness":[1,2]}));
+        assert_eq!(
+            saved["slots"][1]["settings"],
+            serde_json::json!({"count":6,"opaque":{"sibling":true}})
+        );
+
+        let live = draft.slots()[0].slot.clone();
+        let reset = draft
+            .set_calendar_property(token, &live, Prop::Reset)
+            .unwrap();
+        assert!(reset.changed);
+        assert_eq!(reset.config, CalendarSettings::default());
+        assert_eq!(
+            draft.slots()[0].slot.settings,
+            serde_json::to_value(CalendarSettings::default()).unwrap()
+        );
+        assert_eq!(
+            sibling_raw,
+            draft.slots()[1].raw.raw().unwrap().get()
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            saved_bytes
+        );
+    }
+
+    #[test]
+    fn calendar_reset_repairs_duplicate_keys_even_when_decoded_settings_are_defaults() {
+        use super::{CalendarProperty as Prop, CalendarSettings};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let defaults = serde_json::to_string(&CalendarSettings::default()).unwrap();
+        let duplicate = defaults.replacen('{', r#"{"range_days":999,"#, 1);
+        let original = format!(
+            r#"{{"slots":[{{"widget":"calendar","row":0,"col":0,"settings":{duplicate}}}]}}"#
+        );
+        std::fs::write(&path, &original).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+        assert_eq!(expected.settings, serde_json::to_value(CalendarSettings::default()).unwrap());
+        assert!(draft.set_calendar_property(token, &expected, Prop::Materialize).is_err());
+        assert!(draft.set_calendar_property(token, &expected, Prop::Reset).unwrap().changed);
+        assert!(!draft.set_calendar_property(token, &expected, Prop::Reset).unwrap().changed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        draft.save(|| true).unwrap();
+        let mut reopened = DashboardDraft::load(&path).unwrap();
+        let token = reopened.slots()[0].token;
+        assert!(!reopened.set_calendar_property(token, &expected, Prop::Materialize).unwrap().changed);
+    }
+
+    #[test]
+    fn calendar_materialization_repairs_malformed_values_and_rejects_ambiguous_edits() {
+        use super::{CalendarProperty as Prop, CalendarSettings};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        for (settings, opaque) in [
+            (r#"{"mode":9,"opaque":true}"#, Some(serde_json::json!(true))),
+            ("[1,2]", None),
+        ] {
+            let original = format!(
+                r#"{{"slots":[{{"widget":"calendar","row":0,"col":0,"settings":{settings}}}]}}"#
+            );
+            std::fs::write(&path, &original).unwrap();
+            let mut draft = DashboardDraft::load(&path).unwrap();
+            let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+            let result = draft
+                .set_calendar_property(token, &expected, Prop::Materialize)
+                .unwrap();
+            assert!(result.changed);
+            assert!(result.parse_error.is_some());
+            assert_eq!(result.config, CalendarSettings::default());
+            let mut expected_settings =
+                serde_json::to_value(CalendarSettings::default()).unwrap();
+            if let Some(opaque) = opaque {
+                expected_settings["opaque"] = opaque;
+            }
+            assert_eq!(draft.slots()[0].slot.settings, expected_settings);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+
+        let duplicate = br#"{"slots":[{"widget":"calendar","row":0,"col":0,"settings":{"mode":"day","mode":"month","opaque":true}}]}"#;
+        std::fs::write(&path, duplicate).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let (token, expected) = (draft.slots()[0].token, draft.slots()[0].slot.clone());
+        assert!(
+            draft
+                .set_calendar_property(token, &expected, Prop::Materialize)
+                .is_err()
+        );
+        assert_eq!(draft.slots()[0].slot, expected);
+        assert!(
+            draft
+                .set_calendar_property(token, &expected, Prop::Reset)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(
+            draft.slots()[0].slot.settings,
+            serde_json::to_value(CalendarSettings::default()).unwrap()
+        );
+
+        let single = br#"{"slots":[{"widget":"calendar","row":0,"col":0,"settings":{}}]}"#;
+        std::fs::write(&path, single).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let expected = draft.slots()[0].slot.clone();
+        let materialized = draft
+            .set_calendar_property(token, &expected, Prop::Materialize)
+            .unwrap();
+        let mut invalid = materialized.config.clone();
+        invalid.range_days = 31;
+        let live = draft.slots()[0].slot.clone();
+        assert!(
+            draft
+                .set_calendar_property(token, &live, Prop::Edit(invalid))
+                .is_err()
+        );
+        let mut invalid = materialized.config.clone();
+        invalid.max_items = 51;
+        assert!(
+            draft
+                .set_calendar_property(token, &live, Prop::Edit(invalid))
+                .is_err()
+        );
+        assert_eq!(draft.slots()[0].slot, live);
     }
 
     #[test]

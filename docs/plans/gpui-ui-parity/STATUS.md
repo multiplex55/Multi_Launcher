@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **G23-B Calendar Properties:** GPUI uses the checked layout draft for stock fields and Reset, with retained input and existing Jump bindings. The bounded implementer delivered the form; the complex implementer resolved three review findings, and re-review cleared them. Scoped fast-dev Nextest passed 12/12 (`dfd0682b-9777-41ed-9ddd-cda47ef069e4`). Paired Windows replay remains pending for Close/Reload with invalid text and IME, discard cancellation, Pop Out/Dock focus and text, Jump focus versus fresh activation, and Save preserving unrelated settings. No usage allowance was measured.
+
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
 - The verified preceding checkpoint is `238cc51f62cf91f3088824f67b17ae51d486a418`. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.

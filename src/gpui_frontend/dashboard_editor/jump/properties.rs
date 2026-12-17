@@ -1,6 +1,7 @@
 //! Property renderers run during layout. Their weak draft lease registers only
 //! mounted controls in the same frame as the toolbar and token-ordered slots.
 use super::*;
+use calendar_properties::CalendarControl;
 use clipboard_snippets_properties::Count as ClipboardCount;
 use recent_commands_properties::CountWidget;
 mod pinned;
@@ -336,6 +337,7 @@ pub(super) struct PropertyTargets {
     quick: Option<RowTargets<QuickControl>>,
     pinned: Option<pinned::Targets>,
     todo: Option<todo::Targets>,
+    calendar: Option<([EntityId; 3], RowTargets<CalendarControl>)>,
     notes: Option<recent_notes::Targets>,
     tempfiles: Option<tempfiles::Targets>,
     pinned_results: Option<pinned_results::Targets>,
@@ -356,6 +358,7 @@ impl PropertyTargets {
             .and_then(|identity| RowTargets::quick_tools(editor, identity, cx));
         let pinned = pinned::Targets::new(editor, &owner, cx);
         let todo = todo::Targets::new(editor, &owner, cx);
+        let calendar = editor.calendar_targets(&owner, cx);
         let notes = recent_notes::Targets::new(editor, &owner, cx);
         let tempfiles = tempfiles::Targets::new(editor, &owner, cx);
         let pinned_results = pinned_results::Targets::new(editor, &owner, cx);
@@ -370,6 +373,7 @@ impl PropertyTargets {
             quick,
             pinned,
             todo,
+            calendar,
             notes,
             tempfiles,
             pinned_results,
@@ -387,6 +391,7 @@ impl PropertyTargets {
         self.owner.quick.is_some()
             || self.pinned.is_some()
             || self.todo.is_some()
+            || self.calendar.is_some()
             || self.notes.is_some()
             || self.tempfiles.is_some()
             || self.pinned_results.is_some()
@@ -410,6 +415,7 @@ impl PropertyTargets {
                 .quick
                 .as_ref()
                 .and_then(|quick| quick.resolve(core, frame, id))
+                .or_else(|| self.calendar.as_ref()?.1.resolve(core, frame, id))
                 .or_else(|| {
                     self.pinned
                         .as_ref()
@@ -463,6 +469,7 @@ impl PropertyTargets {
     pub(super) fn action_focused(&self, window: &Window) -> bool {
         self.reset.is_focused(window)
             || self.toggle.is_focused(window)
+            || self.calendar.as_ref().is_some_and(|(_, rows)| rows.action_focused(window))
             || self
                 .weather
                 .as_ref()
@@ -501,6 +508,7 @@ impl PropertyTargets {
 impl Editor {
     pub(super) fn property_frame_current(&self, cx: &App) -> bool {
         self.property_targets_current()
+            && self.calendar_targets_current()
             && self.pinned_targets_current(cx)
             && self.todo_targets_current()
             && self.notes_targets_current()
@@ -508,6 +516,50 @@ impl Editor {
             && self.pinned_results_targets_current(cx)
             && self.query_list_targets_current()
             && self.weather_targets_current(cx)
+    }
+
+    fn calendar_targets(
+        &self,
+        owner: &Owner,
+        cx: &App,
+    ) -> Option<([EntityId; 3], RowTargets<CalendarControl>)> {
+        if owner.widget != "calendar" {
+            return None;
+        }
+        let fields = self.current_calendar_fields().filter(|fields| fields.valid)?;
+        let orders = Orders::new(self.jump.scope?, &self.jump.slots, "calendar")?;
+        let rows = CalendarControl::ALL.into_iter().enumerate().map(|(position, role)| {
+            let (path, label, kind) = role.spec();
+            (role, Target {
+                name: format!("slot/{:?}/widget/calendar/{path}", fields.token),
+                label,
+                kind,
+                order: orders.at(position),
+                focus: fields.focus(role, cx),
+            })
+        }).collect();
+        Some((fields.identity(), RowTargets { rows, reset_order: orders.reset }))
+    }
+
+    fn calendar_targets_current(&self) -> bool {
+        self.jump.properties.as_ref().is_none_or(|p| {
+            p.owner.widget != "calendar" || p.calendar.as_ref().map(|(ids, _)| *ids)
+                == self.current_calendar_fields().filter(|fields| fields.valid).map(|fields| fields.identity())
+        })
+    }
+
+    pub(in crate::gpui_frontend::dashboard_editor) fn calendar_bindings(
+        &self,
+        token: SlotToken,
+        disabled: bool,
+    ) -> RowBindings<'_, CalendarControl> {
+        let bindings = self.property_target(token, "calendar", Property::Reset, disabled)
+            .filter(|_| self.calendar_targets_current());
+        RowBindings {
+            core: &self.jump.core,
+            targets: bindings.and_then(|p| p.calendar.as_ref()).map(|(_, rows)| rows),
+            draft: bindings.and_then(|p| p.draft.upgrade()),
+        }
     }
 
     fn property_targets_current(&self) -> bool {
@@ -682,6 +734,10 @@ impl ToolbarJump {
         {
             order = pinned.controls.reset_order;
         } else if property == Property::Reset
+            && let Some((_, calendar)) = &targets.calendar
+        {
+            order = calendar.reset_order;
+        } else if property == Property::Reset
             && let Some(todo) = &targets.todo
         {
             order = todo.controls.reset_order;
@@ -718,6 +774,20 @@ impl ToolbarJump {
     }
 }
 
+impl RowBindings<'_, CalendarControl> {
+    pub(in crate::gpui_frontend::dashboard_editor) fn calendar_control(
+        &self,
+        role: CalendarControl,
+        element: impl IntoElement,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(target) = self.targets.and_then(|targets| targets.rows.get(&role)) else {
+            return element.into_any_element();
+        };
+        self.wrap(target, element, cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -725,7 +795,7 @@ mod tests {
         slots::tests::{collapsed_counts, selected_pair},
         tests::mounted,
     };
-    use super::{ClipboardCount, CountWidget, Counts, Owner, Property};
+    use super::{CalendarControl, ClipboardCount, CountWidget, Counts, Orders, Owner, Property};
     use crate::gpui_frontend::{
         JumpGeometryDraft, JumpGeometryFrame, clipped_jump_geometry, scoped_jump::ScopedJump,
     };
@@ -768,6 +838,45 @@ mod tests {
             &core.controller.alphabet,
             resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
         )
+    }
+
+    #[test]
+    fn calendar_jump_uses_stock_property_order_and_omits_clipped_controls() {
+        use super::super::slots::tests::collapsed_pair;
+        use multi_launcher::launcher::jump_mode::TargetKind::{Checkbox, ComboBox, Slider, TextEntry};
+
+        let mut core = mounted();
+        let (scope, slots, frame) = collapsed_pair(&core, 0);
+        let orders = Orders::new(scope, &slots, "calendar").unwrap();
+        let roles = CalendarControl::ALL.map(CalendarControl::spec);
+        assert_eq!(roles, [
+            ("calendar/mode", "Calendar mode", ComboBox),
+            ("calendar/default-date", "Default date", TextEntry),
+            ("calendar/range-days", "Calendar range", Slider),
+            ("calendar/max-items", "Calendar item limit", Slider),
+            ("calendar/include-completed", "Include completed events", Checkbox),
+            ("calendar/show-tags", "Show tags", Checkbox),
+            ("calendar/compact", "Compact layout", Checkbox),
+        ]);
+        let mut draft = JumpGeometryDraft::new(core.generation);
+        draft.targets = frame.targets;
+        let viewport = Bounds::new(point(px(0.), px(0.)), size(px(240.), px(192.)));
+        for (index, (path, label, kind)) in roles.into_iter().enumerate().rev() {
+            let bounds = Bounds::new(point(px(0.), px(index as f32 * 32.)), size(px(120.), px(28.)));
+            let meta = TargetMetadata::new(core.id(path), label, kind, orders.at(index));
+            if let Some(target) = clipped_jump_geometry(meta, bounds, viewport) {
+                draft.targets.push(target);
+            }
+        }
+        let frame = draft.finish(
+            None, &[], &core.controller.alphabet,
+            resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
+        );
+        assert!(core.controller.start(&frame));
+        let hints = roles.map(|(path, _, _)| core.controller.hint_for(&core.id(path)).map(|hint| hint.as_str().to_owned()));
+        assert!(hints[..6].iter().all(Option::is_some));
+        assert!(hints[..6].windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(hints[6].is_none());
     }
 
     #[test]
@@ -975,6 +1084,7 @@ mod tests {
         let reset = core.id(owner.spec(Property::Reset).0);
         for widget in [
             "timers",
+            "calendar",
             "recent_notes",
             "tempfiles",
             "pinned_query_results",

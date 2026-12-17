@@ -12,6 +12,7 @@ pub(super) use chooser_rows::ChoiceRows;
 pub(super) use jump::Status as DashboardJumpStatus;
 mod mode_chooser;
 mod jump;
+mod calendar_properties;
 mod layout_warnings;
 mod recent_notes_properties;
 mod quick_tools_properties;
@@ -328,6 +329,7 @@ pub(super) struct Editor {
     draft: Option<Arc<Mutex<DashboardDraft>>>,
     painted: Option<PaintedDraft>,
     selected: Option<SlotToken>,
+    calendar_fields: Option<calendar_properties::Fields>,
     recent_notes_fields: Option<recent_notes_properties::Fields>,
     weather_fields: Option<weather_properties::Fields>,
     tempfiles_fields: Option<tempfiles_properties::Fields>,
@@ -354,11 +356,13 @@ pub(super) struct Editor {
     tempfiles_focused_field: Option<usize>,
     pinned_results_focused_field: Option<usize>,
     query_list_focused_field: Option<usize>,
+    calendar_focused_field: Option<usize>,
     recent_notes_pointer_focus: Option<Option<usize>>,
     weather_pointer_focus: Option<Option<usize>>,
     tempfiles_pointer_focus: Option<Option<usize>>,
     pinned_results_pointer_focus: Option<Option<usize>>,
     query_list_pointer_focus: Option<Option<usize>>,
+    calendar_pointer_focus: Option<Option<usize>>,
     todo_fields: Option<todo_properties::Fields>,
     todo_focused_field: Option<usize>,
     todo_pointer_focus: Option<Option<usize>>,
@@ -437,6 +441,7 @@ impl Editor {
             draft: None,
             painted: None,
             selected: None,
+            calendar_fields: None,
             recent_notes_fields: None,
             weather_fields: None,
             tempfiles_fields: None,
@@ -463,11 +468,13 @@ impl Editor {
             tempfiles_focused_field: None,
             pinned_results_focused_field: None,
             query_list_focused_field: None,
+            calendar_focused_field: None,
             recent_notes_pointer_focus: None,
             weather_pointer_focus: None,
             tempfiles_pointer_focus: None,
             pinned_results_pointer_focus: None,
             query_list_pointer_focus: None,
+            calendar_pointer_focus: None,
             todo_fields: None,
             todo_focused_field: None,
             todo_pointer_focus: None,
@@ -549,18 +556,25 @@ impl Editor {
             floating_workspace::PointerKind::Resize => self.resize_focus.focus(window, cx),
         }
     }
-    fn effective_dirty(&self, cx: &App) -> bool {
-        self.dirty || self.slot_label_pending(cx) || self.placement_fields_pending(cx) || self.todo_query_pending(cx)
+    fn pending_fields(&self, cx: &App) -> bool {
+        self.calendar_pending(cx) || self.slot_label_pending(cx) || self.placement_fields_pending(cx) || self.todo_query_pending(cx)
             || self.recent_commands_count_pending(cx) || self.timers_count_pending(cx) || self.recent_notes_pending(cx) || self.weather_pending(cx) || self.tempfiles_pending(cx) || self.pinned_results_pending(cx) || self.query_list_pending(cx)
             || self.clipboard_snippets_pending(cx) || self.quick_tools_pending(cx)
     }
 
+    fn effective_dirty(&self, cx: &App) -> bool {
+        self.dirty || self.pending_fields(cx)
+    }
+
+    fn fields_composing(&self, cx: &App) -> bool {
+        self.calendar_composing(cx) || self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx)
+                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx)
+                || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx)
+    }
+
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
         self.rehosting || self.busy
-            || (self.open && (self.effective_dirty(cx) || self.unverified
-                || self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx)
-                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx)
-                || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx)))
+            || (self.open && (self.effective_dirty(cx) || self.unverified || self.fields_composing(cx)))
     }
     pub(super) fn revoke(&mut self) {
         self.jump.retire();
@@ -647,7 +661,7 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return false;
         }
-        if self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) {
+        if self.calendar_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) {
             self.status =
                 Some("Finish composing the Dashboard property before changing windows.".into());
             cx.notify();
@@ -689,6 +703,8 @@ impl Editor {
             .unwrap_or_else(|| self.focused_pinned_results_field(window, cx));
         self.query_list_focused_field = self.query_list_pointer_focus.take()
             .unwrap_or_else(|| self.focused_query_list_field(window, cx));
+        self.calendar_focused_field = self.calendar_pointer_focus.take()
+            .unwrap_or_else(|| self.focused_calendar_field(window, cx));
         self.todo_focused_field = self.todo_pointer_focus.take()
             .unwrap_or_else(|| self.todo_focused_field(window, cx));
         self.slot_label_focused = self.slot_label_pointer_focus.take()
@@ -866,6 +882,7 @@ impl Editor {
                                 }
                             }
                         }
+                        view.calendar_fields = None;
                         view.recent_notes_fields = None;
                         view.weather_fields = None;
                         view.tempfiles_fields = None;
@@ -907,15 +924,12 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx) {
+        if self.fields_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before reloading.".into());
             cx.notify();
             return;
         }
-        if !self.effective_dirty(cx) || (self.unverified && !self.todo_query_pending(cx)
-            && !self.recent_commands_count_pending(cx) && !self.slot_label_pending(cx)
-            && !self.placement_fields_pending(cx) && !self.timers_count_pending(cx) && !self.recent_notes_pending(cx) && !self.weather_pending(cx) && !self.tempfiles_pending(cx) && !self.pinned_results_pending(cx) && !self.query_list_pending(cx)
-            && !self.clipboard_snippets_pending(cx) && !self.quick_tools_pending(cx)) {
+        if (!self.dirty || self.unverified) && !self.pending_fields(cx) {
             self.load(window, cx);
             return;
         }
@@ -929,6 +943,7 @@ impl Editor {
         let tempfiles = self.tempfiles_receipt(cx);
         let pinned_results = self.pinned_results_receipt(cx);
         let query_list = self.query_list_receipt(cx);
+        let calendar = self.calendar_receipt(cx);
         let clipboard_snippets = self.clipboard_snippets_receipt(cx);
         let quick_tools = self.quick_tools_receipt(cx);
         let labels = self.slot_label_receipt(cx);
@@ -947,6 +962,7 @@ impl Editor {
             let tempfiles = tempfiles.clone();
             let pinned_results = pinned_results.clone();
             let query_list = query_list.clone();
+            let calendar = calendar.clone();
             let clipboard_snippets = clipboard_snippets.clone();
             let quick_tools = quick_tools.clone();
             let labels = labels.clone();
@@ -962,29 +978,19 @@ impl Editor {
                 .on_ok(move |_, window, app| {
                     weak.update(app, |view, cx| {
                         if !view.review_is_current(&authority, revision, window, cx)
-                            || view.todo_query_is_composing(cx)
+                            || view.fields_composing(cx)
                             || view.todo_query_discard_receipt(cx) != query
-                            || view.recent_commands_count_composing(cx)
                             || view.recent_commands_count_receipt(cx) != count
-                            || view.timers_count_composing(cx)
                             || view.timers_count_receipt(cx) != timers
-                            || view.recent_notes_composing(cx)
-                            || view.weather_composing(cx)
-                            || view.tempfiles_composing(cx)
-                            || view.pinned_results_composing(cx)
-                            || view.query_list_composing(cx)
+                            || view.calendar_receipt(cx) != calendar
                             || view.recent_notes_receipt(cx) != notes
                             || view.weather_receipt(cx) != weather
                             || view.tempfiles_receipt(cx) != tempfiles
                             || view.pinned_results_receipt(cx) != pinned_results
                             || view.query_list_receipt(cx) != query_list
-                            || view.clipboard_snippets_composing(cx)
                             || view.clipboard_snippets_receipt(cx) != clipboard_snippets
-                            || view.quick_tools_composing(cx)
                             || view.quick_tools_receipt(cx) != quick_tools
-                            || view.slot_label_composing(cx)
                             || view.slot_label_receipt(cx) != labels
-                            || view.placement_fields_composing(cx)
                             || view.placement_fields_receipt(cx) != placement
                         {
                             return false;
@@ -1233,7 +1239,7 @@ impl Editor {
                 }) {
                     return;
                 }
-                if view.recent_notes_composing(cx) || view.weather_composing(cx) || view.tempfiles_composing(cx) || view.pinned_results_composing(cx) || view.query_list_composing(cx) || view.quick_tools_composing(cx) {
+                if view.calendar_composing(cx) || view.recent_notes_composing(cx) || view.weather_composing(cx) || view.tempfiles_composing(cx) || view.pinned_results_composing(cx) || view.query_list_composing(cx) || view.quick_tools_composing(cx) {
                     view.status = Some("Finish composing the Dashboard property before closing.".into());
                     cx.notify();
                 } else if window.is_window_active() && authority.owns(view, window) {
@@ -1255,7 +1261,7 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
         }
-        if self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx) || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx) {
+        if self.fields_composing(cx) {
             self.status = Some("Finish composing the Dashboard property before closing.".into());
             cx.notify();
             return;
@@ -1274,6 +1280,7 @@ impl Editor {
         let tempfiles = self.tempfiles_receipt(cx);
         let pinned_results = self.pinned_results_receipt(cx);
         let query_list = self.query_list_receipt(cx);
+        let calendar = self.calendar_receipt(cx);
         let clipboard_snippets = self.clipboard_snippets_receipt(cx);
         let quick_tools = self.quick_tools_receipt(cx);
         let labels = self.slot_label_receipt(cx);
@@ -1292,6 +1299,7 @@ impl Editor {
             let tempfiles = tempfiles.clone();
             let pinned_results = pinned_results.clone();
             let query_list = query_list.clone();
+            let calendar = calendar.clone();
             let clipboard_snippets = clipboard_snippets.clone();
             let quick_tools = quick_tools.clone();
             let labels = labels.clone();
@@ -1305,29 +1313,19 @@ impl Editor {
                 .on_ok(move |_, window, app| {
                     weak.update(app, |view, cx| {
                         if !view.review_is_current(&authority, revision, window, cx)
-                            || view.todo_query_is_composing(cx)
+                            || view.fields_composing(cx)
                             || view.todo_query_discard_receipt(cx) != query
-                            || view.recent_commands_count_composing(cx)
                             || view.recent_commands_count_receipt(cx) != count
-                            || view.timers_count_composing(cx)
                             || view.timers_count_receipt(cx) != timers
-                            || view.recent_notes_composing(cx)
-                            || view.weather_composing(cx)
-                            || view.tempfiles_composing(cx)
-                            || view.pinned_results_composing(cx)
-                            || view.query_list_composing(cx)
+                            || view.calendar_receipt(cx) != calendar
                             || view.recent_notes_receipt(cx) != notes
                             || view.weather_receipt(cx) != weather
                             || view.tempfiles_receipt(cx) != tempfiles
                             || view.pinned_results_receipt(cx) != pinned_results
                             || view.query_list_receipt(cx) != query_list
-                            || view.clipboard_snippets_composing(cx)
                             || view.clipboard_snippets_receipt(cx) != clipboard_snippets
-                            || view.quick_tools_composing(cx)
                             || view.quick_tools_receipt(cx) != quick_tools
-                            || view.slot_label_composing(cx)
                             || view.slot_label_receipt(cx) != labels
-                            || view.placement_fields_composing(cx)
                             || view.placement_fields_receipt(cx) != placement
                         {
                             return false;
@@ -1430,7 +1428,7 @@ impl Editor {
     }
 
     fn settle_layout_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) || self.todo_has_composition(cx) || self.quick_tools_composing(cx) {
+        if self.calendar_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) || self.todo_has_composition(cx) || self.quick_tools_composing(cx) {
             self.status = Some("Finish composing the Properties field before changing the layout.".into());
             cx.notify();
             return false;
@@ -1444,6 +1442,7 @@ impl Editor {
     fn settle_property_counts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.settle_recent_commands_count(window, cx) && self.settle_timers_count(window, cx)
             && self.settle_recent_notes_fields(window, cx)
+            && self.settle_calendar_fields(window, cx)
             && self.settle_weather_fields(window, cx)
             && self.settle_tempfiles_fields(window, cx)
             && self.settle_pinned_results_fields(window, cx)
@@ -1511,6 +1510,7 @@ impl Editor {
                         Ok(()) => {
                             if view.selected == Some(token) {
                                 view.selected = None;
+                                view.calendar_fields = None;
                                 view.recent_notes_fields = None;
                                 view.weather_fields = None;
                                 view.tempfiles_fields = None;
@@ -1747,6 +1747,7 @@ impl Editor {
                 self.tempfiles_focused_field = None;
                 self.pinned_results_focused_field = None;
                 self.query_list_focused_field = None;
+                self.calendar_focused_field = None;
                 self.quick_tools_focused = None;
             }
             self.selected = Some(token);
@@ -1953,7 +1954,7 @@ impl Editor {
             return;
         }
         if selection_after_swap.is_some() {
-            if self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) || self.todo_has_composition(cx) {
+            if self.calendar_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) || self.todo_has_composition(cx) {
                 self.status = Some("Finish composing the Properties field before swapping.".into());
                 cx.notify();
                 return;
@@ -1976,6 +1977,7 @@ impl Editor {
         self.swap = None;
         if let Some(selected) = selection_after_swap {
             self.selected = Some(selected);
+            self.calendar_fields = None;
             self.recent_notes_fields = None;
             self.weather_fields = None;
             self.tempfiles_fields = None;
@@ -1996,6 +1998,7 @@ impl Editor {
     fn selected_properties(&self, slot: &PaintedSlot, disabled: bool, cx: &Context<Self>) -> Option<AnyElement> {
         let editor = cx.weak_entity();
         Some(match slot.widget.as_str() {
+            "calendar" => calendar_properties::Properties { editor, disabled }.into_any_element(),
             "weather_site" => weather_properties::Properties { editor, disabled }.into_any_element(),
             "tempfiles" => tempfiles_properties::Properties { editor, disabled }.into_any_element(),
             "pinned_query_results" => pinned_results_properties::Properties { editor, disabled }.into_any_element(),
@@ -2252,6 +2255,7 @@ impl Editor {
                     view.tempfiles_pointer_focus = Some(view.focused_tempfiles_field(window, cx));
                     view.pinned_results_pointer_focus = Some(view.focused_pinned_results_field(window, cx));
                     view.query_list_pointer_focus = Some(view.focused_query_list_field(window, cx));
+                    view.calendar_pointer_focus = Some(view.focused_calendar_field(window, cx));
                     view.todo_pointer_focus = Some(view.todo_focused_field(window, cx));
                     view.slot_label_pointer_focus = Some(view.focused_slot_label(window, cx));
                     view.placement_field_pointer_focus = Some(view.focused_placement_field(window, cx));
@@ -2273,6 +2277,7 @@ impl Editor {
                         view.tempfiles_pointer_focus = None;
                         view.pinned_results_pointer_focus = None;
                         view.query_list_pointer_focus = None;
+                        view.calendar_pointer_focus = None;
                         view.todo_pointer_focus = None;
                         view.slot_label_pointer_focus = None;
                         view.placement_field_pointer_focus = None;
