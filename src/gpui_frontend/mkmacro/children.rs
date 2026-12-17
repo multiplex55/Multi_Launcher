@@ -9,6 +9,8 @@ pub(super) mod review;
 mod condition;
 mod notify;
 mod play_sound;
+mod return_form;
+pub(super) use return_form::ReturnContext;
 mod repeat_form;
 mod position_picker;
 mod region;
@@ -143,6 +145,7 @@ impl Manager {
 }
 
 struct Editor {
+    return_context: Option<ReturnContext>,
     catalog_source: Option<CatalogSource>,
     payload: action_draft::Payload,
     payload_field_count: usize,
@@ -365,6 +368,7 @@ impl Pane {
         settings: action_draft::StepSettings,
         block_intent: Option<repeat_authoring::Intent>,
         catalog_source: Option<CatalogSource>,
+        return_context: Option<ReturnContext>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -410,6 +414,7 @@ impl Pane {
             pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
         }
         pane.editor = Some(Editor {
+            return_context,
             catalog_source,
             payload,
             payload_field_count,
@@ -1096,6 +1101,9 @@ impl Pane {
                                 })
                                 .when(kind == action_draft::Kind::PlaySound, |button| {
                                     button.tooltip(action_draft::PLAY_SOUND_DESCRIPTION)
+                                })
+                                .when(kind == action_draft::Kind::Return, |button| {
+                                    button.tooltip(action_draft::RETURN_DESCRIPTION)
                                 })
                                 .when(kind == action_draft::Kind::WaitUntil, |button| {
                                     button.tooltip(action_draft::WAIT_UNTIL_DESCRIPTION)
@@ -2320,6 +2328,8 @@ impl Pane {
                     self.notify_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::PlaySound(_)) {
                     self.play_sound_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::Return(_)) {
+                    self.return_fields(cx)
                 } else if matches!(
                     delay.payload,
                     action_draft::Payload::SetVariable { .. }

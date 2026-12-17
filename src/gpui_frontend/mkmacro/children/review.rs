@@ -244,7 +244,7 @@ impl Host {
                 let mut pane = Pane::editor(manager, root, receipt, payload,
                     step_fields::Common::read(&link.offer.original),
                     action_draft::StepSettings::from_step(&link.offer.original),
-                    None, None, window, cx);
+                    None, None, None, window, cx);
                 pane.review = Some(link);
                 pane.popout = true;
                 pane

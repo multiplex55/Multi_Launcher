@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **P1.08/G19 Return:** Checked GPUI authoring binds typed outputs to the owning signature and supports obsolete-binding repair. Corrected Nextest passed 7/7 (`9b84f819-ddad-47d0-b783-3e922152127c`). Paired Windows rehost and exact Apply/Cancel remain open. Call Macro target and binding authoring is next; macro execution is unchanged.
+
 - **P1.08/G19 Variable Point picker:** Set Variable reuses the checked screen-coordinate picker for X/Y. Focused Nextest passed 5/5 (`e3031497-a2c6-4a7e-a39c-96424bdc2ba3`); review found no production defect. Native confirmation must verify X/Y-only writeback and stale capture rejection after type round trip or draft replacement.
 
 - **P1.08/G19 Variable actions:** GPUI authors Set/Unset Variable using canonical typed values and stock description search. Corrected Nextest passed 5/5 (`5675f297-7279-4267-9f8d-b8f15596a727`). Point coordinates are editable; Pick Position and paired Windows invalid Apply, Cancel and exact-step replacement remain open.

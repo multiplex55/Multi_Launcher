@@ -1667,6 +1667,8 @@ impl Manager {
         let Some(payload) = action_draft::Payload::from_action(payload) else {
             return;
         };
+        let return_context = matches!(payload, action_draft::Payload::Return(_))
+            .then(|| children::ReturnContext::capture(self, item, step));
         self.next_editor = self.next_editor.wrapping_add(1);
         let phase = Child::Editor {
             editor: self.next_editor,
@@ -1679,7 +1681,7 @@ impl Manager {
         let owner = cx.weak_entity();
         let root = self.root.clone();
         self.action_editor = Some(cx.new(|cx| {
-            children::Pane::editor(owner, root, receipt, payload, common, settings, block_intent, catalog_source, window, cx)
+            children::Pane::editor(owner, root, receipt, payload, common, settings, block_intent, catalog_source, return_context, window, cx)
         }));
         self.child = phase;
         if let Some(pane) = self.action_editor.as_ref().map(Entity::downgrade) {
@@ -1707,6 +1709,14 @@ impl Manager {
         };
         if !preview.matches(self.selected, self.child) {
             return Ok(());
+        }
+        if matches!(payload, MkAction::Return(_)) {
+            let context = self.action_editor.as_ref()
+                .and_then(|pane| pane.read(cx).return_context())
+                .ok_or("Return editor context changed. Cancel and reopen the editor.")?;
+            context.check(self, step, repeat_authoring::authored_step(
+                payload.clone(), common, settings.clone(),
+            ))?;
         }
         if block_intent.is_some() {
             self.apply_block_intent(
