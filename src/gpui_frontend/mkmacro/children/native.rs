@@ -270,7 +270,13 @@ impl Pane {
         for (role, field) in self.textareas() {
             let value = field.read(cx).value();
             let target = cx.new(|cx| {
-                let rows = if role == TextareaRole::Comment { 3 } else { 8 };
+                let rows = match role {
+                    TextareaRole::Comment => 3,
+                    TextareaRole::ActionText if self.editor.as_ref().is_some_and(|editor| {
+                        matches!(editor.payload, action_draft::Payload::Notify(_))
+                    }) => 4,
+                    TextareaRole::ActionText => 8,
+                };
                 TextareaState::new(window, cx)
                     .auto_grow(rows, 10)
                     .default_value(value)
@@ -411,6 +417,7 @@ impl Pane {
             if matches!(
                 &delay.payload,
                 action_draft::Payload::Key { .. } | action_draft::Payload::Hotkey { .. }
+                    | action_draft::Payload::Notify(_)
             ) {
                 self._filter_observer = Some(cx.observe(&delay.fields[0], |_, _, cx| cx.notify()));
             }

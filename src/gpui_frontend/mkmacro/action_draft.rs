@@ -2,7 +2,7 @@ use super::*;
 use multi_launcher::mkmacro::{
     MkClickWithinRegionPayload, ScreenRect, MkCoordinateTarget, MkErrorPolicy, MkKey, MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload,
     MkMouseScrollAxis, MkPoint, MkRetry, MkStep, MkStepMetadata, MkTextMode, MkTextPayload,
-    MkWindowMatcher,
+    MkNotifyPayload, MkWindowMatcher,
     keyboard::{display_name, key_inventory, key_validation_error},
     validate_window_matcher,
 };
@@ -75,10 +75,14 @@ pub(super) enum Kind {
     Repeat,
     If,
     While,
+    Notify,
 }
 
+pub(super) const NOTIFY_DESCRIPTION: &str = "Display a silent Windows notification";
+pub(super) const EMPTY_NOTIFY_TITLE: &str = "Notification title cannot be empty";
+
 impl Kind {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -92,6 +96,7 @@ impl Kind {
         Self::MouseDown,
         Self::MouseUp,
         Self::MouseScroll,
+        Self::Notify,
         Self::If,
         Self::Repeat,
         Self::While,
@@ -114,6 +119,7 @@ impl Kind {
             Self::Repeat => 13,
             Self::If => 14,
             Self::While => 15,
+            Self::Notify => 16,
         }
     }
     pub fn name(self) -> &'static str {
@@ -134,6 +140,7 @@ impl Kind {
             Self::Repeat => "Repeat",
             Self::If => "If",
             Self::While => "While",
+            Self::Notify => "Notify",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -154,12 +161,14 @@ impl Kind {
             MkAction::RepeatStart { .. } => Some(Self::Repeat),
             MkAction::If(_) => Some(Self::If),
             MkAction::WhileStart { .. } => Some(Self::While),
+            MkAction::Notify(_) => Some(Self::Notify),
             _ => None,
         }
     }
     pub fn default_action(self) -> MkAction {
         match self {
             Self::Delay => MkAction::Delay(MkDelayPayload::default()),
+            Self::Notify => MkAction::Notify(MkNotifyPayload::default()),
             Self::Press => MkAction::KeyPress(MkKey::Enter),
             Self::Down => MkAction::KeyDown(MkKey::Enter),
             Self::Up => MkAction::KeyUp(MkKey::Enter),
@@ -209,6 +218,7 @@ impl Kind {
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay => "Timing",
+            Self::Notify => "Notifications",
             Self::Repeat | Self::If | Self::While => "Logic",
             Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
             Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
@@ -218,6 +228,10 @@ impl Kind {
         self.name().to_ascii_lowercase().contains(query)
             || self.category().to_ascii_lowercase().contains(query)
             || (self == Self::MouseDrag && "drag while holding a mouse button".contains(query))
+            || (self == Self::Notify
+                && (NOTIFY_DESCRIPTION.to_ascii_lowercase().contains(query)
+                    || ["notification", "toast", "message", "alert"]
+                        .iter().any(|term| term.contains(query))))
     }
 }
 
@@ -615,6 +629,7 @@ pub(super) enum Payload {
         i32_delta: i32,
     },
     Text(MkTextPayload),
+    Notify(MkNotifyPayload),
     MouseClick {
         draft: MouseClickDraft,
         clicks: u32,
@@ -657,6 +672,7 @@ impl Payload {
             },
             MkAction::MouseScroll { axis, i32_delta } => Self::MouseScroll { axis, i32_delta },
             MkAction::Text(payload) => Self::Text(payload),
+            MkAction::Notify(payload) => Self::Notify(payload),
             MkAction::MouseClick(payload) => Self::MouseClick {
                 clicks: payload.clicks,
                 draft: MouseClickDraft::new(&payload),
@@ -694,6 +710,7 @@ impl Payload {
                 String::new(),
             ],
             Self::Text(_) => Vec::new(),
+            Self::Notify(payload) => vec![payload.title.clone()],
             Self::MouseClick { draft, clicks } => draft.values(*clicks),
             Self::MouseMove(draft) => draft.values(),
             Self::MouseDrag(draft) => draft.values(),
@@ -731,6 +748,7 @@ impl Payload {
                     Kind::Delay
                     | Kind::Hotkey
                     | Kind::Text
+                    | Kind::Notify
                     | Kind::MouseScroll
                     | Kind::MouseClick
                     | Kind::MouseDown
@@ -765,6 +783,21 @@ impl Payload {
                 })
             }
             Self::Text(_) => Err("The Text editor is unavailable."),
+            Self::Notify(payload) => {
+                let [title, description] = fields else {
+                    return Err("Notify fields changed.");
+                };
+                if title.trim().is_empty() {
+                    return Err(EMPTY_NOTIFY_TITLE);
+                }
+                Ok(MkAction::Notify(MkNotifyPayload {
+                    title: (*title).to_owned(),
+                    description: (*description).to_owned(),
+                    kind: payload.kind,
+                    duration: payload.duration,
+                    show_symbol: payload.show_symbol,
+                }))
+            }
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
             Self::MouseDrag(draft) => draft.compose(fields),
@@ -1424,6 +1457,7 @@ mod tests {
                 Kind::Delay
                 | Kind::Hotkey
                 | Kind::Text
+                | Kind::Notify
                 | Kind::MouseScroll
                 | Kind::MouseClick
                 | Kind::MouseDown

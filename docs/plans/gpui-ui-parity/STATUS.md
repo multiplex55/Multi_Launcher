@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **P1.08/G19 Notify authoring:** GPUI supports the five canonical fields and checked child Apply/Cancel without changing runtime execution. Focused Nextest passed 6/6 (`26acb66c-2f27-492a-9005-d5ab94df913c`); review found no production defect. Paired Windows authoring replay must edit all five fields, rehost, verify exact Apply/save/readback and unchanged saved action after Cancel. Do not preview or execute Notify during replay.
+
 - **File Search Plugin Settings:** GPUI uses checked canonical settings, exact path spelling, background validation and scoped tool diagnostics. Focused Nextest passed 10/10 (`138fc2f8-fa31-43fa-b493-cc1c13e0eea0`). All four collections now render simultaneous rows with stable transfer IDs. Focused row tests passed 9/9 and the additional retired-source regression passed 1/1 (`803a10ae-0ad5-4049-ac6a-19129e41a842`). Paired Windows picker, surviving-row focus and selection after removal and Pop Out/Dock, Discard and live Apply remain pending.
 
 - **G23-B Calendar runtime:** GPUI projects configured Calendar views with shared event filtering, navigation, Jump, checked occurrence Open and all-day Add. Focused Nextest passed 20/20 (`156a5c9e-f8de-4306-a1b8-23854561df3e`) after review corrections for stale events, transaction ordering and query policy. Paired Windows navigation, live refresh, Jump focus, occurrence Open and quick-add remain pending.

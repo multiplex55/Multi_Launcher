@@ -115,8 +115,28 @@ impl Pane {
         let Some(editor) = &self.editor else {
             return Empty.into_any_element();
         };
-        let enabled = self.interactive(cx);
         let before = editor.settings.clone();
+        self.editor_choice(id, label, current, choices, true, move |editor, choice| {
+            if choice.available(&before, &editor.settings) {
+                choice.apply(&mut editor.settings);
+            }
+        }, cx)
+    }
+
+    pub(super) fn editor_choice<T: Copy + Eq + 'static>(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        current: T,
+        choices: &'static [(&'static str, T)],
+        show_label: bool,
+        apply: impl Fn(&mut Editor, T) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(editor) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
         let draft = editor.comment.entity_id();
         let mount = self.mount.clone();
         let receipt = self.receipt;
@@ -136,6 +156,7 @@ impl Pane {
                     .small()
                     .h(px(28.))
                     .w(px(100.))
+                    .when(!show_label, |button| button.w(px(130.)))
                     .px(px(6.))
                     .accessibility_label(label)
                     .disabled(!enabled)
@@ -155,7 +176,7 @@ impl Pane {
                         for &(label, choice) in choices {
                             let owner = owner.clone();
                             let mount = mount.clone();
-                            let before = before.clone();
+                            let apply = apply.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(label)
                                     .checked(current == choice)
@@ -174,9 +195,8 @@ impl Pane {
                                             }
                                             if let Some(editor) = pane.editor.as_mut()
                                                 && editor.comment.entity_id() == draft
-                                                && choice.available(&before, &editor.settings)
                                             {
-                                                choice.apply(&mut editor.settings);
+                                                apply(editor, choice);
                                                 cx.notify();
                                             }
                                         });
@@ -186,7 +206,7 @@ impl Pane {
                         menu
                     }),
             )
-            .child(Label::new(label).id("setting-label").text_size(px(13.)))
+            .when(show_label, |row| row.child(Label::new(label).id("setting-label").text_size(px(13.))))
             .into_any_element()
     }
 }

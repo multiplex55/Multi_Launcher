@@ -6,6 +6,7 @@ use floating_workspace::{
 mod native;
 pub(super) mod review;
 mod condition;
+mod notify;
 mod repeat_form;
 mod position_picker;
 mod region;
@@ -150,6 +151,13 @@ struct Editor {
     comment: Entity<TextareaState>,
     settings: action_draft::StepSettings,
     error: Option<String>,
+}
+
+impl Editor {
+    fn notify_title_empty(&self, cx: &App) -> bool {
+        matches!(self.payload, action_draft::Payload::Notify(_))
+            && self.fields[0].read(cx).value().trim().is_empty()
+    }
 }
 
 pub(in crate::gpui_frontend) struct Pane {
@@ -361,15 +369,15 @@ impl Pane {
         let mut pane = Self::new(manager, root, receipt, window, cx);
         let payload_values = payload.values();
         let payload_field_count = payload_values.len();
-        let text = if let action_draft::Payload::Text(original) = &payload {
-            Some(cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(8, 10)
-                    .default_value(original.text.clone())
-            }))
-        } else {
-            None
-        };
+        let text = match &payload {
+            action_draft::Payload::Text(original) => Some((8, &original.text)),
+            action_draft::Payload::Notify(original) => Some((4, &original.description)),
+            _ => None,
+        }.map(|(rows, value)| cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(rows, 10)
+                .default_value(value.clone())
+        }));
         let condition = match &payload {
             action_draft::Payload::If(condition) | action_draft::Payload::While(condition) => {
                 Some(condition::Tree::new(condition.clone(), window, cx))
@@ -393,6 +401,7 @@ impl Pane {
         if matches!(
             &payload,
             action_draft::Payload::Key { .. } | action_draft::Payload::Hotkey { .. }
+                | action_draft::Payload::Notify(_)
         ) {
             pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
         }
@@ -966,6 +975,9 @@ impl Pane {
                 action_draft::Payload::While(_) => MkAction::WhileStart { condition },
                 _ => MkAction::If(condition),
             })
+        } else if let (action_draft::Payload::Notify(_), Some(description)) = (&editor.payload, &editor.text) {
+            editor.payload.compose([values[0].as_str(), description.read(cx).value().as_str()])
+                .map_err(str::to_owned)
         } else if let Some(text) = &editor.text {
             editor.payload.compose_text(text.read(cx).value().as_str()).map_err(str::to_owned)
         } else {
@@ -1036,7 +1048,7 @@ impl Pane {
                 ),
             )
             .children(
-                [(0u64, "Keyboard & Text"), (2, "Mouse"), (1, "Timing"), (3, "Logic")]
+                [(0u64, "Keyboard & Text"), (2, "Mouse"), (1, "Timing"), (4, "Notifications"), (3, "Logic")]
                     .into_iter()
                     .filter_map(|(index, heading)| {
                         let logic = heading == "Logic";
@@ -1072,6 +1084,9 @@ impl Pane {
                             let mount = self.mount.clone();
                             Button::new(("mkmacro-catalog-action", kind.index() as u64))
                                 .label(kind.name())
+                                .when(kind == action_draft::Kind::Notify, |button| {
+                                    button.tooltip(action_draft::NOTIFY_DESCRIPTION)
+                                })
                                 .when(logic, |button| button.small().h(px(28.)))
                                 .track_focus(&self.triggers[kind.index()])
                                 .disabled(actions_disabled)
@@ -1953,6 +1968,8 @@ impl Pane {
                             "This legacy action is unavailable for editing; its saved payload is preserved.",
                         ))
                         .into_any_element()
+                } else if matches!(delay.payload, action_draft::Payload::Notify(_)) {
+                    self.notify_fields(cx)
                 } else if delay.text.is_some() {
                     self.text_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseScroll { .. }) {
@@ -2038,14 +2055,15 @@ impl Pane {
         let mut footer = div().flex().gap_2().p_2()
             .when(compact, |footer| footer.gap_1().pt(px(6.)).pb(px(13.)).border_t_1()
                 .border_color(appearance::to_hsla(appearance::current(cx).palette.control_border)));
-        if self.editor.is_some() {
+        if let Some(editor) = &self.editor {
             let shown = shown.clone();
+            let invalid_title = editor.notify_title_empty(cx);
             footer = footer.child(
                 Button::new("mkmacro-delay-apply")
                     .label("Apply")
                     .when(compact, |button| button.small().h(px(28.)))
-                    .disabled(disabled)
-                    .tab_stop(true)
+                    .disabled(disabled || invalid_title)
+                    .tab_stop(!invalid_title)
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         if pane.mount.matches(&shown) && pane.in_host(window) && pane.interactive(cx) {
                             pane.apply(window, cx);
