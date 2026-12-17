@@ -252,30 +252,74 @@ impl ParsedDocument {
     }
 
     pub(super) fn source_task_root(&self, marker: &Range<usize>) -> Option<usize> {
-        fn has_task(block: &BlockNode, marker: &Range<usize>, source: &str) -> bool {
+        fn has_task(block: &BlockNode, marker: &Range<usize>) -> bool {
             match block {
-                BlockNode::List { children, .. } => children.iter().any(|child| has_task(child, marker, source)),
+                BlockNode::List { children, .. } => children.iter().any(|child| has_task(child, marker)),
                 BlockNode::ListItem { checked, task_marker, children, .. } => {
-                    // Soft/hard breaks inside the first paragraph paint in
-                    // the same row. Its bounds would include continuation
-                    // text that does not belong to the authored task line.
-                    let single_source_line = || children.first()
-                        .filter(|child| matches!(child, BlockNode::Paragraph(_)))
-                        .and_then(BlockNode::span)
-                        .and_then(|span| source.get(span.start..span.end))
-                        .is_some_and(|text| !text.trim_end_matches(['\r', '\n']).contains(['\r', '\n']));
+                    // The first parsed paragraph is the checkbox row. Soft
+                    // and hard breaks remain in this same laid-out row; later
+                    // paragraphs and nested lists stay outside its bounds.
+                    let has_label_paragraph = children.first()
+                        .is_some_and(|child| matches!(child, BlockNode::Paragraph(_)));
                     (checked.is_some()
                         && task_marker.is_some_and(|span| span.start == marker.start && span.end == marker.end)
-                        && single_source_line())
-                        || children.iter().any(|child| has_task(child, marker, source))
+                        && has_label_paragraph)
+                        || children.iter().any(|child| has_task(child, marker))
                 }
                 _ => false,
             }
         }
         let mut indices = self.visible_blocks().enumerate()
-            .filter_map(|(index, block)| has_task(block, marker, &self.source).then_some(index));
+            .filter_map(|(index, block)| has_task(block, marker).then_some(index));
         let index = indices.next()?;
         indices.next().is_none().then_some(index)
+    }
+
+    pub(super) fn source_task_marker_for_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        if self.source.get(range.clone())?.is_empty() { return None; }
+
+        fn first_paragraph_contains(children: &[BlockNode], range: &Range<usize>) -> bool {
+            children.first().is_some_and(|child| {
+                matches!(child, BlockNode::Paragraph(_))
+                    && child.span().is_some_and(|span| span.start <= range.start && range.end <= span.end)
+            })
+        }
+
+        fn find_in_block(
+            block: &BlockNode,
+            range: &Range<usize>,
+            marker: &mut Option<Range<usize>>,
+            ambiguous: &mut bool,
+        ) {
+            let children = match block {
+                BlockNode::Root { children, .. }
+                | BlockNode::Blockquote { children, .. }
+                | BlockNode::Surface { children, .. }
+                | BlockNode::List { children, .. } => children,
+                BlockNode::ListItem { checked, task_marker, children, .. } => {
+                    if checked.is_some()
+                        && let Some(candidate) = task_marker
+                        && first_paragraph_contains(children, range)
+                    {
+                        if marker.replace(candidate.start..candidate.end).is_some() {
+                            *ambiguous = true;
+                        }
+                    }
+                    children
+                }
+                _ => return,
+            };
+            for child in children {
+                find_in_block(child, range, marker, ambiguous);
+            }
+        }
+
+        let mut marker = None;
+        let mut ambiguous = false;
+        for block in self.visible_blocks() {
+            find_in_block(block, range, &mut marker, &mut ambiguous);
+        }
+        if ambiguous { None } else { marker }
     }
 
     pub(super) fn text(&self) -> String {

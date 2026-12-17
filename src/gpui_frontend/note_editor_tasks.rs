@@ -47,10 +47,23 @@ impl TaskMarkers {
         })
     }
 
-    pub(super) fn marker_for_visible_match(&self, source: &Range<usize>, projected: &Range<usize>) -> Option<Range<usize>> {
-        let (_, task) = self.0.range(..=projected.start).next_back()?;
-        (!source.is_empty() && task.text.start <= source.start && source.end <= task.text.end)
-            .then(|| task.projected.clone())
+    /// Joins the renderer-resolved marker for `projected` to the exact source
+    /// task. The renderer owns task boundaries; the physical label range stays
+    /// the compatibility check for single-line label matches.
+    pub(super) fn marker_for_visible_match(
+        &self,
+        source: &Range<usize>,
+        projected: &Range<usize>,
+        parsed_marker: Option<Range<usize>>,
+    ) -> Option<Range<usize>> {
+        if source.is_empty() || projected.is_empty() { return None; }
+        let marker = parsed_marker?;
+        let (_, nearest) = self.0.range(..=projected.start).next_back()?;
+        let task = self.0.get(&marker.start)?;
+        let source_is_label = nearest.text.start <= source.start && source.end <= nearest.text.end;
+        (task.projected == marker && marker.end <= projected.start
+            && (!source_is_label || nearest.projected == marker))
+            .then_some(marker)
     }
 }
 
@@ -164,7 +177,11 @@ mod tests {
         let marks = TaskMarkers::new(source, &projected, &map);
         let targets: Vec<_> = source.match_indices("同じ").filter_map(|(start, word)| {
             let authored = start..start + word.len();
-            marks.marker_for_visible_match(&authored, &map.project(authored.clone()).unwrap())
+            let projected_match = map.project(authored.clone()).unwrap();
+            let parsed_marker = marks.0.values().find(|task| {
+                task.text.start <= authored.start && authored.end <= task.text.end
+            }).map(|task| task.projected.clone());
+            marks.marker_for_visible_match(&authored, &projected_match, parsed_marker)
         }).collect();
         assert_eq!(targets.len(), 2);
         assert_ne!(targets[0], targets[1]);
@@ -173,7 +190,57 @@ mod tests {
         assert_eq!(marks.row_style(targets[0].clone()).unwrap().indent, gpui_kit::px(0.));
         assert_eq!(marks.row_style(targets[1].clone()).unwrap().indent, gpui_kit::px(16.));
         let marker = source.find("[x]").unwrap();
-        assert_eq!(marks.marker_for_visible_match(&(marker..marker + 3), &targets[1]), None);
+        assert_eq!(marks.marker_for_visible_match(&(marker..marker + 3), &targets[1], None), None);
         assert!(marks.row_style(targets[1].start..targets[1].end - 1).is_none());
+    }
+
+    #[test]
+    fn task_softbreak_find_mapping_uses_only_the_renderer_supported_row() {
+        let source = "- [ ] First\n  soft α\n\n  later α\n- [x] Second\n  soft β\n\n  later β\n\noutside";
+        let (projected, map) = project_note_preview_with_source_map(source, "current", false);
+        let marks = TaskMarkers::new(source, &projected, &map);
+        let marker = |needle: &str| {
+            let start = projected.find(needle).unwrap();
+            start..start + 3
+        };
+        let map_match = |needle: &str| {
+            let start = source.find(needle).unwrap();
+            let authored = start..start + needle.len();
+            let visible = map.project(authored.clone()).unwrap();
+            (authored, visible)
+        };
+
+        let (first_source, first_visible) = map_match("soft α");
+        let first_marker = marker("[ ]");
+        assert_eq!(
+            marks.marker_for_visible_match(&first_source, &first_visible, Some(first_marker.clone())),
+            Some(first_marker.clone()),
+        );
+        let (second_source, second_visible) = map_match("soft β");
+        let second_marker = marker("[x]");
+        assert_eq!(
+            marks.marker_for_visible_match(&second_source, &second_visible, Some(second_marker.clone())),
+            Some(second_marker.clone()),
+        );
+        assert_ne!(first_marker, second_marker);
+
+        let (later_first_source, later_first_visible) = map_match("later α");
+        assert_eq!(
+            marks.marker_for_visible_match(&later_first_source, &later_first_visible, None),
+            None,
+            "later task paragraphs must retain the whole-block fallback",
+        );
+        let (later_second_source, later_second_visible) = map_match("later β");
+        assert_eq!(
+            marks.marker_for_visible_match(&later_second_source, &later_second_visible, None),
+            None,
+        );
+
+        let (outside_source, outside_visible) = map_match("outside");
+        assert_eq!(
+            marks.marker_for_visible_match(&outside_source, &outside_visible, None),
+            None,
+            "an ordinary paragraph must keep the whole-block Find fallback",
+        );
     }
 }

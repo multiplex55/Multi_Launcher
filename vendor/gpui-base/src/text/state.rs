@@ -927,8 +927,9 @@ impl TextViewState {
     }
 
     /// Decorate the row for an exact task marker in a visible parsed root list.
-    /// The located bounds include the checkbox and its single authored label
-    /// line only, excluding continuation paragraphs and nested list items.
+    /// The located bounds include the checkbox and its first parsed paragraph,
+    /// including authored soft/hard-break lines, but exclude later continuation
+    /// paragraphs and nested list items.
     pub fn set_source_task_row_overlay(
         &mut self,
         marker: Range<usize>,
@@ -3459,6 +3460,40 @@ mod tests {
                 assert_eq!(text.source(), "<p>one</p>");
                 assert_eq!(text.range_for_source(0..10), None);
                 assert_eq!(text.range_for_source(3..6), None);
+            });
+        }
+
+        #[gpui::test]
+        fn task_marker_query_uses_visible_parsed_task_paragraphs(cx: &mut TestAppContext) {
+            let markdown = "- [ ] First\n  soft α\n\n  later α\n- [x] Second\n  soft β\n\n  later β\n\noutside";
+            let state = state(markdown, cx);
+            let first_marker = find(markdown, "[ ]");
+            let second_marker = find(markdown, "[x]");
+            let first_soft_break = find(markdown, "soft α");
+            let second_soft_break = find(markdown, "soft β");
+            let first_continuation = find(markdown, "later α");
+            let second_continuation = find(markdown, "later β");
+            let first_label = find(markdown, "First");
+            let outside = find(markdown, "outside");
+            let across_paragraphs = first_label.start..first_continuation.end;
+            state.read_with(cx, |state, _| {
+                let rendered = state.rendered_text();
+                assert_eq!(rendered.task_marker_for_source(first_label), Some(first_marker.clone()));
+                assert_eq!(rendered.task_marker_for_source(first_soft_break.clone()), Some(first_marker.clone()));
+                assert_eq!(rendered.task_marker_for_source(second_soft_break), Some(second_marker));
+                assert_eq!(rendered.task_marker_for_source(first_continuation.clone()), None);
+                assert_eq!(rendered.task_marker_for_source(second_continuation), None);
+                assert_eq!(rendered.task_marker_for_source(outside), None);
+                assert_eq!(rendered.task_marker_for_source(across_paragraphs), None);
+            });
+
+            let snapshot = state.read_with(cx, |state, _| state.rendered_text());
+            let hidden_list = 0..markdown.find("outside").unwrap();
+            state.update(cx, |state, cx| {
+                state.set_hidden_source_blocks(&snapshot, [hidden_list], cx).unwrap();
+            });
+            state.read_with(cx, |state, _| {
+                assert_eq!(state.rendered_text().task_marker_for_source(first_soft_break), None);
             });
         }
 

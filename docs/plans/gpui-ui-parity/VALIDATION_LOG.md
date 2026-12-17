@@ -5195,3 +5195,7 @@ Choose Launcher Action transfers a saved Program selection and an explicitly cho
 The compact Browse Todo menu wrapping correction is implemented. The worker reported a default-profile Nextest selection across `--lib` and `--bin multi_launcher`, with `--build-jobs 1` and filters `compact_browse_todo_menu_`, `browse_menu_optional_actions_`, `existing_context_action_routes_`, `quick_notes_popup_owner_`, `note_open_receipt_`, and `quick_notes_browsing_virtualizes_`; 8/8 passed. No run ID or exact command string was supplied. The coordinator's initial fast-dev attempt failed during compilation before the fix; no test result is claimed for that attempt.
 
 This is focused functional evidence only. No native Windows acceptance, paired visual comparison, or accessibility replay is claimed. Compact readability/accessibility, Escape and focus-return behavior, checked dispatch replay, and long-label clipping remain pending.
+
+## P0.09/G12 Note Editor Find in the first parsed paragraph
+
+The parsed Note Editor Find path is limited to the first parsed paragraph and treats both soft and hard breaks as within that paragraph; later blocks retain the existing fallback. Worker-verified focused tests passed 5/5 in the app run `bd1ddda0-1c5e-4a54-9a4d-e2eaf2f860a4` and 3/3 in the isolated vendor run `36ef9f35-072a-4617-bc57-1b81f95276ce`. Exact commands and timings were not supplied. Independent re-review is pending. This is implementation and focused-test evidence only: no native replay or acceptance is claimed.

@@ -4291,3 +4291,7 @@ Twenty-two locked Windows cases passed. Confirm remains revocable until the exac
 ## P0.09/G12 QUICK-NOTES-03 compact Browse Todo wrap
 
 The compact Browse Todo menu wrapping correction is implemented; the worker reported 8/8 focused default-profile Nextest cases, without a run ID. The coordinator's initial fast-dev attempt failed during compilation before the fix. No native acceptance is claimed. Compact readability/accessibility, Escape and focus-return, checked dispatch replay, and long-label clipping remain open. Preserve the P0 and G07/G11 native queue; no successor source slice is approved. [Validation](VALIDATION_LOG.md#p009g12-quick-notes-03-compact-browse-todo-wrap) · [Current continuation](STATUS.md)
+
+## P0.09/G12 Note Editor Find
+
+The parsed Find path is limited to the first parsed paragraph, including soft and hard breaks; later blocks use the existing fallback. Worker-verified focused tests passed 5/5 in app run `bd1ddda0-1c5e-4a54-9a4d-e2eaf2f860a4` and 3/3 in isolated vendor run `36ef9f35-072a-4617-bc57-1b81f95276ce`. Independent re-review remains pending, and no native acceptance is claimed. This source slice does not change the ordered P0 and G07/G11 native replay queue. [Validation](VALIDATION_LOG.md#p009g12-note-editor-find-first-paragraph) · [Current continuation](STATUS.md)

@@ -300,7 +300,14 @@ impl NoteEditor {
             self.find.preview_match = Some(if card_located {
                 PreviewMatch::Visible(key)
             } else if let Some((projected, range)) = visible {
-                let task_marker = self.preview_tasks.marker_for_visible_match(&found, &projected);
+                let parsed_marker = if self.settings.task_lists_enabled {
+                    rendered.task_marker_for_source(projected.clone())
+                } else { None };
+                let task_marker = self.preview_tasks.marker_for_visible_match(
+                    &found,
+                    &projected,
+                    parsed_marker,
+                );
                 self.preview.update(cx, |preview, cx| {
                     if task_marker.is_some_and(|marker| {
                         preview.set_source_task_row_overlay(marker, fill, stroke, on_locate.clone(), cx)
@@ -549,6 +556,82 @@ fn preview_reveal_current(
 #[cfg(test)]
 mod tests {
     use super::{byte_offset_for_char, preview_reveal_current, receipt_current, PreviewFindReceipt, PreviewMatch, Receipt};
+    use super::visible_match_ranges;
+    use super::super::{NoteViewMode, image_upload, tasks::TaskMarkers};
+    use super::gpui::{Bounds, Context, Entity, IntoElement, Pixels, Render, Window, div, px, size, transparent_black};
+    use gpui_kit::base::text::{TaskRowStyle, TextView, TextViewState};
+    use gpui_kit::{AppContext as _, InteractiveElement as _, ParentElement as _, Styled as _};
+    use std::{cell::{Cell, RefCell}, ops::Range, rc::Rc};
+
+    struct HostedTaskFindPreview {
+        preview: Entity<TextViewState>,
+        mode: NoteViewMode,
+    }
+
+    impl Render for HostedTaskFindPreview {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let preview = TextView::new(&self.preview).task_row_style(|_| {
+                Some(TaskRowStyle { indent: px(0.), checkbox_size: px(14.), checkbox_gap: px(4.) })
+            });
+            match self.mode {
+                NoteViewMode::Preview => div().id("find-render-host").w(px(700.)).child(preview),
+                NoteViewMode::Split => div().id("find-split-host").flex().w(px(960.))
+                    .child(div().w(px(320.)).child("Source pane"))
+                    .child(div().flex_1().child(preview)),
+                NoteViewMode::Edit => div().id("find-edit-host").child(preview),
+            }
+        }
+    }
+
+    fn install_find_overlay(
+        state: &Entity<TextViewState>,
+        cx: &mut gpui_test::VisualTestContext,
+        task_marker: Option<Range<usize>>,
+        projected_match: Range<usize>,
+        locations: &Rc<RefCell<Vec<(bool, Bounds<Pixels>)>>>,
+    ) -> bool {
+        let task_row = Rc::new(Cell::new(false));
+        let accepted = task_row.clone();
+        let row_locations = locations.clone();
+        let before = locations.borrow().len();
+        state.update(cx, |state, cx| {
+            if task_marker.is_some_and(|marker| {
+                state.set_source_task_row_overlay(
+                    marker,
+                    transparent_black(),
+                    transparent_black(),
+                    move |bounds, _, _| row_locations.borrow_mut().push((true, bounds)),
+                    cx,
+                )
+            }) {
+                accepted.set(true);
+                return;
+            }
+            let block_locations = locations.clone();
+            assert!(state.set_source_block_overlay(
+                projected_match,
+                transparent_black(),
+                transparent_black(),
+                move |bounds, _, _| block_locations.borrow_mut().push((false, bounds)),
+                cx,
+            ));
+        });
+        for _ in 0..2 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        assert_eq!(locations.borrow().len(), before + 1, "the requested Find overlay should be located once");
+        task_row.get()
+    }
+
+    fn overlay_location(
+        locations: &Rc<RefCell<Vec<(bool, Bounds<Pixels>)>>>,
+    ) -> (bool, Bounds<Pixels>) {
+        locations.borrow().last().cloned().expect("the accepted overlay should be located")
+    }
+
+    fn same_bounds(left: &Bounds<Pixels>, right: &Bounds<Pixels>) -> bool {
+        left.origin == right.origin && left.size == right.size
+    }
 
     #[test]
     fn callout_find_distinguishes_literal_headers_body_and_neighbor_matches() {
@@ -622,5 +705,130 @@ mod tests {
         assert!(!receipt_current(true, &receipt, &stale));
         assert_eq!(byte_offset_for_char("é\r\n文", 3), 4);
         assert_eq!(byte_offset_for_char("é\r\n文", 99), 7);
+    }
+
+    #[test]
+    fn task_continuation_find_targets_exact_rows_in_hosted_render_and_split() {
+        let source = format!(
+            "- [ ] First row\n\n  continuation α\n- [x] Second row\n\n  continuation β\n- [ ] Soft row\n  continuation γ {}\n\noutside",
+            "wrap ".repeat(180),
+        );
+        let (projected, map) = image_upload::project_note_preview_with_source_map(&source, "current", false);
+        let tasks = TaskMarkers::new(&source, &projected, &map);
+        let first_marker_start = projected.find("[ ]").unwrap();
+        let first_marker = first_marker_start..first_marker_start + 3;
+        let second_marker_start = projected.find("[x]").unwrap();
+        let second_marker = second_marker_start..second_marker_start + 3;
+        let soft_marker_start = projected.find("- [ ] Soft row").unwrap() + 2;
+        let soft_marker = soft_marker_start..soft_marker_start + 3;
+
+        for mode in [NoteViewMode::Preview, NoteViewMode::Split] {
+            let mut app = gpui_test::TestAppContext::single();
+            app.update(gpui_kit::init);
+            let source_projection = projected.clone();
+            let handle = app.open_window(size(px(960.), px(620.)), move |_, cx| HostedTaskFindPreview {
+                preview: cx.new(|cx| TextViewState::markdown(&source_projection, cx)),
+                mode,
+            });
+            let mut cx = gpui_test::VisualTestContext::from_window(handle.into(), &app);
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let state = handle.update(&mut app, |root, _, _| root.preview.clone()).unwrap();
+
+            let targets = state.read_with(&cx, |state, _| {
+                let rendered = state.rendered_text();
+                assert_eq!(rendered.source(), projected);
+                [
+                    "First row",
+                    "continuation α",
+                    "Second row",
+                    "continuation β",
+                    "Soft row",
+                    "continuation γ",
+                    "outside",
+                ]
+                .map(|needle| {
+                    let start = source.find(needle).unwrap();
+                    let found = start..start + needle.len();
+                    let (visible_source, visible_text) = visible_match_ranges(
+                        &source,
+                        found.clone(),
+                        &projected,
+                        &rendered,
+                        &map,
+                    )
+                    .expect("fixture Find hits should map to the preview");
+                    assert_eq!(rendered.as_str().get(visible_text), Some(needle));
+                    let parsed_marker = rendered.task_marker_for_source(visible_source.clone());
+                    let marker = tasks.marker_for_visible_match(&found, &visible_source, parsed_marker);
+                    (needle, visible_source, marker)
+                })
+            });
+            assert_eq!(
+                targets.iter().map(|(_, _, marker)| marker.clone()).collect::<Vec<_>>(),
+                vec![
+                    Some(first_marker.clone()),
+                    None,
+                    Some(second_marker.clone()),
+                    None,
+                    Some(soft_marker.clone()),
+                    Some(soft_marker.clone()),
+                    None,
+                ],
+            );
+
+            let locations = Rc::new(RefCell::new(Vec::new()));
+            let render_match = |needle: &str, cx: &mut gpui_test::VisualTestContext| {
+                let (_, visible, marker) = targets.iter().find(|(target, _, _)| *target == needle).unwrap();
+                let installed_as_row = install_find_overlay(
+                    &state,
+                    cx,
+                    marker.clone(),
+                    visible.clone(),
+                    &locations,
+                );
+                let (located_as_row, bounds) = overlay_location(&locations);
+                assert_eq!(installed_as_row, located_as_row);
+                (installed_as_row, bounds)
+            };
+
+            let (first_label_row, first_label) = render_match("First row", &mut cx);
+            let (first_later_paragraph_row, first_later_paragraph) = render_match("continuation α", &mut cx);
+            assert!(first_label_row);
+            assert!(!first_later_paragraph_row, "later task paragraphs retain the whole-block fallback");
+            assert!(first_later_paragraph.size.height > first_label.size.height);
+
+            let (second_label_row, second_label) = render_match("Second row", &mut cx);
+            let (second_later_paragraph_row, second_later_paragraph) = render_match("continuation β", &mut cx);
+            assert!(second_label_row);
+            assert!(!second_later_paragraph_row, "later task paragraphs retain the whole-block fallback");
+            assert!(second_later_paragraph.size.height > second_label.size.height);
+            assert_ne!(first_label.origin.y, second_label.origin.y, "adjacent tasks keep distinct rows");
+
+            let (soft_label_row, soft_label) = render_match("Soft row", &mut cx);
+            let (soft_continuation_row, soft_continuation) = render_match("continuation γ", &mut cx);
+            assert!(soft_label_row && soft_continuation_row);
+            assert!(same_bounds(&soft_label, &soft_continuation));
+            let (outside_task_row, _) = render_match("outside", &mut cx);
+            assert!(!outside_task_row, "ordinary text must not be attributed to the preceding task");
+
+            let snapshot = state.read_with(&cx, |state, _| state.rendered_text());
+            let hidden_list = 0..projected.find("outside").unwrap();
+            state.update(&mut cx, |state, cx| {
+                state.set_hidden_source_blocks(&snapshot, [hidden_list], cx).unwrap();
+            });
+            state.read_with(&cx, |state, _| {
+                let rendered = state.rendered_text();
+                let start = source.find("continuation α").unwrap();
+                let found = start..start + "continuation α".len();
+                assert_eq!(
+                    visible_match_ranges(&source, found.clone(), &projected, &rendered, &map),
+                    None,
+                    "a folded continuation stays source-only",
+                );
+                let projected_match = map.project(found).unwrap();
+                assert_eq!(rendered.task_marker_for_source(projected_match), None);
+            });
+        }
     }
 }

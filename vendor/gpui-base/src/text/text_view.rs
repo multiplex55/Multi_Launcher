@@ -3243,33 +3243,75 @@ mod tests {
     }
 
     #[gpui::test]
-    fn task_row_overlay_refuses_soft_break_continuation_and_preserves_root_overlay(cx: &mut TestAppContext) {
-        use std::{cell::Cell, rc::Rc};
+    fn task_row_overlay_targets_the_soft_break_continuation_and_excludes_neighbor(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
 
         cx.update(crate::init);
-        let source = "- [ ] Target\n  continuation\n\n- [ ] Next task";
-        let (root, cx) = cx.add_window_view(|_, cx| TextViewTestRoot {
-            text_view: cx.new(|cx| TextViewState::markdown(source, cx)),
-        });
-        cx.run_until_parked();
-        let state = root.read_with(cx, |view, _| view.text_view.clone());
-        let locations = Rc::new(Cell::new(0));
-        state.update(cx, |state, cx| {
-            for marker in [2..4, 2..5] {
-                assert!(!state.set_source_task_row_overlay(marker, gpui::transparent_black(), gpui::transparent_black(),
-                    |_, _, _| panic!("multiline task row was located"), cx));
+        let source = format!("- [ ] Target\n  **followup** and more {}\n- [ ] Next task", "wrap ".repeat(20));
+        struct TaskRows(Entity<TextViewState>);
+        impl Render for TaskRows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(90.)).child(TextView::new(&self.0).task_row_style(|_| {
+                    Some(super::TaskRowStyle { indent: px(0.), checkbox_size: px(14.), checkbox_gap: px(4.) })
+                }))
             }
-            let start = source.find("Target").unwrap();
-            let locations = locations.clone();
-            assert!(state.set_source_block_overlay(start..start + "Target".len(), gpui::transparent_black(), gpui::transparent_black(),
-                move |bounds, _, _| {
-                    assert!(bounds.size.height > px(0.));
-                    locations.set(locations.get() + 1);
-                }, cx));
+        }
+        let rendered_source = source.clone();
+        let (root, cx) = cx.add_window_view(move |_, cx| TaskRows(
+            cx.new(|cx| TextViewState::markdown(&rendered_source, cx)),
+        ));
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let state = root.read_with(cx, |root, _| root.0.clone());
+        let marker_start = source.find("[ ]").unwrap();
+        let marker = marker_start..marker_start + 3;
+        let continuation_start = source.find("followup").unwrap();
+        let continuation = continuation_start..continuation_start + "followup".len();
+        state.read_with(cx, |state, _| {
+            let rendered = state.rendered_text();
+            assert_eq!(rendered.task_marker_for_source(continuation.clone()), Some(marker.clone()));
+        });
+
+        let row_locations = Rc::new(RefCell::new(Vec::<Bounds<Pixels>>::new()));
+        state.update(cx, |state, cx| {
+            assert!(!state.set_source_task_row_overlay(marker_start..marker_start + 2,
+                gpui::transparent_black(), gpui::transparent_black(), |_, _, _| {}, cx));
+            let locations = row_locations.clone();
+            assert!(state.set_source_task_row_overlay(marker.clone(), gpui::transparent_black(), gpui::transparent_black(),
+                move |bounds, _, _| locations.borrow_mut().push(bounds), cx));
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert_eq!(locations.get(), 1);
+        let [row_bounds]: [_; 1] = row_locations.borrow().as_slice().try_into().unwrap();
+        let rendered_paragraph = state.read_with(cx, |state, _| {
+            state.rendered_text().as_str().lines().next().unwrap().to_owned()
+        });
+        let followup_index = rendered_paragraph.find("followup").unwrap();
+        let (target, followup, next_task) = state.read_with(cx, |state, _| (
+            state.selection_adapter.text_position(&rendered_paragraph, 0),
+            state.selection_adapter.text_position(&rendered_paragraph, followup_index),
+            state.selection_adapter.text_position("Next task", 0),
+        ));
+        for position in [target, followup] {
+            assert!(position.x >= row_bounds.left() && position.x <= row_bounds.right()
+                && position.y >= row_bounds.top() && position.y <= row_bounds.bottom(),
+                "the task row overlay must include its first parsed paragraph: row={row_bounds:?}, position={position:?}");
+        }
+        assert!(next_task.y > row_bounds.bottom(),
+            "the exact task row overlay must not include the neighboring checkbox: row={row_bounds:?}, next={next_task:?}");
+
+        let root_locations = Rc::new(RefCell::new(Vec::<Bounds<Pixels>>::new()));
+        state.update(cx, |state, cx| {
+            let locations = root_locations.clone();
+            assert!(state.set_source_block_overlay(continuation, gpui::transparent_black(), gpui::transparent_black(),
+                move |bounds, _, _| locations.borrow_mut().push(bounds), cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let [root_bounds]: [_; 1] = root_locations.borrow().as_slice().try_into().unwrap();
+        assert!(root_bounds.size.height > row_bounds.size.height,
+            "the row overlay must be shorter than the root-list fallback");
     }
 
     #[test]

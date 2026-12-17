@@ -134,6 +134,15 @@ impl RenderedText {
         })
     }
 
+    /// The marker of the visible task item whose first parsed paragraph
+    /// contains `source`, including soft/hard-break lines in that paragraph.
+    /// Later continuation paragraphs and nested children do not inherit the
+    /// row's marker; source hidden by a projection returns `None`.
+    pub fn task_marker_for_source(&self, source: Range<usize>) -> Option<Range<usize>> {
+        self.range_for_source(source.clone())?;
+        self.document.source_task_marker_for_range(&source)
+    }
+
     /// The range of this text rendered from `source`, a UTF-8 byte range of
     /// [`Self::source`].
     ///
