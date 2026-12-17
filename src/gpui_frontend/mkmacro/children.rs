@@ -7,6 +7,7 @@ mod native;
 pub(super) mod review;
 mod condition;
 mod notify;
+mod play_sound;
 mod repeat_form;
 mod position_picker;
 mod region;
@@ -1087,6 +1088,9 @@ impl Pane {
                                 .when(kind == action_draft::Kind::Notify, |button| {
                                     button.tooltip(action_draft::NOTIFY_DESCRIPTION)
                                 })
+                                .when(kind == action_draft::Kind::PlaySound, |button| {
+                                    button.tooltip(action_draft::PLAY_SOUND_DESCRIPTION)
+                                })
                                 .when(logic, |button| button.small().h(px(28.)))
                                 .track_focus(&self.triggers[kind.index()])
                                 .disabled(actions_disabled)
@@ -1970,6 +1974,8 @@ impl Pane {
                         .into_any_element()
                 } else if matches!(delay.payload, action_draft::Payload::Notify(_)) {
                     self.notify_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::PlaySound(_)) {
+                    self.play_sound_fields(cx)
                 } else if delay.text.is_some() {
                     self.text_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseScroll { .. }) {

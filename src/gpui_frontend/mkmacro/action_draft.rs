@@ -2,7 +2,7 @@ use super::*;
 use multi_launcher::mkmacro::{
     MkClickWithinRegionPayload, ScreenRect, MkCoordinateTarget, MkErrorPolicy, MkKey, MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload,
     MkMouseScrollAxis, MkPoint, MkRetry, MkStep, MkStepMetadata, MkTextMode, MkTextPayload,
-    MkNotifyPayload, MkWindowMatcher,
+    MkNotifyPayload, MkPlaySoundPayload, MkWindowMatcher,
     keyboard::{display_name, key_inventory, key_validation_error},
     validate_window_matcher,
 };
@@ -76,13 +76,15 @@ pub(super) enum Kind {
     If,
     While,
     Notify,
+    PlaySound,
 }
 
 pub(super) const NOTIFY_DESCRIPTION: &str = "Display a silent Windows notification";
 pub(super) const EMPTY_NOTIFY_TITLE: &str = "Notification title cannot be empty";
+pub(super) const PLAY_SOUND_DESCRIPTION: &str = "Start sound playback and continue the macro";
 
 impl Kind {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -97,6 +99,7 @@ impl Kind {
         Self::MouseUp,
         Self::MouseScroll,
         Self::Notify,
+        Self::PlaySound,
         Self::If,
         Self::Repeat,
         Self::While,
@@ -120,6 +123,7 @@ impl Kind {
             Self::If => 14,
             Self::While => 15,
             Self::Notify => 16,
+            Self::PlaySound => 17,
         }
     }
     pub fn name(self) -> &'static str {
@@ -141,6 +145,7 @@ impl Kind {
             Self::If => "If",
             Self::While => "While",
             Self::Notify => "Notify",
+            Self::PlaySound => "Play Sound",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -162,6 +167,7 @@ impl Kind {
             MkAction::If(_) => Some(Self::If),
             MkAction::WhileStart { .. } => Some(Self::While),
             MkAction::Notify(_) => Some(Self::Notify),
+            MkAction::PlaySound(_) => Some(Self::PlaySound),
             _ => None,
         }
     }
@@ -169,6 +175,7 @@ impl Kind {
         match self {
             Self::Delay => MkAction::Delay(MkDelayPayload::default()),
             Self::Notify => MkAction::Notify(MkNotifyPayload::default()),
+            Self::PlaySound => MkAction::PlaySound(MkPlaySoundPayload::default()),
             Self::Press => MkAction::KeyPress(MkKey::Enter),
             Self::Down => MkAction::KeyDown(MkKey::Enter),
             Self::Up => MkAction::KeyUp(MkKey::Enter),
@@ -218,7 +225,7 @@ impl Kind {
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay => "Timing",
-            Self::Notify => "Notifications",
+            Self::Notify | Self::PlaySound => "Notifications",
             Self::Repeat | Self::If | Self::While => "Logic",
             Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
             Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
@@ -231,6 +238,10 @@ impl Kind {
             || (self == Self::Notify
                 && (NOTIFY_DESCRIPTION.to_ascii_lowercase().contains(query)
                     || ["notification", "toast", "message", "alert"]
+                        .iter().any(|term| term.contains(query))))
+            || (self == Self::PlaySound
+                && (PLAY_SOUND_DESCRIPTION.to_ascii_lowercase().contains(query)
+                    || ["audio", "sound", "alarm", "reminder"]
                         .iter().any(|term| term.contains(query))))
     }
 }
@@ -630,6 +641,7 @@ pub(super) enum Payload {
     },
     Text(MkTextPayload),
     Notify(MkNotifyPayload),
+    PlaySound(MkPlaySoundPayload),
     MouseClick {
         draft: MouseClickDraft,
         clicks: u32,
@@ -673,6 +685,7 @@ impl Payload {
             MkAction::MouseScroll { axis, i32_delta } => Self::MouseScroll { axis, i32_delta },
             MkAction::Text(payload) => Self::Text(payload),
             MkAction::Notify(payload) => Self::Notify(payload),
+            MkAction::PlaySound(payload) => Self::PlaySound(payload),
             MkAction::MouseClick(payload) => Self::MouseClick {
                 clicks: payload.clicks,
                 draft: MouseClickDraft::new(&payload),
@@ -711,6 +724,7 @@ impl Payload {
             ],
             Self::Text(_) => Vec::new(),
             Self::Notify(payload) => vec![payload.title.clone()],
+            Self::PlaySound(_) => Vec::new(),
             Self::MouseClick { draft, clicks } => draft.values(*clicks),
             Self::MouseMove(draft) => draft.values(),
             Self::MouseDrag(draft) => draft.values(),
@@ -749,6 +763,7 @@ impl Payload {
                     | Kind::Hotkey
                     | Kind::Text
                     | Kind::Notify
+                    | Kind::PlaySound
                     | Kind::MouseScroll
                     | Kind::MouseClick
                     | Kind::MouseDown
@@ -797,6 +812,12 @@ impl Payload {
                     duration: payload.duration,
                     show_symbol: payload.show_symbol,
                 }))
+            }
+            Self::PlaySound(payload) => {
+                if !fields.is_empty() {
+                    return Err("Play Sound fields changed.");
+                }
+                Ok(MkAction::PlaySound(payload.clone()))
             }
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
@@ -1458,6 +1479,7 @@ mod tests {
                 | Kind::Hotkey
                 | Kind::Text
                 | Kind::Notify
+                | Kind::PlaySound
                 | Kind::MouseScroll
                 | Kind::MouseClick
                 | Kind::MouseDown
