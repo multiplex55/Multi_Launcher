@@ -61,6 +61,10 @@ with the diff and prioritize correctness, behavioral parity, regressions,
 integration risks, and acceptance evidence. Return findings promptly and
 finish the assignment when the review is complete.
 
+Review coherent batches and prioritize concrete, actionable findings. Avoid
+repeating earlier review without new evidence, and omit stylistic or speculative
+suggestions that do not affect correctness or acceptance.
+
 Do not continuously monitor unrelated work in progress. Review the assigned diff,
 acceptance evidence, and only the surrounding code needed to assess risk.
 Do not start Cargo builds or tests without the coordinator's shared verification

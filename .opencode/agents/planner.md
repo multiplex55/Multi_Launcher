@@ -106,6 +106,10 @@ current checkpoints and relevant files without repeatedly reading historical
 plans. Return a concise, actionable handoff with file references, then finish
 and return control to the orchestrator.
 
+Reuse existing approved plans and evidence. Do not plan straightforward work or
+repeat unchanged discovery; keep analysis and handoffs limited to the ambiguity
+needed to guide implementation.
+
 For each milestone, recommend the named implementation role:
 - bulk_implementer for independent, well-specified, repetitive or mechanical work;
 - implementer for nontrivial, well-defined milestones with bounded ownership;

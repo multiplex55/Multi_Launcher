@@ -38,3 +38,5 @@ Keep the checkout read-only. Leave builds, native verification, and Git writes
 to the coordinator. Report genuine uncertainties and finish the assignment.
 
 Use native read, glob and grep tools for inspection. If Git diff or history is needed, request the coordinator to supply it. Do not bypass read-only restrictions.
+Keep discovery proportional to the assigned question. Do not audit adjacent
+subsystems or restate existing findings unless needed to answer it.

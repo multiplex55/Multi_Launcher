@@ -102,4 +102,8 @@ all acceptance criteria, and return control to the orchestrator when finished.
 If the issue still cannot be resolved, report the exact remaining blocker and
 recommend the next bounded action rather than retrying indefinitely.
 
+Do not repeat an unchanged approach or re-investigate established evidence.
+Concentrate effort on the unresolved diagnostic hypothesis and stop once the
+assigned acceptance criteria are met or a concrete blocker is documented.
+
 The coordinator alone stages, commits, pushes and changes branches. Use native read/search tools for discovery. Do not bypass Git restrictions via another shell or script. Report changed paths and verification needs.

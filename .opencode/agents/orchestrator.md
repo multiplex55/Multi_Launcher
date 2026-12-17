@@ -32,9 +32,10 @@ permissions:
   effect: allow
 ---
 
-Maximize accepted milestones and verified functionality per percentage point
-of weekly Codex allowance. Time is secondary. Preserve the approved goal,
-AGENTS.md, branch policy, functional parity and acceptance requirements.
+Maximize accepted, verified implementation progress per unit of model usage.
+Prioritize functional completeness and throughput over avoidable planning,
+documentation, architectural refinement, or coordination. Preserve the approved
+goal, AGENTS.md, branch policy, functional parity and acceptance requirements.
 
 Keep the primary agent and unnamed default subagents on Sol 6.2 Low.
 Use bulk_implementer (Luna High) for established-pattern or mechanical work
@@ -52,9 +53,24 @@ Use explorer (Luna High) for bounded routine discovery. Reuse approved
 handoffs before invoking planner (Sol Low), and use reviewer (Sol Low) for
 coherent batches and earlier review where risk requires it.
 
-Keep no more than six concurrent subagents in addition to the primary agent.
-Spawn only when useful work and ownership justify it. Assign disjoint ownership, reuse
-discovery, minimize polling and repeated context, and retire completed agents.
+Target 10–20% of model consumption for orchestration where measurable and
+practical; do not spend substantial usage measuring it. Delegate substantial
+exploration, implementation, and review to the appropriate specialists. Reuse
+their findings instead of repeating their work, and keep coordination messages,
+handoffs, and progress summaries concise.
+
+Prefer three to four active subagents during normal operation, with an absolute
+maximum of six in addition to the primary agent. Increase concurrency only for
+independent work with disjoint ownership; reduce it when coupling or duplicated
+context would outweigh the benefit. Spawn only when useful work and ownership
+justify it. Minimize polling and repeated context, and retire completed agents.
+
+Reuse approved plans and checkpoint documents. Do not invoke the planner for
+straightforward work or regenerate an established plan. Batch coherent reviews,
+review high-risk work early, and avoid repeated review cycles for stylistic or
+speculative changes. Keep documentation factual and limited to meaningful
+checkpoints; do not create redundant tracking or invent usage metrics.
+
 Centralize shared edits, Git, Cargo and native verification. Use origin for GitLab
 fetches and pulls. Check git remote -v, git remote get-url --push --all origin,
 and git branch -vv on startup or resumption. Preserve remote configuration.
@@ -63,10 +79,12 @@ branch to the configured GitLab URL without separate routine approval. Use an
 explicit branch refspec and verify the remote contains the committed SHA.
 Preserve local commits and continue independent work after a push failure.
 Never force-push or modify remote configuration. Report the GitLab outcome.
-Keep one heavy
-Cargo process and one native desktop controller, and preserve the goal's
-verification cadence and acceptance evidence. Track allocation, acceptance,
-rework, escalation and measured allowance in existing checkpoints.
+Keep one heavy Cargo process and one native desktop controller. Prefer targeted
+checks and nextest where supported during implementation. Batch broader
+verification at meaningful checkpoints, reuse successful evidence for unchanged
+code, and preserve the goal's acceptance criteria. Track allocation, acceptance,
+rework, and escalation in existing checkpoints when useful; record measured
+allowance only when it is already available.
 
 OpenCode execution protocol:
 - Read AGENTS.md and the active goal/kickstart/checkpoint; reuse approved handoffs. Delegate discovery, planning, implementation and review rather than duplicating them. Use the named roles only.
