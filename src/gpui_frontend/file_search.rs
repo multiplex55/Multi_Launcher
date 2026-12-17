@@ -1889,30 +1889,36 @@ impl FileSearchView {
     }
 
     #[cfg(windows)]
-    fn stage_file_operations(&mut self, mount: utility_mount::MountReceipt, receipt: SelectionReceipt,
+    fn stage_file_operations(&mut self, origin: row_menu::OperationsOrigin,
         window: &mut Window, cx: &mut Context<Self>) {
-        if self.popout || !self.form_gesture_current(&mount, window, cx)
-            || !self.eligible_single_file_receipt(&receipt, cx.entity_id()) { return; }
+        let owner = cx.entity_id();
+        if !self.form_gesture_current(origin.mount(), window, cx)
+            || origin.current_source(self, owner, window).is_none() { return; }
         let Some(root) = self.root.upgrade() else { return; };
         let revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
         let root = root.downgrade();
-        self.file_operations_focus.focus(window, cx);
+        if matches!(&origin, row_menu::OperationsOrigin::Toolbar(..)) {
+            self.file_operations_focus.focus(window, cx);
+        }
         window.defer(cx, move |window, app| {
             let _ = root.update(app, |root, cx| {
-                let Some(source) = root.file_search.as_ref().filter(|view| view.entity_id() == receipt.owner)
+                let Some(source) = root.file_search.as_ref().filter(|view| view.entity_id() == owner)
                     else { return; };
                 let view = source.read(cx);
-                if !mount.is_current() || !mount.matches(&view.mount_receipt)
-                    || !view.is_mounted_in(window.window_handle().window_id(), false)
+                let Some(receipt) = origin.current_source(view, owner, window) else { return; };
+                let focus = match &origin {
+                    row_menu::OperationsOrigin::Toolbar(..) => &view.file_operations_focus,
+                    row_menu::OperationsOrigin::Menu(_, focus) => focus,
+                };
+                if !view.is_mounted_in(window.window_handle().window_id(), false)
                     || view.rehosting || view.form.picker_pending || !window.is_window_active()
                     || window.has_active_prompt()
-                    || !root.external_owner_is_current(Some(&view.file_operations_focus), window, cx)
-                    || !view.eligible_single_file_receipt(&receipt, source.entity_id())
+                    || !root.external_owner_is_current(Some(focus), window, cx)
                     || !view.native.is_some_and(|native| root.native_window == Some(native)
                         && current_foreground_identity() == Some(native.identity)
                         && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false))
                 { return; }
-                root.open_file_operations_center_view(Some(receipt.path), window, cx);
+                root.open_file_operations_center_view(Some(receipt.path.clone()), window, cx);
             });
         });
     }
@@ -2551,7 +2557,10 @@ impl FileSearchView {
                     .disabled(self.rehosting || operations_receipt.is_none())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if let Some(receipt) = operations_receipt.clone() {
-                            view.stage_file_operations(operations_mount.clone(), receipt, window, cx);
+                            view.stage_file_operations(
+                                row_menu::OperationsOrigin::Toolbar(operations_mount.clone(), receipt),
+                                window, cx,
+                            );
                         }
                     }))
                     .into_any_element()
@@ -3321,7 +3330,7 @@ mod typed_tests {
     use multi_launcher::file_search::{model::{SearchKind, SearchScope}, query::SearchRequestDraft};
 
     #[test]
-    fn file_operations_and_file_lock_handoffs_reject_stale_directory_content_and_wrong_file() {
+    fn file_operations_toolbar_and_file_lock_handoffs_reject_stale_directory_content_and_wrong_file() {
         use super::eligible_single_file_candidate;
         use multi_launcher::file_search::model::{FileKind, FilenameRank, FilenameResult};
         let path = PathBuf::from("owned-file");

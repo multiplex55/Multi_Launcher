@@ -10,6 +10,12 @@ pub(super) struct RowMenuReceipt {
 }
 
 impl RowMenuReceipt {
+    #[cfg(any(windows, test))]
+    fn operations_source(&self, popout: bool) -> Option<&SelectionReceipt> {
+        (!popout && matches!(self.row.kind, FileKind::File | FileKind::Directory))
+            .then_some(&self.row)
+    }
+
     fn is_current(
         &self,
         serial: u64,
@@ -22,6 +28,45 @@ impl RowMenuReceipt {
             && self.mount.matches(mount)
             && self.projection == projection
             && row == Some(&self.row)
+    }
+}
+
+#[cfg(windows)]
+pub(super) enum OperationsOrigin {
+    Toolbar(utility_mount::MountReceipt, SelectionReceipt),
+    Menu(RowMenuReceipt, FocusHandle),
+}
+
+#[cfg(windows)]
+impl OperationsOrigin {
+    pub(super) fn mount(&self) -> &utility_mount::MountReceipt {
+        match self {
+            Self::Toolbar(mount, _) => mount,
+            Self::Menu(menu, _) => &menu.mount,
+        }
+    }
+
+    pub(super) fn current_source(
+        &self,
+        view: &FileSearchView,
+        owner: EntityId,
+        window: &Window,
+    ) -> Option<&SelectionReceipt> {
+        if view.popout || !self.mount().is_current() || !self.mount().matches(&view.mount_receipt) {
+            return None;
+        }
+        match self {
+            Self::Toolbar(_, row) => view.eligible_single_file_receipt(row, owner).then_some(row),
+            Self::Menu(menu, focus) => {
+                if !focus.is_focused(window)
+                    || view.row_focus(&menu.row).as_ref() != Some(focus)
+                    || !view.row_menu_current(menu, owner)
+                {
+                    return None;
+                }
+                menu.operations_source(view.popout)
+            }
+        }
     }
 }
 
@@ -360,8 +405,7 @@ impl FileSearchView {
             (
                 "File Operations…",
                 Choice::FileOperations,
-                !self.popout
-                    && self.eligible_single_file_receipt(&receipt.row, cx.entity_id()),
+                receipt.operations_source(self.popout).is_some(),
             ),
             ("Copy full path", Choice::Copy(CopyField::FullPath), true),
             (
@@ -595,7 +639,7 @@ impl FileSearchView {
             Choice::FolderSize => self.analyze_selected(receipt.row, window, cx),
             #[cfg(windows)]
             Choice::FileOperations => {
-                self.stage_file_operations(receipt.mount.clone(), receipt.row, window, cx);
+                self.stage_file_operations(OperationsOrigin::Menu(receipt, row_focus), window, cx);
             }
             Choice::Hash => self.calculate_selected(receipt.row, window, cx),
             Choice::Copy(field) => self.copy_row_field(field, receipt, row_focus, window, cx),
@@ -814,6 +858,57 @@ mod tests {
         let invalid = parent.join("missing").join("child.txt");
         let target = containing_directory_target(&invalid).unwrap();
         assert!(multi_launcher::file_search::actions::checked_explorer_target(&target, true).is_err());
+    }
+
+    #[test]
+    fn file_search_file_operations_stages_literal_attached_directory_and_content_file() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let directory = Path::new("fixtures/Café & 雪");
+        let mut menu = RowMenuReceipt {
+            serial: 8,
+            mount: mount.clone(),
+            projection: (3, 2, 0),
+            row: SelectionReceipt {
+                owner: EntityId::from(5),
+                search: SearchId(7),
+                generation: 3,
+                selection_revision: 4,
+                index: 1,
+                path: directory.into(),
+                kind: FileKind::Directory,
+                content_key: None,
+            },
+            settings: Default::default(),
+        };
+        assert_eq!(menu.operations_source(false).unwrap().path, directory);
+        assert!(menu.operations_source(true).is_none());
+        menu.row.kind = FileKind::Other;
+        assert!(menu.operations_source(false).is_none());
+        menu.row.kind = FileKind::File;
+        let file = directory.join("exact.txt");
+        menu.row.path = file.clone();
+        assert_eq!(menu.operations_source(false).unwrap().path, file);
+        let key = |occurrence| FileSearchResultKey::Content {
+            path: PathIdentity::from_path(&file),
+            line_number: 23,
+            byte_start: 4,
+            byte_end: 7,
+            occurrence,
+        };
+        menu.row.content_key = Some(key(1));
+        let source = menu.operations_source(false).unwrap();
+        assert_eq!(source.path, file);
+        assert!(menu.operations_source(true).is_none());
+        assert!(menu.is_current(8, &mount, (3, 2, 0), Some(source)));
+        let other_match = SelectionReceipt {
+            content_key: Some(key(0)),
+            ..source.clone()
+        };
+        assert!(!menu.is_current(8, &mount, (3, 2, 0), Some(&other_match)));
+        assert!(!menu.is_current(8, &mount, (3, 3, 0), Some(source)));
+        let remount = owner.attach();
+        assert!(!menu.is_current(8, &remount, (3, 2, 0), Some(source)));
     }
 
     #[test]
