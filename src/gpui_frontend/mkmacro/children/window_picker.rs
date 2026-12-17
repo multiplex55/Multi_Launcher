@@ -35,6 +35,27 @@ enum Phase {
     Preview,
 }
 
+enum Slot {
+    Position(position_picker::PositionSlot),
+    Condition(condition::WindowTarget),
+}
+
+impl Slot {
+    fn fields<'a>(&self, pane: &'a Pane, app: &App) -> Option<&'a [Entity<InputState>; 4]> {
+        match self {
+            Self::Position(slot) => {
+                let editor = pane.editor.as_ref()?;
+                if slot.target(&editor.payload) != Some(action_draft::ClickTarget::MatchedWindow) {
+                    return None;
+                }
+                let start = slot.fields_start() + action_draft::CLICK_PROCESS;
+                editor.fields.get(start..start + 4)?.try_into().ok()
+            }
+            Self::Condition(target) => target.fields(pane, app),
+        }
+    }
+}
+
 struct Destination {
     pane: WeakEntity<Pane>,
     pane_id: EntityId,
@@ -42,7 +63,7 @@ struct Destination {
     mount: utility_mount::MountReceipt,
     receipt: Receipt,
     draft: EntityId,
-    slot: position_picker::PositionSlot,
+    slot: Slot,
     fields: [Entity<InputState>; 4],
     before: [SharedString; 4],
 }
@@ -67,16 +88,12 @@ impl Destination {
                 .as_ref()
                 .is_some_and(|view| view.entity_id() == picker)
             && pane.editor.as_ref().is_some_and(|editor| {
-                let offset = self.slot.fields_start();
                 editor.comment.entity_id() == self.draft
-                    && self.slot.target(&editor.payload)
-                        == Some(action_draft::ClickTarget::MatchedWindow)
-                    && self.fields.iter().enumerate().all(|(index, field)| {
-                        editor
-                            .fields
-                            .get(offset + action_draft::CLICK_PROCESS + index)
-                            .is_some_and(|current| current.entity_id() == field.entity_id())
-                            && field.read(app).value() == self.before[index]
+                    && self.slot.fields(pane, app).is_some_and(|fields| {
+                        fields.iter().enumerate().all(|(index, field)| {
+                            field.entity_id() == self.fields[index].entity_id()
+                                && field.read(app).value() == self.before[index]
+                        })
                     })
             })
     }
@@ -124,13 +141,24 @@ impl Pane {
             .accessibility_label("Choose Window")
             .disabled(!enabled)
             .on_click(
-                cx.listener(move |pane, _, window, cx| pane.open_window_picker(slot, window, cx)),
+                cx.listener(move |pane, _, window, cx| {
+                    pane.open_window_picker(Slot::Position(slot), window, cx)
+                }),
             )
+    }
+
+    pub(super) fn open_condition_window_picker(
+        &mut self,
+        target: condition::WindowTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_window_picker(Slot::Condition(target), window, cx);
     }
 
     fn open_window_picker(
         &mut self,
-        slot: position_picker::PositionSlot,
+        slot: Slot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -149,14 +177,9 @@ impl Pane {
         let Some(editor) = self.editor.as_ref() else {
             return;
         };
-        if slot.target(&editor.payload) != Some(action_draft::ClickTarget::MatchedWindow) {
-            return;
-        }
-        let start = slot.fields_start() + action_draft::CLICK_PROCESS;
-        let Some(fields) = editor.fields.get(start..start + 4) else {
+        let Some(fields) = slot.fields(self, cx).cloned() else {
             return;
         };
-        let fields = std::array::from_fn(|index| fields[index].clone());
         let before = std::array::from_fn(|index| fields[index].read(cx).value());
         let destination = Destination {
             pane: cx.weak_entity(),
@@ -208,7 +231,7 @@ impl Pane {
         self.window_picker = Some(picker.clone());
         let parent_entity = cx.entity();
         picker.update(cx, |view, cx| {
-            view.observe_parent(&parent_entity, cx);
+            view.observe_parent(&parent_entity, &self.manager, cx);
             view.observe_inputs(cx);
             view.refresh(cx);
         });
@@ -231,7 +254,12 @@ impl Picker {
         values.map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)))
     }
 
-    fn observe_parent(&mut self, parent: &Entity<Pane>, cx: &mut Context<Self>) {
+    fn observe_parent(
+        &mut self,
+        parent: &Entity<Pane>,
+        manager: &WeakEntity<Manager>,
+        cx: &mut Context<Self>,
+    ) {
         self.parent_observers = vec![
             cx.observe_release(parent, |view, _, cx| view.retire_host(cx)),
             cx.observe(parent, |view, _, cx| {
@@ -240,6 +268,15 @@ impl Picker {
                 }
             }),
         ];
+        if matches!(self.destination.slot, Slot::Condition(_))
+            && let Some(manager) = manager.upgrade()
+        {
+            self.parent_observers.push(cx.observe(&manager, |view, _, cx| {
+                if !view.parent_current(cx.entity_id(), cx) {
+                    view.retire_host(cx);
+                }
+            }));
+        }
     }
 
     fn retire_host(&mut self, cx: &mut Context<Self>) {
@@ -439,7 +476,13 @@ impl Picker {
                     let fields = view.read(cx).destination.fields.clone();
                     pane.window_picker = None;
                     if current {
+                        let return_field = fields[0].clone();
                         if let Some(matcher) = matcher {
+                            if let Slot::Condition(target) = &view.read(cx).destination.slot
+                                && let Some(editor) = pane.editor.as_mut()
+                            {
+                                target.replace_criteria(editor);
+                            }
                             for (field, value) in fields.into_iter().zip([
                                 matcher.process,
                                 matcher.title,
@@ -451,13 +494,7 @@ impl Picker {
                                 });
                             }
                         }
-                        let return_field = view.read(cx).destination.slot.fields_start()
-                            + action_draft::CLICK_PROCESS;
-                        if let Some(editor) = &pane.editor {
-                            editor.fields[return_field]
-                                .focus_handle(cx)
-                                .focus(window, cx);
-                        }
+                        return_field.focus_handle(cx).focus(window, cx);
                     }
                     cx.notify();
                     current

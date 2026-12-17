@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **P1.08/G19 Choose Window:** Nested Window exists/active predicates reuse the checked picker. Focused Nextest passed 9/9 (`82499494-63b8-4fd3-af9a-d7b44c3d292c`); review found no implementation defect. Tests cover route identity, not live Apply/teardown. Paired Windows replay must confirm Use Target changes only the selected leaf and a retired picker closes without writing.
+
 - **P1.08/G19 window predicates:** If, While and Wait Until now support typed Window exists/active criteria and retain untouched legacy empty fields. Corrected Nextest passed 8/8 (`d49ce397-f1f4-4cae-ba44-3dab23c627a3`). Choose Window and native nested-leaf title editing after Dock/Undock remain open.
 
 - **P1.08/G19 Play Sound and Wait Until:** Checked authoring only; no preview or execution changes. Focused Nextest passed 7/7 for Play Sound (`74028be7-09f2-44cd-b078-105e3dcfc50d`) and 7/7 for Wait Until (`c7f377e5-a630-4e25-bec5-b81ea498836e`). Wait Until reuses the existing condition editor: window, image, OCR, previous-image and pixel predicates are retained, not editable. Broader predicate authoring and paired Windows authoring verification remain open.

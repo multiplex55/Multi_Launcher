@@ -411,6 +411,13 @@ impl Node {
         matches!(self.kind, NodeKind::Retained(_)) || self.children().iter().any(Node::retained)
     }
 
+    fn find(&self, id: u64) -> Option<&Self> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.children().iter().find_map(|child| child.find(id))
+    }
+
     fn find_mut(&mut self, id: u64) -> Option<&mut Self> {
         if self.id == id {
             return Some(self);
@@ -568,6 +575,21 @@ struct Route {
 }
 
 impl Route {
+    fn resolve<'a>(
+        &self,
+        root: &'a Node,
+        mount: &utility_mount::MountReceipt,
+        receipt: Receipt,
+        draft: EntityId,
+    ) -> Option<&'a Node> {
+        if !self.mount.is_current() || !self.mount.matches(mount)
+            || self.receipt != receipt || self.draft != draft
+        {
+            return None;
+        }
+        root.find(self.node)
+    }
+
     fn current(&self, pane: &Pane, window: &mut Window, cx: &mut Context<Pane>) -> bool {
         self.mount.matches(&pane.mount)
             && self.receipt == pane.receipt
@@ -580,6 +602,47 @@ impl Route {
                 .editor
                 .as_ref()
                 .is_some_and(|editor| editor.comment.entity_id() == self.draft)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct WindowTarget {
+    route: Route,
+    offer: CatalogOffer,
+}
+
+impl WindowTarget {
+    pub(super) fn fields<'a>(&self, pane: &'a Pane, app: &App) -> Option<&'a [Entity<InputState>; 4]> {
+        let editor = pane.editor.as_ref()?;
+        let manager = pane.manager.upgrade()?;
+        if !self.offer.current(manager.read(app)) {
+            return None;
+        }
+        let node = self.route.resolve(
+            &editor.condition.as_ref()?.root,
+            &pane.mount,
+            pane.receipt,
+            editor.comment.entity_id(),
+        )?;
+        let NodeKind::Window { fields, .. } = &node.kind else {
+            return None;
+        };
+        fields
+            .iter()
+            .all(|field| !field.read(app).has_active_composition())
+            .then_some(fields)
+    }
+
+    pub(super) fn replace_criteria(&self, editor: &mut Editor) {
+        // Use Target also replaces legacy Some("") criteria whose visible
+        // text did not change, so input change events alone are insufficient.
+        if let Some(NodeKind::Window { empty, .. }) = editor.condition.as_mut()
+            .and_then(|tree| tree.root.find_mut(self.route.node))
+            .map(|node| &mut node.kind)
+        {
+            *empty = EmptyCriteria::default();
+            editor.error = None;
+        }
     }
 }
 
@@ -798,6 +861,26 @@ impl Pane {
                         Label::new("Title regex takes precedence over Title contains.")
                             .id("mkmacro-condition-legacy-titles")
                             .text_size(px(12.)),
+                    );
+                }
+                if let Receipt::Manager { macro_id, .. } = self.receipt
+                    && let Some(manager) = self.manager.upgrade()
+                {
+                    let target = WindowTarget {
+                        route: route.clone(),
+                        offer: CatalogOffer::capture(manager.read(cx), macro_id),
+                    };
+                    panel = panel.child(
+                        Button::new(("mkmacro-condition-choose-window", node.id))
+                            .label("Choose Window…")
+                            .accessibility_label("Choose Window")
+                            .small()
+                            .disabled(!enabled)
+                            .on_click(cx.listener(move |pane, _, window, cx| {
+                                if target.route.current(pane, window, cx) {
+                                    pane.open_condition_window_picker(target.clone(), window, cx);
+                                }
+                            })),
                     );
                 }
             }
@@ -1096,6 +1179,52 @@ fn retained_name(condition: &MkCondition) -> &'static str {
         MkCondition::PixelResult { .. } => "Pixel matches",
         _ => "Condition",
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_window_condition_picker_resolves_exact_nested_leaf_and_rejects_retired_routes() {
+    let owner = utility_mount::MountOwner::default();
+    let mount = owner.attach();
+    let receipt = Receipt::Manager {
+        macro_id: 41,
+        origin: Child::Editor { editor: 1, step: Some(51) },
+    };
+    let draft = EntityId::from(7);
+    let route = Route { node: 5, mount: mount.clone(), receipt, draft };
+    // Two identical leaves, one beneath NOT. Resolution must never fall
+    // back to the first matcher or to a new leaf at the old index.
+    let leaf = |id| Node {
+        id,
+        kind: NodeKind::Retained(Kind::Window(WindowPredicate::Active).default_condition()),
+    };
+    let mut root = Node {
+        id: 1,
+        kind: NodeKind::All(vec![
+            leaf(2),
+            Node {
+                id: 3,
+                kind: NodeKind::Any(vec![Node {
+                    id: 4,
+                    kind: NodeKind::Not(Box::new(leaf(5))),
+                }]),
+            },
+        ]),
+    };
+    assert_eq!(route.resolve(&root, &mount, receipt, draft).unwrap().id, 5);
+    assert!(route.resolve(&root, &mount, receipt, EntityId::from(8)).is_none());
+    let changed = Receipt::Manager {
+        macro_id: 42,
+        origin: Child::Editor { editor: 1, step: Some(51) },
+    };
+    assert!(route.resolve(&root, &mount, changed, draft).is_none());
+    *root.find_mut(5).unwrap() = leaf(6);
+    assert!(route.resolve(&root, &mount, receipt, draft).is_none());
+    assert!(root.find(2).is_some());
+    *root.find_mut(6).unwrap() = leaf(5);
+    let replacement = owner.attach();
+    assert!(route.resolve(&root, &mount, receipt, draft).is_none());
+    assert!(route.resolve(&root, &replacement, receipt, draft).is_none());
 }
 
 #[cfg(test)]
