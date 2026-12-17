@@ -488,24 +488,21 @@ impl State {
         root_window: Option<WindowId>,
         root_native: Option<NativeWindow>,
     ) -> bool {
-        let slots_match = |slots: Vec<InputSlot>| {
-            input_slot_contract_matches(&slots, &expected_slots())
-        };
         root_window == Some(window)
             && root_native.is_some()
             && self.pending.as_ref().is_some_and(|pending| {
+                let captured = pending.source_controls.iter().map(|control| control.slot).collect::<Vec<_>>();
+                let slots_match = |slots: Vec<InputSlot>| input_slot_contract_matches(&captured, &slots);
                 pending.receipt.target == Target::Attached
                     && pending.receipt.mount.matches(mount)
                     && pending.receipt.mount.is_current()
                     && pending.destination_window == Some(window)
                     && pending.destination_native == root_native
-                    && slots_match(pending.source_controls.iter().map(|control| control.slot).collect())
                     && pending.destination_controls.as_ref().is_some_and(|controls| {
                         slots_match(controls.iter().map(|control| control.slot).collect())
                     })
                     && pending.prepared.as_ref().is_some_and(|pairs| {
-                        pairs.len() == expected_slots().len()
-                            && slots_match(pairs.iter().map(|pair| pair.slot).collect())
+                        slots_match(pairs.iter().map(|pair| pair.slot).collect())
                     })
             })
     }
@@ -749,6 +746,7 @@ pub(super) enum InputSlot {
     ScreenshotDirectory,
     ColorPickerChannel(u8),
     FileSearch(settings_file_search::Control),
+    FileSearchRow(settings_file_search::Control, u64),
 }
 
 #[derive(Clone)]
@@ -762,10 +760,10 @@ fn preserve_readonly_policy(
     destination: &mut [InputControl],
     source: &[(InputSlot, bool)],
 ) -> bool {
-    if destination.len() != expected_slots().len()
-        || source.len() != expected_slots().len()
-        || !destination.iter().map(|control| control.slot).eq(source.iter().map(|(slot, _)| *slot))
-    {
+    if !input_slot_contract_matches(
+        &source.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+        &destination.iter().map(|control| control.slot).collect::<Vec<_>>(),
+    ) {
         return false;
     }
     for (control, (_, readonly)) in destination.iter_mut().zip(source) {
@@ -788,7 +786,7 @@ pub(super) struct ValidatedInputPair {
     transfer: ValidatedInputTransfer,
 }
 
-pub(super) fn expected_slots() -> [InputSlot; 16 + settings_file_search::INPUTS.len()] {
+fn fixed_slots() -> [InputSlot; 16 + settings_file_search::INPUTS.len()] {
     let existing = [
         InputSlot::Navigation,
         InputSlot::Search(0),
@@ -816,15 +814,24 @@ pub(super) fn input_slot_contract_matches(
     source: &[InputSlot],
     destination: &[InputSlot],
 ) -> bool {
-    source.len() == expected_slots().len()
-        && destination.len() == expected_slots().len()
-        && source
-            .iter()
-            .zip(destination)
-            .zip(expected_slots())
-            .all(|((source, destination), expected)| {
-                *source == expected && *destination == expected
-            })
+    let fixed = fixed_slots();
+    if source != destination || !source.starts_with(&fixed) { return false; }
+    // Within each collection IDs are allocated in insertion order, not
+    // renumbered on removal. A suffix may skip IDs, but never repeat them.
+    let mut previous = None;
+    for &slot in &source[fixed.len()..] {
+        let InputSlot::FileSearchRow(field, id) = slot else { return false; };
+        let Some(group) = settings_file_search::LISTS.iter().position(|list| *list == field) else { return false; };
+        if id == 0 || previous.is_some_and(|key| key >= (group, id)) { return false; }
+        previous = Some((group, id));
+    }
+    true
+}
+
+fn same_controls(left: &[InputControl], right: &[InputControl]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| {
+        a.slot == b.slot && a.input.entity_id() == b.input.entity_id()
+    })
 }
 
 pub(super) fn prepare_input_transfer(
@@ -1664,7 +1671,7 @@ impl RootWindow {
                 retire_settings_window(&root, candidate_window, None, cx).await;
                 return;
             };
-            if controls.len() != expected_slots().len() {
+            if controls.is_empty() {
                 let failure = "Settings could not prepare all destination inputs.";
                 let _ = root.update(cx, |root, cx| {
                     root.abort_settings_transition(&receipt, failure.into(), cx)
@@ -1695,6 +1702,9 @@ impl RootWindow {
                 }
                 let source_controls = root.settings_transfer_controls(cx)
                     .ok_or_else(|| "Settings input controls closed during preparation.".to_owned())?;
+                if root.settings_host.transition().is_none_or(|pending| !same_controls(&pending.source_controls, &source_controls)) {
+                    return Err("Settings source inputs changed while preparing the native window.".to_owned());
+                }
                 let prepared = prepare_input_transfer(source_controls, controls.clone(), cx)?;
                 let pending = root.settings_host.transition_mut()
                     .filter(|pending| pending.receipt.matches(&receipt))
@@ -1896,13 +1906,8 @@ impl RootWindow {
         let Some(pending) = self.settings_host.transition() else {
             return Err("Settings transition was already retired.".into());
         };
-        let source_controls_current = self.settings_transfer_controls(cx).is_some_and(|controls| {
-            controls.len() == pending.source_controls.len()
-                && controls.iter().zip(&pending.source_controls).all(|(current, captured)| {
-                    current.slot == captured.slot
-                        && current.input.entity_id() == captured.input.entity_id()
-                })
-        });
+        let source_controls_current = self.settings_transfer_controls(cx)
+            .is_some_and(|controls| same_controls(&controls, &pending.source_controls));
         if !pending.receipt.matches(receipt)
             || !receipt.is_live()
             || !self.settings_editor.is_current(floating_workspace::MountIdentity {
@@ -1914,18 +1919,20 @@ impl RootWindow {
             || !self.settings_transition_source_current(receipt, receipt.source.window, cx)
             || pending.destination_window != Some(destination_id)
             || pending.destination_native != Some(destination_native)
-            || pending.destination_controls.as_ref().is_none_or(|staged| {
-                staged.len() != controls.len()
-                    || staged.iter().zip(&controls).any(|(a, b)| {
-                        a.slot != b.slot || a.input.entity_id() != b.input.entity_id()
+            || pending.destination_controls.as_ref().is_none_or(|staged| !same_controls(staged, &controls))
+            || pending.prepared.as_ref().is_none_or(|pairs| {
+                pairs.len() != controls.len() || pairs.len() != pending.source_controls.len()
+                    || pairs.iter().zip(&pending.source_controls).zip(&controls).any(|((pair, source), destination)| {
+                        pair.slot != source.slot || pair.slot != destination.slot
+                            || pair.source.entity_id() != source.input.entity_id()
+                            || pair.destination.entity_id() != destination.input.entity_id()
                     })
             })
-            || pending.source_controls.len() != expected_slots().len()
             || self.settings_editor.mount_identity() != Some(floating_workspace::MountIdentity {
                 generation: receipt.mount.generation(),
                 session_epoch: receipt.mount.owner_identity(),
             })
-            || !self.settings_transfer_install_owners_current(&controls)
+            || !self.settings_transfer_install_owners_current(&controls, cx)
             || !destination_native_window_current(
                 receipt.target,
                 destination_native,
@@ -2122,9 +2129,6 @@ impl RootWindow {
                 }
                 let destination_controls = root.stage_settings_transfer_controls(window, cx)
                     .ok_or_else(|| "Could not prepare all launcher-bound Settings inputs.".to_owned())?;
-                if destination_controls.len() != expected_slots().len() {
-                    return Err("Could not prepare all launcher-bound Settings inputs.".to_owned());
-                }
                 root.set_settings_transfer_controls_readonly(&destination_controls, true, cx);
                 let current_sources = root.settings_transfer_controls(cx)
                     .ok_or_else(|| "Settings source inputs disappeared during Dock.".to_owned())?;
@@ -2132,9 +2136,7 @@ impl RootWindow {
                     .filter(|pending| pending.receipt.matches(&receipt))
                     .map(|pending| pending.source_controls.clone())
                     .ok_or_else(|| "Settings Dock request was superseded.".to_owned())?;
-                if current_sources.iter().zip(&expected_sources).any(|(a, b)| {
-                    a.slot != b.slot || a.input.entity_id() != b.input.entity_id()
-                }) {
+                if !same_controls(&current_sources, &expected_sources) {
                     return Err("Settings source inputs changed while Dock was being prepared.".to_owned());
                 }
                 let prepared = prepare_input_transfer(current_sources, destination_controls.clone(), cx)?;
@@ -2388,7 +2390,7 @@ impl RootWindow {
             .map(|control| (control.slot, control.readonly))
             .collect::<Vec<_>>();
         if !preserve_readonly_policy(&mut destination_controls, &readonly)
-            || !self.settings_transfer_install_owners_current(&destination_controls)
+            || !self.settings_transfer_install_owners_current(&destination_controls, cx)
         {
             self.settings_editor.status = Some("Could not restore the Settings input inventory after its native window closed.".into());
             cx.notify();
@@ -2441,7 +2443,9 @@ impl RootWindow {
             window,
             self.root_window.map(|handle| handle.window_id()),
             self.native_window,
-        ) && self.settings_editor.mount_identity().is_some_and(|identity| {
+        ) && self.settings_host.transition().is_some_and(|pending| {
+            self.settings_transfer_controls(cx).is_some_and(|current| same_controls(&current, &pending.source_controls))
+        }) && self.settings_editor.mount_identity().is_some_and(|identity| {
             self.floating_workspace
                 .is_mounted(settings_editor::FLOATING_KEY, identity)
                 && !self.settings_mount_suspended_by_dashboard(identity, cx)
@@ -2482,7 +2486,7 @@ impl RootWindow {
     }
 
     pub(super) fn settings_transfer_controls(&self, cx: &App) -> Option<Vec<InputControl>> {
-        let mut controls = Vec::with_capacity(expected_slots().len());
+        let mut controls = Vec::with_capacity(fixed_slots().len());
         controls.push(
             self.settings_navigation
                 .as_ref()?
@@ -2528,7 +2532,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Vec<InputControl>> {
-        let mut controls = Vec::with_capacity(expected_slots().len());
+        let mut controls = Vec::with_capacity(fixed_slots().len());
         let navigation = self.settings_navigation.clone()?;
         controls.push(navigation.update(cx, |view, cx| {
             view.stage_native_transfer_control(window, cx)
@@ -2614,8 +2618,7 @@ impl RootWindow {
         controls: &[InputControl],
         cx: &App,
     ) -> Result<(), String> {
-        let slots = controls.iter().map(|control| control.slot).collect::<Vec<_>>();
-        if slots != expected_slots() {
+        if !self.settings_transfer_install_owners_current(controls, cx) {
             return Err("Settings editor controls changed before the host transition.".into());
         }
         for control in controls {
@@ -2655,12 +2658,7 @@ impl RootWindow {
         window: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if controls.len() != expected_slots().len()
-            || !input_slot_contract_matches(
-                &controls.iter().map(|control| control.slot).collect::<Vec<_>>(),
-                &expected_slots(),
-            )
-        {
+        if !self.settings_transfer_install_owners_current(controls, cx) {
             return Err("The Settings native input inventory changed before commit.".into());
         }
         let navigation = controls[0].input.clone();
@@ -2687,15 +2685,16 @@ impl RootWindow {
         Ok(())
     }
 
-    fn settings_transfer_install_owners_current(&self, controls: &[InputControl]) -> bool {
-        controls.len() == expected_slots().len()
+    fn settings_transfer_install_owners_current(&self, controls: &[InputControl], cx: &App) -> bool {
+        let slots = controls.iter().map(|control| control.slot).collect::<Vec<_>>();
+        input_slot_contract_matches(&slots, &slots)
             && self.settings_navigation.is_some()
             && self.settings_search.is_some()
             && self.settings_actions.is_some()
             && self.settings_hotkey.is_some()
             && self.settings_screenshot.is_some()
             && self.settings_color_picker.is_some()
-            && self.settings_file_search.is_some()
+            && self.settings_file_search.as_ref().is_some_and(|section| section.read(cx).manifest_matches(&slots[16..]))
     }
 }
 
@@ -2703,7 +2702,7 @@ impl RootWindow {
 mod tests {
     use super::{
         DeferredMenuEntryDecision, State, Target, deferred_menu_entry_decision,
-        expected_slots, input_slot_contract_matches, InputSlot, settings_file_search,
+        fixed_slots, input_slot_contract_matches, InputSlot, settings_file_search,
     };
     use crate::gpui_frontend::{
         ForegroundIdentity, NativeWindow, WindowId,
@@ -2712,8 +2711,8 @@ mod tests {
 
     #[test]
     fn settings_transfer_inventory_includes_ordered_file_search_controls() {
-        let slots = expected_slots();
-        assert_eq!(slots.len(), 28);
+        let slots = fixed_slots();
+        assert_eq!(slots.len(), 24);
         assert_eq!(&slots[16..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
         assert!(input_slot_contract_matches(&slots, &slots));
 
@@ -2721,6 +2720,29 @@ mod tests {
         wrong_order.swap(0, 1);
         assert!(!input_slot_contract_matches(&slots, &wrong_order));
         assert!(!input_slot_contract_matches(&slots[..10], &slots));
+    }
+
+    #[test]
+    fn settings_transfer_rejects_missing_stale_duplicate_or_reordered_file_search_rows() {
+        use settings_file_search::Control::*;
+        use InputSlot::FileSearchRow as Row;
+        let mut captured = fixed_slots().to_vec();
+        captured.extend([Row(Roots, 1), Row(Roots, 3), Row(Exclusions, 1),
+            Row(EditorArgs, 4), Row(TerminalArgs, 2)]);
+        assert!(input_slot_contract_matches(&captured, &captured));
+        assert!(!input_slot_contract_matches(&captured, &captured[..captured.len() - 1]));
+        let mut changed = captured.clone();
+        *changed.last_mut().unwrap() = Row(TerminalArgs, 3);
+        assert!(!input_slot_contract_matches(&captured, &changed));
+        let first = fixed_slots().len();
+        changed = captured.clone();
+        changed.swap(first, first + 1);
+        assert!(!input_slot_contract_matches(&captured, &changed));
+        assert!(!input_slot_contract_matches(&changed, &changed));
+        changed[first] = changed[first + 1];
+        assert!(!input_slot_contract_matches(&changed, &changed));
+        changed[first] = Row(Ripgrep, 1);
+        assert!(!input_slot_contract_matches(&changed, &changed));
     }
 
     #[test]

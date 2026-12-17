@@ -18,14 +18,15 @@ const MIB: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Control {
-    Roots, Exclusions, EditorArgs, TerminalArgs, Results, Matches, Content, Preview,
-    Everything, Ripgrep, Editor, Terminal, Hidden, Case, UseEverything,
+    Results, Matches, Content, Preview, Everything, Ripgrep, Editor, Terminal,
+    Roots, Exclusions, EditorArgs, TerminalArgs, Hidden, Case, UseEverything,
 }
 use Control::*;
-pub(super) const INPUTS: [Control; 12] = [
-    Roots, Exclusions, EditorArgs, TerminalArgs, Results, Matches, Content, Preview,
+pub(super) const INPUTS: [Control; 8] = [
+    Results, Matches, Content, Preview,
     Everything, Ripgrep, Editor, Terminal,
 ];
+pub(super) const LISTS: [Control; 4] = [Roots, Exclusions, EditorArgs, TerminalArgs];
 const FORM: [(Control, &str, &str); 15] = [
     (Roots, "global_roots", "Global search roots"),
     (Exclusions, "excluded_directory_names", "Excluded directory names"),
@@ -99,19 +100,74 @@ impl Control {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ListAction { Previous, Next, Add, Remove }
+// IDs survive index shifts and host changes. Discard rebuilds the rows but
+// never reuses an ID from a previously mounted editor in this section.
+struct Rows<T> {
+    next: u64,
+    entries: Vec<(u64, T)>,
+}
 
-fn change_list<T: Default>(list: &mut Vec<T>, index: &mut usize, action: ListAction) {
-    match action {
-        ListAction::Previous => *index = index.saturating_sub(1),
-        ListAction::Next => *index = (*index + 1).min(list.len().saturating_sub(1)),
-        ListAction::Add => { *index = list.len(); list.push(T::default()); }
-        ListAction::Remove if *index < list.len() => {
-            list.remove(*index);
-            *index = (*index).min(list.len().saturating_sub(1));
+impl<T> Rows<T> {
+    fn new() -> Self { Self { next: 1, entries: Vec::new() } }
+
+    fn push(&mut self, input: T) {
+        self.entries.push((self.next, input));
+        self.next += 1;
+    }
+
+    fn reset(&mut self, inputs: impl Iterator<Item = T>) {
+        self.entries.clear();
+        for input in inputs { self.push(input); }
+    }
+
+    fn index(&self, id: u64) -> Option<usize> {
+        self.entries.binary_search_by_key(&id, |entry| entry.0).ok()
+    }
+
+    fn current_index(&self, id: u64, is_source: impl FnOnce(&T) -> bool) -> Option<usize> {
+        let index = self.index(id)?;
+        is_source(&self.entries[index].1).then_some(index)
+    }
+
+    fn change<V: Default>(&mut self, values: &mut Vec<V>, action: ListAction<T>) -> bool {
+        if values.len() != self.entries.len() { return false; }
+        match action {
+            ListAction::Add(input) => {
+                values.push(V::default());
+                self.push(input);
+            }
+            ListAction::Remove(id) => {
+                let Some(index) = self.index(id) else { return false; };
+                values.remove(index);
+                self.entries.remove(index);
+            }
         }
-        ListAction::Remove => {}
+        true
+    }
+}
+
+enum ListAction<T> { Add(T), Remove(u64) }
+
+fn row_editors<T>(groups: &[Rows<T>; LISTS.len()]) -> impl Iterator<Item = (InputSlot, &T)> {
+    groups.iter().zip(LISTS).flat_map(|(rows, field)| {
+        rows.entries.iter().map(move |(id, input)| (InputSlot::FileSearchRow(field, *id), input))
+    })
+}
+
+fn row_manifest_matches<T>(
+    groups: &[Rows<T>; LISTS.len()],
+    draft: Option<&FileSearchSettings>,
+    slots: impl Iterator<Item = InputSlot>,
+) -> bool {
+    groups.iter().zip(LISTS).all(|(rows, field)| {
+        draft.and_then(|draft| field.list_len(draft)).unwrap_or_default() == rows.entries.len()
+    }) && row_editors(groups).map(|(slot, _)| slot).eq(slots)
+}
+
+// The host verifies the entire live manifest before installing any section.
+fn install_rows<T>(groups: &mut [Rows<T>; LISTS.len()], inputs: impl Iterator<Item = T>) {
+    for ((_, input), replacement) in groups.iter_mut().flat_map(|rows| &mut rows.entries).zip(inputs) {
+        *input = replacement;
     }
 }
 
@@ -217,7 +273,7 @@ pub(super) struct FileSearchSection {
     subscriptions: Vec<Subscription>,
     scroll: ScrollHandle,
     focus: [FocusHandle; FORM.len()],
-    indices: [usize; INPUTS.len()],
+    rows: [Rows<Entity<InputState>>; LISTS.len()],
     expanded: HashSet<Control>,
     invalid: HashSet<Control>,
     validating: bool,
@@ -262,14 +318,34 @@ impl FileSearchSection {
         }).detach();
     }
 
+    fn rows(&self, field: Control) -> &Rows<Entity<InputState>> {
+        &self.rows[field as usize - INPUTS.len()]
+    }
+
+    fn editors(&self) -> impl Iterator<Item = (InputSlot, &Entity<InputState>)> {
+        self.inputs.iter().zip(INPUTS).map(|(input, field)| (InputSlot::FileSearch(field), input))
+            .chain(row_editors(&self.rows))
+    }
+
     fn subscribe(&mut self, cx: &mut Context<Self>) {
-        self.subscriptions = self.inputs.iter().zip(INPUTS).map(|(input, field)| {
+        let subscriptions = self.editors().map(|(slot, input)| {
             cx.subscribe(input, move |view: &mut Self, input, event: &InputEvent, cx| {
-                if !matches!(event, InputEvent::Change) || !view.enabled()
-                    || view.inputs[field as usize].entity_id() != input.entity_id() { return; }
+                if !matches!(event, InputEvent::Change) || !view.enabled() { return; }
+                let (field, index) = match slot {
+                    InputSlot::FileSearch(field) => {
+                        if view.inputs[field as usize].entity_id() != input.entity_id() { return; }
+                        (field, 0)
+                    }
+                    InputSlot::FileSearchRow(field, id) => {
+                        let Some(index) = view.rows(field).current_index(id, |current| {
+                            current.entity_id() == input.entity_id()
+                        }) else { return; };
+                        (field, index)
+                    }
+                    _ => return,
+                };
                 let text = input.read(cx).value().to_string();
                 let Some(config) = view.draft.as_mut() else { return; };
-                let index = view.indices[field as usize];
                 if field.text(config, index) == text {
                     view.invalid.remove(&field);
                 } else if field.edit(config, index, text).is_some() {
@@ -283,27 +359,41 @@ impl FileSearchSection {
                 cx.notify();
             })
         }).collect();
+        self.subscriptions = subscriptions;
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(config) = self.baseline.clone() else { return; };
-        self.indices.fill(0);
         self.invalid.clear();
         self.results = ProbeResults::default();
         self.status = None;
         for (input, field) in self.inputs.iter().zip(INPUTS) {
             input.update(cx, |input, cx| input.set_value(field.text(&config, 0), window, cx));
         }
+        for (rows, field) in self.rows.iter_mut().zip(LISTS) {
+            rows.reset((0..field.list_len(&config).unwrap_or_default()).map(|index| {
+                cx.new(|cx| {
+                    let mut input = InputState::new(window, cx);
+                    input.set_value(field.text(&config, index), window, cx);
+                    input
+                })
+            }));
+        }
         self.draft = Some(config);
+        self.subscribe(cx);
         self.validate_draft(cx);
         cx.notify();
     }
 
     pub(super) fn transfer_controls(&self, cx: &App) -> Vec<InputControl> {
-        self.inputs.iter().zip(INPUTS).map(|(input, field)| InputControl {
-            slot: InputSlot::FileSearch(field), input: input.clone(),
+        self.editors().map(|(slot, input)| InputControl {
+            slot, input: input.clone(),
             readonly: input.read(cx).presentation().is_readonly(),
         }).collect()
+    }
+    pub(super) fn manifest_matches(&self, slots: &[InputSlot]) -> bool {
+        slots.starts_with(&INPUTS.map(InputSlot::FileSearch))
+            && row_manifest_matches(&self.rows, self.draft.as_ref(), slots[INPUTS.len()..].iter().copied())
     }
     pub(super) fn stage_controls(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<InputControl> {
         let mut controls = self.transfer_controls(cx);
@@ -320,10 +410,11 @@ impl FileSearchSection {
     }
     pub(super) fn install_controls(&mut self, controls: &[InputControl], cx: &mut Context<Self>) {
         self.inputs = std::array::from_fn(|i| controls[i].input.clone());
+        install_rows(&mut self.rows, controls[INPUTS.len()..].iter().map(|control| control.input.clone()));
         self.subscribe(cx);
     }
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.inputs.iter().any(|input| input.focus_handle(cx).is_focused(window))
+        self.editors().any(|(_, input)| input.focus_handle(cx).is_focused(window))
             || self.focus.iter().any(|focus| focus.is_focused(window))
     }
     pub(super) fn focus_control(&mut self, target: settings_navigation::Target, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -484,21 +575,33 @@ impl FileSearchSection {
         cx.notify();
     }
 
-    fn change_item(&mut self, field: Control, action: ListAction, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.enabled() { return; }
+    fn change_item(&mut self, field: Control, remove: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.enabled() || !self.expanded.contains(&field) || !LISTS.contains(&field)
+            || window.has_active_dialog(cx) || !window.is_window_active() { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let state = root.read(cx);
+        if !state.settings_interaction_current(window, cx)
+            || state.settings_file_search.as_ref().is_none_or(|view| view.entity_id() != cx.entity_id())
+            || !state.settings_editor.section_expanded(settings_editor::MainSection::FileSearch) { return; }
         let Some(config) = self.draft.as_mut() else { return; };
-        let index = &mut self.indices[field as usize];
-        match field {
-            Roots => change_list(&mut config.global_search_roots, index, action),
-            Exclusions => change_list(&mut config.excluded_directory_names, index, action),
-            EditorArgs => change_list(&mut config.preferred_editor_args, index, action),
-            TerminalArgs => change_list(&mut config.preferred_terminal_args, index, action),
+        let rows = &mut self.rows[field as usize - INPUTS.len()];
+        let action = match remove {
+            Some(id) => ListAction::Remove(id),
+            None => ListAction::Add(cx.new(|cx| InputState::new(window, cx))),
+        };
+        let changed = match field {
+            Roots => rows.change(&mut config.global_search_roots, action),
+            Exclusions => rows.change(&mut config.excluded_directory_names, action),
+            EditorArgs => rows.change(&mut config.preferred_editor_args, action),
+            TerminalArgs => rows.change(&mut config.preferred_terminal_args, action),
             _ => return,
+        };
+        if !changed { return; }
+        if remove.is_none() && let Some((_, input)) = rows.entries.last() {
+            input.focus_handle(cx).focus(window, cx);
         }
-        let input = &self.inputs[field as usize];
-        input.update(cx, |input, cx| input.set_value(field.text(config, *index), window, cx));
-        if matches!(action, ListAction::Add) { input.focus_handle(cx).focus(window, cx); }
-        if matches!(action, ListAction::Add | ListAction::Remove) { self.validate_draft(cx); }
+        self.subscribe(cx);
+        self.validate_draft(cx);
         self.status = None;
         cx.notify();
     }
@@ -517,7 +620,7 @@ impl RootWindow {
                 inputs: std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx))),
                 subscriptions: Vec::new(), focus: std::array::from_fn(|_| cx.focus_handle()),
                 scroll: ScrollHandle::new(),
-                indices: [0; INPUTS.len()], invalid: HashSet::new(), expanded: HashSet::new(),
+                rows: std::array::from_fn(|_| Rows::new()), invalid: HashSet::new(), expanded: HashSet::new(),
             };
             view.subscribe(cx);
             view
@@ -620,9 +723,7 @@ impl Render for FileSearchSection {
                     fields = fields.child(row);
                     continue;
                 }
-                let length = field.list_len(config);
-                if let Some(len) = length {
-                    let index = self.indices[i];
+                if let Some(len) = field.list_len(config) {
                     let open = self.expanded.contains(&field);
                     row = row.child(Button::new(("file-search-list", i)).small().ghost()
                         .track_focus(&self.focus[i]).disabled(!enabled)
@@ -633,25 +734,22 @@ impl Render for FileSearchSection {
                             cx.notify();
                         })));
                     if !open { fields = fields.child(row); continue; }
-                    let mut header = div().flex().flex_wrap().items_center().gap_1()
-                        .child(Label::new(format!("{}/{len}", if len == 0 { 0 } else { index+1 })));
-                    for (name, action, available) in [
-                        ("Previous", ListAction::Previous, index > 0),
-                        ("Next", ListAction::Next, index + 1 < len),
-                        (if field == Roots { "Add root" } else { "Add" }, ListAction::Add, true),
-                        ("Remove", ListAction::Remove, len > 0),
-                    ] {
-                        header = header.child(Button::new(SharedString::from(format!("file-search-{key}-{name}")))
-                            .small().label(name).disabled(!enabled || !available)
-                            .on_click(cx.listener(move |view, _, window, cx| view.change_item(field, action, window, cx))));
+                    for (index, (id, input)) in self.rows(field).entries.iter().enumerate() {
+                        let id = *id;
+                        row = row.child(Input::new(input).aria_label(format!("{label} {}", index + 1))
+                            .disabled(!enabled).w_full().min_w_0())
+                            .child(div().flex().child(Button::new(SharedString::from(format!("file-search-{key}-remove-{id}")))
+                                .small().label("Remove").disabled(!enabled)
+                                .on_click(cx.listener(move |view, _, window, cx| view.change_item(field, Some(id), window, cx)))));
                     }
-                    row = row.child(header);
-                } else {
-                    row = row.child(Label::new(label));
+                    row = row.child(div().flex().child(Button::new(("file-search-add", i))
+                        .small().label(if field == Roots { "Add root" } else { "Add" }).disabled(!enabled)
+                        .on_click(cx.listener(move |view, _, window, cx| view.change_item(field, None, window, cx)))));
+                    fields = fields.child(row);
+                    continue;
                 }
-                if length != Some(0) {
-                    row = row.child(Input::new(&self.inputs[i]).aria_label(label).disabled(!enabled).w_full().min_w_0());
-                }
+                row = row.child(Label::new(label))
+                    .child(Input::new(&self.inputs[i]).aria_label(label).disabled(!enabled).w_full().min_w_0());
                 if self.invalid.contains(&field) {
                     row = row.child(Label::new("Enter a positive whole number within the supported range."));
                 }
@@ -714,7 +812,7 @@ mod tests {
     use super::{
         Content, ExecutableResolutionSource, FORM, FileSearchConfiguration, FileSearchDiagnosticsState,
         FileSearchSettings, INPUTS, ListAction, MIB, Matches, Output, Preview, ProbeResults, Results,
-        Ripgrep, RipgrepResolution, TerminalArgs, Tool, change_list, diagnostics_text,
+        Ripgrep, RipgrepResolution, TerminalArgs, Tool, Rows, LISTS, diagnostics_text,
         open_resolved_folder, run_tool,
     };
     use std::{collections::HashSet, path::Path};
@@ -722,7 +820,7 @@ mod tests {
     #[test]
     fn file_search_inputs_use_unique_stable_form_slots() {
         assert_eq!(FORM.iter().map(|row| row.0).collect::<HashSet<_>>().len(), FORM.len());
-        for (index, field) in INPUTS.into_iter().enumerate() {
+        for (index, field) in INPUTS.into_iter().chain(LISTS).enumerate() {
             assert_eq!(field as usize, index);
             assert!(FORM.iter().any(|row| row.0 == field));
         }
@@ -748,13 +846,75 @@ mod tests {
     #[test]
     fn file_search_list_items_preserve_order_spaces_and_empty_arguments() {
         let mut config = FileSearchSettings::default();
-        let mut index = 0;
-        change_list(&mut config.preferred_terminal_args, &mut index, ListAction::Add);
-        TerminalArgs.edit(&mut config, index, " --dir {directory} ".into()).unwrap();
-        change_list(&mut config.preferred_terminal_args, &mut index, ListAction::Add);
+        let mut rows = Rows::new();
+        for input in ["first", "middle", "last"] {
+            assert!(rows.change(&mut config.preferred_terminal_args, ListAction::Add(input)));
+        }
+        let [first, middle, last] = std::array::from_fn(|i| rows.entries[i].0);
+        TerminalArgs.edit(&mut config, rows.index(middle).unwrap(), "remove".into()).unwrap();
+        TerminalArgs.edit(&mut config, rows.index(first).unwrap(), " --dir {directory} ".into()).unwrap();
+        assert_eq!(config.preferred_terminal_args, [" --dir {directory} ", "remove", ""]);
+        assert!(rows.change(&mut config.preferred_terminal_args, ListAction::Remove(middle)));
         assert_eq!(config.preferred_terminal_args, [" --dir {directory} ", ""]);
-        change_list(&mut config.preferred_terminal_args, &mut index, ListAction::Remove);
-        assert_eq!(TerminalArgs.text(&config, index), " --dir {directory} ");
+        assert_eq!(rows.entries, [(first, "first"), (last, "last")]);
+        TerminalArgs.edit(&mut config, rows.index(last).unwrap(), "last edit".into()).unwrap();
+        assert!(rows.change(&mut config.preferred_terminal_args, ListAction::Add("new")));
+        assert!(!rows.change(&mut config.preferred_terminal_args, ListAction::Remove(middle)));
+        assert_eq!(config.preferred_terminal_args, [" --dir {directory} ", "last edit", ""]);
+    }
+
+    #[test]
+    fn file_search_row_transfer_keeps_survivor_slot_and_rejects_retired_sources() {
+        use super::{InputSlot, install_rows, row_editors, row_manifest_matches};
+        use std::rc::Rc;
+
+        // Exercise the production routing/installation boundary with distinct
+        // text allocations. Actual selection and Window focus are GPUI-owned.
+        let mut draft = FileSearchSettings {
+            global_search_roots: vec!["root".into()],
+            excluded_directory_names: vec![],
+            preferred_editor_args: vec!["editor".into()],
+            preferred_terminal_args: vec!["before".into(), " survivor ".into(), "after".into()],
+            ..Default::default()
+        };
+        let mut groups: [Rows<Rc<str>>; LISTS.len()] = std::array::from_fn(|_| Rows::new());
+        for (rows, field) in groups.iter_mut().zip(LISTS) {
+            for index in 0..field.list_len(&draft).unwrap() {
+                rows.push(Rc::from(field.text(&draft, index)));
+            }
+        }
+        let terminal = TerminalArgs as usize - INPUTS.len();
+        let (id, source) = groups[terminal].entries[1].clone();
+        let focus_slot = InputSlot::FileSearchRow(TerminalArgs, id);
+        let before = row_editors(&groups).map(|(slot, _)| slot).collect::<Vec<_>>();
+        let preceding = groups[terminal].entries[0].0;
+        assert!(groups[terminal].change(&mut draft.preferred_terminal_args, ListAction::Remove(preceding)));
+        assert_eq!(groups[terminal].current_index(id, |input| Rc::ptr_eq(input, &source)), Some(0));
+        assert!(!row_manifest_matches(&groups, Some(&draft), before.into_iter()));
+
+        let staged = row_editors(&groups)
+            .map(|(slot, text)| (slot, Rc::<str>::from(text.as_ref())))
+            .collect::<Vec<_>>();
+        let slots = || staged.iter().map(|(slot, _)| *slot);
+        assert!(row_manifest_matches(&groups, Some(&draft), slots()));
+        assert!(!row_manifest_matches(&groups, Some(&draft), slots().filter(|slot| *slot != focus_slot)));
+        let missing = groups[terminal].entries.pop().unwrap();
+        assert!(!row_manifest_matches(&groups, Some(&draft), row_editors(&groups).map(|(slot, _)| slot)));
+        groups[terminal].entries.push(missing);
+
+        install_rows(&mut groups, staged.iter().map(|(_, text)| text.clone()));
+        let (_, installed) = row_editors(&groups).find(|(slot, _)| *slot == focus_slot).unwrap();
+        assert_eq!(installed.as_ref(), " survivor ");
+        let installed = installed.clone();
+        assert_eq!(groups[terminal].current_index(id, |input| Rc::ptr_eq(input, &source)), None);
+        let index = groups[terminal].current_index(id, |input| Rc::ptr_eq(input, &installed)).unwrap();
+        TerminalArgs.edit(&mut draft, index, "edited".into()).unwrap();
+        assert_eq!(draft.preferred_terminal_args, ["edited", "after"]);
+
+        // Discard repopulates the same collection without recycling its IDs.
+        groups[terminal].reset([" survivor ", "after"].into_iter().map(Rc::<str>::from));
+        assert!(!row_manifest_matches(&groups, Some(&draft), slots()));
+        assert_eq!(groups[terminal].current_index(id, |_| true), None);
     }
 
     #[test]
