@@ -408,7 +408,7 @@ impl Pane {
             let mut adopted = adopted.into_iter();
             delay.fields = adopted.by_ref().take(field_count).collect();
             if let Some(condition) = delay.condition.as_mut() {
-                condition.adopt_inputs(adopted);
+                condition.adopt_inputs(adopted, window, cx);
             }
             delay.text = adopted_text;
             if let Some(comment) = adopted_comment {

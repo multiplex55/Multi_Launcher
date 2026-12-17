@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **P1.08/G19 window predicates:** If, While and Wait Until now support typed Window exists/active criteria and retain untouched legacy empty fields. Corrected Nextest passed 8/8 (`d49ce397-f1f4-4cae-ba44-3dab23c627a3`). Choose Window and native nested-leaf title editing after Dock/Undock remain open.
+
 - **P1.08/G19 Play Sound and Wait Until:** Checked authoring only; no preview or execution changes. Focused Nextest passed 7/7 for Play Sound (`74028be7-09f2-44cd-b078-105e3dcfc50d`) and 7/7 for Wait Until (`c7f377e5-a630-4e25-bec5-b81ea498836e`). Wait Until reuses the existing condition editor: window, image, OCR, previous-image and pixel predicates are retained, not editable. Broader predicate authoring and paired Windows authoring verification remain open.
 
 - **P1.08/G19 Notify authoring:** GPUI supports the five canonical fields and checked child Apply/Cancel without changing runtime execution. Focused Nextest passed 6/6 (`26acb66c-2f27-492a-9005-d5ab94df913c`); review found no production defect. Paired Windows authoring replay must edit all five fields, rehost, verify exact Apply/save/readback and unchanged saved action after Cancel. Do not preview or execute Notify during replay.
