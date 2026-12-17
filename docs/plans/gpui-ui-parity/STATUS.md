@@ -2,6 +2,9 @@
 
 ## Current checkpoint
 
+- **Codex Desktop handoff — controlled pause.** Resume on `feat/gpui-ui-parity` tracking `origin/feat/gpui-ui-parity`. The original branch at `dba828509` fast-forwarded to the OpenCode implementation tip `a1cf6fee6c81ea4a4196aefc88917715b5e908c2`; the documentation-only handoff commit is the continuation tip. Both histories are preserved. No next implementation checkpoint was started.
+- **Recommended resume:** Build the stable launcher from the consolidated checkout and record its hash, then verify Priority Zero first-keystroke delivery and paired G07/G11 staging/Pop Out with native Computer Use and disposable profiles. The earlier hashed binary below predates consolidation. Next G19 source slice is saved Program transfer/conversion into the checked Run Program draft, without execution. See [blockers](BLOCKERS.md) and the pending native evidence below.
+
 - **P1.08/G19 Run Program authoring:** Checked GPUI draft editing preserves untouched argument boundaries and reparses explicit edits, including clearing a stored empty argument. Focused fast-dev Nextest passed 6/6 (`12ebd752-ba13-45f1-b39d-046d5273aef5`); independent re-review found no blocking issue. No process was started. Native Apply/Cancel, rehosted argument input and stale-callback rejection remain pending.
 
 - **P1.08/G19 Launcher Command picker:** Saved-action selection updates only the checked query draft and uses stock resolver eligibility. Corrected Nextest passed 7/7 (`64e0161c-8c06-486c-9475-661abb68db33`). Native picker delivery/rehost remains pending; Program transfer and conversion require Run Program authoring.
@@ -43,7 +46,7 @@
 - **G23-B Calendar Properties:** GPUI uses the checked layout draft for stock fields and Reset, with retained input and existing Jump bindings. The bounded implementer delivered the form; the complex implementer resolved three review findings, and re-review cleared them. Scoped fast-dev Nextest passed 12/12 (`dfd0682b-9777-41ed-9ddd-cda47ef069e4`). Paired Windows replay remains pending for Close/Reload with invalid text and IME, discard cancellation, Pop Out/Dock focus and text, Jump focus versus fresh activation, and Save preserving unrelated settings. No usage allowance was measured.
 
 - The [original G00–G26 goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and final acceptance remain unfinished. The [parity matrix](PARITY_MATRIX.md) owns per-interface maturity and gaps. The [validation log](VALIDATION_LOG.md) retains detailed receipts.
-- The verified preceding checkpoint is `238cc51f62cf91f3088824f67b17ae51d486a418`. Local `feat/gpui-ui-parity-gitlab` tracks `origin/feat/gpui-ui-parity`. Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit.
+- Follow the [immediate GitLab push procedure](EXECUTION.md#verification-and-checkpoints) after every commit on the authoritative branch.
 - The [P0.11 source navigation replay](VALIDATION_LOG.md#mux-p011-calculation-pad-source-navigation) verified result, Go to line and native dependency navigation after two-axis scrolling. Compact native sizing, broader visual and IME coverage remain open.
 - **Priority Zero native activation/focus:** `b49c6c02d` was pushed and verified on GitLab. Independent review cleared the corrected handoff and focused Nextest passed 7/7. Native first-keystroke delivery remains pending; see the [validation receipt](VALIDATION_LOG.md#priority-zero-native-activation-and-plugin-focus).
 
